@@ -4,6 +4,8 @@ import test from 'node:test';
 import { patchInstalledSkillEnrichment, renderInstalledSkillCard } from '../modules/skill_card_renderer.js';
 import { forgetSettingRows, readSettings } from '../modules/settings_controls.js';
 import { applyStandingSnapshot, handleStandingToggle, parseStandingTools, toggleSkillStanding } from '../modules/skill_standing_tools.js';
+import { tx } from '../modules/i18n.js';
+import { overlayPage } from './helpers/overlay_page.js';
 import { world } from './helpers/settings_dom.js';
 
 const response = (data, status = 200) => ({ ok: status < 400, status, json: async () => structuredClone(data) });
@@ -178,4 +180,15 @@ test('toggleSkillStanding persists canonical ext token via FIFO queue, handles s
     assert.equal(toggle.checked, false);
     assert.match(toasts.at(-1)[0], /Saved/);
     assert.equal(toasts.at(-1)[1], 'warn');
+
+    // 5. In another language the skill and the host's own words stand as written; the sentences around them are asked for.
+    const page = overlayPage(t, { doc: env.document });
+    nextMode = 'saved_then_failed';
+    toggle.dataset.skill = 'Quill';
+    for (const wanted of [true, false]) {
+        toggle.checked = wanted;
+        await handleStandingToggle(toggle, { showToast: (msg) => toasts.push([tx(msg)]) });
+    }
+    assert.deepEqual(toasts.slice(-2).map(([msg]) => msg), ['Quill: Saved. Supervisor reload failed.', 'Quill: schemas on demand via call_tool (next task)']);
+    assert.deepEqual(page.asked(), ['Saved. {message}', '{name}: schemas on demand via call_tool (next task)']);
 });

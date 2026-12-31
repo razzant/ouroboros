@@ -157,6 +157,12 @@ def _append_finding_lines(lines: List[str], findings: List[Dict[str, Any]], head
         lines.append(f"     - {label}: {reason}")
 
 
+def attempt_kind(attempt: Any) -> str:
+    """What kind of reviewed attempt a row is, in the words a reader sees: one ledger holds them all."""
+    return {"review_result": "result review", "review_skill": "skill review",
+            "review_change": "change review"}.get(str(getattr(attempt, "tool_name", "") or ""), "commit attempt")
+
+
 @dataclass
 class CommitAttemptRecord:
     """Reviewed mutative tool attempt lifecycle record."""

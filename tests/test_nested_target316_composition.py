@@ -73,8 +73,7 @@ def test_source_created_promote_announces_once_and_persists_admitted_contract(
     assert stored["task_contract"]["source"] == "queue_admitted_composition_test"
 
 
-def test_swarm_host_child_zero_run_is_fanout_and_depth_stays_host_visible(tmp_path):
-    from ouroboros.depth_evidence import build_depth_summary
+def test_swarm_host_child_zero_run_is_fanout(tmp_path):
     from ouroboros.outcomes import append_verification_receipt, read_verification_receipts
     from ouroboros.task_finalization import build_swarm_efficiency
     from ouroboros.tools.control import _emit_swarm_fanout
@@ -112,22 +111,3 @@ def test_swarm_host_child_zero_run_is_fanout_and_depth_stays_host_visible(tmp_pa
     assert rollup.get("status") != "no_fanout_observed"
     [receipt] = read_verification_receipts(tmp_path, "child-zero-run")
     assert receipt["contract_kind"] == "delegation_zero_run"
-
-    root_contract = {"delegation_budget": {
-        "depth_remaining": 3,
-        "depth_provenance": {
-            "requested_depth": 3,
-            "permitted_depth": 3,
-            "attempted_depth": 0,
-            "achieved_depth": 0,
-        },
-    }}
-    child_status = {"depth_provenance": {
-        "requested_depth": 3,
-        "permitted_depth": 3,
-        "attempted_depth": 1,
-        "achieved_depth": 1,
-    }}
-    summary = build_depth_summary(root_contract, [child_status])
-    assert summary["achieved_depth"] == 1
-    assert summary["host_visible_only"] is True

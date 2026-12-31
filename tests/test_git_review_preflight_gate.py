@@ -85,10 +85,11 @@ def _stage_marker(repo):
 
 def _stub_preflight_lanes(repo, monkeypatch):
     """Keep runner/checkout/proof real; stub only lane execution in composition tests."""
-    from ouroboros import preflight_runner as pr
-    from tests.test_preflight_test_proof import _suite
+    from ouroboros import preflight_runner as pr, test_selection
+    from tests.test_preflight_test_proof import _suite, stub_inventory
 
     _suite(repo)
+    monkeypatch.setattr(test_selection, "FLOOR_TESTS", {"tests/test_candidate.py": "the candidate's own suite"})
     subprocess.run(["git", "add", "-A"], cwd=repo, check=True, capture_output=True)
     monkeypatch.setenv("OUROBOROS_PRE_PUSH_TESTS", "1")
     monkeypatch.setenv("OUROBOROS_PREFLIGHT_TEST_WORKERS", "2")
@@ -98,6 +99,7 @@ def _stub_preflight_lanes(repo, monkeypatch):
     monkeypatch.setattr(pr, "_verify_preflight_plugins", lambda *a: [])
     monkeypatch.setattr(pr, "observed_worker_ids", lambda *a: {"gw0", "gw1"})
     monkeypatch.setattr(git, "_consecutive_test_failures", 0)
+    stub_inventory(monkeypatch)
     lanes = []
 
     def green_lane(python, worktree, temp_root, args, timeout):
@@ -876,6 +878,7 @@ def test_a_clean_staged_version_passes_the_syntax_check_over_a_broken_file_on_di
     calls = []
     _suite(monkeypatch, calls)
     _stage_marker(_make_agent_repo(candidate.repo_dir))
+    subprocess.run(["git", "commit", "-qm", "the body"], cwd=candidate.repo_dir, check=True)  # its marker is no new module
     (candidate.repo_dir / "change.py").write_text("value = 1\n")
     subprocess.run(["git", "add", "change.py"], cwd=candidate.repo_dir, check=True)
     (candidate.repo_dir / "change.py").write_text("value = (\n")
@@ -908,6 +911,29 @@ def test_under_cyber_pro_the_red_preflight_text_says_the_panel_goes_on(monkeypat
     message = git._tests_preflight_block_message(False, "failed targeted suite")
     assert "failed targeted suite" in message and "continues to the review panel" in message
     assert "neither reviewed nor committed" not in message
+
+
+@pytest.mark.parametrize("cyber", [False, True])
+@pytest.mark.parametrize("free, left", [(1 << 29, ""), (12 << 30, "worker exit unconfirmed")])
+def test_managed_resolution_memory_stop_reaches_the_review_status_preview(monkeypatch, free, left, cyber):
+    from ouroboros.preflight_diagnosis import lane_block
+    from ouroboros.process_overload import MemberMemory, OverloadStop
+    from ouroboros.review_state_records import CommitAttemptRecord
+    from ouroboros.review_status_projection import _review_status_attempt_payload
+
+    monkeypatch.setattr(git, "cyber_review_authority", lambda: cyber)
+    stop = OverloadStop("low memory", 32 << 30, 6 << 30, free, 2 << 30, MemberMemory(7, 5 << 30, "worker"))
+    _, diagnosis = lane_block("the parallel-12 pass", left, stop, git.MAX_TEST_OUTPUT)
+    message = git._tests_preflight_block_message(True, diagnosis)
+    attempt = CommitAttemptRecord("t", "resolve", "blocked", block_details=message)
+    preview = _review_status_attempt_payload(attempt)["block_details_preview"]
+    assert all(fact in preview for fact in ("PREFLIGHT_MEMORY_STOP", "parallel-12", "32.0 GiB", f"{free / 1024**3:.1f} GiB",
+                                             "Free memory or reduce OUROBOROS_PREFLIGHT_TEST_WORKERS."))
+    if left:
+        assert "critical pressure" in preview and "PREFLIGHT_CONTAINMENT_FAILED" in preview
+        assert all(fact in message for fact in (left, "start time", "command line"))
+    assert all(fact in message for fact in (diagnosis, "skip_tests", "OUROBOROS_PRE_PUSH_TESTS"))
+    assert ("rollback" in message) is not cyber
 
 
 def test_the_authors_request_reaches_the_seats_whole_even_when_a_module_is_not_run(candidate, monkeypatch):
@@ -1304,7 +1330,7 @@ def test_what_this_calls_tests_did_is_decided_after_the_runner_returns(candidate
 
     monkeypatch.setattr(git, "_run_review_preflight_tests", runner("reused"))
     assert _gate(candidate) is None
-    assert label() == "not run: a passing run of this process already covers the candidate"
+    assert label() == "not run: an earlier run of this process already covers the candidate"
     monkeypatch.setattr(git, "_run_review_preflight_tests", runner("reused", receipt={"status": "reused"}))
     assert _gate(candidate) is None
     assert label() == "not run: an unsigned durable receipt already covers the candidate"
@@ -1338,7 +1364,7 @@ def test_the_handback_follows_the_waves_own_record(candidate, monkeypatch):
     monkeypatch.setattr(review_ledger, "load_record", lambda _root, record_id: records[record_id])
     candidate._preflight_execution = {"status": "passed", "observed": []}  # this call's context, not the wave's
     candidate._commit_tests_this_call = "skipped by the author"
-    replayed = commit_gate._recorded_review(candidate, "rl-replayed")
+    _, replayed = commit_gate._recorded_review(candidate, SimpleNamespace(review_record_id="rl-replayed"))
     assert "seat_verdicts" not in replayed
     assert replayed["tests_exhibit"] == {
         "author_request": "unrecorded",
@@ -1347,7 +1373,8 @@ def test_the_handback_follows_the_waves_own_record(candidate, monkeypatch):
             {"source": "host_test_run", "relation": "same_bytes", "outcome": "exited", "exit": 1},
             {"source": "host_test_runs", "outcome": "counted", "runs": 3, "nonzero_exit": 1, "no_exit": 1,
              "unrelated": 0, "unreadable": 1}]}
-    assert commit_gate._recorded_review(candidate, "rl-legacy")["tests_exhibit"] == {
+    _, legacy = commit_gate._recorded_review(candidate, SimpleNamespace(review_record_id="rl-legacy"))
+    assert legacy["tests_exhibit"] == {
         "status": "unobserved", "author_request": "unrecorded", "observed_runs": 0, "observed": [],
         "tests_this_call": "skipped by the author"}
     assert exhibit_handback(records["rl-replayed"])["tests_exhibit"]["tests_this_call"] == "not run in this call"
@@ -1369,13 +1396,15 @@ def _stored_exhibit_handbacks(candidate, monkeypatch, frozen):
     monkeypatch.setattr(commit_gate, "allowance_field", lambda *_a, **_k: {})
     monkeypatch.setattr(commit_gate, "_read_only_why", lambda *_a: "the index no longer holds the bytes it reviewed")
     attempt = SimpleNamespace(task_id=candidate.task_id, tool_name="commit_reviewed", repo_key="k", attempt=1,
+                              review_record_id="rl-stored",
                               pre_review_fingerprint="f")
     text = commit_gate.commit_readback_text(candidate, attempt, record, {}, {"state": "settled", "rows": []}, "Read")
     payload = json.loads(text[text.index("{"):])
     assert payload["review_reference"]["review_record_id"] == "rl-stored"
     assert "skip_tests" in text.split("\n", 1)[0]
     candidate._commit_tests_this_call = "skipped by the author"
-    return payload["tests_exhibit"], commit_gate._recorded_review(candidate, "rl-stored")["tests_exhibit"]
+    _, handback = commit_gate._recorded_review(candidate, attempt)
+    return payload["tests_exhibit"], handback["tests_exhibit"]
 
 
 def test_the_author_can_recover_the_waves_test_choices_on_both_returns(tmp_path, monkeypatch):

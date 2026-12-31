@@ -606,6 +606,21 @@ def test_t5_equal_session_verified_exchange_and_cached_client_rotation(tmp_path,
             clients.drop()
 
 
+def test_a_notes_identity_is_no_rule_an_approved_reply_rests_on(tmp_path, monkeypatch):
+    """A reply leaves under the rules it was approved by: a note's words are one, the id it is filed under is not."""
+    from ouroboros.peer_letters import speech_basis
+
+    with live_channel_pair(tmp_path, monkeypatch, b_lets_a_start=False, a_lets_b_start=False) as ch, acting_as(ch.root_a):
+        places.edit_place(ch.root_a, ch.place_a, "add_note", author=places.AUTHOR_OWNER, text="Only public hours.")
+        approved, path = speech_basis(ch.root_a, ch.place_a, kind="owner"), places.places_path(ch.root_a)
+        note = places.get_place(ch.root_a, ch.place_a).notes[-1].note_id
+        path.write_text(path.read_text(encoding="utf-8").replace(note, "f" * len(note)), encoding="utf-8")
+        assert places.get_place(ch.root_a, ch.place_a).notes[-1].note_id != note
+        assert approved and speech_basis(ch.root_a, ch.place_a, kind="owner") == approved
+        path.write_text(path.read_text(encoding="utf-8").replace("Only public hours.", "Never about hours."), encoding="utf-8")
+        assert speech_basis(ch.root_a, ch.place_a, kind="owner") not in ("", approved)
+
+
 # ── T5(g),(h),(i): Policy matrix on announce, speech_basis recheck, assignment never auto-retried
 
 @pytest.mark.parametrize("condition,expected_posts", [

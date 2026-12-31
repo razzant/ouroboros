@@ -1,0 +1,126 @@
+{
+  "id": "about",
+  "name": ["Что такое Ouroboros", "What Ouroboros is"],
+  "sub": [
+    "ИИ-агент на вашем компьютере: что он умеет и чем отличается от чат-бота.",
+    "An AI agent on your computer: what it can do and how it differs from a chatbot."
+  ],
+  "min": 2,
+  "what": [
+    "Ouroboros — это ИИ-агент: программа на вашем компьютере, которая выполняет задачи по вашим сообщениям. Она работает с файлами, браузером и программами, помнит прошлые разговоры, действует по расписанию и может улучшать собственный код.",
+    "Ouroboros is an AI agent: a program on your computer that carries out tasks you describe in messages. It works with files, a browser and apps, remembers past conversations, acts on a schedule and can improve its own code."
+  ],
+  "need": [],
+  "whenTitle": ["Что можно поручить Ouroboros", "What you can ask Ouroboros to do"],
+  "when": [
+    ["Исправить ошибку в коде, написать программу или сайт.", "Fix a bug, write a program or a website."],
+    [
+      "Собрать отчёт, сравнить варианты, подготовить документ.",
+      "Prepare a report, compare options, draft a document."
+    ],
+    [
+      "Делать что-то регулярно: дайджест, проверку, напоминание.",
+      "Do something regularly: a digest, a check, a reminder."
+    ],
+    [
+      "Отвечать людям в Telegram или Slack по вашим правилам.",
+      "Answer people in Telegram or Slack by your rules."
+    ]
+  ],
+  "table": {
+    "title": ["Чем Ouroboros отличается от обычного чат-бота", "How Ouroboros differs from an ordinary chatbot"],
+    "head": [
+      ["", ""],
+      ["Обычный чат-бот", "Ordinary chatbot"],
+      ["Ouroboros", "Ouroboros"]
+    ],
+    "rows": [
+      [
+        ["Где работает", "Where it runs"],
+        ["На сайте компании", "On a company’s website"],
+        ["На вашем компьютере или сервере", "On your computer or server"]
+      ],
+      [
+        ["Что делает", "What it does"],
+        ["Отвечает на сообщения", "Answers messages"],
+        [
+          "Отвечает и сам выполняет работу: файлы, код, браузер",
+          "Answers and does the work itself: files, code, browser"
+        ]
+      ],
+      [
+        ["Когда работает", "When it works"],
+        ["Когда вы пишете", "When you write to it"],
+        ["Когда вы пишете, по расписанию и в фоне", "When you write, on a schedule and in the background"]
+      ],
+      [
+        ["Какая модель отвечает", "Which model answers"],
+        ["Модель этой компании", "The company’s model"],
+        [
+          "Та, которую подключите вы: по подписке, по ключу или локальная",
+          "The one you connect: by subscription, API key or a local model"
+        ]
+      ],
+      [
+        ["Где хранится память", "Where memory is kept"],
+        ["У компании", "With the company"],
+        ["В папке на вашем компьютере", "In a folder on your computer"]
+      ]
+    ]
+  },
+  "how": ["Как это устроено", "How it works"],
+  "steps": [
+    {
+      "t": ["Вы пишете задачу в чат", "You write a task in the chat"],
+      "p": [
+        "Пишите обычными словами, по-русски или на другом языке. Main — главный чат для всего, а для больших тем есть отдельные чаты: [[project|проекты]].",
+        "Write in plain words, in any language. Main is your primary chat for everything, and large topics get chats of their own: [[project|projects]]."
+      ]
+    },
+    {
+      "t": ["Ouroboros выполняет задачу", "Ouroboros does the work"],
+      "p": [
+        "На карточке задачи видно, что происходит сейчас. Большую задачу Ouroboros может разделить на части и поручить другим моделям: это [[swarm|субагенты]].",
+        "The task card shows what is happening right now. Ouroboros can split a large task into parts and hand them to other models: these are [[swarm|subagents]]."
+      ]
+    },
+    {
+      "t": ["Решения остаются за вами", "The decisions stay with you"],
+      "p": [
+        "Когда нужен ваш выбор, в чате появляется карточка с вопросом. Вы задаёте лимиты расходов и правила, а остановить всю работу можно одной кнопкой `Panic`.",
+        "When your choice is needed, a question card appears in the chat. You set spending limits and rules, and a single `Panic` button stops all work."
+      ]
+    },
+    {
+      "t": ["Работа продолжается без вас", "Work continues without you"],
+      "p": [
+        "Задачи по расписанию и [[consciousness|фоновая работа]] идут, пока Ouroboros запущен и компьютер не спит. Результат ждёт вас в чате, а с телефона его видно в [[phone|Telegram]].",
+        "Scheduled tasks and [[consciousness|background work]] run while Ouroboros is running and the computer is awake. The result waits in the chat, and on your phone you see it in [[phone|Telegram]]."
+      ]
+    }
+  ],
+  "know": [
+    [
+      "Отвечает языковая модель, которую вы подключаете сами: через аккаунт ChatGPT с Codex, по API-ключу или локальную. Без модели Ouroboros не работает.",
+      "The answers come from a language model you connect yourself: through a ChatGPT account with Codex, with an API key or as a local model. Ouroboros does not work without a model."
+    ],
+    [
+      "Чаты, память и настройки хранятся на вашем компьютере. Поставщику модели уходит то, что требуется для ответа: сообщение, часть истории и нужные файлы.",
+      "Chats, memory and settings are kept on your computer. The model provider receives what the answer needs: your message, part of the history and the relevant files."
+    ],
+    [
+      "Интерфейс по умолчанию английский. Язык меняется в `Settings` → `Appearance`. В этом руководстве кнопки названы так, как в английском интерфейсе.",
+      "The interface is in English by default. You can change the language in `Settings` → `Appearance`. This guide uses the English button names."
+    ],
+    [
+      "Ouroboros — открытый проект. Программа бесплатна, вы платите только за модель: по подписке или за вызовы по ключу.",
+      "Ouroboros is an open-source project. The program is free, and you pay only for the model, by subscription or per call with a key."
+    ]
+  ],
+  "fix": [],
+  "rel": ["start", "main", "project", "access"],
+  "keys": [
+    "агент, ассистент, нейросеть, искусственный интеллект, что это, возможности, зачем, отличие, chatgpt, claude, бесплатно",
+    "agent, assistant, ai, features, what is it, why, compare, chatgpt, claude, free, open source"
+  ]
+}

@@ -507,86 +507,93 @@ def _stage_pr_merge(
                 f"Unclean files:\n{sample}"
             )
 
-        adaptation_patch: bytes = b""
-        staged_before = _g(["diff", "--cached", "--name-only"], repo_dir).stdout.strip()
-        if staged_before:
+        adaptation_patch, adapted_tree = b"", ""
+        if porcelain.strip():  # nothing unstaged is left, so these rows are the staged adaptation
+            # The patch comes from diff-index: diff itself obeys the person's diff program, colours and prefixes, and what it
+            # prints then may not apply. Git also keeps the adaptation as a tree, for the answer when it cannot come back.
+            kept = _g(["write-tree"], repo_dir)
             diff_r = work_domain.run(
-                ["git", "diff", "--cached", "--binary"],
+                ["git", "diff-index", "--cached", "--binary", "-M", "-p", "HEAD", "--"],
                 cwd=repo_dir, capture_output=True,
             )
-            if diff_r.returncode != 0:
+            if kept.returncode != 0 or diff_r.returncode != 0:
                 return (
-                    f"⚠️ PR_MERGE_ERROR: Failed to capture staged adaptation patch "
-                    f"(git diff --cached --binary returned {diff_r.returncode}). "
+                    f"⚠️ PR_MERGE_ERROR: Failed to capture the staged adaptation "
+                    f"(git write-tree returned {kept.returncode}, git diff-index {diff_r.returncode}). "
                     f"Staged changes are preserved. Fix the repo state and retry."
                 )
-            adaptation_patch = diff_r.stdout
-            staged_before.splitlines()
+            adaptation_patch, adapted_tree = diff_r.stdout, kept.stdout.strip()
             _g(["reset", "--hard", "HEAD"], repo_dir)
 
-        def _restore_on_error() -> None:
-            _g(["checkout", branch], repo_dir)
-            if adaptation_patch:
-                work_domain.run(
-                    ["git", "apply", "--index", "-"],
-                    cwd=repo_dir, input=adaptation_patch, capture_output=True,
-                )
+        def _apply_adaptation() -> str:
+            """Stage the adaptation on what is checked out now: all of it, or nothing and Git's reason. A file that
+            somebody made there meanwhile, an ignored one too, is a reason; ``read-tree -u`` would replace it."""
+            done = work_domain.run(
+                ["git", "apply", "--index", "--whitespace=nowarn", "-"],
+                cwd=repo_dir, input=adaptation_patch, capture_output=True,
+            )
+            return "" if done.returncode == 0 else (
+                done.stderr or done.stdout or b"git apply gave no reason").decode("utf-8", errors="replace").strip()
+
+        def _back_on_branch() -> str:
+            """Return to the integration branch with the adaptation staged again; the sentence says where things really are."""
+            why = _g(["checkout", branch], repo_dir).stderr or ""
+            # Asked, not taken from the exit code: a person's failing checkout hook answers 1 after the switch is made.
+            there = _g(["rev-parse", "--abbrev-ref", "HEAD"], repo_dir).stdout.strip() == branch
+            if there:
+                why = _apply_adaptation() if adaptation_patch else ""
+            if there and not why:
+                return f"\nBack on '{branch}'" + (" with the staged adaptation." if adaptation_patch else ".")
+            state = f"Back on '{branch}' without the staged adaptation" if there else f"Not back on '{branch}'"
+            return f"\n{state}: {_sanitize_git_error(why.strip()[:300])}" + (
+                "\nGit holds the staged adaptation whole: "
+                f"git diff --no-ext-diff --no-textconv --no-color {branch} {adapted_tree} shows it." if adaptation_patch else "")
 
         co = _g(["checkout", target_branch], repo_dir)
         if co.returncode != 0:
-            if adaptation_patch:
-                work_domain.run(
-                    ["git", "apply", "--index", "-"],
-                    cwd=repo_dir, input=adaptation_patch, capture_output=True,
-                )
             return (
                 f"⚠️ PR_MERGE_ERROR: Cannot checkout '{target_branch}': "
                 f"{_sanitize_git_error((co.stderr or '').strip())}"
+                + _back_on_branch()
             )
 
         cmd = ["git", "diff", "--numstat", "-z"]
         if numstat_paths(_g(cmd[1:], repo_dir).stdout, cmd,
                          lambda args: _g(args[1:], repo_dir).stdout, first_only=True):
-            _restore_on_error()
             return (
                 f"⚠️ PR_MERGE_ERROR: Working tree on '{target_branch}' has unstaged "
                 f"tracked changes.\nCommit or restore to HEAD before merging."
+                + _back_on_branch()
             )
 
         merge = _g(["merge", "--no-ff", "--no-commit", branch], repo_dir)
         if merge.returncode != 0:
             err = (merge.stderr or merge.stdout or "").strip()
             _g(["reset", "--hard", "HEAD"], repo_dir)
-            _restore_on_error()
             return (
-                f"⚠️ PR_MERGE_ERROR: Merge failed (restored to integration branch):\n"
+                f"⚠️ PR_MERGE_ERROR: Merge failed:\n"
                 f"{_sanitize_git_error(err[:500])}"
+                + _back_on_branch()
             )
 
         merge_head = _g(["rev-parse", "-q", "--verify", "MERGE_HEAD"], repo_dir)
         if merge_head.returncode != 0:
-            _restore_on_error()
             return (
                 f"⚠️ PR_MERGE_ERROR: Branch '{branch}' is already fully merged into "
                 f"'{target_branch}' (nothing to merge / already up to date)."
+                + _back_on_branch()
             )
 
         if adaptation_patch:
-            apply_r = work_domain.run(
-                ["git", "apply", "--index", "-"],
-                cwd=repo_dir, input=adaptation_patch, capture_output=True,
-            )
-            if apply_r.returncode != 0:
-                apply_err = (apply_r.stderr or apply_r.stdout or b"").decode(
-                    "utf-8", errors="replace"
-                ).strip()
+            apply_err = _apply_adaptation()
+            if apply_err:
                 _g(["reset", "--hard", "HEAD"], repo_dir)
-                _restore_on_error()
                 return (
                     f"⚠️ PR_MERGE_ERROR: Merge staged but adaptation re-apply failed "
-                    f"(patch conflicts with merged tree). Restored to integration branch.\n"
-                    f"Resolve manually: edit files, stage with git add, then retry.\n"
+                    f"(patch conflicts with merged tree).\n"
+                    f"Resolve manually: edit files, stage them with stage_adaptations(), then retry.\n"
                     f"{_sanitize_git_error(apply_err[:300])}"
+                    + _back_on_branch()
                 )
     finally:
         _release_git_lock(lock)

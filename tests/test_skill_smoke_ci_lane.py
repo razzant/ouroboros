@@ -24,13 +24,15 @@ import pytest
 import yaml
 
 import tests.test_skill_smoke_official as smoke
+from tests._ci_workflow import matrix_rows
 from tests.test_system_e2e_ci_lane import _job_text
 
 CI_PATH = pathlib.Path(__file__).resolve().parents[1] / ".github" / "workflows" / "ci.yml"
+BY_HAND, PUSHED = ({"event": event, "ref": "refs/tags/v7.7.0"} for event in ("workflow_dispatch", "push"))
 
 
-def _job() -> dict:
-    return yaml.safe_load(CI_PATH.read_text(encoding="utf-8"))["jobs"]["skill-smoke"]
+def _job(name: str = "skill-smoke") -> dict:
+    return yaml.safe_load(CI_PATH.read_text(encoding="utf-8"))["jobs"][name]
 
 
 def _leg_minutes(expression: str) -> tuple:
@@ -41,17 +43,20 @@ def _leg_minutes(expression: str) -> tuple:
 
 
 def test_one_review_leg_per_review_skill_bounded_above_the_tests_own_timeout():
-    job = _job()
-    legs = job["strategy"]["matrix"]["include"]
-    review = [leg for leg in legs if leg["lane"] == "review"]
-    assert sorted(leg["skill"] for leg in review) == sorted(smoke.REVIEW_SKILLS)
-    assert {leg["os"] for leg in review} == {"ubuntu-latest"}  # an LLM verdict is OS-independent
-    assert sorted(leg["os"] for leg in legs if leg["lane"] == "install") == [
-        "macos-latest", "ubuntu-latest", "windows-latest"]
+    job, after_release = _job(), _job("macos-skill-smoke")
+    for run, installs in ((BY_HAND, ["macos-latest", "ubuntu-latest", "windows-latest"]),
+                          (PUSHED, ["ubuntu-latest", "windows-latest"])):
+        legs = matrix_rows(job, **run)
+        review = [leg for leg in legs if leg["lane"] == "review"]
+        assert sorted(leg["skill"] for leg in review) == sorted(smoke.REVIEW_SKILLS)
+        assert {leg["os"] for leg in review} == {"ubuntu-latest"}  # an LLM verdict is OS-independent
+        assert sorted(leg["os"] for leg in legs if leg["lane"] == "install") == installs
+    # A release does not wait for its macOS install leg, which runs no review and so meets no secret.
+    assert matrix_rows(after_release) == [{"lane": "install", "os": "macos-latest"}]
     review_minutes, install_minutes = _leg_minutes(job["timeout-minutes"])
     # Setup on top of the test's own bound, so the test's named timeout fires before the runner's.
     assert review_minutes * 60 >= smoke._REVIEW_TEST_TIMEOUT_SEC + 10 * 60, review_minutes
-    assert install_minutes == 45
+    assert install_minutes == after_release["timeout-minutes"] == 45
 
 
 def test_the_secret_lives_only_in_the_review_step_of_a_review_leg():
@@ -84,7 +89,7 @@ def test_review_setup_is_dependency_only_in_the_actual_composite_action(tmp_path
     (binary / "python").write_text('#!/bin/sh\nexit 0\n')
     for path in binary.iterdir():
         path.chmod(0o755)
-    for lane in job["strategy"]["matrix"]["include"]:
+    for lane in matrix_rows(job, **BY_HAND):
         install = "false" if lane["lane"] == "review" else "true"
         script = command.replace("${{ inputs.install-project }}", install).replace(
             "${{ inputs.interpreter }}", "shipped").replace("${{ inputs.profile }}", "test")

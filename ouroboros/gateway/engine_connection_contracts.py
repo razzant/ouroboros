@@ -215,13 +215,21 @@ class RemoteImpactEngine(TypedDict):
     lines: List[str]  # the rule's sentence, or that the effect could not be checked; empty when nothing changes
 
 
+class RemoteImpactRecords(TypedDict):
+    """What the same target cannot read of this install's saved calls (``update_impact.records_impact``)."""
+
+    lines: List[str]  # one sentence, or that it could not be checked; empty when that version reads them all
+
+
 class RemoteImpactResponse(TypedDict):
     """``GET /api/update/remote-impact``: what a code change to ``target`` does to connected computers (``supported``,
-    ``lines``) and, asked with ``engine=1`` (Restore's dialog), to this computer's own engine (``engine``)."""
+    ``lines``), what that version cannot read of the saved calls (``records``) and, asked with ``engine=1`` (Restore's
+    dialog), to this computer's own engine (``engine``)."""
 
     target: str
     supported: bool
     lines: List[str]
+    records: RemoteImpactRecords
     engine: NotRequired[RemoteImpactEngine]
 
 
@@ -360,6 +368,7 @@ class EngineCatalogAccount(TypedDict):
     enabled: bool
     verification: str
     availability: str
+    credential_kind: NotRequired[str]  # as that engine names it; absent where it names none
     location_refused: NotRequired[bool]  # only true: that engine types Google refusing this Antigravity account (#793)
 
 
@@ -445,6 +454,7 @@ __all__ = [
     "EngineConnectionsResponse",
     "RemotePermissionResponse",
     "RemoteImpactEngine",
+    "RemoteImpactRecords",
     "RemoteImpactResponse",
     "SshHostsResponse",
     "RemoteCopyReleaseResponse",

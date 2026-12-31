@@ -1,17 +1,20 @@
-"""The mind's Stop reaches what the owner's Stop reaches: a settled root's live helpers.
+"""The mind's Stop reaches what the owner's Stop reaches: whoever still works below the task it names.
 
 ``cancel_task`` runs in the worker, where the supervisor's queue maps are out of
 reach. A settled root whose helpers still run answered "Nothing to cancel" there,
-while the owner's door treated the same root as still owned and cascaded over it.
-The queue snapshot twin (``task_status.task_subtree_has_live_queue_rows``) proves
-that subtree live, the intent is minted for the settled root and widened to the
-cascade, and the supervisor's existing custody (the ``cancel_task`` control event,
-or the intent sweep when that event is lost) stops the live members while the
-root's own result stays. Observe and delegated narrowing, and "completion wins"
-for a tree with nothing live, are unchanged.
+while the owner's door treated the same root as still owned and cascaded over it;
+a running helper was stopped alone, and the helpers it had started worked and spent
+on for a result nobody would read. The Stop asks for the whole tree now, as the
+owner's does; for a settled target the queue snapshot twin
+(``task_status.task_subtree_has_live_queue_rows``) proves the subtree live. The
+supervisor's existing custody (the ``cancel_task`` control event, or the intent
+sweep when that event is lost) stops the live members while a settled root's own
+result stays. Observe and delegated narrowing, and "completion wins" for a tree
+with nothing live, are unchanged.
 """
 from __future__ import annotations
 
+import os
 import queue as std_queue
 import time
 from types import SimpleNamespace
@@ -19,9 +22,10 @@ from types import SimpleNamespace
 import pytest
 
 from ouroboros import cancel_intents as ci
-from ouroboros.task_results import STATUS_CANCELLED, STATUS_COMPLETED, load_task_result, write_task_result
+from ouroboros.task_results import STATUS_CANCELLED, STATUS_COMPLETED, STATUS_RUNNING, load_task_result, write_task_result
 from ouroboros.tools.join_ledger import _cancel_task
 from ouroboros.utils import utc_now_iso
+from tests._cancel_intents_shared import _LiveProc, _reap_spawned_live_procs, stub_worker_retirement  # noqa: F401
 from tests._cancel_intents_shared import qenv as _qenv
 from tests._shared import write_queue_document
 
@@ -56,6 +60,69 @@ def _emitted(monkeypatch):
     events = []
     monkeypatch.setattr("ouroboros.tools.control._emit_control_event", lambda _ctx, evt: events.append(evt) or "live")
     return events
+
+
+@pytest.mark.skipif(os.name == "nt", reason="posix sleepers")
+@pytest.mark.parametrize("who", ["its_parent", "my_human"])
+def test_stopping_a_running_helper_stops_the_helpers_it_started(qenv, monkeypatch, who):
+    """A stops B to stop spending. C and D, whom B had started, ran on to their own end, and the answer did not name
+    them. My human reads of it in the chat only when the Stop was their own: a helper's end is its parent's business."""
+    from supervisor import terminal_delivery
+    from supervisor.events_runtime_controls import _drive_cancel_task_event
+
+    stub_worker_retirement(qenv.q, qenv.workers, monkeypatch)
+    ends, said = [], []
+    monkeypatch.setattr(qenv.q, "_emit_cancel_task_done", lambda _task, tid, **_k: ends.append(tid))
+    monkeypatch.setattr(terminal_delivery, "deliver_unreviewed_salvage", lambda _root, _task, tid, **_k: said.append(tid))
+    write_task_result(qenv.drive, "work-a", STATUS_RUNNING, chat_id=5, root_task_id="work-a", delegation_role="root")
+    procs = {}
+    for wid, (tid, parent) in enumerate([("helper-b", "work-a"), ("helper-c", "helper-b"), ("helper-d", "helper-b")]):
+        lineage = {"parent_task_id": parent, "root_task_id": "work-a", "delegation_role": "subagent", "chat_id": 5}
+        procs[tid] = _LiveProc()
+        qenv.workers.WORKERS[wid] = SimpleNamespace(wid=wid, proc=procs[tid], busy_task_id=tid, reaping=False)
+        qenv.q.RUNNING[tid] = {"task": {"id": tid, **lineage}, "worker_id": wid}
+        write_task_result(qenv.drive, tid, STATUS_RUNNING, result="working", **lineage)
+    _snapshot(qenv.drive, running=[{"id": tid, "task": meta["task"]} for tid, meta in qenv.q.RUNNING.items()])
+
+    if who == "its_parent":
+        events = _emitted(monkeypatch)
+        caller = _caller(qenv.drive, root_task_id="work-a")
+        caller.task_id = "work-a"
+        reply = _cancel_task(caller, "helper-b", reason="no longer needed")
+        assert "helpers and external runs it started stop with it" in reply, reply
+        _drive_cancel_task_event(events[0], SimpleNamespace())
+    else:
+        ci.request_cancel(qenv.drive, "helper-b", source="http_cascade", scope=ci.SCOPE_CASCADE)
+        assert qenv.q.drive_cancel_intent_scope("helper-b") == qenv.tl.CANCEL_CANCELLED
+
+    assert not any(proc.is_alive() for proc in procs.values())
+    assert {tid: load_task_result(qenv.drive, tid)["status"] for tid in procs} == dict.fromkeys(procs, STATUS_CANCELLED)
+    assert load_task_result(qenv.drive, "work-a")["status"] == STATUS_RUNNING
+    assert sorted(ends) == sorted(procs) and not ci.active_intents(qenv.drive)
+    assert said == ([] if who == "its_parent" else ["helper-b"])
+
+
+@pytest.mark.parametrize("ran, by", [(False, "me"), (True, "me"), (True, "my_human")])
+def test_a_queued_work_that_i_alone_stop_is_no_news_for_the_chat(qenv, monkeypatch, ran, by):
+    from ouroboros import cancel_intents as ci
+    from supervisor import terminal_delivery
+
+    said = []
+    monkeypatch.setattr(terminal_delivery, "deliver_unreviewed_salvage", lambda _root, _task, tid, **_k: said.append(tid))
+    monkeypatch.setattr(qenv.q, "_emit_cancel_task_done", lambda *_a, **_k: None)
+    _emitted(monkeypatch)
+    write_task_result(qenv.drive, "work-q", "scheduled", chat_id=5, root_task_id="work-q", delegation_role="root",
+                      **({"started_at": "2026-12-25T06:00:00+00:00"} if ran else {}))
+    qenv.q.PENDING[:] = [{"id": "work-q", "chat_id": 5, "root_task_id": "work-q", "_attempt": 1,
+                          "admitted_dispatch": "possible" if ran else "none"}]
+    _snapshot(qenv.drive, pending=[{"id": "work-q", "task": qenv.q.PENDING[0]}])
+    if by == "me":
+        _cancel_task(_caller(qenv.drive), "work-q", reason="not needed")
+    else:
+        ci.request_cancel(qenv.drive, "work-q", source="http_cascade", requested_by="owner", scope=ci.SCOPE_CASCADE)
+    assert qenv.q.drive_cancel_intent_scope("work-q") == qenv.tl.CANCEL_CANCELLED
+    assert load_task_result(qenv.drive, "work-q")["status"] == STATUS_CANCELLED and qenv.q.PENDING == []
+    assert said == ([] if by == "me" else ["work-q"])
 
 
 @pytest.mark.parametrize("driver", ["control_event", "intent_sweep"])
@@ -119,6 +186,10 @@ def test_the_snapshot_twin_reads_only_the_roots_other_members_and_fails_open(tmp
     assert live(tmp_path, ROOT) is True
     _snapshot(tmp_path, pending=[_row(HELPER, ROOT)])
     assert live(tmp_path, ROOT) is True
+    grandchild = {"id": "helper-c", "task": {"id": "helper-c", "root_task_id": ROOT, "parent_task_id": HELPER}}
+    _snapshot(tmp_path, running=[grandchild])
+    assert live(tmp_path, HELPER) is True, "an ended helper's own helper names it as its parent, never as its root"
+    assert live(tmp_path, "helper-c") is False
     _snapshot(tmp_path, stale=True)
     assert live(tmp_path, ROOT) is True, "a stale snapshot proves nothing"
 

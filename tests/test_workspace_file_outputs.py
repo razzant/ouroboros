@@ -687,7 +687,7 @@ def test_published_patch_decisions_count_text_and_file_results(tmp_path, monkeyp
             reader, _ = use_cli_http(monkeypatch, http)
             row = reader.request("GET", "/api/tasks/child")
             with pytest.raises(cli.PatchCLIError, match="complete files.*workspace_patch.json"):
-                cli._patch_from_result(reader, "child", row, strict=True)
+                cli._patch_bytes_from_result(reader, "child", row, strict=True)
 
     out = _integrate_subagent_patch(ctx, task_id="child", decision=decision, reason="selected after comparison")
     verdict = json.loads((task_artifact_dir_path(drive, "parent") / "subagent_patch_verdict_child.json").read_text())
@@ -945,7 +945,7 @@ def use_finished_cli_task(monkeypatch, reader):
     monkeypatch.setattr(cli, "_await_cost_finality", lambda client, tid, result: result)
 
 
-def test_cli_patch_out_preserves_non_utf8_patch_bytes(tmp_path, monkeypatch, capsys):
+def test_cli_gives_a_non_utf8_patch_as_its_own_bytes_on_stdout_and_in_a_file(tmp_path, monkeypatch, capsysbinary):
     from ouroboros import cli
     from tests._task_file_http import task_file_client, use_cli_http
 
@@ -960,9 +960,31 @@ def test_cli_patch_out_preserves_non_utf8_patch_bytes(tmp_path, monkeypatch, cap
         use_finished_cli_task(monkeypatch, reader)
         assert cli.main(["run", "--no-stream", "--patch", "--patch-out", str(output), "fixture"]) == 0
     assert output.read_bytes() == captured
-    assert capsys.readouterr().out == captured.decode("utf-8", errors="replace")
+    assert capsysbinary.readouterr().out == captured  # `run --patch > fix.patch` applies
     assert [path for method, path in requests if "/artifacts/" in path] == [
         "/api/tasks/child/artifacts/workspace_patch.json", "/api/tasks/child/artifacts/workspace.patch"]
+
+
+def test_cli_names_on_stderr_the_files_its_result_does_not_hold(tmp_path, monkeypatch, capsys):
+    """The sentence of the card's Files row, for who asked from a terminal: beside the answer or the patch, never in it."""
+    from ouroboros import cli
+    from tests._task_file_http import task_file_client, use_cli_http
+
+    odd = {} if os.name == "nt" else {"\x1b[2J.env": b"KEY=1\n"}  # a name that would clear the reader's screen
+    ctx, _, _, records = publish_child_patch(tmp_path, monkeypatch, "text", additional={
+        **odd, ".env": b"KEY=1\n", "out/a.tmp": b"a", "out/b.tmp": b"b", "node_modules/x/index.js": b"x"})
+    patch = Path(records["workspace_patch"]["path"]).read_bytes().decode()
+    sentence = "Not included in the result: " + "\\x1b[2J.env, " * bool(odd) + ".env, out/*.tmp (2 files). These files are still in the folder.\n"
+    with task_file_client(ctx.drive_root) as http:
+        reader, _ = use_cli_http(monkeypatch, http)
+        use_finished_cli_task(monkeypatch, reader)
+        for flags, out in (([], None), (["--patch"], patch)):
+            assert cli.main(["run", "--no-stream", *flags, "fixture"]) == 0
+            said = capsys.readouterr()
+            assert said.err == sentence and "Not included" not in said.out and out in (None, said.out)
+        assert cli.main(["run", "--no-stream", "--jsonl", "fixture"]) == 0
+        said = capsys.readouterr()  # a program reads the rows themselves
+        assert said.err == "" and '"left_out"' in said.out
 
 
 @pytest.mark.parametrize("status, damage", [
@@ -1017,7 +1039,7 @@ def test_finalized_fixed_name_capture_keeps_its_published_identities(tmp_path, m
             assert public["artifact_status"] == "missing"
         if damage == "clean":
             assert cli._patch_bytes_from_result(reader, "child", public, strict=False) == b""
-            assert "INTEGRATE_NO_CHANGES" in _integrate_subagent_patch(ctx, task_id="child")
+            assert "INTEGRATE_NO_CHANGES" in _integrate_subagent_patch(ctx, task_id="child")  # no digest proves this manifest
         elif not damage or damage.endswith("other_missing"):
             assert cli._patch_bytes_from_result(reader, "child", public, strict=True) == captured
             assert "✅ Integrated" in _integrate_subagent_patch(ctx, task_id="child")
@@ -1108,7 +1130,7 @@ def test_git_capture_after_drive_retirement(tmp_path, monkeypatch, form, clean, 
             with pytest.raises(cli.PatchCLIError):
                 cli._patch_bytes_from_result(reader, "child", result, strict=False)
             message = _integrate_subagent_patch(ctx, task_id="child")
-            assert "✅" not in message and "INTEGRATE_NO_CHANGES" not in message
+            assert "✅" not in message and "has no changes" not in message
             assert (target / "answer.txt").read_bytes() == before
             return
         assert view["status"] == ("ready_no_changes" if clean else "ready_with_changes")
@@ -1117,7 +1139,7 @@ def test_git_capture_after_drive_retirement(tmp_path, monkeypatch, form, clean, 
             with pytest.raises(cli.PatchCLIError, match="no changes"):
                 cli._patch_bytes_from_result(reader, "child", result, strict=True)
     message = _integrate_subagent_patch(ctx, task_id="child")
-    assert ("INTEGRATE_NO_CHANGES" if clean else "✅ Integrated") in message, message
+    assert message.startswith("OK: child child has no changes to apply." if clean else "✅ Integrated"), message
     assert (target / "answer.txt").read_bytes() == (before if clean else after)
 
 
@@ -1222,7 +1244,7 @@ def test_only_the_current_captures_own_conflict_blocks_its_consumers(tmp_path, m
             assert git(target, "show", f":{name}") == (target / name).read_bytes() == data
     else:
         assert "+child text" not in comparison and "patch status: failed" in comparison
-        assert "INTEGRATE_CAPTURE_FAILED" in out and "INTEGRATE_NO_CHANGES" not in out
+        assert "INTEGRATE_CAPTURE_FAILED" in out and "has no changes" not in out
         assert git(target, "status", "--porcelain") == b""
         assert not (task_artifact_dir_path(drive, "parent") / "subagent_patch_verdict_child.json").exists()
         if conflict == "workspace_file_outputs":
@@ -1284,9 +1306,9 @@ def test_an_invalid_current_capture_never_falls_back_to_saved_bytes(tmp_path, mo
         reader, _ = use_cli_http(monkeypatch, http)
         public = reader.request("GET", "/api/tasks/child")
         with pytest.raises(cli.CLIError):
-            cli._patch_from_result(reader, "child", public, strict=True)
+            cli._patch_bytes_from_result(reader, "child", public, strict=True)
     out = _integrate_subagent_patch(ctx, task_id="child")
-    assert "✅" not in out and "INTEGRATE_NO_CHANGES" not in out and "INTEGRATE_" in out, out
+    assert "✅" not in out and "has no changes" not in out and "INTEGRATE_" in out, out
     assert git(target, "status", "--porcelain") == b""
     assert not (task_artifact_dir_path(drive, "parent") / "subagent_patch_verdict_child.json").exists()
 
@@ -1344,5 +1366,5 @@ def test_cli_requires_both_verified_headers_before_returning_the_text_patch(tmp_
 
         monkeypatch.setattr(http, "request", with_mismatched_header)
         with pytest.raises(cli.PatchCLIError):
-            cli._patch_from_result(reader, "child", public, strict=True)
+            cli._patch_bytes_from_result(reader, "child", public, strict=True)
         assert ("HEAD", f"/api/tasks/child/artifacts/{archive['name']}") in requests

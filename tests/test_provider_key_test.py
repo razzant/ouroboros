@@ -145,7 +145,7 @@ def test_uncapped_test_still_checks_its_deadline_after_accounting(install, monke
     monkeypatch.setattr(client, '_new_remote_client', lambda target: peer)
     monkeypatch.setattr(slots, '_queue_root', lambda: tmp_path / 'slots')
 
-    def after_accounting(request, send):
+    def after_accounting(request, send, **_options):
         clock.sleep(0.25)
         return send()
 
@@ -166,7 +166,7 @@ def _bypass_accounting(monkeypatch):
 
     observed = []
 
-    def execute(request, send):
+    def execute(request, send, **_options):
         observed.append((request, current_usage_scope()))
         return send()
 
@@ -486,7 +486,8 @@ def test_explicit_settings_mapping_is_authoritative(monkeypatch, model, settings
             "OUROBOROS_MODEL_LIGHT": "anthropic::light",
             "CLAUDE_CODE_MODEL": "claude-name-only",
         }, "anthropic::light"),
-        ("cloudru", {}, "cloudru::zai-org/GLM-4.7"),
+        ("cloudru", {}, "cloudru::zai-org/GLM-5.3"),
+        ("cloudru", {"OUROBOROS_MODEL": "cloudru::zai-org/GLM-4.7"}, "cloudru::zai-org/GLM-4.7"),  # a saved one stays
         ("openai-compatible", {}, ""),
     ],
 )
@@ -495,8 +496,7 @@ def test_provider_test_model_selection(provider, settings, expected):
 
 
 def test_provider_test_of_an_added_key_takes_a_model_its_own_server_serves():
-    """Two compatible servers list different models: Test on one never sends the other's; a fixed
-    provider's ids serve on every key of it."""
+    """Compatible servers and Cloud.ru keys keep their own choices. Anthropic still shares models."""
     settings = {"OUROBOROS_MODEL": "openai-compatible@alpha::only-alpha",
                 "OUROBOROS_MODEL_LIGHT": "openai-compatible@beta::only-beta",
                 "OUROBOROS_MODEL_FALLBACKS": "anthropic::light"}
@@ -505,6 +505,9 @@ def test_provider_test_of_an_added_key_takes_a_model_its_own_server_serves():
     assert pick("openai-compatible", settings, "alpha") == "openai-compatible@alpha::only-alpha"
     assert pick("openai-compatible", settings, "gamma") == ""  # its own catalog decides
     assert pick("anthropic", settings, "k2") == "anthropic@k2::light"
+    cloud = {"OUROBOROS_MODEL": "cloudru@work::tenant/selected"}
+    assert pick("cloudru", cloud, "work") == cloud["OUROBOROS_MODEL"]
+    assert pick("cloudru", cloud) == "cloudru::zai-org/GLM-5.3"
 
 
 def test_draft_ollama_test_uses_native_window_without_saving_capabilities(monkeypatch, tmp_path, install_http):
@@ -683,6 +686,36 @@ def test_catalog_is_used_only_for_compatible_discovery(monkeypatch):
     }) == {"ok": True}
     assert discoveries == ["openai-compatible"]
     assert probes[-1] == "openai-compatible::catalog-first"
+
+
+@pytest.mark.parametrize("failure, reason, by_the_proxy", [
+    (httpx.ProxyError, "Could not reach provider", True),
+    (httpx.ConnectTimeout, "Timed out", True),  # a proxy of an old VPN is silent, it refuses nothing
+    (httpx.ReadTimeout, "Timed out", False),  # connected: the server itself is slow
+])
+@pytest.mark.parametrize("model, host, exceptions", [
+    ("", "llm.example.com", ""),  # no model chosen yet: its list is read first
+    ("openai-compatible::own", "llm.example.com", ""),
+    ("openai-compatible::own", "192.168.1.5", ""),  # a server at home is asked its name first
+    ("openai-compatible::own", "192.168.1.5", "192.168.1.5"),
+], ids=["list", "send", "home", "excepted"])
+def test_a_failed_test_names_the_proxy_its_request_took(install_http, monkeypatch, model, host, exceptions, failure,
+                                                        reason, by_the_proxy):
+    """A proxy that does not carry the server: the Test said "Could not reach provider" or "Timed out", and nothing
+    named the proxy."""
+    from tests._proxies import behind_a_proxy
+
+    settings = {"OPENAI_COMPATIBLE_BASE_URL": f"http://{host}:8000/v1", "OPENAI_COMPATIBLE_API_KEY": "test-only",
+                "OUROBOROS_MODEL": model}
+
+    def refused(request):
+        raise failure("the fixture's own words", request=request)
+
+    install_http(refused)
+    behind_a_proxy(monkeypatch, "http://anna:secret@proxy.example:8080", exceptions=exceptions, system=True)
+    said = provider_api._run_provider_test_with_settings("openai-compatible", settings)
+    assert said == {"ok": False, "error": reason + (
+        " through the proxy proxy.example:8080 set on this computer" if by_the_proxy and not exceptions else "")}
 
 
 @pytest.mark.parametrize(
@@ -880,6 +913,80 @@ def test_failure_and_malformed_success_never_retry_or_learn(monkeypatch):
         }
         assert len(remote.calls) == 1
     assert len(observed) == 2
+
+
+def _wire_answers(monkeypatch, answer):
+    """Every provider's own client, its send answered below it: httpx (the OpenAI SDK, GigaChat's token too) and requests
+    (Anthropic). ``answer`` is a status, or the exception a send dies of. Returns the hosts asked."""
+    import requests
+
+    asked = []
+
+    def httpx_send(_self, request):
+        asked.append(request.url.host)
+        if isinstance(answer, type):
+            raise answer("fixture", request=request)
+        return httpx.Response(answer, json={"error": {"message": "fixture"}}, request=request)
+
+    def requests_send(_self, request, **_kwargs):
+        asked.append(httpx.URL(request.url).host)
+        reply = requests.Response()
+        reply.status_code, reply.url, reply.request, reply._content = answer, request.url, request, b"{}"
+        return reply
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", httpx_send)
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", requests_send)
+    return asked
+
+
+_TYPED_KEYS = {kind: {next(flat for _field, flat, secret in spec.fields if secret): "fixture-typed-key"}
+               for kind, spec in provider_api.PROVIDER_KINDS.items() if kind != "openai-compatible"}
+
+
+@pytest.mark.parametrize("kind", sorted(_TYPED_KEYS))
+def test_every_built_in_provider_says_a_refused_key_in_the_one_word_setup_stops_at(install, monkeypatch, tmp_path, kind):
+    """Setup holds Continue on this literal alone (web/modules/onboarding_key_check.js ``WRONG``, pinned from its side in
+    web/tests/onboarding_key_check.test.js), before the first save: with no settings file and none written."""
+    monkeypatch.setenv("OUROBOROS_DATA_DIR", str(tmp_path))
+    asked = _wire_answers(monkeypatch, 401)
+    status, body = _post({"provider_id": kind, "overrides": _TYPED_KEYS[kind]})
+    assert (status, body, len(asked)) == (200, {"ok": False, "error": "Invalid key"}, 1)
+    assert not install.exists()
+
+
+@pytest.mark.parametrize("named", [False, True], ids=["first-key", "added-beside-a-saved-model"])
+def test_a_typed_cloudru_key_is_tried_once_on_the_model_setup_proposes(install, monkeypatch, tmp_path, named):
+    monkeypatch.setenv("OUROBOROS_DATA_DIR", str(tmp_path))
+    asked, sent = _wire_answers(monkeypatch, 500), []
+    draft = {"overrides": _TYPED_KEYS["cloudru"]}
+    if named:
+        install.write_text(json.dumps({"CLOUDRU_FOUNDATION_MODELS_API_KEY": "fixture-saved-key",
+                                       "OUROBOROS_MODEL": "cloudru::zai-org/GLM-4.7"}))
+        draft = {"connection": "new", "draft_only": True, "overrides": {"api_key": "fixture-typed-key"}}
+    before = install.read_bytes() if named else None
+
+    def answer(_self, request):
+        sent.append((str(request.url), request.headers["Authorization"], json.loads(request.content)))
+        return httpx.Response(200, json=_Completion().model_dump(), request=request)
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", answer)
+    assert _post({"provider_id": "cloudru", **draft}) == (200, {"ok": True})
+    [(url, key, body)] = sent
+    assert (url, key) == ("https://foundation-models.api.cloud.ru/v1/chat/completions", "Bearer fixture-typed-key")
+    assert (body["model"], body["max_tokens"]) == ("zai-org/GLM-5.3", 16)
+    assert not asked and (install.read_bytes() if install.exists() else None) == before
+
+
+@pytest.mark.parametrize("answer, reason", [
+    (402, "No credits"), (403, "Access denied"), (429, "Rate limited"), (500, "Provider unavailable"),
+    (httpx.ReadTimeout, "Timed out"), (httpx.ConnectError, "Could not reach provider"),
+])
+def test_the_answers_setup_lets_go_on_keep_the_words_it_has_sentences_for(install, monkeypatch, tmp_path, answer, reason):
+    """The other keys of that module's ``SENTENCES``: a reworded reason would fall back to the general line."""
+    monkeypatch.setenv("OUROBOROS_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr("ouroboros.net_transport.configured_proxies", lambda: {"all": ""})
+    _wire_answers(monkeypatch, answer)
+    assert _post({"provider_id": "openrouter", "overrides": _TYPED_KEYS["openrouter"]}) == (200, {"ok": False, "error": reason})
 
 
 def test_typed_payment_required_maps_to_no_credits():
@@ -1109,12 +1216,12 @@ def _response_call(arguments='{"ok":true}', **fields):
 _THOUGHT = {"type": "reasoning", "id": "rs_1", "summary": []}
 
 
-def _openai_refusal(message, *, param, code="unsupported_value"):
+def _openai_refusal(message, *, param, code="unsupported_value", **beside):
     """The SDK's own HTTP 400 for a refused request form, as the direct OpenAI client raises it."""
     import openai
 
     body = {"message": message, "type": "invalid_request_error", "param": param, "code": code}
-    response = httpx.Response(400, json={"error": body},
+    response = httpx.Response(400, json={"error": body, **beside},
                               request=httpx.Request("POST", "https://api.openai.com/v1/chat/completions"))
     return openai.BadRequestError(f"Error code: 400 - {json.dumps({'error': body})}", response=response, body=body)
 
@@ -1269,12 +1376,14 @@ def test_slot_timeout_reports_only_the_chat_forms_that_reached_the_sender(
 
 
 def test_provider_test_resends_nothing_but_an_exact_rung_refusal(monkeypatch):
-    """Any other answer ends the test where it stands: a refusal of another field, a key refusal, a rate limit, a
-    reasoning refusal that names no tool dialect, or a connection broken after the send is never followed by
-    another form."""
+    """Any other answer ends the test where it stands: a refusal of another field, a key refusal, an exact one that
+    counts tokens already spent, a rate limit, a reasoning refusal that names no tool dialect, or a connection broken
+    after the send is never followed by another form."""
     observed = _bypass_accounting(monkeypatch)
     for first in (_openai_refusal("Unsupported parameter: 'max_completion_tokens'", param="max_completion_tokens"),
-                  _openai_refusal("Incorrect API key provided", param=None, code="invalid_api_key")):
+                  _openai_refusal("Incorrect API key provided", param=None, code="invalid_api_key"),
+                  _openai_refusal(*_CUSTOM_REFUSED[:1], param=_CUSTOM_REFUSED[1],
+                                  usage={"prompt_tokens": 9, "completion_tokens": 2, "total_tokens": 11})):
         peer = _Remote([first])
         client = LLMClient()
         monkeypatch.setattr(client, "_new_remote_client", lambda _target, peer=peer: peer)
@@ -1300,7 +1409,7 @@ def test_provider_test_resends_nothing_but_an_exact_rung_refusal(monkeypatch):
         assert [_chat_form(call) for call in peer.calls] == [("custom", None), ("function", None)]  # no third form
         assert result["applied"] == {"api": "chat_completions", "tool_dialect": "function",
                                      "effort": "provider_default", "rung": "provider_rejected_tool_dialect"}
-    assert len(observed) == 2 + 2 * len(after_custom)
+    assert len(observed) == 3 + 2 * len(after_custom)
 
 
 def test_the_settings_button_says_works_without_claiming_reasoning(monkeypatch, caplog):
@@ -1392,6 +1501,34 @@ def _ambient_sdk_environment(monkeypatch):
         monkeypatch.setenv(name, value)
 
 
+def test_direct_openai_probe_keeps_its_key_and_sdk_account_on_the_timeout_copy(install, monkeypatch):
+    from ouroboros import net_transport
+
+    _ambient_sdk_environment(monkeypatch)
+    monkeypatch.setenv("OPENAI_CUSTOM_HEADERS", "authorization: Bearer other\nopenai-project: resolved\nX-Trace: kept")
+    sent = []
+
+    def answer(request):
+        sent.append(request)
+        return httpx.Response(200, json=_response("completed", _response_call()))
+
+    def transport(**_kwargs):
+        # After target resolution, before both SDK constructions.
+        monkeypatch.setenv("OPENAI_CUSTOM_HEADERS", "Authorization: Bearer other\nOpenAI-Project: moved\nX-Trace: kept")
+        return httpx.Client(transport=httpx.MockTransport(answer))
+
+    monkeypatch.setattr(net_transport, "keepalive_http_client", transport)
+    _bypass_accounting(monkeypatch)
+    result = LLMClient().probe_provider_readiness(
+        "openai::fixture", settings={"OPENAI_API_KEY": "selected-key", "OPENAI_API_SURFACE": "responses"})
+    assert result["ok"], result
+    [request] = sent
+    assert str(request.url) == "https://api.openai.com/v1/responses"
+    assert request.headers.get_list("authorization") == ["Bearer selected-key"]
+    assert request.headers.get_list("openai-project") == ["resolved"]
+    assert request.headers["x-trace"] == "kept"
+
+
 def _assert_only_the_routes_own_credentials(request, extra=None):
     assert (request.url.scheme, request.url.host) == ("https", "api.aimlapi.com")
     assert request.url.path.startswith("/v1/")
@@ -1447,7 +1584,7 @@ def test_aimlapi_settings_test_is_one_small_accounted_request_to_its_fixed_host(
 
 
 def test_the_aimlapi_client_confines_every_construction_to_its_own_key_and_authority(monkeypatch):
-    """Sync and async SDK clients, ``copy()`` and ``with_options()`` alike: the key of the selected route, the
+    """The SDK client, its ``copy()`` and ``with_options()`` alike: the key of the selected route, the
     route's own header (kept), no ambient organization, project, custom header or key, no redirect followed."""
     from ouroboros.net_transport import new_openai_client, sdk_environment_identity
 
@@ -1469,18 +1606,6 @@ def test_the_aimlapi_client_confines_every_construction_to_its_own_key_and_autho
     for request in seen:
         _assert_only_the_routes_own_credentials(request, {"x-route": "kept"})
     assert seen[3].headers["x-extra"] == "1"
-
-    async def run_async():
-        async_client = new_openai_client(
-            target, async_client=True, http_client=httpx.AsyncClient(transport=httpx.MockTransport(answer)), **kwargs)
-        for variant in (async_client, async_client.copy(), async_client.with_options(timeout=5)):
-            await variant.chat.completions.create(**payload)
-        await async_client.close()
-
-    asyncio.run(run_async())
-    assert len(seen) == 7
-    for request in seen[4:]:
-        _assert_only_the_routes_own_credentials(request, {"x-route": "kept"})
 
 
 def test_the_aimlapi_client_refuses_a_redirect_following_http_client_before_any_request(monkeypatch):

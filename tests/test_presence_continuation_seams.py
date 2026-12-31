@@ -222,6 +222,31 @@ def test_the_note_never_names_a_reader_the_turn_does_not_hold(tmp_path):
         assert "a malformed line at state/dialog.sqlite byte" in note and expected in note
 
 
+@pytest.mark.parametrize("checkpoint, opened, closed", [
+    ({"reason": "owner", "review_binding": "review-1"}, "While you waited for the review",
+     "your result still fits; a review verdict publishes nothing by itself."),
+    ({"reason": "owner", "quiz_id": "q1"}, "While your private question to your human was open", "your work still fits."),
+    ({"reason": "owner_pause"}, "While the Pause kept your work parked", "your work still fits."),
+])
+def test_a_returning_author_reads_what_parked_it(tmp_path, monkeypatch, checkpoint, opened, closed):
+    """The real wait around a lent conversation: the note names a review only to an author that left one."""
+    from ouroboros import owner_quiz
+
+    _append(tmp_path, _row(KEY, "before"))
+    binding = _binding(tmp_path, pc._chat_cursor(tmp_path))
+    binding.lease = SimpleNamespace(review_wait=lambda *_: "answered", reacquire=lambda _stop: True)
+    contact = {"presence_contact": {"task_id": binding.task_id, "binding_id": "b", "source_event_id": "e"}}
+    monkeypatch.setattr(owner_quiz, "quiz_states", lambda *_: {"q1": contact})
+    monkeypatch.setattr(pc, "_yield_conversation", lambda *_: True)
+    monkeypatch.setattr(pc, "_custody_blockers", lambda *_args, **_kwargs: [])
+    ctx = SimpleNamespace(task_id=binding.task_id, task_contract={"capability_ceiling": None}, task_metadata={})
+    messages = []
+    assert pc.presence_review_wait(binding, ctx, checkpoint, messages) == "answered"
+    note = messages[-1]["content"]
+    assert note.startswith("[PRESENCE CONVERSATION RESUMED]\n" + opened) and closed in note
+    assert ("the review" in note) is ("review_binding" in checkpoint)
+
+
 # --- finding 1: the projection a successor reads is durable, and a lost pointer is rebuilt ---------
 
 def test_later_park_retains_child_without_rewriting_initial_or_crossing_source_identity(tmp_path):

@@ -54,6 +54,210 @@ def _ctx(root, push):
     return SimpleNamespace(DRIVE_ROOT=root, RUNNING={}, bridge=SimpleNamespace(push_log=push))
 
 
+@pytest.fixture
+def presence_frames(monkeypatch, tmp_path, bus):
+    from ouroboros import presence_carrier as carrier
+    from ouroboros.presence_executions import PresenceTurnExecutions
+    from ouroboros.presence_runner import PresenceTurnResult
+    from supervisor import events, queue
+
+    ctx = _ctx(tmp_path, lambda _: None)
+    ctx.WORKERS = {}
+    ctx.append_jsonl = lambda *_a, **_kw: pytest.fail("worker frame dispatch failed")
+    registry, seen = PresenceTurnExecutions(), []
+    monkeypatch.setattr(queue, "persist_queue_snapshot", lambda **_: True)
+    monkeypatch.setattr("ouroboros.conversation_lease.close_author_intake", lambda *_a: None)
+    monkeypatch.setattr("ouroboros.peer_replies.deliver_owed", lambda *_a: None)
+    monkeypatch.setitem(events.EVENT_HANDLERS, "send_message", lambda e, _: seen.append(e["text"]))
+    monkeypatch.setattr(server_liveness, "SUPERVISOR_EVENT_BATCH_MAX_SEC", 20)
+
+    def producer(execution, generation):
+        tid, wid = execution.turn_id, 17
+        binding = {carrier.PRESENCE_RUN_KEY: {"host_execution_id": execution.carrier_id},
+                   "_phase_generation": generation}
+        ctx.RUNNING[tid] = {"task": binding, "worker_id": wid, "phase_generation": generation}
+        identity = carrier._frame_identity(binding, wid)
+        ctx.WORKERS[wid] = SimpleNamespace(busy_task_id=tid, proc=SimpleNamespace(pid=identity["pid"]))
+        return carrier.FrameExecution(tid, bus, identity), identity
+
+    def register(generation):
+        execution, started = registry.start_or_dispatch(
+            "turn", reserve=lambda: True, release=lambda: seen.append("capacity"), dispatch=lambda e: e.bind_carrier(),
+        )
+        assert started
+        execution.initial.add_done_callback(lambda f: seen.append(f.result().status))
+        frame, owner = producer(execution, generation)
+        return execution, frame, owner
+
+    def ready(frame, *, park=False):
+        frame.publish_initial(PresenceTurnResult(outcome="deferred", text="", task_id="turn", status="continuing",
+                                                 continuation_ref="turn", continuation_version=2), return_capacity=park)
+
+    def end(owner, *, parked=""):
+        result = carrier._result_payload(PresenceTurnResult("message", "hello", "turn"))
+        bus.put({"type": "presence_turn_settled", "turn_id": "turn", "task_id": "turn", "physical_id": "turn",
+                 "result": result, **owner, "parked": parked})
+
+    def control():
+        server_liveness.drain_worker_events(bus, ctx, [time.monotonic(), {}, 0.0, None], split_telemetry=True,
+                                             on_restart=lambda *_: None)
+
+    return SimpleNamespace(ctx=ctx, registry=registry, seen=seen, producer=producer, register=register,
+                           ready=ready, end=end, control=control)
+
+
+@pytest.mark.parametrize("path", ["hint", "ordered"])
+def test_a_saved_presence_ack_is_answered_while_another_thread_holds_the_queue_lock(bus, presence_frames, path):
+    """#5597: the envelope is saved before its frame leaves, so neither consumer waits for Q to answer the Host's
+    waiter with it. The answer returns no capacity and frees no slot."""
+    from supervisor import events, queue
+
+    p = presence_frames
+    execution, author, _owner = p.register("phase-1")
+    held, answered = threading.Event(), threading.Event()
+
+    def hold():
+        with queue._queue_lock:
+            held.set()
+            answered.wait(10)
+
+    holder = threading.Thread(target=hold)
+    holder.start()
+    try:
+        assert held.wait(5)
+        p.ready(author)
+        if path == "hint":
+            consumers.start_telemetry(bus, p.ctx, stopping=lambda: False)
+        else:
+            [(frame, *_seen)], _left, _more = bus.drain_pass_batch(1, None, split_telemetry=True)
+            events.dispatch_event(frame, p.ctx)
+        assert execution.initial.result(timeout=8).continuation_ref == "turn"
+        assert holder.is_alive(), "the answer waited for the lock"
+    finally:
+        answered.set()
+        holder.join(5)
+    assert p.seen == ["continuing"] and not execution.result.done()
+    assert p.ctx.WORKERS[17].busy_task_id == "turn" and p.registry.find("turn") is execution
+
+
+@pytest.mark.parametrize("stall", ["control", "telemetry"])
+def test_saved_presence_ack_and_its_ordered_fallback(monkeypatch, bus, presence_frames, stall):
+    from supervisor import events, loop_load
+
+    p = presence_frames
+    execution, author, owner = p.register("phase-1")
+    blocked, release, observed = threading.Event(), threading.Event(), threading.Event()
+    monkeypatch.setattr(loop_load, "CONSUMER", loop_load.ConsumerWindow())
+
+    def wait():
+        blocked.set()
+        release.wait(10)
+
+    def push(row):
+        if row["n"] == 1:
+            wait()
+        else:
+            observed.set()
+
+    p.ctx.bridge.push_log = push
+    if stall == "control":
+        monkeypatch.setitem(events.EVENT_HANDLERS, "control_probe", lambda *_: wait())
+        bus.put({"type": "control_probe"})
+
+    main = threading.Thread(target=p.control) if stall == "control" else None
+    try:
+        if stall == "telemetry":
+            bus.put(_log_frame(1))
+            consumers.start_telemetry(bus, p.ctx, stopping=lambda: False)
+            assert blocked.wait(5)  # ensure this handler is already in flight before the later hint
+        bus.put({"type": "send_message", "task_id": "turn", "is_progress": True, "text": "prior step"})
+        p.ready(author)
+        p.ready(author, park=True)
+        p.ready(author, park=True)  # a repeated park has no second reservation to return
+        p.end(owner)
+        bus.put({"type": "send_message", "task_id": "turn", "text": "later delivery"})
+        bus.put(_log_frame(2))
+        if main is not None:
+            main.start()
+            assert blocked.wait(5) and bus.lane_facts()["control"]["depth"] == 0  # main has already taken its batch
+        if stall == "control":
+            consumers.start_telemetry(bus, p.ctx, stopping=lambda: False)
+            assert observed.wait(5)
+            assert execution.initial.result(timeout=0).continuation_ref == "turn"
+            assert p.seen == ["continuing"] and not execution.result.done()
+            assert p.ctx.WORKERS[17].busy_task_id == "turn" and p.registry.find("turn") is execution
+        else:
+            assert not execution.initial.done()
+        if main is None:
+            p.control()
+        assert stall != "telemetry" or not observed.is_set()
+    finally:
+        release.set()
+        if main is not None and main.ident is not None:
+            main.join(5)
+    assert main is None or not main.is_alive()
+    assert consumers.finish_telemetry(time.monotonic() + 5)
+    assert execution.initial.result(timeout=0).continuation_version == 2
+    assert execution.result.result(timeout=0).text == "hello"
+    prefix = ["prior step", "continuing"] if stall == "telemetry" else ["continuing", "prior step"]
+    assert p.seen == [*prefix, "capacity", "later delivery"]
+    assert not p.registry.live() and not p.ctx.RUNNING and p.ctx.WORKERS[17].busy_task_id is None
+    measured = loop_load.CONSUMER.drain(time.monotonic())
+    assert measured["handlers"]["presence_turn_initial"]["count"] == 3  # no duplicate event accounting
+    assert measured["handlers"]["presence_turn_settled"]["count"] == 1
+
+
+@pytest.mark.parametrize("changed", ["registration", "physical_phase", "physical_pid"])
+def test_late_presence_frames_cannot_answer_or_release_the_new_carrier(bus, presence_frames, changed):
+    p = presence_frames
+    first, old_author, old_owner = p.register("phase-1")
+    if changed == "registration":
+        p.registry.settle_from_frame(first, result=SimpleNamespace(status="retired"))
+        live, author, owner = p.register("phase-1")  # same durable id, wid, pid and attempt
+    else:
+        live = first
+        author, owner = p.producer(live, "phase-2" if changed == "physical_phase" else "phase-1")
+        if changed == "physical_pid":
+            old_owner["pid"] += 1  # old process, same registration, attempt, slot and phase
+    p.seen.clear()
+    catchup = threading.Event()
+    p.ctx.bridge.push_log = lambda _: catchup.set()
+    consumers.start_telemetry(bus, p.ctx, stopping=lambda: False)
+    p.ready(old_author)
+    p.ready(old_author, park=True)
+    p.end(old_owner, parked="old-pause")
+    p.end(old_owner)
+    bus.put(_log_frame(1))
+    assert catchup.wait(5)
+    p.control()
+    assert not live.initial.done() and not live.result.done() and p.seen == []
+    assert p.ctx.WORKERS[17].busy_task_id == "turn" and "turn" in p.ctx.RUNNING
+    p.ready(author)
+    p.end(owner)
+    p.control()
+    assert live.initial.result(timeout=0).continuation_ref == "turn" and live.result.result(timeout=0).text == "hello"
+    assert p.seen == ["continuing", "capacity"]
+
+
+def test_parked_presence_settles_its_own_reservation_after_project_resume(presence_frames, monkeypatch):
+    p = presence_frames
+    execution, author, owner = p.register("phase-1")
+    p.ready(author)
+    p.control()
+    old_slot = p.ctx.WORKERS[17]
+    # A saved Project turn carries its own execution facts, not the old Host's seed or waiter.
+    newer = p.ctx.RUNNING["turn"] = {"task": {"id": "turn"}, "worker_id": 18, "phase_generation": "phase-2"}
+    new_slot = p.ctx.WORKERS[18] = SimpleNamespace(busy_task_id="turn", proc=old_slot.proc)
+    effects = []
+    monkeypatch.setattr("ouroboros.conversation_lease.close_author_intake", lambda *_: effects.append("close"))
+    monkeypatch.setattr("ouroboros.peer_replies.deliver_owed", lambda *_: effects.append("send"))
+    p.end(owner, parked="pause-1")
+    p.control()
+    assert execution.result.result(timeout=0).text == "hello" and p.seen == ["continuing", "capacity"]
+    assert not p.registry.live() and old_slot.busy_task_id is None
+    assert p.ctx.RUNNING["turn"] is newer and new_slot.busy_task_id == "turn" and effects == []
+
+
 def test_every_control_subbatch_excludes_telemetry(monkeypatch, tmp_path, bus):
     from supervisor import events
 
@@ -179,15 +383,19 @@ def test_normal_stop_finishes_the_prefix_before_the_last_display_pass(monkeypatc
     assert consumers.finish_telemetry(time.monotonic() + 1) and bus.stops == 1
 
 
+@pytest.mark.parametrize("carried", ["_TICK_FLIGHT", "_VIEW_FLIGHT"], ids=["check", "display-read"])
 @pytest.mark.parametrize("door", ["display", "restart", "fault"])
-def test_stop_uses_the_shared_grace_to_finish_an_in_flight_clock_pass(monkeypatch, door):
+def test_stop_uses_the_shared_grace_to_finish_an_in_flight_clock_pass(monkeypatch, door, carried):
+    """The check may write, so it ends before the last display pass. The display's read writes nothing: a long one never
+    takes that pass's time, and only the census ahead of a store switch waits for it, after every other pass."""
     import server
     from ouroboros import consciousness, startup_historical_audit
     from ouroboros.consciousness_controls import TickFlight
     from supervisor import workers
 
-    flight = TickFlight()
-    monkeypatch.setattr(consciousness, "_TICK_FLIGHT", flight)
+    flight, read = TickFlight(), carried == "_VIEW_FLIGHT"
+    finish = flight.finish
+    monkeypatch.setattr(consciousness, carried, flight)
     monkeypatch.setattr(server_control, "_restart_stop_requested", False)
     touched, releasing, closed = threading.Event(), threading.Event(), threading.Event()
     seen, outcomes = [], []
@@ -196,7 +404,7 @@ def test_stop_uses_the_shared_grace_to_finish_an_in_flight_clock_pass(monkeypatc
     def finish_clock(bound):
         assert bound == deadline
         touched.set()
-        return flight.finish(bound)
+        return finish(bound)
 
     def telemetry(bound):
         seen.append(("telemetry", bound))
@@ -209,11 +417,11 @@ def test_stop_uses_the_shared_grace_to_finish_an_in_flight_clock_pass(monkeypatc
     monkeypatch.setattr(consumers, "_TELEMETRY", SimpleNamespace(thread=SimpleNamespace(is_alive=still_alive)))
 
     def display(bound):
-        assert not flight.active()
+        assert flight.active() is read
         seen.append(("display", bound))
         return True
 
-    monkeypatch.setattr(consciousness, "finish_tick", finish_clock)
+    monkeypatch.setattr(flight, "finish", finish_clock)
     for module in (server_control, server):
         monkeypatch.setattr(module, "_half_of_the_grace_left", lambda: deadline)
         monkeypatch.setattr(module, "finish_supervisor_telemetry", telemetry)
@@ -246,45 +454,53 @@ def test_stop_uses_the_shared_grace_to_finish_an_in_flight_clock_pass(monkeypatc
         outcomes.append(action())
         closed.set()
 
+    ends = [(kind, deadline) for kind in ("telemetry", *(["display", "socket"] if door == "display" else ["owned", "display"]))]
     assert flight.take()
     writer = threading.Thread(target=in_flight)
     closer = threading.Thread(target=stop)
     writer.start()
     closer.start()
     try:
-        assert touched.wait(5) and not closed.is_set()
-        assert seen == [("telemetry", deadline)]
+        if read and door == "display":
+            assert closed.wait(5) and flight.active() and not touched.is_set()
+        else:
+            assert touched.wait(5) and not closed.is_set()
+        assert seen == (ends if read else ends[:1])
     finally:
         releasing.set()
         writer.join(5)
         closer.join(5)
     assert closed.is_set() and not writer.is_alive() and not closer.is_alive()
-    tail = ["display", "socket"] if door == "display" else ["owned", "display"]
-    assert seen == [(kind, deadline) for kind in ["telemetry", *tail]]
+    assert seen == ends
     if door != "display":
         assert outcomes[0]["consciousness_pass_alive"] is False
         assert outcomes[0]["telemetry_pass_alive"] is (door == "fault")
 
 
-def test_clock_teardown_cannot_renew_an_expired_pass_and_panic_takes_no_lock(monkeypatch):
+@pytest.mark.parametrize("carried", ["_TICK_FLIGHT", "_VIEW_FLIGHT"], ids=["check", "display-read"])
+def test_clock_teardown_cannot_renew_an_expired_pass_and_panic_takes_no_lock(monkeypatch, carried):
     from ouroboros import consciousness
     from ouroboros.consciousness_controls import TickFlight
 
+    def finish(deadline):  # the door that waits for each
+        return (server_control.finish_consciousness_tick(deadline) if carried == "_TICK_FLIGHT"
+                else not consciousness.tick_in_flight(deadline))
+
     flight = TickFlight()
-    monkeypatch.setattr(consciousness, "_TICK_FLIGHT", flight)
+    monkeypatch.setattr(consciousness, carried, flight)
     monkeypatch.setattr(server_control, "_restart_stop_requested", False)
     assert flight.take()
     with monkeypatch.context() as patch:
         patch.setattr(flight._changed, "wait", lambda *a, **k: pytest.fail("expired clock grace must not wait"))
-        assert not server_control.finish_consciousness_tick(time.monotonic() - 1)
-        assert not server_control.finish_consciousness_tick(time.monotonic() + 100)
+        assert not finish(time.monotonic() - 1)
+        assert not finish(time.monotonic() + 100)
         with monkeypatch.context() as panic:
             panic.setattr(server_control, "_restart_stop_requested", True)
             panic.setattr(flight, "_changed", None)  # even acquiring the synchronization lock would fail here
-            assert not server_control.finish_consciousness_tick(time.monotonic() + 100)
+            assert not finish(time.monotonic() + 100)
     assert consciousness.tick_in_flight()
     flight.done()
-    assert server_control.finish_consciousness_tick(None)
+    assert finish(None)
     assert flight.take()
     assert flight._finish_by is None  # a different pass/renewed supervisor does not inherit the prior deadline
     flight.done()

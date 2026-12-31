@@ -86,7 +86,8 @@ def test_an_exhausted_allowance_refuses_with_the_window_facts(door, monkeypatch)
     # Known spend decides and is called spent; each uncounted part is named beside it (#1487, P8).
     assert refused["_admission_detail"] == (
         "$21.50 (at least) of $20.00 known spend in the last 24 h (plus $1.00 reserved for calls not yet sent; "
-        "up to $3.00 for calls without a known price, not counted); resets at 2026-09-17T08:00:00+00:00")
+        "up to $3.00 for calls without a known price, not counted); a cost leaves this count at most 24 h after it was "
+        "made, the oldest counted call by 2026-09-17T08:00:00+00:00")
     assert pending == []
     monkeypatch.setattr("ouroboros.consciousness_allowance.allowance_window", lambda root, now=None: {
         **AVAILABLE, "status": "exhausted", "limit_usd": 0.0, "settled_usd": 0.0, "accounted_usd": 0.0,

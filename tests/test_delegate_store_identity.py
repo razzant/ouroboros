@@ -13,7 +13,7 @@ import threading
 import pytest
 
 from ouroboros import delegate_collection as body, delegate_custody as c, delegate_custody_current as current
-from ouroboros.gateways import claudexor as cx
+from ouroboros.gateways import claudexor as cx, claudexor_metadata
 from ouroboros.gateways.claudexor import ClaudexorUnavailable
 from tests._delegated_transport_shared import (  # noqa: F401  (autouse fixture applies on import)
     StoreEngine as Engine,
@@ -110,6 +110,101 @@ def test_successful_read_binds_store_and_same_store_restart_can_close(tmp_path):
     observer._observe(fresh)
     assert current.run(tmp_path, entry.run_id).settled
     observer._drop_observer_gateway()
+
+
+@pytest.mark.parametrize("failure", ["ReadTimeout", "ConnectTimeout"])
+def test_an_unanswered_read_keeps_the_client_other_runs_are_read_on(tmp_path, monkeypatch, failure):
+    """#5935: one read that got no answer closed the client under every other run's read. While the descriptor names
+    the same engine the client stays; a new engine still gets a new one."""
+    import httpx
+
+    descriptor, token = tmp_path / "engine.json", tmp_path / "token"
+    token.write_text("synthetic", encoding="utf-8")
+
+    def publish(port):
+        descriptor.write_text(json.dumps({"host": "127.0.0.1", "port": port, "tokenPath": str(token)}), encoding="utf-8")
+
+    def respond(request):
+        if request.url.path == "/v2/handshake":
+            return httpx.Response(200, json={"compatible": True, "protocolMajor": cx.CLAUDEXOR_PROTOCOL_MAJOR,
+                "engine": {"version": cx.CLAUDEXOR_MIN_VERSION}, "storeId": "store-a"})
+        if request.url.path == "/v2/runs/run-one":
+            raise getattr(httpx, failure)("no answer", request=request)
+        if request.url.path == "/v2/runs/run-two":
+            return httpx.Response(200, json=terminal("run-two", "its answer"))
+        return httpx.Response(404, json={"code": "not_found"})
+
+    client = httpx.Client
+    monkeypatch.setattr(cx.httpx, "Client", lambda **kw: client(**kw, transport=httpx.MockTransport(respond)))
+    made = []
+
+    def connect():
+        gateway = cx.ClaudexorGateway(cx._endpoint_from_descriptor(descriptor))
+        gateway.handshake()
+        made.append(gateway)
+        return gateway
+
+    slow = started(tmp_path, daemon_store_id="store-a", window_started_at="")
+    other = started(tmp_path, rid="run-two", tid="task-two", daemon_store_id="store-a", window_started_at="")
+    observer = runtime(tmp_path, connect)
+    try:
+        publish(47211)
+        with pytest.raises(ClaudexorUnavailable):
+            observer._observe(slow)
+        assert not observer.observation(slow.run_id)["answered"]
+        assert len(made) == 1 and not made[0]._client.is_closed
+        observer._observe(other)
+        assert len(made) == 1 and current.run(tmp_path, other.run_id).terminal_state == "succeeded"
+        publish(47212)  # the engine restarted: another process under the same path
+        with pytest.raises(ClaudexorUnavailable):
+            observer._observe(slow)
+        assert len(made) == 2 and made[0]._client.is_closed and not made[1]._client.is_closed
+    finally:
+        observer._drop_observer_gateway()
+
+
+def test_a_lost_ssh_session_costs_a_remote_client_though_its_descriptor_stays(tmp_path, monkeypatch):
+    """A remote engine's descriptor is this computer's own copy: it still names a session that is gone, so only a new
+    attach reaches the engine again."""
+    from ouroboros import remote_engines
+
+    descriptor = tmp_path / "engine.json"
+    descriptor.write_text("{}", encoding="utf-8")
+    ref = {"kind": "remote", "connection": "synthetic", "ssh_host": "synthetic-host", "engine_home": "/engine",
+           "principal": "synthetic-principal", "store": "store-a"}
+    attached, closed, bounds = [], [], []
+
+    class Remote:
+        engine_ref, store_identity = ref, "store-a"
+        _endpoint = SimpleNamespace(descriptor_path=str(descriptor), token="synthetic",
+                                    descriptor_identity=claudexor_metadata.descriptor_stamp(str(descriptor)))
+
+        def get_run(self, rid, *, timeout_sec=None):
+            bounds.append(timeout_sec)
+            if len(attached) == 1:
+                raise ClaudexorUnavailable("daemon_unreachable", "failed after 0.0s: ConnectError")
+            return terminal(rid)
+
+        def close(self):
+            closed.append(self)
+
+    def attach(*_args, **_kwargs):
+        attached.append(Remote())
+        return attached[-1]
+
+    monkeypatch.setattr(remote_engines, "engine_connection", lambda *_a, **_kw: ref)
+    monkeypatch.setattr(remote_engines, "gateway", attach)
+    entry = started(tmp_path, daemon_store_id="store-a", engine_ref=ref, window_started_at="")
+    observer = runtime(tmp_path, lambda: pytest.fail("a bound run cannot fall back to the owned engine"))
+    try:
+        with pytest.raises(ClaudexorUnavailable):
+            observer._observe(entry)
+        assert claudexor_metadata.endpoint_generation(attached[0]._endpoint) is not None and closed == attached
+        observer._observe(entry)
+        assert len(attached) == 2 and current.run(tmp_path, entry.run_id).terminal_state == "succeeded"
+        assert bounds == [60.0] * 2, "a remote read without a bound brings every file of an ended run first"
+    finally:
+        observer._drop_observer_gateway()
 
 
 @pytest.mark.parametrize("kind", ["work", "remote"])
@@ -219,6 +314,29 @@ def test_successful_read_resolves_only_its_own_absence_gap(tmp_path, newer_fault
     observer._drop_observer_gateway()
 
 
+@pytest.mark.parametrize("reason", ["peer_observation_lost", "run_absence_identity_unproven", "cancel_unverified"])
+def test_proven_absence_ends_only_a_previous_observation_fault(tmp_path, reason):
+    from ouroboros import store
+    from tests._shared import run_absent_in
+
+    peer = reason == "peer_observation_lost"
+    ref = {"kind": "peer", "place_id": "here", "link_id": "link"} if peer else {}
+    entry = started(tmp_path, engine_ref=ref, daemon_store_id="" if peer else "home", snapshot_id="held")
+    who = {"run_id": entry.run_id, "task_id": entry.task_id}
+    assert c.emit(tmp_path, c.SETTLED, {**who, "state": "succeeded"})
+    # Older writers could still report loss of observation after settlement.
+    rows = [*c.custody_rows(tmp_path), {**who, "type": c.CONTAINMENT_FAULT, "reason": reason}]
+    facts, state = current.fold(rows)["runs"][entry.run_id]
+    with store.open_store(tmp_path, write=True) as txn:
+        txn.put_custody(entry.run_id, facts, state=state)
+    assert c.open_containment_faults(tmp_path)
+    missing = ClaudexorUnavailable("letter_not_found", "gone", status_code=404) if peer else run_absent_in("home")
+    c.close_absent_run(tmp_path, SimpleNamespace(engine_ref=ref), entry, "missing", absence=missing)
+    final = current.held_runs(tmp_path)[entry.run_id]
+    assert final.terminal_read_owed is False and final.ledger_recorded
+    assert final.containment_fault.get("reason") == ("cancel_unverified" if reason == "cancel_unverified" else None)
+
+
 @pytest.mark.parametrize("named", ["store-a", "store-b", ""])
 def test_reconcile_uses_same_store_guard(tmp_path, named):
     entry = started(tmp_path, daemon_store_id="store-a")
@@ -272,6 +390,77 @@ def test_absence_never_replaces_retained_terminal_evidence(tmp_path):
         c.close_absent_run(tmp_path, SimpleNamespace(), fresh, "test", absence=Engine(tmp_path).absent("store-a"))
     assert current.run(tmp_path, entry.run_id).terminal_source == fresh.terminal_source
     assert not any(row["type"] == c.CLOSED_ABSENT for row in c.custody_rows(tmp_path))
+
+
+@pytest.mark.parametrize("winner", ["source_before_bill", "bill", "source_after_bill", "read_ended", "store_bound"])
+def test_absence_cannot_publish_over_new_custody(tmp_path, monkeypatch, winner):
+    """Between the actor's last check and the write, a collector can save the answer or settle the bill.
+    An absence ending only the read also races that save, another absence and the first store binding."""
+    from tests._shared import run_absent_in
+
+    paid = winner not in ("source_before_bill", "bill")
+    entry = started(tmp_path, daemon_store_id="" if winner == "store_bound" else "home", snapshot_id="held")
+    base = {"task_id": entry.task_id, "run_id": entry.run_id, "invocation_id": entry.invocation_id}
+    bill = {**base, "state": "succeeded", "terminal_read_owed": paid, "preserve_containment": True}
+    if paid:
+        assert c.emit(tmp_path, c.SETTLED, bill)
+    assert c.record_containment_fault(tmp_path, entry, "cancel_unverified")
+    publish, wins, retired = current.publish, [], []
+    kind = c.TERMINAL_READ_ABSENT if paid else c.CLOSED_ABSENT
+
+    def race(root, event, **kwargs):
+        if event["type"] == kind and not wins:
+            if winner == "bill":
+                wins.append(c.emit(root, c.SETTLED, bill))
+            elif winner == "read_ended":
+                wins.append(publish(root, {**event, "event_id": "first-absence"}))
+            elif winner == "store_bound":
+                wins.append(c.emit(root, c.STORE_BOUND, {**base, "daemon_store_id": "other"}))
+            else:
+                wins.append(body.observe_run(root, entry, terminal()))
+        return publish(root, event, **kwargs)
+
+    monkeypatch.setattr(current, "publish", race)
+    monkeypatch.setattr(c, "retire_project", lambda *args: retired.append(args))
+    c.close_absent_run(tmp_path, SimpleNamespace(), entry, "gone", absence=run_absent_in("home"))
+    assert wins == [True]
+    fresh = current.run(tmp_path, entry.run_id)
+    assert not retired and not fresh.closed_absent_store_id
+    assert fresh.settled is (winner != "source_before_bill")
+    assert fresh.containment_fault["reason"] == "cancel_unverified"
+    assert bool(fresh.terminal_source) is winner.startswith("source")
+    assert fresh.terminal_read_owed is (winner == "store_bound")
+    assert sum(row["type"] == kind for row in c.custody_rows(tmp_path)) == int(winner == "read_ended")
+
+
+@pytest.mark.parametrize("peer", [False, True])
+@pytest.mark.parametrize("settle_first", [True, False], ids=["late_fault", "open_fault"])
+def test_observation_fault_cannot_report_a_settled_run_as_live(tmp_path, monkeypatch, peer, settle_first):
+    from tests._shared import run_absent_in
+
+    ref = {"kind": "peer", "place_id": "here", "link_id": "revoked"} if peer else {}
+    entry = started(tmp_path, engine_ref=ref, daemon_store_id="" if peer else "home", snapshot_id="held")
+    observer = runtime(tmp_path, lambda: None)
+    error = ClaudexorUnavailable("peer_link_unavailable", "revoked") if peer else run_absent_in("other")
+    publish = current.publish
+    bill = {"run_id": entry.run_id, "task_id": entry.task_id, "state": "succeeded",
+            "terminal_read_owed": True, "preserve_containment": True}
+
+    def race(root, event, **kwargs):
+        if settle_first and event["type"] == c.CONTAINMENT_FAULT:
+            c.emit(root, c.SETTLED, bill)
+        return publish(root, event, **kwargs)
+
+    with monkeypatch.context() as concurrent:
+        concurrent.setattr(current, "publish", race)
+        observer._absorb_refusal(entry, None, error)
+    if not settle_first:
+        assert c.open_containment_faults(tmp_path)
+        assert c.emit(tmp_path, c.SETTLED, bill)
+    assert current.held_runs(tmp_path)[entry.run_id].settled
+    assert not c.open_containment_faults(tmp_path)
+    assert c.record_containment_fault(tmp_path, entry, "cancel_unverified")
+    assert [row["reason"] for row in c.open_containment_faults(tmp_path)] == ["cancel_unverified"]
 
 
 def _delegating(tmp_path, monkeypatch, store="store-a"):

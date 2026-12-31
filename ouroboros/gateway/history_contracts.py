@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Optional, Union
 
-from ouroboros.gateway.attachment_contracts import ChatAttachmentView, QuizAnswerFile
+from ouroboros.gateway.attachment_contracts import AnswerAttachmentFields, ChatAttachmentView, QuizAnswerFile
 from ouroboros.gateway.reference_contracts import ChatReplyReference, HostNoticeField
 
 try:
@@ -23,6 +23,7 @@ except ImportError:  # pragma: no cover - Python 3.10 compatibility.
 class LibraryRequest(TypedDict):
     kind: Literal['context', 'memory']
     acknowledged: bool
+    group: NotRequired[Literal['People', 'Knowledge', 'Chronicle', 'Core']]
     query: NotRequired[str]
     cursor: NotRequired[str]
     id: NotRequired[str]
@@ -47,6 +48,7 @@ class LibraryDocument(TypedDict):
     title: str
     text: str
     notice: NotRequired[str]
+    header_units: NotRequired[int]
 
 
 class RequestedExecutorRoute(TypedDict):
@@ -85,6 +87,19 @@ class PresenceContact(TypedDict, total=False):
     actor_id: str
     place_id: str
     url: str
+
+
+class CallEngine(TypedDict):
+    """A call's opening row names its engine and model as typed facts, so the room's call card says them in the
+    reader's language; the names stay as the catalogue gave them. Only a typed ``call_open`` row carries it."""
+
+    engine: str
+    model: str
+    vision: bool
+
+
+class CallEngineField(TypedDict, total=False):
+    call_engine: CallEngine  # the same call-opening fact on a live echo and a history row
 
 
 class ChatHistoryQuiz(TypedDict, total=False):
@@ -189,6 +204,31 @@ class CompletionLineFields(TypedDict, total=False):
     named_by_summary: bool
 
 
+class ProjectEndingFields(TypedDict, total=False):
+    """Main's copy of an ended Project work, live and in history (DESIGN "Project completion mirror"). Other endings
+    carry ``completion_notice`` and ``continuation_offer`` too."""
+
+    completion_answer: str  # the root's model-authored final answer, mirrored whole
+    project_row_address: str  # that answer's row in its Project, by delivery identity (an older copy's, derived on read)
+    completion_reason: str  # one recorded nonclean-outcome fact beside the answer
+    completion_notice: Dict[str, Any]  # terminal view incl. typed provider_incident; Main adds cause and undescribed codes
+    continuation_offer: Dict[str, Any]  # the root's ContinuationOffer when its row was sent; a history read restates it
+
+
+class ChildEndingFields(TypedDict, total=False):
+    """What a child's ending notice (``subagent_terminal_notice``) repeats of its stored result, live and in history:
+    each text a preview beside the flag that says it was cut, whole at ``GET /api/tasks/{task_id}``. A refused start's
+    notice (``subagent_admission_notice``) has ``error`` alone, whole."""
+
+    result: str
+    result_truncated: bool  # P3: the preview was capped; fetch full via task id
+    trace_summary: str
+    trace_summary_truncated: bool  # P3: preview capped
+    error: str
+    error_truncated: bool  # P3: preview capped
+    copied_final_delivery_id: str  # the child's own final (same task_attempt) whose words its result repeats; absent = unproven; never a sign that the final arrived (CLIENT_CONTRACT §5)
+
+
 # `ts` is the publication time.
 class HistoricalTerminal(CompletionLineFields, WorkTitleField, total=False):
     """Facts frozen on one published ending. Its publication time and observed end time are separate."""
@@ -209,6 +249,7 @@ class HistoricalTerminal(CompletionLineFields, WorkTitleField, total=False):
     place_origin: Dict[str, Any]
     wake_silent: bool
     quiet_effective: bool
+    spoke_elsewhere: bool  # beside a quiet ending: it answered someone in another place
     schedule_report_only: bool
     convertible_to_project: bool
     main_message_sent: bool
@@ -280,7 +321,10 @@ class PeerLetterCardFact(TypedDict, total=False):
     answer_chars: int
 
 
-class ChatHistoryMessage(HostNoticeField, AgentNoteFields, CompletionLineFields, total=False):
+class ChatHistoryMessage(
+    HostNoticeField, AgentNoteFields, CompletionLineFields, ChildEndingFields, ProjectEndingFields, CallEngineField,
+    AnswerAttachmentFields, total=False,
+):
     """One ``GET /api/chat/history`` row. Every row has the six required keys; a stored row also
     has ``history_id`` and ``history_position``. Live frames call ``text`` ``content``.
 
@@ -329,10 +373,9 @@ class ChatHistoryMessage(HostNoticeField, AgentNoteFields, CompletionLineFields,
     chat_annotation: Dict[str, Any]  # the routing outcome shown on an owner message
     origin_id: str
     source_row_address: str  # the physical original of a retained copy, even outside this store
-    project_row_address: str  # a Main completion copy's answer row in its Project, as live (an older copy's, derived on read)
     origin_projected: bool  # a Project's start message rebuilt from its binding's own copy
-    # retained card input, not bubble text.
-    opening_input_kind: Literal["owner_press", "owner_card_input", "owner_quiz_answer", "owner_mailbox"]
+    # retained card input or forward, not bubble text.
+    opening_input_kind: Literal["owner_press", "owner_card_input", "owner_forward", "owner_quiz_answer", "owner_mailbox"]
     chat_id: int  # on that copy: the room its original was written in (its receipt's room)
     msg_type: Literal["document", "photo", "video", "links", "quiz", "card"]
     filename: str
@@ -351,6 +394,7 @@ class ChatHistoryMessage(HostNoticeField, AgentNoteFields, CompletionLineFields,
     task_terminal_status: str
     task_phase: str
     task_attempt: int
+    delivery_id: str  # a child's own final, beside its task_attempt and terminal_origin; a Main copy's publication
     task_outcome: Union[str, Dict[str, Any]]  # a legacy status or the recorded ending
     # The model its reply came from, as its ending recorded it; ``standard_retry`` (strict true): that attempt's
     # provider answered the host's Standard resend. The owner's own history only (``lead_fact.owner_only_execution``).
@@ -366,7 +410,6 @@ class ChatHistoryMessage(HostNoticeField, AgentNoteFields, CompletionLineFields,
     peer_letter_card: PeerLetterCardFact  # a letter's card, a progress row of its own (never the task's carrier)
     review_projection: Dict[str, Any]
     review_overrides: Dict[str, Any]
-    completion_notice: Dict[str, Any]
     suggested_name: str
     own_time_title: bool
     schedule_name: str
@@ -375,6 +418,7 @@ class ChatHistoryMessage(HostNoticeField, AgentNoteFields, CompletionLineFields,
     place_origin: Dict[str, Any]
     wake_silent: bool
     quiet_effective: bool
+    spoke_elsewhere: bool  # beside a quiet ending: it answered someone in another place
     convertible_to_project: bool
     main_message_sent: bool
     model_waits: Dict[str, Any]  # system_type task_model_wait: wait_id -> the wait's latest revision
@@ -412,10 +456,13 @@ class ChatHistoryMessage(HostNoticeField, AgentNoteFields, CompletionLineFields,
     phase: str
     elapsed_sec: Any
     tool_evidence: Dict[str, Any]  # system_type task_evidence: the task's recorded tool calls
+    # On the evidence row of a helper that has no other row on the newest page (``history_lineage``): its newest words
+    # in this attempt, at most 240 characters, and when they were said. Absent: nothing said yet, or it is done.
+    last_line: str
+    last_line_at: str
     cancel_origin: Dict[str, Any]
     finalization_recovery: Dict[str, Any]  # an adopted answer's custody: answer, cause, delivery_id, attempt
-    terminal_origin: str
-    continuation_offer: Dict[str, Any]  # ContinuationOffer of an interrupted or author-stopped root
+    terminal_origin: str  # who wrote a child's own report, as its row was saved (absent: not recorded); on any other row, its attempt's ending
 
 
 class ChatHistoryCoverage(TypedDict):
@@ -449,13 +496,17 @@ class ChatHistoryWindow(TypedDict, total=False):
     above earlier arrivals or before the recent read. With a null message, ``latest_before`` says
     the bounded search found none at or after that chat offset; older pages continue the search.
     ``latest_absent`` means the search reached the chat's start without a gap and found no eligible
-    message below the frozen upper bound, not that the chat has no stored rows."""
+    message below the frozen upper bound, not that the chat has no stored rows. ``teams`` (the newest page
+    only) names every helper of the tasks on the page, and of those helpers in turn, whether or not it has a
+    row there; {} says they have none. Absent, the server did not say: an older or addressed page, a read of
+    arrivals, a store that could not answer, or a server older than the field."""
 
     complete: Required[bool]
     truncated_by: Required[List[str]]
     latest_message: Optional[Dict[str, Any]]  # {history_id, out_of_order}
     latest_before: int
     latest_absent: bool
+    teams: Dict[str, List[str]]  # a parent's task id -> its helpers' ids, in the order they were created
 
 
 class ChatHistoryAnchor(TypedDict, total=False):
@@ -619,8 +670,9 @@ class RecallReader(TypedDict):
 
 class RecallField(TypedDict):
     """One typed field of a dialogue row with its own speaker: ``text`` (the message), ``question``,
-    ``option <n>``, ``press``, ``comment``, ``closure`` or ``receipt`` (a secret request's non-value record,
-    the only field such a card has). ``text`` is an excerpt on a search answer, whole on a reopened row.
+    ``option <n>``, ``press``, ``comment``, ``quoted part`` (the part of the card an answer quotes), ``closure`` or
+    ``receipt`` (a secret request's non-value record, the only field such a card has). ``text`` is an excerpt on a
+    search answer, whole on a reopened row.
     ``speaker`` is one of ``owner`` (a press or comment on a card), ``host``, ``task <id>``, "the asking task",
     "the closing task", or the row's author label (``RecallRow.speaker`` without its provenance) for its message."""
 
@@ -756,7 +808,7 @@ class ChatReceiptsResponse(TypedDict):
 
 
 __all__ = [
-    "ChatHistoryPosition", "PresenceContact", "PlaceHistoryAttention", "PlaceHistoryImport", "PlaceHistoryReaction", "PlaceHistoryFacts",
+    "ChatHistoryPosition", "PresenceContact", "CallEngine", "PlaceHistoryAttention", "PlaceHistoryImport", "PlaceHistoryReaction", "PlaceHistoryFacts",
     "ChatHistoryQuiz", "ChatHistoryCard", "HistoricalTerminal", "ChatHistoryMessage",
     "ChatHistoryCoverage", "ChatHistoryWindow", "ChatHistoryAnchor", "ChatHistoryResponse",
     "ChatSearchAttachment", "ChatSearchLink", "ChatSearchQuestion", "ChatSearchCandidate", "ChatSearchSpan",

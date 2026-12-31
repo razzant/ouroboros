@@ -1,7 +1,6 @@
 """Batch4 group consumers composed with the published strict writer and waits."""
 from __future__ import annotations
 
-import asyncio
 import contextlib
 import dataclasses
 
@@ -24,8 +23,7 @@ def group_scope(root, task="child", root_id="successor", *, cap=10, root_cap=Non
 
 
 @pytest.mark.parametrize("axis", ["root", "group", "global"])
-@pytest.mark.parametrize("asynchronous", [False, True])
-def test_pre_send_wait_revalidates_late_charge_on_each_axis(root, monkeypatch, axis, asynchronous):
+def test_pre_send_wait_revalidates_late_charge_on_each_axis(root, monkeypatch, axis):
     from ouroboros import _usage_wait
     from ouroboros.task_results import write_task_result
     write_task_result(root, 'successor', 'running', root_task_id='successor')
@@ -63,14 +61,8 @@ def test_pre_send_wait_revalidates_late_charge_on_each_axis(root, monkeypatch, a
                 ua.settle_attempt(late, cost_usd=2.0, cost_final=True)
             lock_owner.enter_context(held_lock(root))
         req = request(root, root_task_id="successor", global_limit_usd=2 if axis == "global" else 100)
-        async def send():
-            sent.append(1)
-            return {"usage": {}}
         with pytest.raises(ua.BudgetExceeded) as error:
-            if asynchronous:
-                asyncio.run(ua.execute_physical_attempt_async(req, send, before_dispatch=before))
-            else:
-                ua.execute_physical_attempt(req, lambda: sent.append(1), before_dispatch=before)
+            ua.execute_physical_attempt(req, lambda: sent.append(1), before_dispatch=before)
         assert error.value.limit_scope == ("global" if axis == "global" else "root")
         assert error.value.root_task_id == "successor"
         assert error.value.physical_attempt_capture.state == "released"

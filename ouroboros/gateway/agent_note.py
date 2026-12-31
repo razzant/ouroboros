@@ -32,7 +32,7 @@ from typing import Any, Optional
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
-from ouroboros.gateway._helpers import boot_precondition, json_error, request_drive_root
+from ouroboros.gateway._helpers import boot_precondition, json_error, request_drive_root, unopened_error
 
 TARGET_FIELDS = ("project_id", "chat_id", "workspace_path")
 NOTE_FIELDS = frozenset({"text", "author", "reply_to", "reply_excerpt", "if_boot", "idempotency_key", "origin",
@@ -43,7 +43,7 @@ _KEY = re.compile(r"[A-Za-z0-9_.:@+-]{1,128}")
 
 
 class NoteTargetError(ValueError):
-    """The room a note names cannot take it: ``status`` 404 (unknown), 409 (closed) or 503 (Projects unreadable)."""
+    """Refused before writing: unusable folder, unknown room, conflict or unreadable Projects."""
 
     def __init__(self, message: str, status: int, reason_code: str, chat_id: Optional[int] = None) -> None:
         super().__init__(message)
@@ -89,6 +89,7 @@ def note_request(body: Any) -> tuple[str, dict]:
 
 def _resolve_target(root: Any, body: dict) -> tuple[int, Optional[str], dict]:
     """``(chat_id, project_id, routing)`` of the room a note lands in."""
+    from ouroboros import project_folders, work_domain
     from ouroboros.project_facts import explicit_project_id_ok, open_project_for_folder
     from ouroboros.projects_registry import get_reserved_project, project_of_room
 
@@ -112,7 +113,10 @@ def _resolve_target(root: Any, body: dict) -> tuple[int, Optional[str], dict]:
             project, resolved = found["project"], f"workspace_{found['status']}"
         else:
             return 1, None, {"resolved": "main_default"}
-    except (OSError, ValueError) as exc:
+    except (project_folders.NotAFolder, work_domain.WorkDomainRefused) as exc:
+        raise NoteTargetError("Give a directory without forbidden links or name the Project. The note was not saved.",
+                              400, "workspace_unusable") from exc
+    except (OSError, ValueError, RuntimeError, OverflowError) as exc:
         raise NoteTargetError("The Projects cannot be read now; the note was not saved.", 503,
                               "projects_unreadable") from exc
     if not project:
@@ -243,7 +247,7 @@ async def api_agent_note(request: Request, body: Any) -> JSONResponse:
 
     bridge = try_get_bridge()
     if bridge is None:
-        return json_error("Complete provider setup before leaving a note.", 409, accepted=False)
+        return unopened_error(request.app.state, "Complete provider setup before leaving a note.")
     from ouroboros.store import StoreError
 
     try:

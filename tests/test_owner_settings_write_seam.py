@@ -20,6 +20,10 @@ import contextlib
 import json
 import os
 import pathlib
+import subprocess
+import sys
+import threading
+import time
 
 import pytest
 from starlette.applications import Starlette
@@ -59,8 +63,8 @@ def _clean_subagent_env(monkeypatch):
 
 @contextlib.contextmanager
 def _foreign_lock(settings_path: pathlib.Path):
-    """Hold the settings lock the way another PROCESS would: a real O_EXCL fd,
-    released exactly as ``_release_settings_lock`` does (close + unlink)."""
+    """Hold the settings lock the way a process of an earlier version does: an empty O_EXCL file, closed and
+    unlinked at its release."""
     lock_path = pathlib.Path(str(settings_path) + ".lock")
     fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
     try:
@@ -343,6 +347,9 @@ def test_each_owner_decision_moves_only_what_it_decides(environment_routed_insta
 
     monkeypatch.setattr(ui_i18n, "_LANGUAGE_HOOKS", [])  # a language choice queues no catalog generation
     before = _in_force()
+    if handler == "api_owner_chat_processing":
+        from ouroboros.composer_cognition import main_chat_choice
+        body = {**body, "if_target": main_chat_choice(before, withheld=True)["processing_target"]}
     response = TestClient(_decision_app(module, handler, route, environment_routed_install)).post(route, json=body)
     assert response.status_code == 200, response.text
     saved = json.loads(environment_routed_install.read_text(encoding="utf-8"))
@@ -672,6 +679,31 @@ def test_an_incidental_write_keeps_every_unnamed_saved_value_exactly_as_written(
     assert kept["OUROBOROS_CONSCIOUSNESS_SAFETY_MODE"] == "light"  # a value derived from a saved key still lands
 
 
+def test_a_saved_document_is_on_the_disk_before_it_takes_the_old_ones_name(isolated_settings, monkeypatch):
+    """Renamed first, a power loss leaves an empty document: the keys, the password and every choice at once."""
+    from ouroboros import config, utils
+    from ouroboros.gateway import owner_settings
+
+    steps, flush, replace, me = [], os.fsync, utils.replace_atomic, threading.get_ident()
+    note = lambda step: threading.get_ident() == me and steps.append(step)  # noqa: E731 - another thread's write is not this save
+
+    def named(source, target, **kw):  # what a save writes beside the document (the revisions of connections) is not counted
+        if pathlib.Path(target) == isolated_settings:
+            note("named")
+        return replace(source, target, **kw)
+
+    monkeypatch.setattr(os, "fsync", lambda fd: (note("flushed"), flush(fd))[1])
+    monkeypatch.setattr(utils, "replace_atomic", named)
+    isolated_settings.write_text('{"OUROBOROS_MODEL": "fixture/of an older version"}', encoding="utf-8")
+    for save in (lambda: config.load_settings(migrate=True),  # its one-time conversion writes the document too
+                 lambda: owner_settings._owner_write_settings({"OUROBOROS_MODEL": "fixture/one"}),
+                 lambda: config.save_settings({**config.load_settings(), "OUROBOROS_MODEL": "fixture/two"})):
+        steps.clear()
+        save()
+        assert steps == ["flushed", "named"]
+    assert json.loads(isolated_settings.read_text(encoding="utf-8"))["OUROBOROS_MODEL"] == "fixture/two"
+
+
 def test_the_commit_boundary_is_only_marked_by_a_real_write(isolated_settings):
     from ouroboros.gateway.owner_settings import (
         CommitBoundary,
@@ -696,6 +728,71 @@ def test_the_commit_boundary_is_only_marked_by_a_real_write(isolated_settings):
     _owner_write_settings({"TOTAL_BUDGET": 10.0}, boundary=landed)
     assert landed.committed is True
     assert json.loads(isolated_settings.read_text(encoding="utf-8"))["TOTAL_BUDGET"] == 10.0
+
+
+def _age(lock_path, seconds):
+    then = time.time() - seconds
+    os.utime(lock_path, (then, then))
+
+
+@pytest.mark.parametrize(("left_by", "age", "free"), [
+    ("a writer still at it", 3600, False),
+    ("a writer that ended without letting go", 0, True),
+    ("an earlier version", 5, False),  # an empty file names no owner to ask: its own ten seconds stand
+    ("an earlier version", 11, True),
+])
+def test_the_settings_lock_is_free_when_its_holder_ends_never_because_it_is_old(isolated_settings, left_by, age, free):
+    from ouroboros import config as cfg
+
+    lock_path, held = cfg._settings_lock_path(), None
+    if left_by == "an earlier version":
+        lock_path.touch()
+    elif left_by == "a writer still at it":
+        held = cfg._acquire_settings_lock()
+    else:
+        subprocess.run([sys.executable, "-c", "import os, pathlib, sys\n"
+                        "from ouroboros.platform_layer import acquire_exclusive_file_lock as take\n"
+                        "assert take(pathlib.Path(sys.argv[1]), owner_aware_stale=True) is not None\n"
+                        "os._exit(0)", str(lock_path)], check=True, timeout=60)
+    _age(lock_path, age)
+    taken = cfg._acquire_settings_lock(timeout=0.2)
+    assert (taken is not None) is free
+    cfg._release_settings_lock(taken)
+    cfg._release_settings_lock(held)
+    assert lock_path.exists() is (left_by == "an earlier version" and not free), "each holder removes its own, nothing else"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows does not delete a lock file somebody holds open")
+def test_a_late_release_never_removes_the_next_holders_lock(isolated_settings):
+    from ouroboros import config as cfg
+
+    late = cfg._acquire_settings_lock()
+    cfg._settings_lock_path().unlink()  # as an earlier version's waiter does after ten seconds
+    current = cfg._acquire_settings_lock()
+    cfg._release_settings_lock(late)
+    assert cfg._acquire_settings_lock(timeout=0.05) is None, "a third writer entered beside the current one"
+    cfg._release_settings_lock(current)
+
+
+@pytest.mark.skipif(os.name == "nt" or not hasattr(os, "geteuid") or os.geteuid() == 0, reason="needs a folder closed to this user")
+def test_a_settings_folder_closed_to_writing_answers_at_once(isolated_settings):
+    """A read-only mount: reads go on without the lock and must not wait for it at every task start."""
+    from ouroboros import config as cfg
+
+    isolated_settings.parent.chmod(0o555)
+    try:
+        started = time.monotonic()
+        assert cfg._acquire_settings_lock(timeout=30) is None and time.monotonic() - started < 10
+    finally:
+        isolated_settings.parent.chmod(0o755)
+
+
+def test_a_read_never_makes_a_missing_settings_folder_to_lock_in(isolated_settings, monkeypatch):
+    from ouroboros import config as cfg
+
+    missing = isolated_settings.parent / "missing"
+    monkeypatch.setattr(cfg, "SETTINGS_PATH", missing / "settings.json")
+    assert cfg._acquire_settings_lock() is None and not missing.exists()
 
 
 def test_generic_settings_post_reports_a_contended_lock_as_unsaved(monkeypatch,
@@ -1444,7 +1541,7 @@ def test_a_transient_preimage_read_failure_does_not_drop_a_saved_choice(monkeypa
 
     with monkeypatch.context() as fault:
         fault.setattr(pathlib.Path, "open", flaky_open)
-        with pytest.raises(SettingsDocumentUnreadable, match="nothing was written"):
+        with pytest.raises(SettingsDocumentUnreadable, match="nothing was saved"):
             _owner_update_settings(edit)
     assert reads == 2 and isolated_settings.read_bytes() == original
     _owner_update_settings(edit)
@@ -1525,22 +1622,20 @@ def test_install_time_facts_are_never_projected_back_into_the_environment(monkey
         assert key not in os.environ, f"{key} was projected into the environment"
 
 
-def test_a_lock_held_read_does_not_wait_for_the_lock_it_holds(isolated_settings):
+def test_a_lock_held_read_does_not_wait_for_the_lock_it_holds(isolated_settings, monkeypatch):
     """FINDING 5, at the config seam: ``load_settings`` takes the lock, so a
     precondition running INSIDE it must use the lock-held read or spend the full
-    2s timeout re-taking a lock it already owns."""
-    import time
-
+    2s timeout re-taking a lock it already owns. The lock is asked, not the clock:
+    this read also saves an older document's conversion, seconds on a busy disk."""
     from ouroboros import config as cfg
 
     isolated_settings.write_text(json.dumps({"TOTAL_BUDGET": 42.0}), encoding="utf-8")
     with _foreign_lock(isolated_settings):
-        started = time.monotonic()
+        monkeypatch.setattr(cfg, "_acquire_settings_lock",
+                            lambda *_a, **_k: pytest.fail("the lock-held read asked for the lock it holds"))
         settings = cfg.load_settings_lock_held()
-        elapsed = time.monotonic() - started
 
     assert settings["TOTAL_BUDGET"] == 42.0
-    assert elapsed < 0.5, f"the lock-held read waited {elapsed:.2f}s for a lock it holds"
 
 
 def test_settings_save_body_runs_off_the_event_loop():
@@ -1836,6 +1931,29 @@ def test_editor_revision_binds_the_latent_legacy_pair_without_moving_dispatch(ro
     assert refused.status_code == 409 and refused.json()["saved"] is False
     assert path.read_bytes() == before
 
+    for change in ({"OPENAI_COMPATIBLE_API_KEY": "synthetic-active-second"}, {url: ""}, {url: initial[url]}):
+        response = client.post("/api/settings", json=change)
+        assert response.status_code == 200, response.text
+        next_row = compatible()
+        assert next_row["revision"] and next_row["revision"] not in (shown["revision"], current["revision"])
+        current = next_row
+
+
+@pytest.mark.parametrize("address", ["   ", " https://dedicated.invalid/v1 "])
+def test_compatible_payer_tracks_the_legacy_launch_pair_only_without_a_saved_address(address):
+    from ouroboros import provider_connections as pc
+    from ouroboros.provider_models import compatible_endpoint
+
+    document = {"OPENAI_COMPATIBLE_BASE_URL": address}
+    launch = {"OPENAI_BASE_URL": "https://legacy.invalid/v1", "OPENAI_API_KEY": "synthetic-launch-key"}
+    effective = {**launch, **document}
+    _, endpoint = compatible_endpoint(lambda key: effective.get(key, "").strip())
+    proof = pc.fast_payer(("openai-compatible::test-model", False), revisions={"openai-compatible": "1" * 32},
+                          document=document, settings=effective, environ=launch)
+    assert f"api:openai-compatible#{'1' * 32}" in proof
+    launch_proof = [item for item in proof if item.startswith("proc:")]
+    assert len(launch_proof) == (endpoint == launch["OPENAI_BASE_URL"])
+
 
 def test_settings_tier_map_witness_distinguishes_launch_migration_and_empty_saved_map(row_client, monkeypatch):
     from ouroboros.model_slots import MODEL_PROCESSING_PREFERENCES_KEY as tiers, PROCESSING_PREFERENCE_KEY as legacy
@@ -1992,7 +2110,8 @@ def test_main_ultrafast_checks_the_connection_the_generic_save_would_install(row
     confirmed = client.post(url, json={**enable, "if_unchanged": renewed})
     assert confirmed.status_code == 200, confirmed.text
     saved = json.loads(path.read_text(encoding="utf-8"))
-    assert json.loads(saved[roles]) == {"main": "ultrafast"}
+    assert json.loads(saved[roles]) == {"main": None} and saved["_role_acceleration"] == {"main": "ultrafast"}
+    assert json.loads(client.get(url).json()[roles]) == {"main": "ultrafast"}
     assert saved["OPENROUTER_API_KEY"] == rotation["OPENROUTER_API_KEY"]
     assert saved["ANTHROPIC_API_KEY"] == "other-fixture-key" and saved["TOTAL_BUDGET"] == 200
 
@@ -2018,10 +2137,10 @@ def test_paired_agent_settings_use_both_versions_and_one_document_write(isolated
     tokens = owner_settings.setting_tokens(before, keys)
     write, documents = owner_settings.write_text_atomic, []
 
-    def observe_write(path, text):
+    def observe_write(path, text, **kwargs):
         assert path == isolated_settings
         documents.append(json.loads(text))
-        return write(path, text)
+        return write(path, text, **kwargs)
 
     monkeypatch.setattr(owner_settings, "write_text_atomic", observe_write)
     with owner_settings.settings_document_mutation():
@@ -2047,7 +2166,9 @@ def test_main_remote_ultrafast_rechecks_the_selected_store_profile_and_tier(monk
     model = "claudexor@build::codex=sample"
     model_key = "OUROBOROS_MODEL_PROCESSING_PREFERENCES"
     account_key = "OUROBOROS_MODEL_ACCOUNTS"
-    base = {"OUROBOROS_MODEL": model, account_key: {"main": "fixture"}, model_key: {"main": "standard"}}
+    base = {"OUROBOROS_MODEL": model, account_key: {"main": "fixture"}, model_key: {"main": "standard"},
+            remote_engines.ENGINE_CONNECTIONS_KEY: [{"name": "build", "ssh_host": "build.invalid", "trusted": True}],
+            remote_engines.TRUST_KEY: {"build": {"store": "remote-store", "principal": "test-principal"}}}
     edited = {**base, model_key: {"main": "ultrafast"}}
     monkeypatch.setattr(owner_settings, "settings_in_place_of", lambda settings: settings)
     monkeypatch.setattr(owner_effort, "_effective_main_route", lambda settings: {
@@ -2267,6 +2388,44 @@ def test_get_tokens_and_values_come_from_one_source_and_absence_has_an_inverse(r
     before = path.read_bytes()
     refused = client.post("/api/settings", json={"unset": ["OUROBOROS_SAFETY_MODE"]})
     assert refused.status_code == 400 and refused.json()["saved"] is False and path.read_bytes() == before
+
+
+def test_settings_stamp_survives_only_a_successful_read_including_a_writer_retry(isolated_settings, monkeypatch):
+    from hashlib import sha256
+    from ouroboros import config, provider_connections, settings_integrity
+    from ouroboros.gateway.owner_settings import settings_read_view
+
+    path, snapshot = isolated_settings, {}
+    path.write_bytes(b"{")
+    acquire = config._acquire_settings_lock
+
+    def finish_write():
+        path.write_bytes(b'{"TOTAL_BUDGET":42}')
+        return acquire()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(config, "_acquire_settings_lock", finish_write)
+        assert settings_read_view(snapshot_out=snapshot)[0]["TOTAL_BUDGET"] == 42
+    assert snapshot["stamp"] == provider_connections.settings_snapshot() is not None
+    with monkeypatch.context() as patch:
+        patch.setenv(config.SETTINGS_INTEGRITY_ENV, sha256(path.read_bytes()).hexdigest())
+        settings_read_view(snapshot_out=snapshot)
+        assert snapshot["stamp"] == provider_connections.settings_snapshot()
+        path.write_bytes(b"{}")
+        with pytest.raises(settings_integrity.SettingsIntegrityError, match="changed"):
+            settings_read_view(snapshot_out=snapshot)
+        assert snapshot["stamp"] is None
+    for invalid in (b"null", None):
+        settings_read_view(snapshot_out=snapshot)
+        assert snapshot["stamp"] is not None
+        if invalid is None:
+            path.unlink()
+        else:
+            path.write_bytes(invalid)
+        settings_read_view(snapshot_out=snapshot)
+        assert snapshot["unreadable"] == (invalid is not None)
+        assert snapshot["raw"] is snapshot["stamp"] is None
+        path.write_bytes(b"{}")
 
 
 def test_undo_of_a_following_slot_does_not_read_back_its_environment_mirror(row_client, monkeypatch):

@@ -1,7 +1,7 @@
 /* The client-level subscription: what `attach()` lets through, what it refuses,
    and what it learns. These are the rules a per-room wiring got wrong — a
-   closed Project panel destroys its chat instance, so the room can never be the
-   subscription's owner. */
+   room that was left is hidden and quiet, so it can never be the subscription's
+   owner. */
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
@@ -188,7 +188,7 @@ test('the same numeric address routed as a Project resolves its full registry en
         await Promise.resolve(); await Promise.resolve();
         assert.deepEqual(lookups, [994321]);
         assert.deepEqual(opened, missing ? ['unavailable'] : [{ row: project,
-            options: { openOnly: true, taskId: 'project-task', quizId: '' } }]);
+            options: { openOnly: true, taskId: 'project-task', quizId: '', origin: null } }]);
         fx.notifier.destroy();
     }
 });

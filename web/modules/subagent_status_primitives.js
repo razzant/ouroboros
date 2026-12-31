@@ -5,10 +5,10 @@
 // this module only decides which positive/negative facts a card may honestly
 // claim.
 
-import { accountRows, applicableQuotaMeasurement, datedQuotaBlock, familyLabel, INCLUDED_USAGE_DENIED, nextUpAccount,
-    quotaConstraintFact, undatedFullTextWindow, undatedTextQuotaBlock } from './claudexor_status_store.js';
+import { accountRows, applicableQuotaMeasurement, datedQuotaBlock, familyLabel, humanizeResetAt, INCLUDED_USAGE_DENIED, nextUpAccount,
+    quotaConstraintFact, quotaWindowIsGeneral, undatedFullTextWindow, undatedTextQuotaBlock } from './claudexor_status_store.js';
 import { sourcePresentation } from './harness_presentation.js';
-import { translateString } from './i18n.js';
+import { fmt, translateString, tx } from './i18n.js';
 import { agentEngineKey, agentShowsEngine, awayEngine, sameAgentEngineAs } from './agent_computer_field.js';
 import {
     ROUTE_KIND_AGENT_SESSION,
@@ -51,8 +51,11 @@ export function rowIdentity(row, state = {}) {
     const fields = routeModelFields(row?.route, state.modelSources, {
         providerProfiles: state.providerProfiles, connections: state.connections,
     });
+    const engine = fields.subscription ? fields.engine || awayEngine(row, state.computers) : '';
+    const connected = state.remoteEngines?.find((entry) => entry.name === engine && entry.state === 'connected');
     const options = {
-        modelSources: state.sourceDescriptors ?? state.modelSources,
+        modelSources: engine ? connected?.sources || [] : state.sourceDescriptors ?? state.modelSources,
+        remoteEngines: state.remoteEngines,
         providerProfiles: state.providerProfiles, connections: state.connections,
         harnesses: [{
             id: fields.harness,
@@ -146,8 +149,9 @@ const LIMIT = ['Limit reached', 'warn'];
 const REREAD = 'reopen this page to read again';
 const SOME_UNREAD = `some accounts' lists are not read yet · ${REREAD}`;
 
-function verdict([label, tone], text, { specific = false } = {}) {
-    return { label, tone, text, reason: specific ? text : '' };
+// `quoted`: the engine's own words behind it, which the card's Details show as written.
+function verdict([label, tone], text, { specific = false, quoted = '' } = {}) {
+    return { label, tone, text, reason: specific ? text : '', ...(quoted && { quoted }) };
 }
 
 // Actors store the pin as `credential_profile_id`, reviewer rows as
@@ -155,6 +159,20 @@ function verdict([label, tone], text, { specific = false } = {}) {
 // judged as an unpinned one.
 function routePin(route) {
     return String(route?.credential_profile_id || route?.profile_id || '');
+}
+
+/** The limit that every one of these accounts stands at, or null while the engine names no live block on one of them: when
+ * the first account resets (its last window counts; unknown where one has no date), which is not yet a promise that it
+ * serves (a reserve may still hold it), and whether the limit is for every model. The page's quota read names no model, so
+ * of a window that some models have to themselves (Antigravity's) it cannot say whether a card's model is one of them. */
+function limitOnAll(snapshot, harness, accounts, nowMs) {
+    const blocks = accounts.map((account) => (snapshot.quota || []).filter((row) => row?.subject?.harness === harness
+        && row.subject.credential_route === 'vendor_native' && row.subject.subject_id === account.profile_id
+        && (datedQuotaBlock([row], nowMs) || undatedTextQuotaBlock(row, snapshot.availability_scope, nowMs)))
+        .flatMap((row) => (row.constraints || []).filter((window) => row.availability.blocking_constraints?.includes(window.id))));
+    if (!blocks.every((windows) => windows.length)) return null;
+    const resets = blocks.map((windows) => Math.max(...windows.map((window) => Date.parse(quotaConstraintFact(window, nowMs).resetsAt))));
+    return { resets_at: new Date(Math.min(...resets)), every_model: blocks.every((windows) => windows.some(quotaWindowIsGeneral)) };
 }
 
 // Auto's rotation: the harness's accounts the owner left enabled and the engine verified.
@@ -165,6 +183,8 @@ function usableAccounts(snapshot, harness) {
 
 function sessionRouteAvailability(row, state, nowMs) {
     const { harness, model } = splitSessionTarget(row?.route?.target_id);
+    // A sentence that names an account or a model: the names are values, never asked of the translator.
+    const named = (template) => fmt(`{agent} · ${template}`, { agent: harness, model, account: pin });
     if (!state?.catalogKnown || !state?.accountsKnown) {
         return verdict(NOT_CHECKED, 'Agent session · live availability not checked');
     }
@@ -175,7 +195,7 @@ function sessionRouteAvailability(row, state, nowMs) {
     if (pin) {
         const account = rows.find((candidate) => String(candidate.profile_id || '') === pin);
         if (!account || account.enabled === false || String(account?.status?.verification || '') !== 'passed') {
-            return verdict(UNAVAILABLE, `${harness} · pinned account ${pin} currently unavailable`, { specific: true });
+            return verdict(UNAVAILABLE, named('pinned account {account} currently unavailable'), { specific: true });
         }
     }
     // A family is judged by the accounts in scope (the pin, Auto's usable ones) below: another account's unread
@@ -191,25 +211,25 @@ function sessionRouteAvailability(row, state, nowMs) {
         // each by its own row, as below; with none usable the whole catalog speaks, as before.
         const scope = pin ? [] : usableAccounts(state.snapshot, harness).map((account) => String(account.profile_id || ''));
         const { state: offer, complete } = sessionModelFamilies(harnessEntry, pin, scope.length ? { profiles: scope } : {});
-        if (offer === 'unread') return verdict(NOT_CHECKED, `${harness} · ${model}: model list not read · ${REREAD}`);
-        if (offer === 'offered' && !complete) return verdict(NOT_CHECKED, `${harness} · ${model}: ${SOME_UNREAD}`);
-        return verdict(UNAVAILABLE, offer === 'unsupported' ? `${harness} · ${model}: ${FAMILY_NOT_OFFERED}`
-            : `${harness} · ${model} is not listed by ${pin ? `pinned account ${pin}`
-                : scope.length ? 'any usable account' : 'any account'} now`, { specific: true });
+        if (offer === 'unread') return verdict(NOT_CHECKED, named(`{model}: model list not read · ${REREAD}`));
+        if (offer === 'offered' && !complete) return verdict(NOT_CHECKED, named(`{model}: ${SOME_UNREAD}`));
+        return verdict(UNAVAILABLE, named(offer === 'unsupported' ? `{model}: ${FAMILY_NOT_OFFERED}`
+            : `{model} is not listed by ${pin ? 'pinned account {account}'
+                : scope.length ? 'any usable account' : 'any account'} now`), { specific: true });
     }
     // A context window is listed only to its row's own read (agent_model_catalog.js), never in this model list: its
     // absence here says nothing, nor does a ready account say it runs. The engine checks the window when a run starts.
     const windowNote = isModelContextSelector(harness, model) ? 'the context window is checked when a run starts' : '';
     if (model && !matches.length && !windowNote) {
-        return verdict(UNAVAILABLE, `${harness} · selected model ${model} currently unavailable`, { specific: true });
+        return verdict(UNAVAILABLE, named('selected model {model} currently unavailable'), { specific: true });
     }
 
     if (pin) {
         if (!state.quotaKnown) return verdict(NOT_CHECKED, `${harness} · pinned account ready; quota not checked`);
         const quota = routeQuotaFact(state.snapshot, harness, model, pin, nowMs);
         if (quota.exhausted) return quota.resets_at || quota.undated_window
-            ? verdict(LIMIT, `${harness} · pinned account ${pin} limit reached`, { specific: true })
-            : verdict(UNAVAILABLE, `${harness} · pinned account ${pin}: ${INCLUDED_USAGE_DENIED}`, { specific: true });
+            ? verdict(LIMIT, named('pinned account {account} limit reached'), { specific: true })
+            : verdict(UNAVAILABLE, named(`pinned account {account}: ${INCLUDED_USAGE_DENIED}`), { specific: true });
         if (!quota.known) return verdict(NOT_CHECKED, `${harness} · pinned account ready; quota availability not proven`);
         return windowNote ? verdict(NOT_CHECKED, `${harness} · pinned account ready; ${windowNote}`) : verdict(AVAILABLE, `${harness} · available now`);
     }
@@ -231,14 +251,24 @@ function sessionRouteAvailability(row, state, nowMs) {
         // A family listed only off the usable accounts is absent from them only where each usable one answered.
         if (isModelFamilySelector(model) && !sessionModelFamilies(harnessEntry, '',
             { profiles: usable.map((account) => String(account.profile_id || '')) }).complete) {
-            return verdict(NOT_CHECKED, `${harness} · ${model}: ${SOME_UNREAD}`);
+            return verdict(NOT_CHECKED, named(`{model}: ${SOME_UNREAD}`));
         }
-        return verdict(NO_ACCOUNT, `${harness} · no usable account currently carries ${model}`, { specific: true });
+        return verdict(NO_ACCOUNT, named('no usable account currently carries {model}'), { specific: true });
     }
     if (!state.quotaKnown) return verdict(NOT_CHECKED, `${harness} · account ready; quota not checked`);
     const pool = nextUpAccount(state.snapshot, harness);
     if (pool?.kind === 'none' || pool?.kind === 'api_key_route') {
-        return verdict(NO_ACCOUNT, `${harness} · no usable subscription account currently`);
+        // The engine offers no account and names the cause only in prose, which is quoted and never read. A session asks
+        // for a subscription, so an API key alone is no account; a limit is what the accounts' own blocks prove; any
+        // other cause (the owner's saved reserve, a sign-in that is not ready) leaves them signed in and unusable.
+        const seats = usable.filter((account) => account.credential_kind !== 'api_key');
+        if (!seats.length) return verdict(NO_ACCOUNT, `${harness} · no usable subscription account currently`);
+        const said = { specific: true, quoted: String(pool.reason || '') };
+        const limit = limitOnAll(state.snapshot, harness, seats, nowMs);
+        if (!limit) return verdict(UNAVAILABLE, named(`accounts are signed in, but none is offered now${said.quoted && ' · see Details & history'}`), said);
+        const when = humanizeResetAt(limit.resets_at, nowMs);
+        return verdict(LIMIT, fmt(`{agent} · all usable subscription accounts reached a limit${model && !limit.every_model ? ' for some models' : ''}${
+            when && ' · first one resets {when}'}`, { agent: harness, when: { own: when } }), said);
     }
     const carriers = new Set(applicable.map((match) => match.profile));
     const attributed = carriers.size && !carriers.has('');
@@ -304,13 +334,13 @@ export function rowStatus(row, state) {
     });
     if (placed && agentShowsEngine(row.route, fields)) {
         const where = (state.computers?.engines || []).find((entry) => entry.name === placed)?.label || placed;
-        return { label: 'Checked at start', tone: 'neutral', reason: '', text: `Starts on ${where} · `
-            + 'its accounts there are checked when a session starts; a request in chat may place it elsewhere' };
+        return { label: 'Checked at start', tone: 'neutral', reason: '', text: fmt('Starts on {computer} · '
+            + 'its accounts there are checked when a session starts; a request in chat may place it elsewhere', { computer: where }) };
     }
     if (!session) {
         return {
             label: 'Checked at start', tone: 'neutral', reason: '',
-            text: `${fields.local ? 'Local model' : fields.subscription ? 'Subscription model' : `${fields.providerLabel} API model`} · availability is checked when a child starts`,
+            text: fmt(`${fields.local ? 'Local model' : fields.subscription ? 'Subscription model' : '{provider} API model'} · availability is checked when a child starts`, { provider: fields.providerLabel }),
         };
     }
     const live = sessionRouteVerdict(row, state);
@@ -411,7 +441,8 @@ export function rowMeta(row, state, errors) {
  * The row's last delegated task run (`subagent_last_delegation`), or ''. It is
  * judged against the row's CURRENT settings: a receipt from other settings
  * says so instead of passing for the present route (docs/DESIGN.md §7), and a
- * failed run stays history, never a status.
+ * failed run stays history, never a status. The fact is shown as written, so
+ * its own words are said here.
  */
 export function rowTaskRun(row, state) {
     const receipt = executionFor(state.snapshot, row.subagent_id);
@@ -429,7 +460,7 @@ export function rowTaskRun(row, state) {
         'processing_preference', ...(session ? ['access'] : [])].every((key) => typeof identity[key] === 'string');
     const qualifier = identityComplete ? (sameRoute ? '' : 'Earlier settings')
         : identity ? 'Settings not fully reported' : 'Settings not reported';
-    return [qualifier, evidence].filter(Boolean).join(' · ');
+    return [tx(qualifier), evidence].filter(Boolean).join(' · ');
 }
 
 // An entry is the row's own route only when its source AND its model agree: `openrouter::openai::foo` is an
@@ -512,5 +543,5 @@ export function lastReviewRunText(entry) {
         : { ...entry, effective: { model: entry.observed_model } });
     if (!text) return '';
     const record = String(entry?.review_record_id || entry?.record_id || '');
-    return `${text}${record ? ` · record ${record}` : ''}`;
+    return `${text}${record ? ` · ${fmt('record {id}', { id: record })}` : ''}`;
 }

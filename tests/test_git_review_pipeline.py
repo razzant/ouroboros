@@ -27,6 +27,7 @@ import pytest
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, REPO)
 
+from tests._file_tools import repo_write
 from tests._git_review_pipeline_shared import (
     _get_git_module,
     _get_git_ops_module,
@@ -565,7 +566,7 @@ def test_a_recorded_wave_or_a_saved_error_keeps_its_own_reading(task, monkeypatc
     with_error = summary_after(triad_raw_results=[], status="failed", block_reason="infra_failure",
                                 block_details="the transport died")
     assert "does not confirm" not in with_error, with_error
-    assert "Last commit FAILED (infra_failure)" in with_error, with_error
+    assert "Last commit attempt FAILED (infra_failure)" in with_error, with_error
 
 
 # --- repo_write tool registration ---
@@ -600,34 +601,34 @@ class TestRepoWriteRegistration:
 
 class TestRepoWriteSingleFile:
     def test_single_file_write(self, git_ctx):
-        git_mod, ctx = git_ctx
-        result = git_mod._repo_write(ctx, path="hello.py", content="print('hello')")
+        _, ctx = git_ctx
+        result = repo_write(ctx, path="hello.py", content="print('hello')")
         assert "Written 1 file" in result
         assert "NOT committed" in result
         assert (ctx.repo_dir / "hello.py").read_text() == "print('hello')"
 
     def test_single_file_creates_directories(self, git_ctx):
-        git_mod, ctx = git_ctx
-        result = git_mod._repo_write(ctx, path="deep/nested/file.py", content="x = 1")
+        _, ctx = git_ctx
+        result = repo_write(ctx, path="deep/nested/file.py", content="x = 1")
         assert "Written 1 file" in result
         assert (ctx.repo_dir / "deep" / "nested" / "file.py").exists()
 
     def test_rejects_empty_args(self, git_ctx):
-        git_mod, ctx = git_ctx
-        result = git_mod._repo_write(ctx)
-        assert "WRITE_ERROR" in result
+        _, ctx = git_ctx
+        result = repo_write(ctx)
+        assert "TOOL_ARG_ERROR" in result
 
     def test_rejects_compaction_marker(self, git_ctx):
-        git_mod, ctx = git_ctx
-        result = git_mod._repo_write(ctx, path="x.py", content="<<CONTENT_OMITTED something")
+        _, ctx = git_ctx
+        result = repo_write(ctx, path="x.py", content="<<CONTENT_OMITTED something")
         assert "WRITE_ERROR" in result
         assert "compaction marker" in result
 
 
 class TestRepoWriteMultiFile:
     def test_multi_file_write(self, git_ctx):
-        git_mod, ctx = git_ctx
-        result = git_mod._repo_write(ctx, files=[
+        _, ctx = git_ctx
+        result = repo_write(ctx, files=[
             {"path": "a.py", "content": "# a"},
             {"path": "b.py", "content": "# b"},
         ])
@@ -636,22 +637,23 @@ class TestRepoWriteMultiFile:
         assert (ctx.repo_dir / "b.py").read_text() == "# b"
 
     def test_multi_file_rejects_empty_path(self, git_ctx):
-        git_mod, ctx = git_ctx
-        result = git_mod._repo_write(ctx, files=[{"path": "", "content": "x"}])
-        assert "WRITE_ERROR" in result
+        _, ctx = git_ctx
+        result = repo_write(ctx, files=[{"path": "ok.py", "content": "x"}, {"path": "", "content": "x"}])
+        assert "TOOL_ARG_ERROR" in result and "file 2 has no path" in result
+        assert not (ctx.repo_dir / "ok.py").exists()
 
     def test_multi_file_blocks_safety_critical(self, git_ctx, monkeypatch):
         monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "advanced")
-        git_mod, ctx = git_ctx
-        result = git_mod._repo_write(ctx, files=[
+        _, ctx = git_ctx
+        result = repo_write(ctx, files=[
             {"path": "ok.py", "content": "x"},
             {"path": "BIBLE.md", "content": "hacked"},
         ])
         assert "CORE_PROTECTION_BLOCKED" in result
 
     def test_files_param_takes_priority(self, git_ctx):
-        git_mod, ctx = git_ctx
-        result = git_mod._repo_write(
+        _, ctx = git_ctx
+        result = repo_write(
             ctx, path="ignored.py", content="ignored",
             files=[{"path": "used.py", "content": "used"}],
         )

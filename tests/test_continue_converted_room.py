@@ -232,6 +232,7 @@ def test_main_and_native_project_continue_keep_their_own_room(host, case):
         replay = _continue(host)  # the confirmed admission is historical even before queue restore
         assert replay.status_code == 200 and replay.json()["replay"] is True
         assert replay.json()["successor_task_id"] == successor and not host.workers.PENDING
+        assert replay.json()["status"] == "scheduled" and not {"held", "blockers"} & replay.json().keys()
         assert get_project(host.root, pid, strict=True) == closed
 
 

@@ -35,18 +35,19 @@ from __future__ import annotations
 import asyncio
 import logging
 import pathlib
+from contextlib import contextmanager
 from typing import Any, Dict, Optional, Tuple
 
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
-from ouroboros.gateway._helpers import request_drive_root, request_json_or, run_sync_to_completion
+from ouroboros.gateway._helpers import UTF8JSONResponse, request_drive_root, request_json_or, run_sync_to_completion
+from ouroboros.store_access import published_dialogue_reads
 from ouroboros.task_results import resolve_task_lineage, validate_task_id
 
 log = logging.getLogger(__name__)
 
 _REQUEST_ID_MAX = 128
-_COMMENT_MAX = 2000
 _SERVED_FAMILIES = {"quiz", "routing"}
 _KNOWN_FAMILIES = {"quiz", "routing", "interaction"}
 
@@ -154,7 +155,9 @@ def _quiz_answer_frame(
 
 
 def _send_quiz_state(quiz_id: str, task_id: str, state: str, **fields: Any) -> None:
-    """Best-effort live card update; the durable projection is the truth."""
+    """Best-effort live card update; the durable projection is the truth. The app's card does not show the part of it
+    that an answer quotes (``quiz_state`` has no such field): the receipts alone name it."""
+    fields.pop("reply_excerpt", None)
     try:
         from supervisor.message_bus import get_bridge
 
@@ -171,12 +174,12 @@ def _refused(message: str, status: int, **extra: Any) -> Tuple[int, Dict[str, An
 
 
 def _answer_fields(block: Dict[str, Any]) -> Dict[str, Any]:
-    """The recorded winner as every receipt and card frame names it: option, words, and the files a Telegram
-    Reply carried (``chat_uploads.answer_files``: no stored id), each only when recorded."""
+    """The recorded winner as every receipt and card frame names it: option, words, the part of the card it quotes, and
+    the files a Telegram Reply carried (``chat_uploads.answer_files``: no stored id), each only when recorded."""
     from ouroboros.chat_uploads import answer_files
 
     return {**({"answered_index": block["answered_index"]} if isinstance(block.get("answered_index"), int) else {}),
-            **({"comment": str(block["comment"])} if str(block.get("comment") or "") else {}),
+            **{key: block[key] for key in ("comment", "reply_excerpt") if block.get(key)},
             **({"attachments": answer_files(block["attachments"])} if block.get("attachments") else {})}
 
 
@@ -427,6 +430,38 @@ def _continuation_route(root: pathlib.Path, asker: str) -> Dict[str, str]:
         return {}
 
 
+def _answer_attachment_route(root: pathlib.Path, task_id: str, quiz_id: str, surface: Dict[str, str], refs: list,
+                             verify_skill: Any) -> Optional[Dict[str, Any]]:
+    """The native recipient of the original in the owner's Reply to this card, for its answer to be recorded with:
+    the work its letter reaches as it stands now (the living asker, else its admitted Continue), for that work alone;
+    without one, the choice a fresh head of the card's room opens on. None when his own chat is not proven or
+    anything is unreadable: that never refuses the answer, whose words and staged file arrive anyway."""
+    from ouroboros.composer_cognition import accepted_room_attachment_route
+    from ouroboros.owner_quiz import STATE_EXPIRED_TERMINAL, STATE_OPEN, quiz_states
+    from ouroboros.question_answers import reading_recipient
+    from ouroboros.telegram_owner_bot import accepted_answer_attachment_route
+    from ouroboros.tools.vision_media_recipient import addressed_media_route
+
+    def choose(read):
+        reader, task = reading_recipient(root, task_id, _mail_holder)
+        if task is not None:
+            return addressed_media_route(task, reader, refs, root)
+        chat, _reason = _late_answer_destination(root, task_id, block)
+        if chat is None:
+            return None
+        # His own chat with the bot is no room: a turn there is Main's.
+        return accepted_room_attachment_route(root, 1 if str(chat) == surface["conversation_id"] else chat, read=read)
+
+    try:
+        block = quiz_states(root, task_id, strict=True).get(quiz_id)
+        if not block or (block.get("state") or STATE_OPEN) not in (STATE_OPEN, STATE_EXPIRED_TERMINAL):
+            return None  # a recorded winner or closed card needs no new recipient read
+        return accepted_answer_attachment_route(root, surface, refs, verify_skill, choose)
+    except Exception:
+        log.warning("Recipient of the file answering %s could not be confirmed", quiz_id, exc_info=True)
+        return None
+
+
 async def _close_quiz_decision(root: pathlib.Path, task_id: str, quiz_id: str,
                                body: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
     """Owner closure shares the canonical first-winner lock and closure recovery."""
@@ -437,8 +472,8 @@ async def _close_quiz_decision(root: pathlib.Path, task_id: str, quiz_id: str,
 
     # One tap closes: the owner's words are optional, and their absence records the standard sentence.
     reason = body.get("reason", "")
-    if not isinstance(reason, str) or len(reason) > _COMMENT_MAX:
-        return _refused("a closure reason is text of at most 2000 characters", 400, reason_code="close_reason_invalid")
+    if not isinstance(reason, str):
+        return _refused("a closure reason is text", 400, reason_code="close_reason_invalid")
     if "option_index" in body or "comment" in body:
         return _refused("closure carries a reason, without an answer", 400, reason_code="close_payload_invalid")
     try:
@@ -509,8 +544,8 @@ async def _dismiss_quiz_decision(root: pathlib.Path, family: str, task_id: str, 
 
 
 async def answer_decision(drive_root: pathlib.Path, body: Any, *, source: str = "web", _recovery: bool = False,
-                          request: Optional[Request] = None,
-                          attachments: Optional[list] = None) -> Tuple[int, Dict[str, Any]]:
+                          request: Optional[Request] = None, attachments: Optional[list] = None,
+                          verify_skill: Any = None) -> Tuple[int, Dict[str, Any]]:
     """The ONE decision-answer ingress, transport-neutral: ``(status, payload)``.
 
     ``POST /api/decisions`` (the browser card) and the loopback Host Service
@@ -523,6 +558,8 @@ async def answer_decision(drive_root: pathlib.Path, body: Any, *, source: str = 
     for a card the projection no longer knows, 409 for one already answered.
     ``attachments``: measured refs the Host Service stored for the bundled bridge's Reply file (never a body field);
     they answer only a quiz, with or without words, and are recorded only with this request's own winner.
+    ``verify_skill``: the Host's check of that bridge's token, asked before an original's recipient is recorded with
+    them: its loaded skill, or its refusal raised (``_answer_attachment_route``: no recipient, the answer stands).
     """
     if not isinstance(body, dict):
         return _refused("request body must be a JSON object", 400)
@@ -546,21 +583,12 @@ async def answer_decision(drive_root: pathlib.Path, body: Any, *, source: str = 
     raw_comment = body.get("comment")
     if raw_comment is not None and not isinstance(raw_comment, str):
         return _refused("comment must be a string", 400, reason_code="comment_invalid")
-    # VERBATIM: the owner's exact characters, edges included, reach the
-    # projection and the frame — the only transformations are validation.
+    # VERBATIM and whole, edges included: an answer is my human's message and, like any message, has no length limit.
     comment = raw_comment or ""
-    if len(comment) > _COMMENT_MAX:
-        # VERBATIM contract: the frame signs the comment as the owner's exact
-        # words — refuse instead of silently truncating them.
-        return _refused(
-            f"comment is {len(comment):,} characters (limit {_COMMENT_MAX:,}) — "
-            "shorten it; it is delivered verbatim",
-            400, reason_code="comment_too_long",
-        )
     action = body.get("action", "answer")
     if action not in {"answer", "close", "dismiss"}:
         return _refused("action must be answer, close or dismiss", 400, reason_code="action_invalid")
-    allowed = {"request_id", "decision_id", "option_index", "comment", "action", "reason"}
+    allowed = {"request_id", "decision_id", "option_index", "comment", "reply_excerpt", "action", "reason"}
     if "surface" in body:
         from ouroboros.chat_references import TELEGRAM_SOURCE, bundled_bridge
 
@@ -568,7 +596,7 @@ async def answer_decision(drive_root: pathlib.Path, body: Any, *, source: str = 
             allowed.add("surface")
     if body.keys() - allowed:
         return _refused(
-            "decision accepts only {request_id, decision_id, option_index?, comment?, action?, reason?}",
+            "decision accepts only {request_id, decision_id, option_index?, comment?, reply_excerpt?, action?, reason?}",
             400, reason_code="unexpected_fields",
         )
     family, task_id, quiz_id = _parse_quiz_decision_id(decision_id)
@@ -587,6 +615,16 @@ async def answer_decision(drive_root: pathlib.Path, body: Any, *, source: str = 
         )
     if attachments and (family != "quiz" or action != "answer"):
         return _refused("a file answers a quiz only", 400, reason_code="attachments_invalid")
+    excerpt = None
+    if "reply_excerpt" in body:  # the part of the card the answer quotes: what "this" in it points at
+        from ouroboros.chat_references import sender_excerpt
+
+        try:
+            if family != "quiz" or action != "answer":
+                raise ValueError("reply_excerpt belongs to a quiz answer")
+            excerpt = sender_excerpt(body["reply_excerpt"])
+        except ValueError as exc:
+            return _refused(str(exc), 400, reason_code="reply_excerpt_invalid")
     if action == "close":
         if family != "quiz":
             return _refused("closure addresses a quiz", 400, reason_code="close_payload_invalid")
@@ -640,6 +678,11 @@ async def answer_decision(drive_root: pathlib.Path, body: Any, *, source: str = 
         return _refused("this secret request is answered only through its protected form "
                         "(POST /api/decisions/secret)", 409, task_id=task_id, reason_code="secret_request_form_only")
     try:
+        surface, attachment_route = _answer_surface(drive_root, body, source), None
+        if attachments and surface and verify_skill:
+            # Capture off-loop; concurrent contenders can read, but only the winning answer keeps the pin.
+            attachment_route = await run_sync_to_completion(
+                _answer_attachment_route, drive_root, task_id, quiz_id, surface, attachments, verify_skill)
         task, refusal = _live_root_task(task_id)
         if refusal == "not_a_root_task":
             return _refused(
@@ -665,11 +708,12 @@ async def answer_decision(drive_root: pathlib.Path, body: Any, *, source: str = 
         outcome = record_answered(
             drive_root, task_id,
             quiz_id=quiz_id, option_index=raw_index,
-            request_id=request_id, comment=comment, attachments=attachments,
+            request_id=request_id, comment=comment, reply_excerpt=excerpt,
+            attachments=attachments, attachment_route=attachment_route,
             # The late answer is accepted (В17a=A); with the task alive the
             # expired state would be a contradiction, so the flag is not set.
             allow_expired=task is None,
-            answer_source=source, answer_surface=_answer_surface(drive_root, body, source),
+            answer_source=source, answer_surface=surface,
         )
         block = outcome.get("block") if isinstance(outcome.get("block"), dict) else {}
         attempt_delivery = False
@@ -777,41 +821,167 @@ _FINAL_ROWS = {"quiz_answer": ({"owner_quiz_answer"}, "answered"),
                "quiz_closed": ({"owner_question_close", "model_question_close"}, "closed")}
 
 
-def _recorded_quiz(drive_root: pathlib.Path, decision_id: str) -> Optional[Dict[str, Any]]:
-    """The question's record as stored now: its projection block, else, once that bounded projection let a settled
-    answer or closure go (``owner_quiz._QUIZ_CAP``), the one its canonical history row keeps (``_FINAL_ROWS``), less
-    the delivery that row froze when written (today's is not known there); ``{}`` when none holds it. A read that
-    fails raises (unknown, never absent)."""
+def _question_document(drive_root: pathlib.Path, task_id: str, quiz_id: str) -> Optional[Dict[str, Any]]:
+    """Distinguish an unknown task (None) from a known unreadable one ({}), even on a history miss."""
+    from ouroboros.gateway.main_decisions import question_map
+    from ouroboros.task_store import question_documents
+
+    document = question_documents(drive_root, [task_id]).get(task_id)
+    if document:
+        try:
+            questions = question_map(task_id, document)
+        except ValueError:
+            return {}
+        if quiz_id in questions and (not isinstance(questions[quiz_id], dict)
+                                     or questions[quiz_id].get("quiz_id") != quiz_id):
+            return {}
+    return document
+
+
+def _recorded_quiz(drive_root: pathlib.Path, decision_id: str) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """Upload retention checks the full document and, after eviction, the stored row."""
     from ouroboros import dialogue_store as ds
     from ouroboros.task_store import read_document
 
     _family, task_id, quiz_id = _parse_quiz_decision_id(decision_id)
-    document = read_document(drive_root, task_id) if task_id else None
-    quiz = (document.get("owner_quiz") or {}).get(quiz_id) if isinstance(document, dict) else None
+    document = (read_document(drive_root, task_id) if task_id else None) or {}
+    quiz = (document.get("owner_quiz") or {}).get(quiz_id)
     if isinstance(quiz, dict):
-        return dict(quiz)
+        return document, dict(quiz)
     if not task_id or not ds.present(drive_root):
-        return {}
+        return document, {}
+    return document, _archived_quiz(drive_root, task_id, quiz_id)
+
+
+def _archived_quiz(drive_root: pathlib.Path, task_id: str, quiz_id: str, *, strict: bool = False) -> Dict[str, Any]:
+    """The canonical row keeps a settled answer or closure beyond ``owner_quiz._QUIZ_CAP``,
+    without proof of today's delivery. Only the display readers need proof of absence."""
+    from ouroboros import dialogue_store as ds
+
     ids = [("client_message_id", f"{kind}:{task_id}:{quiz_id}") for kind in _FINAL_ROWS]
-    for entry in ds.probe_rows(drive_root, "chat", ids, limit=8):
+    damaged = False
+    for entry in ds.probe_rows(drive_root, "chat", ids, limit=8, existing_only=strict):
         row, kept = entry.row, entry.row.get("quiz")
         sources, state = _FINAL_ROWS.get(row.get("type"), ((), ""))
-        if (row.get("source") in sources and row.get("direction") == "system" and row.get("task_id") == task_id
-                and isinstance(kept, dict) and kept.get("quiz_id") == quiz_id and kept.get("state") == state):
+        if row.get("source") not in sources or row.get("direction") != "system" or row.get("task_id") != task_id:
+            continue
+        if isinstance(kept, dict) and kept.get("quiz_id") == quiz_id and kept.get("state") == state:
             return {key: value for key, value in kept.items() if key != "delivery"}
+        damaged = True  # another copy may still prove the outcome
+    if strict and damaged:
+        raise LookupError("the question's final record is unreadable")
     return {}
 
 
-def _absence_unproven(drive_root: pathlib.Path) -> bool:
-    """Whether this indexed miss is NOT a definite absence: the canonical chat store's import coverage of the whole
-    stream says the history it would hold is still coming (``dialogue_import.coverage``: a reader that found no rows
-    there must say "still importing", never "no rows"). One indexed probe per state, read-only and bounded: it never
-    starts the archive import, scans the store or forces a migration, so a planned-but-unimported cutover, a pending
-    segment or a segment that never imported leaves the miss unproven. A root with no store and no chain files has
-    nothing to import, and its absence IS proven."""
-    from ouroboros import dialogue_import
+def _absence_unproven(drive_root: pathlib.Path, identity: Optional[tuple]) -> bool:
+    """Only chat archives settled questions. A skipped line or a file outside the import
+    ledger leaves a miss open. Boot owns import and stamp updates."""
+    from ouroboros import dialogue_import, dialogue_store as ds
+    from ouroboros.store import file_identity
 
-    return not bool(dialogue_import.coverage(drive_root, "chat").get("imported"))
+    target = ds.path(drive_root)
+    if identity is None:
+        from ouroboros.dialogue_history_evidence import _pending_dialogue_files
+        from ouroboros.installation_stop import confirm_absent
+
+        if _pending_dialogue_files(drive_root, streams=("chat",)):
+            return True
+        confirm_absent(target)  # cutover could have moved the files during inspection
+        return False
+    # Without the probed ledger, coverage would check a fresh root's files across both streams.
+    if dialogue_import.legacy_replan_owed(drive_root, only_stream="chat") or file_identity(target) != identity:
+        return True
+    coverage = dialogue_import.coverage(drive_root, "chat")
+    return not coverage.get("imported") or bool(coverage.get("gaps"))
+
+
+def _proven_quiz(drive_root: pathlib.Path, decision_id: str) -> Tuple[Optional[Dict[str, Any]], Dict[str, Any]]:
+    """After a miss, prove coverage and read both sources again against the same archive.
+    A question that arrived meanwhile comes with the wait from its own read."""
+    from ouroboros import dialogue_store as ds, store_import
+    from ouroboros.store import file_identity
+
+    _, task_id, quiz_id = _parse_quiz_decision_id(decision_id)
+
+    def read():
+        document = _question_document(drive_root, task_id, quiz_id)
+        quiz = ((document or {}).get("owner_quiz") or {}).get(quiz_id)
+        if quiz:
+            return document, quiz, None
+        identity = file_identity(ds.path(drive_root))
+        quiz = _archived_quiz(drive_root, task_id, quiz_id, strict=True) if identity is not None else {}
+        return document, quiz, identity
+
+    document, quiz, identity = read()
+    if quiz:
+        return document, quiz
+    if _absence_unproven(drive_root, identity):
+        raise LookupError("the question's history is incomplete")
+    document, quiz, checked = read()
+    if not quiz:
+        if checked != identity:
+            raise LookupError("the question's history changed during the read")
+        if document == {} or (document is None and store_import.occupied_reason(drive_root, task_id)):
+            raise LookupError("the task is known, but the body that may have held the question is not there to read")
+    return document, quiz
+
+
+def _display_question(drive_root: pathlib.Path, decision_id: str) -> Tuple[Optional[Dict[str, Any]], Dict[str, Any]]:
+    """GET and rejoin share the same read-only interpretation of a stored lifecycle."""
+    document, quiz = _proven_quiz(drive_root, decision_id)
+    if quiz:
+        from ouroboros.project_dialogue import question_for_display
+
+        quiz = question_for_display(quiz)
+        if quiz is None:
+            raise LookupError("the question's state is unreadable")
+    return document, quiz
+
+
+@contextmanager
+def _question_read():
+    """One store wait per request, including archive rechecks and the card's address."""
+    from ouroboros.gateway.main_decisions import _one_wait
+
+    with published_dialogue_reads(), _one_wait():
+        yield
+
+
+@_question_read()
+def question_response(drive_root: pathlib.Path, task_id: str, quiz_id: str) -> JSONResponse:
+    """``GET /api/tasks/{task_id}?quiz_id=``: one question as its task's detail states it (its block, its room, the
+    task's wait) from the stored document alone: no effective result, reviews, files or cost are worked out for it. A
+    final record its bounded projection let go comes from its history row; an allow still pending in either shows the
+    result learned since, as history does (``quiz_history_view``). 404 is a proven absence, or an empty id, which names
+    no question and reads nothing; 503 a record that cannot be read now, also a miss whose task is known (its index row
+    stands, or the import set its file aside) but has no body to read. It writes nothing and no outcome is cached."""
+    from ouroboros.chat_uploads import public_quiz_block
+    from ouroboros.gateway.main_decisions import addressed_question_rooms
+    from ouroboros.secret_requests import consent_result_pending, quiz_history_view
+    from ouroboros.store import StoreMigrating
+
+    headers = {"Cache-Control": "no-store"}
+    try:
+        decision_id = f"quiz:{task_id}:{quiz_id}"
+        document, quiz = _display_question(drive_root, decision_id) if quiz_id else ({}, {})
+        if consent_result_pending(quiz):
+            project, _evidence = quiz_history_view(drive_root, lambda _task_id: {"quizzes": {quiz_id: quiz}})
+            quiz = project({"task_id": task_id, "quiz": quiz}, None)
+        if quiz:
+            wait = (document or {}).get("owner_wait")
+            # Stored numbers can include NaN or infinity. Encoding is part of the read.
+            return UTF8JSONResponse({
+                "task_id": task_id, "owner_quiz": {quiz_id: public_quiz_block(quiz)},
+                "question_rooms": addressed_question_rooms(drive_root, task_id, {quiz_id: quiz}),
+                **({"owner_wait": {key: wait[key] for key in ("quiz_id", "state", "resume_reason") if key in wait}}
+                   if isinstance(wait, dict) else {})}, headers=headers)
+        status, payload = _refused("quiz not found" if document or not quiz_id else "task not found", 404)
+    except StoreMigrating:
+        status, payload = _refused("the task store is importing; retry shortly", 503, reason_code="migrating")
+    except Exception:
+        log.debug("question unavailable: %s/%s", task_id, quiz_id, exc_info=True)
+        status, payload = _refused("the question could not be read", 503)
+    return UTF8JSONResponse(payload, status_code=status, headers=headers)
 
 
 def answer_holds_uploads(drive_root: pathlib.Path, body: Dict[str, Any], refs: list) -> bool:
@@ -823,12 +993,13 @@ def answer_holds_uploads(drive_root: pathlib.Path, body: Dict[str, Any], refs: l
     if not new:
         return False
     try:
-        quiz = _recorded_quiz(drive_root, str(body.get("decision_id") or ""))
+        _document, quiz = _recorded_quiz(drive_root, str(body.get("decision_id") or ""))
     except Exception:
         return True
     return any(isinstance(ref, dict) and ref.get("upload") in new for ref in quiz.get("attachments") or ())
 
 
+@_question_read()
 def rejoin_decision(drive_root: pathlib.Path, body: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
     """The bundled bridge's read of one Reply's answer (``rejoin``), before it receives the Reply's file again or
     after an unknown outcome: 200 with the receipt a replay of this request returns (``duplicate``) when this
@@ -836,35 +1007,31 @@ def rejoin_decision(drive_root: pathlib.Path, body: Dict[str, Any]) -> Tuple[int
     ``request_not_recorded`` when it is not, its ``state`` saying which (``answered``: another request's definite
     winner, whatever its words or bytes; ``closed``: its closure; an open state: none yet; absent: no record holds
     the question), a final one with the fields a losing answer learns (the winner's option, words and files, the
-    closure's reason); 503 when the record cannot be read, and also when no record holds the question while the
-    canonical chat store's import is not yet complete — the miss then proves no absence (``_absence_unproven``), and
-    the bridge reads it as unknown, downloading nothing. When that coverage says the import IS complete the miss is
-    read once more, so a row that arrived between the two reads is the record and a miss re-read after complete
-    coverage is the 404's absence; a hit pays for no extra read. The coverage read behind that miss needs the store
-    too, so its own failure is the SAME typed 503, never an uncaught store failure. It writes nothing and
-    delivers nothing: an owed delivery stays with recovery."""
+    closure's reason); 503 when the record cannot be read or its absence is not proven yet (``_proven_quiz``): the
+    bridge reads it as unknown, downloading nothing. It writes nothing and delivers nothing: an owed delivery stays
+    with recovery."""
     request_id, decision_id = str(body.get("request_id") or "").strip(), str(body.get("decision_id") or "").strip()
     if set(body) - {"request_id", "decision_id", "rejoin"} or not request_id or not _parse_quiz_decision_id(decision_id)[1]:
         return _refused("a rejoin names only its request and question", 400, reason_code="rejoin_invalid")
     try:
-        quiz = _recorded_quiz(drive_root, decision_id)
-        # An indexed miss is not an absence until the canonical history's coverage says it is: an unavailable
-        # or still-importing store leaves the miss unproven (the same typed 503). With complete coverage the
-        # miss is read once more, so a segment committing between the two reads is a hit; a miss re-read after
-        # that coverage read is the absence the 404 claims. A hit pays for no extra read.
-        if not quiz:
-            if _absence_unproven(drive_root):
-                return _refused("The answer record could not be read.", 503, reason_code="quiz_answer_unconfirmed")
-            quiz = _recorded_quiz(drive_root, decision_id)
+        _document, quiz = _display_question(drive_root, decision_id)
+        state, winner = quiz.get("state"), quiz.get("request_id")
+        # An older card can show the answer without proving whose request recorded it.
+        if state == "answered" and (not isinstance(winner, str) or not winner or len(winner) > _REQUEST_ID_MAX
+                                    or winner != winner.strip()):
+            raise LookupError("the answering request is unknown")
+        won = state == "answered" and winner == request_id
+        payload = (_quiz_decision_receipt(decision_id, {"ok": won, "duplicate": won}, quiz)
+                   if state in {"answered", "closed"} else {})
+        if payload:
+            JSONResponse(payload)  # The bridge must be able to encode the stored winner, even on a conflict.
     except Exception:
         return _refused("The answer record could not be read.", 503, reason_code="quiz_answer_unconfirmed")
-    if quiz.get("state") != "answered" or str(quiz.get("request_id") or "") != request_id:
-        final = _quiz_decision_receipt(decision_id, {}, quiz) if quiz.get("state") in {"answered", "closed"} else {}
+    if not won:
         return _refused("this request is not the recorded answer", 404, reason_code="request_not_recorded",
-                        **({"state": quiz["state"]} if quiz.get("state") else {}),
-                        **{key: value for key, value in final.items()
+                        **({"state": state} if state else {}),
+                        **{key: value for key, value in payload.items()
                            if key not in {"ok", "decision_id", "state", "duplicate"}})
-    payload = _quiz_decision_receipt(decision_id, {"ok": True, "duplicate": True}, quiz)
     payload.update({key: True for key in ("answered_after_terminal", "delivery_after_terminal") if quiz.get(key) is True})
     return 200, payload
 
@@ -958,4 +1125,4 @@ async def recover_question_deliveries(drive_root: pathlib.Path, *, limit: int = 
 
 
 __all__ = ["answer_decision", "answer_holds_uploads", "api_decision_answer", "deliver_as_owner_message",
-           "recover_question_deliveries", "rejoin_decision"]
+           "question_response", "recover_question_deliveries", "rejoin_decision"]

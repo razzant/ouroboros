@@ -19,7 +19,7 @@ def test_connected_local_folders_load_in_place_through_review(tmp_path, monkeypa
     from ouroboros.skill_source_install import SkillInstallError, plan_install
     from ouroboros.tools.registry import ToolContext
     from ouroboros.tools.skill_exec import _handle_skill_exec
-    from tests.test_skill_exec import _build_skill
+    from tests._skill_review_shared import _build_script_skill as _build_skill
 
     drive = tmp_path / "data"
     folder = _build_skill(tmp_path / "owner", "local_skill")
@@ -40,7 +40,7 @@ def test_connected_local_folders_load_in_place_through_review(tmp_path, monkeypa
     assert [s.name for s in loader.list_available_for_execution(drive)] == ["local_skill"]
     result = _handle_skill_exec(ToolContext(repo_dir=tmp_path, drive_root=drive), skill="local_skill", script="hello.py")
     assert "hello from skill" in result
-    monkeypatch.setenv(sources.SOURCES_SETTING, json.dumps(sources.without_source(rows, row["id"])))
+    monkeypatch.setenv(sources.SOURCES_SETTING, json.dumps([]))
     assert loader.discover_skills(drive) == [] and folder.is_dir()
     # Settings can connect its own folder even after a source list has been saved.
     monkeypatch.setenv("OUROBOROS_SKILLS_REPO_PATH", str(folder.parent))

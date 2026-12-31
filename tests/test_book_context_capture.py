@@ -60,7 +60,7 @@ def test_main_max_and_nano_use_the_same_captured_body_map_bytes(tmp_path):
         assert "The complete constitution." in text
         # One Map, the same captured bytes in every mode: each chapter's path and opening, never a chapter body.
         assert text.count(core.body_map) == 1 and text.count("How I keep work alive.") == 1
-        assert "docs/architecture/runtime.md" in text and "docs/development/change.md" in text
+        assert "docs/architecture/runtime.md" in text and "`docs/development/<name>.md`:\nchange" in text
         assert "Full mechanism and WHY." not in text and "Full engineering discipline." not in text
     assert "Parent's unselected current working note." in full
     assert "Unselected raw parent conversation." in full
@@ -78,7 +78,7 @@ def test_child_keeps_biography_and_the_body_map_in_max(tmp_path):
     assert "My whole earlier biography." in text and "My complete identity." in text
     # The same resident Body Map as Main: chapter openings and both books' chapter addresses, no chapter body.
     assert core.body_map in text and "How I keep work alive." in text
-    assert "- Change: `docs/development/change.md`" in text
+    assert "`docs/development/<name>.md`:\nchange" in text
     assert "Full mechanism and WHY." not in text and "Full engineering discipline." not in text
     assert "Parent's unselected current working note." not in text
     assert "Unselected raw parent conversation." not in text
@@ -279,7 +279,7 @@ def test_a_task_whose_contract_disables_read_file_is_not_told_to_read_with_it(tm
     for form in (core.body_map, core.body_map_parts):
         assert ('read_file(root="system_repo"' in form) is reads, form
         assert (reference_books.BODY_MAP_NO_READER in form) is not reads
-        assert "docs/architecture/" in form and "docs/development/" in form and "Runtime" in form and "Change" in form
+        assert "docs/architecture/" in form and "docs/development/" in form and "Runtime" in form and "\nchange" in form
     assert (core.section_root == str(env.drive_root)) is reads
     if registry is not None:
         got = registry.execute_result("read_file", {"root": "system_repo", "path": "docs/architecture/runtime.md"})

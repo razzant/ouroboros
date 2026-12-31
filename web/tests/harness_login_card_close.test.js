@@ -286,6 +286,41 @@ test('a second Connect queued behind the failed-create close is not dropped', as
     await flush();
 });
 
+test('the same account asked for again after Close opens again, whichever request that Close found out', async (t) => {
+    // Shared with the start which the Close ends, the last press opened nothing.
+    for (const held of ['POST', 'DELETE']) {
+        await t.test(held === 'POST' ? 'its sign-in is being created' : 'its sign-in is being cancelled for a new one', async () => {
+            const calls = [];
+            let hold = '', release = () => {};
+            const host = interactiveHost();
+            const ctl = createLoginCardController({
+                host,
+                store: null,
+                fetchImpl: async (url, init = {}) => {
+                    const method = init.method || 'GET';
+                    if (method !== 'GET') calls.push(method);
+                    if (method === hold) { hold = ''; await new Promise((resolve) => { release = resolve; }); }
+                    return json(200, method === 'DELETE' ? { job: { state: 'cancelled' } }
+                        : { job_id: `job-${calls.length}`, job: { state: 'running', phase: 'awaiting_user' } });
+                },
+            });
+            if (held === 'DELETE') await ctl.start('codex', '');
+            hold = held;
+            const first = ctl.start('codex', '');
+            await flush();
+            const closed = host.click('[data-login-dismiss]');
+            const again = ctl.start('codex', '');
+            assert.equal(ctl.start('codex', ''), again, 'a double press after Close is still one press');
+            release();
+            await Promise.all([first, closed, again]);
+            assert.deepEqual(calls, ['POST', 'DELETE', 'POST']);
+            assert.equal(ctl.active?.jobId, 'job-3', 'the last press stands');
+            assert.ok(host.innerHTML.includes('data-login-card'));
+            await ctl.dispose();
+        });
+    }
+});
+
 test('detach after the unknown-custody per-card close answers the remembered verdict', async () => {
     // The third exit of the same invariant: pagehide/destroy call detach()
     // directly, and an empty slot with a remembered verdict must answer it —

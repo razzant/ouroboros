@@ -57,7 +57,7 @@ def room(tmp_path, monkeypatch):
         monkeypatch.setattr("ouroboros.presence_admission.focus_allowance",
                             lambda _root: {"status": "available", "remaining_usd": 2, "settled_usd": 1})
         monkeypatch.setattr("ouroboros.presence_context._own_work_section", lambda *_args: "")
-        async def authenticated(*_args, allow_watch_sign_in=False):
+        async def authenticated(*_args, allow_watch_sign_in=False, intake=False):
             return "bridge", {}
         monkeypatch.setattr(host_service, "_authenticated", authenticated)
         calls = []
@@ -350,7 +350,7 @@ def test_model_readers_see_the_labelled_fact_and_attribution(room):
         assert row_class(row)["lane"] == 1  # shown as its fact wherever a room's rows are read, not folded into a task line
     assert "reaction" in _row_fact(SimpleNamespace(task_id="t"), rows[0]) and "not speech" in _row_fact(SimpleNamespace(task_id="t"), rows[0])
     text = Memory(drive_root=world.root).chat_history(count=20)
-    assert "Reaction, not speech: counts observed: thumbsup 3" in text and "[Anonymous reactions" in text
+    assert "Reaction, not speech: counts observed: thumbsup 3" in text and " · Anonymous reactions [" in text
     found = Memory(drive_root=world.root).chat_history(count=20, search="thumbsup")
     assert "removed thumbsup" in found
 

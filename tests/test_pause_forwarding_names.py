@@ -106,14 +106,14 @@ def test_start_task_receives_its_public_source(tmp_path, probe, monkeypatch):
     registry, _calls = probe
     events = []
     monkeypatch.setattr(control_routing, "_promotion_pool_disabled_from_snapshot", lambda _ctx: "")
-    monkeypatch.setattr(control_routing, "_emit_and_wait_for_routing",
-                        lambda _ctx, evt: events.append(dict(evt)) or ("live", {"status": "scheduled"}))
+    monkeypatch.setattr(control_routing, "send_act",
+                        lambda _ctx, evt, **_kw: events.append(dict(evt)) or {"status": "queued"})
 
     result = registry.execute_result("start_task", {"objective": "Fix the clone", "title": "Clone fix",
                                                   "source": GIT_URL})
 
     assert "got multiple values" not in result.text, result.text
-    assert "accepted and durably scheduled" in result.text, result.text
+    assert result.text.startswith("Queued to start: separate task"), result.text
     assert [evt["source"] for evt in events] == [GIT_URL]
 
 

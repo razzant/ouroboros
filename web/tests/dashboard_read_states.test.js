@@ -63,7 +63,8 @@ test('Activity, the Dashboard\'s first page, reads once it is in view after a na
     emptyActivity(routes);
     const content = new NodeStub(); content.id = 'content'; mount.appendChild(content);
     const state = { activePage: 'chat', dashboardActiveSubtab: 'activity' };
-    const dashboard = initDashboard({ state });
+    const layers = new Map();
+    const dashboard = initDashboard({ state, layers: { push: (layer) => layers.set(layer.id, layer), remove: (id) => layers.delete(id) } });
     const panel = dashboard.page.querySelector('#dashboard-panel-activity');
     // Its panel has a box while the Dashboard is the page shown on it, beside the list (two panes) or opened as a level.
     let twoPanes = true;
@@ -93,8 +94,9 @@ test('Activity, the Dashboard\'s first page, reads once it is in view after a na
     window.dispatchEvent(new CustomEvent('ouro:page-shown'));  // an event with no detail says nothing either
     await settled();
     assert.equal(reads(), 2, 'Costs chosen earlier: a visit reads nothing for Activity');
-    // One column: the list stands alone, and a page has a box only once its row is pressed.
+    // One column: Back leaves the list alone, and a page has a box only once its row is pressed.
     twoPanes = false;
+    layers.get('dashboard-level').onClose();
     const strip = dashboard.page.querySelector('[role="tablist"]');
     await strip.fire('keydown', { target: dashboard.page.querySelector('#dashboard-tab-costs'), key: 'Home', preventDefault() {} });
     await settled();
@@ -697,7 +699,9 @@ test('Logs reads oldest to newest, gives every event one anatomy, and shows the 
     const said = () => chips.filter((chip) => !chip.hidden).map((chip) => `${label(chip)} ${chip.lastChild.textContent}`);
     assert.deepEqual(said(), ['All 2', 'System 2']);
     const strip = mount.querySelector('.logs-filters');
-    assert.equal(strip.children.at(-1), mount.querySelector('#btn-clear-logs'), 'Clear list ends the strip');
+    const actions = strip.children.at(-1);
+    assert.equal(actions, strip.querySelector('.logs-actions'));
+    assert.equal(actions.children.at(-1), mount.querySelector('#btn-clear-logs'), 'Clear list ends the strip');
     assert.equal(mount.querySelector('#btn-clear-logs').textContent, 'Clear');
     assert.equal(mount.querySelector('#log-filters').querySelectorAll('button').filter((button) => button.textContent === 'Clear').length, 0, 'no separate Clear for the filter');
     const lit = () => chips.filter((chip) => chip.classList.contains('active') && chip.getAttribute('aria-pressed') === 'true')
@@ -1421,8 +1425,11 @@ test('Logs repaints its empty state and the overlay never observes the already r
     const producer = empty.querySelector('[data-log-empty-words]') || empty;
     overlay.applyTo({ nodeType: 3, nodeValue: rendered, parentElement: producer });
     assert.ok(!pendingMisses().includes(rendered));
+    // Outside the mark too: a phrase `fmt` finished is no label; the same words nobody composed would be asked for.
     overlay.applyTo({ nodeType: 3, nodeValue: rendered, parentElement: new NodeStub('span') });
-    assert.ok(pendingMisses().includes(rendered), 'the same translated text with an inserted clock is a miss outside the guard');
+    assert.ok(!pendingMisses().some((key) => key.startsWith('Gelöscht')));
+    overlay.applyTo({ nodeType: 3, nodeValue: 'Gelöscht, sagt niemand', parentElement: new NodeStub('span') });
+    assert.ok(pendingMisses().includes('Gelöscht, sagt niemand'));
     load(en);
     assert.equal(empty.textContent, template.replace('{time}', rendered.match(/\d\d:\d\d/)[0]));
 });
@@ -1493,7 +1500,7 @@ test('Costs reads the allowance from the consciousness snapshot, /api/state when
     const door = state.querySelector('[data-open-task]');
     assert.equal(door.dataset.openTask, 'wake-1', 'the held wake\'s card in Main');
     const opened = [];
-    window.addEventListener('ouro:open-task', (event) => opened.push(event.detail));
+    window.addEventListener('ouro:open-task', ({ detail: { opener, ...task } }) => opened.push(task));
     const card = mount.querySelector('.costs-meters');
     await card.fire('click', { target: door });
     assert.deepEqual(opened, [{ task_id: 'wake-1', chat_id: 1 }]);
@@ -1549,7 +1556,7 @@ test('Costs rewords the whole Resume note and its focused task door without read
         assert.match(host.textContent, /Modèle local/, 'the read really changed the row beside the focused link');
         kept();
         const opened = [];
-        window.addEventListener('ouro:open-task', (event) => opened.push(event.detail));
+        window.addEventListener('ouro:open-task', ({ detail: { opener, ...task } }) => opened.push(task));
         await mount.querySelector('.costs-meters').fire('click', { target: door });
         assert.deepEqual(opened, [{ task_id: 'wake-1', chat_id: 1 }]);
     } finally { costs.destroy(); }
@@ -1979,8 +1986,8 @@ test('Activity shows a row\'s own known outcome first and its unfinished finaliz
     await initActivity({ mount, ws }).refresh();
     const queue = section(mount, 'queue');
     assert.equal(queue.querySelectorAll('.activity-row').length, 10, 'every occupied row stays listed');
-    assert.deepEqual(chip(rowOf(mount, 'failed-root')), { text: 'Failed', phase: 'error',
-        label: 'Task status: Failed, Finalizing…', secondary: 'Finalizing…' });
+    assert.deepEqual(chip(rowOf(mount, 'failed-root')), { text: 'Stopped', phase: 'cancelled',
+        label: 'Task status: Stopped, Finalizing…', secondary: 'Finalizing…' });
     assert.doesNotMatch(rowOf(mount, 'failed-root').textContent, /running/, 'the outcome replaces the occupancy word');
     assert.match(rowOf(mount, 'failed-root').textContent, / · 9s/);
     assert.deepEqual(chip(rowOf(mount, 'done-root')).text + chip(rowOf(mount, 'done-root')).secondary, 'DoneFinalizing…');
@@ -1992,10 +1999,10 @@ test('Activity shows a row\'s own known outcome first and its unfinished finaliz
         assert.equal(chip(rowOf(mount, id)), null, id);
         assert.match(rowOf(mount, id).textContent, word);
     }
-    // A child never borrows its root's result, even while that root's census row is Failed.
+    // A child never borrows its root's result, even while that root's census row is Stopped.
     assert.equal(chip(rowOf(mount, 'child-1')), null);
     assert.match(rowOf(mount, 'child-1').textContent, /Child of the failed root[\s\S]*Working/);
-    assert.doesNotMatch(rowOf(mount, 'child-1').textContent, /Failed/);
+    assert.doesNotMatch(rowOf(mount, 'child-1').textContent, /Stopped/);
     // Census-only rows: a known answer with late work, a late Pause beside its Done, a plain turn.
     assert.deepEqual(chip(rowOf(mount, 'answered-direct')).text + '|' + chip(rowOf(mount, 'answered-direct')).secondary,
         'Done|Finalizing…');
@@ -2006,13 +2013,13 @@ test('Activity shows a row\'s own known outcome first and its unfinished finaliz
     assert.equal(chip(rowOf(mount, 'thinking-direct')), null);
     assert.equal(rowOf(mount, 'thinking-direct').querySelector('[data-i18n-skip]').textContent, 'Thinking');
     assert.match(rowOf(mount, 'thinking-direct').textContent, /· 5s/);
-    // Known outcomes keep the shared chip in the cards' tones: Done with warnings green, Stopped neutral, Failed red.
+    // Known outcomes keep the shared chip in the cards' tones: Done with warnings green, Stopped neutral, whatever ended it.
     const look = (id) => {
         const status = rowOf(mount, id).querySelector('[data-activity-phase]');
         const mark = status.firstElementChild;
         return [status.dataset.chipTone, `${mark.dataset.shape}/${mark.dataset.hue}`];
     };
-    assert.deepEqual(look('failed-root'), ['failed', 'dot/failed']);
+    assert.deepEqual(look('failed-root'), ['neutral', 'dot/neutral']);
     assert.deepEqual(look('warn-root'), ['ok', 'dot/ok']);
     assert.deepEqual(look('cancelled-root'), ['neutral', 'dot/neutral']);
     // Controls follow occupancy and the existing pause facts, never the outcome.
@@ -2125,13 +2132,13 @@ test('Activity keeps a queue row\'s own wait beside its known outcome and shows 
     // A queue wait outranks the census's merely active phase; the outcome still leads.
     assert.deepEqual(pair('sleep-root'), ['Done', 'Waiting']);
     assert.deepEqual(pair('restart-root'), ['Done', 'Paused']);
-    assert.deepEqual(pair('pending-root'), ['Failed', 'Queued']);
+    assert.deepEqual(pair('pending-root'), ['Stopped', 'Queued']);
     assert.equal(chip(rowOf(mount, 'sleep-root')).label, 'Task status: Done, Waiting');
     // Activity carries no model-call telemetry: finalization stays a generic fact.
     assert.deepEqual(pair('live-model'), ['Done', 'Finalizing…']);
     assert.doesNotMatch(section(mount, 'queue').textContent, /request|response/i);
     // The queue line names its own hold once; the chip does not repeat it.
-    assert.deepEqual(pair('held-queue'), ['Failed', 'Finalizing…']);
+    assert.deepEqual(pair('held-queue'), ['Stopped', 'Finalizing…']);
     assert.equal(rowOf(mount, 'held-queue').textContent.split(hold.label).length, 2);
     // Resume stays exactly where the queue facts put it.
     const paused = Object.fromEntries(section(mount, 'queue').querySelectorAll('[data-act="task-control"]')

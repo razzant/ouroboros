@@ -773,7 +773,7 @@ def test_output_collected_after_a_lost_reject_is_delivered_with_its_decision(tmp
     from ouroboros import delegate_capture_job as job
     from ouroboros import delegate_collection as body
     from ouroboros import delegate_custody_current as current
-    from ouroboros import maintenance, owner_stop_receipt, usage_accounting, workspace_patch_capture
+    from ouroboros import host_notice, maintenance, owner_stop_receipt, usage_accounting, workspace_patch_capture
     from ouroboros.subagent_worktrees import _put_record
     from ouroboros.tool_access_roots import resource_root_path
     from ouroboros.tools.delegate_integration import capture_terminal_patch_for_drive
@@ -848,8 +848,8 @@ def test_output_collected_after_a_lost_reject_is_delivered_with_its_decision(tmp
             else:
                 assert shown["status"] == "missing" and "nothing was kept" in shown["note"], shown
             assert saved == "nothing" or "nothing was kept" not in shown["note"], shown
-            owner_line = owner_stop_receipt._owner_run({"run_id": RID, "owner_task_id": OWNER,
-                "patch": {"capture": shown, "disposition": "rejected"}}, "")
+            owner_line = host_notice.lines_text([owner_stop_receipt._owner_run({"run_id": RID, "owner_task_id": OWNER,
+                "patch": {"capture": shown, "disposition": "rejected"}}, "")])
             if saved == "unreadable":
                 assert "unknown" in owner_line and "nothing was saved" not in owner_line, owner_line
             elif saved == "nothing":

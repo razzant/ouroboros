@@ -28,6 +28,26 @@ import pytest
 _PATIENCE = 120.0  # a bound on causal waits (an interpreter starting on a loaded host), never a pacing sleep
 
 
+def marked_member(pid, birth, marker, *, live=False):
+    """Linux must retain the exact marker required on retry. macOS can lose visibility across exec."""
+    from ouroboros import platform_layer, process_census
+
+    member = {"pid": pid, "birth": birth, **({"markers": [marker]} if platform_layer.IS_LINUX else {})}
+    if live and platform_layer.IS_LINUX and (token := process_census.read_identities([pid])[pid].linux_birth):
+        member["linux_birth"] = token
+    return member
+
+
+def synthetic_birth(ticks):
+    return f"{ticks}." + "a" * 32
+
+
+def linked_member(pid, birth, token, **flags):
+    from ouroboros import platform_layer
+
+    return {"pid": pid, "birth": birth, **flags, **({"linux_birth": token} if platform_layer.IS_LINUX else {})}
+
+
 def _marker_child(root, task_id) -> subprocess.Popen:
     """Test-owned child with a task marker and no recorded group (a POSIX setsid escape)."""
     from ouroboros.process_scope import task_scope_marker
@@ -255,10 +275,12 @@ def _order_spy(monkeypatch, by_thread: dict | None = None) -> list:
 
 
 def _read_through_ps(monkeypatch) -> None:
-    """Select ``process_census``'s ``ps`` reader on any POSIX host, for a test of THAT reader's own bound: only this
-    module stops seeing ``/proc``. It proves nothing about ``/proc``, Linux's active reader: those reads are in-process
-    and honour no ``timeout``, so a read that stalls there holds a shutdown's measured pass (unresolved, not asserted)."""
-    from ouroboros import process_census
+    """Select ``process_census``'s ``ps`` reader on any POSIX host, for a test of THAT reader's own bound: this module
+    stops seeing ``/proc``, and with it the scope pass stops seeing Linux. ``ps`` shows no start ticks, so a pass that
+    still asked for them would refuse every row at once and never reach the read under test. It proves nothing about
+    ``/proc``, Linux's active reader: those reads are in-process and honour no ``timeout``, so a read that stalls there
+    holds a shutdown's measured pass (unresolved, not asserted)."""
+    from ouroboros import platform_layer, process_census, process_scope
 
     if shutil.which("ps") is None:
         pytest.skip("no ps on this host (the documented Docker image ships none): it has no such reader")
@@ -269,7 +291,15 @@ def _read_through_ps(monkeypatch) -> None:
         def __getattr__(self, name):
             return getattr(os, name)
 
+    class Platform:  # everything else, a test's own patches included, stays the real layer's
+        IS_LINUX = False
+
+        def __getattr__(self, name):
+            return getattr(platform_layer, name)
+
     monkeypatch.setattr(process_census, "os", Host())
+    for module in (process_census, process_scope):
+        monkeypatch.setattr(module, "_pl", Platform())
 
 
 def _deny_signals_to(monkeypatch, pids: set):
@@ -377,6 +407,8 @@ def _controlled(tmp_path, monkeypatch, rows):
     from ouroboros.utils import append_jsonl
 
     world = SimpleNamespace(signals=[], kills=[], native=[], denied=set(), unknown=False, censuses=[], unreadable=set())
+    for row in rows.values():
+        row.linux_birth = synthetic_birth(row.pid)
 
     def census(*args, **kwargs):  # one process table per call, unreadable while ``world.unknown``
         world.censuses.append(args)
@@ -384,7 +416,8 @@ def _controlled(tmp_path, monkeypatch, rows):
 
     def identities(pids, **_bound):  # a running shutdown bounds each read (``timeout``)
         return {item: process_census._Identity("unreadable") if item in world.unreadable else
-                process_census._Identity(rows[item].state, rows[item].birth, rows[item].pgid)
+                process_census._Identity(rows[item].state, rows[item].birth, rows[item].pgid, rows[item].ppid,
+                                         rows[item].linux_birth)
                 if item in rows else process_census._Identity("absent") for item in pids}
 
     def signal(target, *, graceful):
@@ -410,8 +443,9 @@ def _controlled(tmp_path, monkeypatch, rows):
 
     def refusing(name, real):  # a pid no process holds, whatever the OS would find there; signal 0 only probes POSIX
         def call(target, sig):
-            if abs(int(target)) >= _CONTROLLED_PIDS and (sig or os.name == "nt"):  # negative: its group
-                world.native.append((name, abs(int(target))))
+            if abs(int(target)) >= _CONTROLLED_PIDS:  # negative: its group
+                if sig or os.name == "nt":
+                    world.native.append((name, abs(int(target))))
                 raise ProcessLookupError(errno.ESRCH, f"controlled pid {target} has no process")
             return real(target, sig)
         return call
@@ -442,7 +476,10 @@ def _controlled(tmp_path, monkeypatch, rows):
     monkeypatch.setattr(process_custody, "pid_is_alive", lambda target: target in rows)
     monkeypatch.setattr(process_scope, "census", census)
     monkeypatch.setattr(process_scope, "read_identities", identities)
+    monkeypatch.setattr(process_scope, "shows_marker", lambda target, names: target in rows and bool(
+        set(names) & (rows[target].markers or set())))  # what Linux asks again once it holds the number
     monkeypatch.setattr(process_scope, "birth_epoch", lambda value: 123.0 if value else 0.0)
+    monkeypatch.setattr("ouroboros.platform_linux_abi.open_pidfd", lambda _pid: os.open(os.devnull, os.O_RDONLY))
     monkeypatch.setattr(platform_layer, "deliver_signal", signal)
     monkeypatch.setattr(process_scope, "_RESCAN_SETTLE_SEC", 0)
     monkeypatch.setattr(owned_shutdown, "_exit_proven", lambda target: target not in rows)

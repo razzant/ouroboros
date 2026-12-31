@@ -21,7 +21,9 @@ from threading import Thread
 
 import pytest
 
-from tests.test_effort_range_browser import _evidence_dir, _launch, _open_chat
+from tests._card_model_stand import _launch
+from tests._real_chat_browser import _evidence_dir, _open_chat
+from tests._shell_navigation import open_nav
 from tests.test_ui_smoke_playwright import (
     _write_phase3_widget_smoke_extension,
     direct_server_with_data as direct_server_with_data,
@@ -69,7 +71,7 @@ FACTS = """() => {
         return { id: bubble.dataset.cardId, left: r.left, right: r.right, width: r.width,
             title: bubble.querySelector('.chat-card-title')?.textContent || '',
             made: bubble.querySelector('.chat-card-made')?.textContent || '',
-            body: bubble.querySelector('[data-card-body]')?.innerText || '',
+            body: bubble.querySelector('[data-card-body]')?.textContent || '',
             fallback: Boolean(bubble.querySelector('[data-card-body] > .chat-card-fallback')) };
     });
     const column = document.querySelector('#page-chat .chat-messages, #page-chat #chat-messages')?.getBoundingClientRect();
@@ -196,7 +198,7 @@ def _seed(data_dir) -> dict:
 
 def _wait_cards(page, ids) -> None:
     page.wait_for_selector(f'.chat-card[data-card-id="{ids["components"]}"] [data-widget-action]', timeout=30_000)
-    page.wait_for_function("id => document.querySelector(`.chat-card[data-card-id=\"${id}\"]`)?.innerText.includes('Operations overview')",
+    page.wait_for_function("id => document.querySelector(`.chat-card[data-card-id=\"${id}\"]`)?.textContent.includes('Operations overview')",
                            arg=ids["widget"], timeout=30_000)
     page.wait_for_selector(f'.chat-card[data-card-id="{ids["app"]}"] iframe.chat-card-frame', timeout=30_000)
 
@@ -260,9 +262,25 @@ def test_living_cards_render_press_submit_and_keep(direct_server_with_data, engi
                     cut = widget_card.evaluate(CUT)
                     print(f"LIVING_CARD_CUT {where} {json.dumps(cut)}")
                     assert cut["cut"] and cut["clipped"] and cut["mask"] != "none" and cut["outside"] == [], (where, cut)
-                    for kind in ("components", "widget"):
-                        page.locator(f'.chat-card-bubble[data-card-id="{ids[kind]}"]').screenshot(
-                            path=str(evidence / f"living-cards-{engine}-{theme}-{width}-{kind}.png"), animations="disabled")
+                    # A destination can be in a skipped row (chat_row_sleep.js). WebKit's driver can
+                    # report success without scrolling there. Use the page's scroll and check the destination.
+                    def bring_into_view(target):
+                        target.evaluate("card => card.scrollIntoView({ block: 'center' })")
+                        expect(target).to_be_in_viewport()
+
+                    # Far from view a row sleeps and only textContent holds its words; in view they must be drawn.
+                    for kind, selector, names in (
+                            ("components", '.widget-table td[data-label="Plan"]', ["Basic", "Pro"]),
+                            ("widget", ".widget-group > h4:text-is('Operations overview')", ["Operations overview"])):
+                        bubble = page.locator(f'.chat-card-bubble[data-card-id="{ids[kind]}"]')
+                        bring_into_view(bubble)
+                        named = bubble.locator(selector)
+                        expect(named).to_have_text(names, use_inner_text=True)
+                        for element in named.all():
+                            expect(element).to_be_visible()
+                            expect(element).to_be_in_viewport()
+                        bubble.screenshot(path=str(evidence / f"living-cards-{engine}-{theme}-{width}-{kind}.png"),
+                                          animations="disabled")
                     if (theme, width) != ("light", 1280):
                         continue
                     widget_card.locator(".chat-card-expand").click()
@@ -310,12 +328,6 @@ def test_living_cards_render_press_submit_and_keep(direct_server_with_data, engi
                     app_card = page.locator(f'.chat-card[data-card-id="{ids["app"]}"]')
                     app_card.locator("[data-card-open]").wait_for(timeout=10_000)
                     assert app_card.locator("iframe").count() == 0
-                    # Either destination can be in a skipped row (chat_row_sleep.js). WebKit's driver can
-                    # report success without scrolling there. Use the page's scroll and check the destination.
-                    def bring_into_view(target):
-                        target.evaluate("card => card.scrollIntoView({ block: 'center' })")
-                        expect(target).to_be_in_viewport()
-
                     bring_into_view(app_card)
                     app_card.locator("iframe.chat-card-frame").wait_for(timeout=10_000)
 
@@ -339,7 +351,7 @@ def test_living_cards_render_press_submit_and_keep(direct_server_with_data, engi
                     # Keep on Widgets: the card lands on the Widgets page; Remove takes it off.
                     card.locator("[data-card-pin]").click()
                     card.locator("[data-card-actions]", has_text="Kept on Widgets").wait_for(timeout=10_000)
-                    page.click('[data-nav-page="widgets"]')
+                    open_nav(page, "widgets")
                     kept = page.locator(f'[data-widget-key="_cards:{ids["components"]}"]')
                     kept.wait_for(state="visible", timeout=30_000)
                     assert "Basic" in kept.inner_text() and kept.locator(".widgets-card-source").inner_text() == "kept from the chat"

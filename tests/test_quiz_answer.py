@@ -272,6 +272,63 @@ def test_ingress_answers_a_live_quiz_end_to_end(tmp_path, monkeypatch):
     assert len([e for e in entries if e.get("kind") == KIND_QUIZ_ANSWER]) == 1
 
 
+_PART = {"text": "publish folder C", "start_utf16": None}  # the part of the card their Reply quotes
+
+
+def _three_acts(tmp_path, monkeypatch):
+    """A live card of three acts, the page that answers it and every live frame the app's card got of it."""
+    import inspect
+
+    import supervisor.message_bus as mb
+
+    record_asked(tmp_path, "task-1", quiz_id="q1", question="What now? Delete folder A, rename folder B, publish folder C.",
+                 options=["All of it", "Nothing"], assumption="nothing yet")
+    frames, shape = [], inspect.signature(mb.LocalChatBridge.send_quiz_state)
+
+    class _Bridge:
+        def send_quiz_state(self, *args, **fields):
+            frames.append(shape.bind(self, *args, **fields).arguments)  # its closed signature: an unknown field loses the frame
+
+    monkeypatch.setattr(mb, "get_bridge", lambda: _Bridge())
+    return _decision_app(tmp_path, monkeypatch, live_task={"id": "task-1"}), frames
+
+
+def test_the_part_of_the_card_an_answer_points_at_goes_with_it_and_only_the_winners_stays(tmp_path, monkeypatch):
+    """"Not this one" names nothing without the part their Reply quotes: the asking work reads it beside the words, the
+    receipt names it, so that the same words about another part are known as another answer, and the app's live frame,
+    which has no such field, still arrives."""
+    from ouroboros.owner_mailbox import drain_owner_entries
+
+    app, frames = _three_acts(tmp_path, monkeypatch)
+    answer = {"request_id": "r1", "decision_id": "quiz:task-1:q1", "comment": "Not this one, do the rest."}
+    first = _post(app, {**answer, "reply_excerpt": _PART})
+    assert first.status_code == 200 and first.json()["reply_excerpt"] == _PART and first.json()["comment"] == answer["comment"]
+    [letter] = drain_owner_entries(tmp_path, "task-1", set())
+    assert letter["text"].index('quotes this part of the card, as their client reports it: "publish folder C")') < letter["text"].index("Verbatim: Not this one")
+    assert [frame["state"] for frame in frames] == ["answered"]
+    replay = _post(app, answer)
+    assert replay.json()["duplicate"] is True and replay.json()["reply_excerpt"] == _PART, "the record speaks, not the retry"
+    lost = _post(app, {**answer, "request_id": "r2", "reply_excerpt": {**_PART, "text": "rename folder B"}})
+    assert lost.status_code == 409 and lost.json()["reply_excerpt"] == _PART
+    recorded = quiz_states(tmp_path, "task-1")["q1"]
+    assert (recorded["reply_excerpt"], recorded["comment"]) == (_PART, answer["comment"])
+
+
+@pytest.mark.parametrize(("change", "reason"), [
+    ({"reply_excerpt": None}, "reply_excerpt_invalid"), ({"reply_excerpt": "publish folder C"}, "reply_excerpt_invalid"),
+    ({"reply_excerpt": {**_PART, "text": " "}}, "reply_excerpt_invalid"),
+    ({"reply_excerpt": {**_PART, "start_utf16": -1}}, "reply_excerpt_invalid"),
+    ({"comment": ""}, "option_index_required"),
+    ({"action": "close"}, "reply_excerpt_invalid"), ({"action": "dismiss"}, "reply_excerpt_invalid"),
+    ({"decision_id": "routing:msg-1:tok", "option_index": 0}, "reply_excerpt_invalid"),
+], ids=["null", "bare words", "blank", "no such place", "a part alone", "close", "dismiss", "routing"])
+def test_a_part_that_no_answer_can_hold_is_refused_before_anything_is_recorded(tmp_path, monkeypatch, change, reason):
+    app, frames = _three_acts(tmp_path, monkeypatch)
+    refused = _post(app, {"request_id": "r1", "decision_id": "quiz:task-1:q1", "comment": "Not this one.", "reply_excerpt": _PART, **change})
+    assert (refused.status_code, refused.json()["reason_code"]) == (400, reason)
+    assert quiz_states(tmp_path, "task-1")["q1"]["state"] == STATE_OPEN and frames == []
+
+
 def test_ingress_refusals_are_typed(tmp_path, monkeypatch):
     app = _decision_app(tmp_path, monkeypatch, live_task=None)
     assert _post(app, {"decision_id": "quiz:t:q", "option_index": 0}).status_code == 400
@@ -477,7 +534,7 @@ def test_escalate_invalid_payload_is_typed(tmp_path):
     assert out.startswith("⚠️ QUIZ_OPTIONS_INVALID")
     out = _escalate(ctx, question="?", options=["a", "b"], assumption="")
     assert out.startswith("⚠️ QUIZ_ASSUMPTION_REQUIRED")
-    assert "what you do meanwhile" in out  # the refusal names its own repair
+    assert "assumption is empty: say there what you do until the answer comes" in out  # the refusal names its own repair
 
 
 
@@ -687,16 +744,32 @@ def test_comment_edges_survive_verbatim(tmp_path, monkeypatch):
     assert resp.json()["comment"] == "  edges kept  "
 
 
-def test_comment_is_verbatim_or_refused(tmp_path, monkeypatch):
+@pytest.mark.parametrize("option", [None, 1])
+@pytest.mark.parametrize("words", ["x" * 2001, "😀" * 2500, "Шаг, который нельзя потерять.\n" * 2000],
+                         ids=["ascii", "wide", "long-paste"])
+def test_a_long_answer_is_recorded_and_delivered_whole(tmp_path, monkeypatch, words, option):
+    """An answer is the owner's message: like any message it has no length limit, and no hop shortens it — alone or
+    beside a pressed option."""
+    from ouroboros.owner_mailbox import KIND_QUIZ_ANSWER, drain_owner_entries
+    from tests._dialogue import chat_rows
+
+    record_asked(tmp_path, "task-1", quiz_id="q1", question="?", options=["A", "B"], chat_id=1)
+    app = _decision_app(tmp_path, monkeypatch, live_task={"id": "task-1", "chat_id": 1})
+    answered = _post(app, {"request_id": "r1", "decision_id": "quiz:task-1:q1", "comment": words,
+                           **({} if option is None else {"option_index": option})})
+    assert answered.status_code == 200, answered.text[:400]
+    assert answered.json()["comment"] == words == quiz_states(tmp_path, "task-1")["q1"]["comment"]
+    letters = [entry for entry in drain_owner_entries(tmp_path, "task-1", set()) if entry.get("kind") == KIND_QUIZ_ANSWER]
+    assert [words in letter["text"] for letter in letters] == [True]
+    assert [row["quiz"]["comment"] for row in chat_rows(tmp_path) if row.get("type") == "quiz_answer"] == [words]
+
+
+def test_an_answer_that_is_no_text_is_refused(tmp_path, monkeypatch):
     record_asked(tmp_path, "task-1", quiz_id="q1", question="?", options=["A", "B"])
     app = _decision_app(tmp_path, monkeypatch, live_task={"id": "task-1"})
-    too_long = _post(app, {"request_id": "r1", "decision_id": "quiz:task-1:q1",
-                           "option_index": 0, "comment": "x" * 2001})
-    assert too_long.status_code == 400
-    assert too_long.json()["reason_code"] == "comment_too_long"
-    bad_type = _post(app, {"request_id": "r1", "decision_id": "quiz:task-1:q1",
-                           "option_index": 0, "comment": 7})
-    assert bad_type.status_code == 400
+    refused = _post(app, {"request_id": "r1", "decision_id": "quiz:task-1:q1", "option_index": 0, "comment": 7})
+    assert refused.status_code == 400 and refused.json()["reason_code"] == "comment_invalid"
+    assert quiz_states(tmp_path, "task-1")["q1"]["state"] == STATE_OPEN
 
 
 def test_own_answer_needs_no_option_index(tmp_path, monkeypatch):
@@ -968,8 +1041,8 @@ def test_escalate_refusals_are_typed_per_branch_and_a_headless_root_still_asks(t
     headless = _tool_ctx(tmp_path)  # a queued root: not a direct chat, no owner_wait_callback
     assert _escalate(headless, question="?", options=["a", "b"], assumption="a").startswith("OK: quiz ")
     required = _escalate(headless, question="?", options=["a", "b"], assumption="", wait_for_answer=True)
-    assert required == ("⚠️ ESCALATE_UNAVAILABLE: required owner waiting needs a root task with a live "
-                        "continuation owner.")
+    assert required == ("⚠️ ESCALATE_UNAVAILABLE: the quiz was not sent: only a live root task can wait for its answer. "
+                        "Send it without wait_for_answer and say in assumption what you do meanwhile.")
 
 
 def test_two_recommended_options_are_refused_and_one_survives_live_and_replay_alike(tmp_path):
@@ -982,7 +1055,7 @@ def test_two_recommended_options_are_refused_and_one_survives_live_and_replay_al
     out = _escalate(ctx, question="Which db?",
                     options=[{"label": "sqlite", "recommended": True}, {"label": "postgres", "recommended": True}],
                     assumption="sqlite meanwhile")
-    assert out == ("⚠️ QUIZ_RECOMMENDED_INVALID: mark at most one option as recommended. "
+    assert out == ("⚠️ QUIZ_RECOMMENDED_INVALID: more than one option is marked recommended; mark at most one. "
                    "The quiz was not sent.")
     assert not [e for e in ctx.pending_events if e.get("type") == "send_quiz"]
     assert quiz_states(tmp_path, "root-1") == {}
@@ -1285,15 +1358,16 @@ def _quiz_projection_fixture():
         {"name": "clip.mp4", "kind": "file", "mime": "video/mp4",
          "unavailable": "too_large", "limit_bytes": 10 * 1024 * 1024},
     ]
+    stored = {"attachments": raw_refs, "_attachment_route": {"model": "m", "key": "a|b", "task_id": "asker-1"}}
     answer_row = {
         "type": "quiz_answer", "task_id": "asker-1", "chat_id": 1, "attachments": copy.deepcopy(raw_refs),
-        "quiz": {"quiz_id": "q-files", "state": "answered", "attachments": copy.deepcopy(raw_refs)},
+        "quiz": {"quiz_id": "q-files", "state": "answered", **copy.deepcopy(stored)},
     }
     delivery = {"kind": "answer", "state": "delivered", "route": "fresh_head",
                 "answer_row": copy.deepcopy(answer_row)}
     file_only_block = {
         "quiz_id": "q-files", "question": "Send the screenshot", "options": ["Skip"], "state": "answered",
-        "comment": "", "attachments": copy.deepcopy(raw_refs), "delivery": copy.deepcopy(delivery),
+        "comment": "", **copy.deepcopy(stored), "delivery": copy.deepcopy(delivery),
     }
     button_block = {
         "quiz_id": "q-btn", "question": "Which option?", "options": ["Skip", "Keep"], "state": "answered",
@@ -1307,12 +1381,12 @@ def _quiz_projection_fixture():
     late_row = {
         "ts": "2026-11-18T12:01:30+00:00", "direction": "in", "chat_id": 1, "source": "web",
         "client_message_id": "quiz_late_answer:asker-1:q-late", "text": "use this one",
-        "attachments": copy.deepcopy(raw_refs),
+        **copy.deepcopy(stored),
         "late_answer": {
             "task_id": "asker-1", "quiz_id": "q-late",
             "answer_snapshot": {"task_id": "asker-1",
                                 "quiz": {**copy.deepcopy(button_block), "quiz_id": "q-late",
-                                         "attachments": copy.deepcopy(raw_refs),
+                                         **copy.deepcopy(stored),
                                          "delivery": copy.deepcopy(delivery)}},
         },
     }
@@ -1413,6 +1487,9 @@ def test_held_late_chat_event_and_mailbox_quiz_copies_project_in_public_readers(
             tmp_path, text, task_id, msg_id=mid, kind=KIND_QUIZ_ANSWER,
             quiz_delivery={"task_id": task_id, "quiz_id": qid, "canonical_root": str(tmp_path),
                            "answer_snapshot": copy.deepcopy(block)},
+            attachment_route=block.get("_attachment_route"),
+            attachment_manifest=[{"relpath": "attachments/note.png", "label": "note.png", "status": "staged"}]
+            if "_attachment_route" in block else None,  # its writer keeps a recipient only beside the files it is for
         )
     assert write_owner_message(tmp_path, "ordinary owner letter", task_id, msg_id=mail_plain_id, kind=KIND_OWNER_TEXT)
     assert acknowledge_task_messages(tmp_path, task_id, [mail_btn_id], wake_id="test")
@@ -1428,6 +1505,8 @@ def test_held_late_chat_event_and_mailbox_quiz_copies_project_in_public_readers(
     stored, expected_files = read_result(tmp_path, task_id), fx["expected_files"]
     stored_owner = {json.loads(line)["msg_id"]: line for line in stored["owner_mailbox"]["rows"]}
     stored_unread = {json.loads(line)["msg_id"]: line for line in stored["unread_mailbox"]["rows"]}
+    assert "_attachment_route" not in json.dumps([detail_payload, get_events, post_events])
+    assert json.loads(stored_unread[mail_files_id])["_attachment_route"] == fx["file_only_block"]["_attachment_route"]
 
     for surface in (detail_payload, get_result, post_result):
         for held_map in (surface["held_owner_messages"],
@@ -1513,7 +1592,7 @@ def test_public_quiz_projection_keeps_inputs_immutable_and_boundaries_exact():
         "task_id": "t1", "quiz_id": "q-txt", "answer_snapshot": {"quiz_id": "q-txt", "state": "answered", "comment": "yes"}})
     secret_quiz_line = _mail_line("m3", "quiz_answer", "secret", quiz_delivery={
         "task_id": "t1", "quiz_id": "q-sec", "answer_snapshot": {**fx["secret_block"], "attachments": raw_refs}})
-    file_quiz_line = _mail_line("m4", "quiz_answer", "with file", quiz_delivery={
+    file_quiz_line = _mail_line("m4", "quiz_answer", "with file", _attachment_route={"model": "m"}, quiz_delivery={
         "task_id": "t1", "quiz_id": "q-files", "answer_snapshot": copy.deepcopy(fx["file_only_block"])})
     in_mem = {
         "task_id": "task-mem", "status": "completed",
@@ -1534,6 +1613,7 @@ def test_public_quiz_projection_keeps_inputs_immutable_and_boundaries_exact():
     assert isinstance(out_rows[3], str)
     assert json.loads(out_rows[3])["quiz_delivery"]["answer_snapshot"]["attachments"] == expected_files
     assert json.loads(projected["unread_mailbox"]["rows"][0])["quiz_delivery"]["answer_snapshot"]["attachments"] == expected_files
+    assert "_attachment_route" not in json.dumps([pub_direct, projected])
     assert in_mem == in_mem_before
 
     chat_ev = {"type": "quiz_answer", "task_id": "t1", "source": "owner_quiz_answer",
@@ -1592,6 +1672,7 @@ def test_a_rejoin_reports_an_unreadable_coverage_as_unconfirmed(tmp_path, monkey
     from ouroboros.gateway import task_decision as td
     from ouroboros.store import StoreError
 
+    dialogue_import.cutover(tmp_path)  # a fresh profile without a ledger answers from its files
     body = {"request_id": "tg:9:m:42:7", "decision_id": "quiz:task-1:q1", "rejoin": True}
     read_streams = []
 

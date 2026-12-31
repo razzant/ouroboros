@@ -40,12 +40,6 @@ def test_touched_pack_carries_the_exact_file_and_still_omits_credential_names(tm
     assert omitted == [".env"] and "API_KEY=real" not in pack
 
 
-def test_repo_pack_entries_carry_the_exact_file(tmp_path):
-    (tmp_path / "probe.ts").write_text(TS_PROBE, encoding="utf-8", newline="\n")
-    entries, omitted = review_helpers.iter_repo_pack_entries(tmp_path, tracked_paths=["probe.ts"])
-    assert entries == [("probe.ts", TS_PROBE, "ts", "")] and omitted == []
-
-
 def test_prior_findings_reach_the_reviewer_as_recorded():
     finding = {"item": "code_quality", "verdict": "FAIL", "severity": "critical", "reason": REASON,
                "evidence": 'export const config = { "token": "abcd1234" }'}

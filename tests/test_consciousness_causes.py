@@ -355,7 +355,7 @@ def test_a_declared_start_from_an_owner_turn_is_my_own_counted_and_governed(prom
     _own_time(monkeypatch, True)
     upload = {"upload_id": "up-1", "name": "notes.txt"}
     out, event, [root], _ = _owner_start(promote_root, monkeypatch, uploads=[upload], mine=True)
-    assert out.startswith("OK: task") and "Started as your own work (consciousness kind, act autonomy)" in out, out
+    assert out.startswith("Queued to start: separate task") and "It is your own work (consciousness kind, act autonomy)" in out, out
     assert "answers the owner message" not in out and event["attachment_uploads"] == [] and not event["client_message_id"]
     meta = root["metadata"]
     assert (meta["work_kind"], meta["initiator"], meta["usage_category"], meta["consciousness_cause"]) == (
@@ -374,7 +374,7 @@ def test_a_declared_start_from_an_owner_turn_is_my_own_counted_and_governed(prom
 
     # Undeclared: my human's work as before, untouched by the switch, the cap and the allowance.
     out, event, [owner_root], _ = _owner_start(promote_root, monkeypatch)
-    assert out.startswith("OK: task") and "your own work" not in out, out
+    assert out.startswith("Queued to start: separate task") and "your own work" not in out, out
     assert owner_root["metadata"]["work_kind"] == "owner" and "initiator" not in owner_root["metadata"]
     assert owner_root["origin_message_ref"] and run_origin(owner_root)["owner_ingress"] and reply_expected(owner_root)
     assert any(row.get("content") == WORDS for row in owner_root.get("owner_corpus") or [])
@@ -400,16 +400,18 @@ def test_a_declared_start_is_refused_typed_before_anything_is_staged(promote_roo
     if words == "OWN_TIME_OFF":
         assert "owner_words" in out  # the way forward names the cite, for a wake as for an owner turn
     out, event, enqueued, _ = _owner_start(promote_root, monkeypatch, mine=False)
-    assert out.startswith("OK: task") and event["work_kind"] == "owner" and len(enqueued) == 1, out
+    assert out.startswith("Queued to start: separate task") and event["work_kind"] == "owner" and len(enqueued) == 1, out
 
 
 def test_a_declared_start_refused_by_the_cap_or_allowance_says_what_to_do_instead():
-    from ouroboros.tools.control_routing import MINE_WAY_FORWARD, _cause_words
+    from ouroboros.promotion_intent import refusal_words
+    from ouroboros.tools.control_routing import MINE_WAY_FORWARD
 
-    for code in ("consciousness_task_limit", "consciousness_allowance_exhausted"):
-        assert MINE_WAY_FORWARD.rstrip(".") in _cause_words(code, mine=True)
-        assert MINE_WAY_FORWARD.rstrip(".") not in _cause_words(code)
-    assert MINE_WAY_FORWARD.rstrip(".") not in _cause_words("worker_pool_unavailable", mine=True)
+    way = MINE_WAY_FORWARD.rstrip(".")
+    for code in ("consciousness_task_limit", "consciousness_allowance_exhausted"):  # codes the cause table has no words for
+        assert refusal_words(code, "2 of 2 already live.", mine=True) == f": {code}: 2 of 2 already live. {way}"
+        assert refusal_words(code) == f": {code}"
+    assert refusal_words("worker_pool_unavailable", "no_workers", mine=True) == ": no worker is available right now: no_workers"
 
 
 def test_a_declared_stamp_carries_no_owner_schedules_writer_kind():
@@ -424,8 +426,9 @@ def test_a_declared_stamp_carries_no_owner_schedules_writer_kind():
 
 @pytest.mark.parametrize("level", ["observe", "act"])
 def test_a_declared_start_names_its_level_and_a_cap_refusal_says_what_to_do(promote_root, monkeypatch, level):
-    """Through the real promote path: the receipt names the level the declared root runs at; a cap refusal names the
-    way forward once, in one sentence."""
+    """Through the real promote path: the answer names the level the declared root runs at; the letter of a cap refusal
+    names the way forward once, in one sentence."""
+    from tests._sent_acts import returned
     from ouroboros import consciousness_authority
     from ouroboros.tools.control_routing import MINE_WAY_FORWARD
 
@@ -435,5 +438,6 @@ def test_a_declared_start_names_its_level_and_a_cap_refusal_says_what_to_do(prom
     assert f"({level} autonomy)" in out or f"{level} autonomy)" in out, out
     assert root["metadata"]["consciousness_autonomy"] == level
     refused, _event, enqueued, _ = _owner_start(promote_root, monkeypatch, blocked="consciousness_task_limit", mine=True)
-    assert refused.startswith("⚠️ PROMOTE_REJECTED") and enqueued == [], refused
-    assert MINE_WAY_FORWARD.rstrip(".") in refused and ".." not in refused
+    assert refused.startswith("Queued to start: separate task") and enqueued == [], refused
+    [letter] = returned(promote_root, "turn-1")
+    assert letter.count(MINE_WAY_FORWARD.rstrip(".")) == 1 and ".." not in letter, letter

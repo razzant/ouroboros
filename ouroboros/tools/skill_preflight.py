@@ -39,6 +39,8 @@ from ouroboros.contracts.skill_manifest import (
 )
 from ouroboros.contracts.plugin_api import ExtensionRegistrationError
 from ouroboros.extension_ui_validation import (
+    SEARCH_ADAPTER,
+    destination_problem,
     validate_contributions,
     validate_settings_schema,
     validate_ui_render,
@@ -567,11 +569,16 @@ def _widget_entry_exists_finding(
 
 def _widget_schema_findings(skill_dir: pathlib.Path, manifest: Optional[SkillManifest]) -> List[Dict[str, Any]]:
     findings: List[Dict[str, Any]] = []
-    if manifest is not None and manifest.contributes:
+    if manifest is not None and (manifest.contributes or manifest.raw_extra.get(SEARCH_ADAPTER) is not None):
         _, problems = validate_contributions(manifest, skill_dir=skill_dir)
-        findings.append({"item": "contributions_schema", "source": "manifest.contributes",
+        source = "manifest.contributes" if manifest.contributes else f"manifest.{SEARCH_ADAPTER}"
+        findings.append({"item": "contributions_schema", "source": source,
                          "ok": not problems, "verified": True,
                          "detail": "; ".join(problems) if problems else "valid contributions"})
+    if manifest is not None and manifest.raw_extra.get("destination") is not None:
+        problem = destination_problem(manifest.raw_extra["destination"])
+        findings.append({"item": "destination_schema", "source": "manifest.destination", "ok": not problem, "verified": True,
+                         "detail": problem or "valid destination"})
     if manifest is not None and manifest.raw_extra.get("sign_in") is not None:
         from ouroboros.service_sign_in_declaration import parse as parse_sign_in
         problems = parse_sign_in(manifest.raw_extra["sign_in"])[1]
@@ -590,10 +597,15 @@ def _widget_schema_findings(skill_dir: pathlib.Path, manifest: Optional[SkillMan
         if row.get("entry_type") != "module":
             continue
         if eligible is None:
-            from ouroboros.skill_loader import _iter_payload_files
+            from ouroboros.skill_loader import SkillPayloadUnreadable, _iter_payload_files
 
             root = skill_dir.resolve()
-            eligible = {p.relative_to(root).as_posix() for p in _iter_payload_files(root)}
+            try:
+                eligible = {p.relative_to(root).as_posix() for p in _iter_payload_files(root)}
+            except SkillPayloadUnreadable as exc:
+                findings.append({"item": "widget_assets_exist", "source": row["source"], "verified": True, "ok": False,
+                                 "detail": str(exc)})
+                continue
         paths = [row["entry"], *row["assets"]]
         missing = [p for p in paths if p not in eligible or any(
             part.is_symlink() for part in (root / p, *(root / p).parents)
@@ -601,6 +613,10 @@ def _widget_schema_findings(skill_dir: pathlib.Path, manifest: Optional[SkillMan
         findings.append({"item": "widget_assets_exist", "source": row["source"], "verified": True,
                          "ok": not missing, "detail": f"missing, excluded or symlink files: {missing}" if missing else "ok"})
     return findings
+
+
+_SILENT_TOOLS = ("ok; the manifest has no tools: list, so these tools read as writes: the Safety Supervisor checks their "
+                 "calls and the Advises level refuses them. Give effect: read to each tool that changes no data.")
 
 
 def _plugin_permission_findings(skill_dir: pathlib.Path, manifest: Optional[SkillManifest]) -> List[Dict[str, Any]]:
@@ -660,7 +676,7 @@ def _plugin_permission_findings(skill_dir: pathlib.Path, manifest: Optional[Skil
     findings: List[Dict[str, Any]] = []
     for perm, (line, proven) in sorted(seen.items()):
         if perm in declared:
-            detail = "ok"
+            detail = "ok" if perm != "tool" or "tools" in manifest.raw_extra else _SILENT_TOOLS
         elif proven:
             detail = f"plugin calls PluginAPI surface requiring permission {perm!r}"
         else:
@@ -775,9 +791,13 @@ def _handle_skill_preflight(
         for f in widget_findings
         if f.get("item") == "widget_entry_exists" and f.get("ok") and f.get("entry_type") != "module"
     }
-    esm_files = {(skill_dir / path).resolve() for f in widget_findings
-                 if f.get("item") == "widget_schema" and f.get("entry_type") == "module"
-                 for path in [f["entry"], *f["assets"]] if path.endswith((".js", ".mjs"))}
+    # A contributed page module is one too: the page imports it, and an older Node's plain --check refuses its `export`.
+    renders = [item.get("render") for item in (manifest.contributes if manifest else [])]
+    modules = [str(render.get("entry")) for render in renders if isinstance(render, dict) and render.get("kind") == "host"]
+    for f in widget_findings:
+        if f.get("item") == "widget_schema" and f.get("entry_type") == "module":
+            modules += [f["entry"], *f["assets"]]
+    esm_files = {(skill_dir / path).resolve() for path in modules if path.endswith((".js", ".mjs"))}
 
     # paths scopes recent edits; otherwise walk the reviewable payload surface.
     files_to_check: List[pathlib.Path] = []
@@ -923,8 +943,8 @@ def _handle_skill_preflight(
     # .txt/.md, or all validators skipped) is tolerated; the skill review stays
     # authoritative. A real syntax error (rc > 0) on any non-skipped file blocks.
     # A file count beyond the syntax-check headroom is a DEGRADED note, NOT a block: the
-    # skill review judges every file (a packet seat gets the whole payload when it fits, else its
-    # index and a NOT-delivered statement; retrieving seats read the frozen copy), so a preflight file-count cap must not
+    # skill review judges every file (a packet seat gets the whole payload or is not asked;
+    # retrieving seats read the frozen copy), so a preflight file-count cap must not
     # re-introduce the hard gate the token budget replaced. omitted files are surfaced below.
     overall_ok = (
         all(f.get("ok") for f in manifest_findings)
@@ -967,9 +987,9 @@ def _handle_skill_preflight(
     if omitted_count:
         notes.append(
             f"{omitted_count} file(s) beyond the {_PREFLIGHT_HARD_FILE_LIMIT}-file syntax-check headroom "
-            "were not individually syntax-checked; the skill review still judges every file (a payload "
-            "too large for a packet seat is named NOT delivered beside its index; retrieving seats read "
-            "the frozen copy) and remains authoritative."
+            "were not individually syntax-checked; the skill review still judges every file (a Packet "
+            "reviewer is asked only when they all fit in its one request; reviewers with tools read the "
+            "frozen copy) and remains authoritative."
         )
     if notes:
         # Surface the degradation explicitly (no silent skip): the skill review

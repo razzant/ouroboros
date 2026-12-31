@@ -189,7 +189,7 @@ test('a visible card heading does not pin unrelated pages; a clipped row is prot
             dataset: { historySource: 'progress', historyOffset: '9' } });
         const head = env.el('div'), timeline = env.el('div', { dataset: { liveTimeline: '1' } });
         const hidden = env.el('div', { dataset: { historyId: 'progress:12' } });
-        const line = env.el('div', { dataset: { historyId: 'progress:13' } });
+        const line = env.el('div', { attrs: { tabindex: '-1' }, dataset: { historyId: 'progress:13' } });
         const rect = (node, top, bottom) => {
             node.getBoundingClientRect = () => ({ top, bottom });
             node.getClientRects = () => [node.getBoundingClientRect()];
@@ -212,6 +212,35 @@ test('a visible card heading does not pin unrelated pages; a clipped row is prot
         env.doc.getSelection = () => ({ isCollapsed: true });
         env.doc.body.focus();
         assert.deepEqual([...protectedHistoryRows(feed, records)], [], 'the unread card can retire');
+    } finally { env.restore(); }
+});
+
+test('a task whose helper is read in its place holds its own rows while its card is on screen', () => {
+    const env = installDomDouble();
+    try {
+        const feed = env.el('div'), root = env.el('div', { className: 'chat-live-card' }), head = env.el('div');
+        env.doc.body.append(feed); feed.append(root); root.append(head);
+        const boxed = (node, top, bottom) => Object.assign(node, { getBoundingClientRect: () => ({ top, bottom }), getClientRects: () => [1] });
+        boxed(feed, 100, 400); boxed(root, 120, 300);
+        Object.assign(head, { getBoundingClientRect: () => ({ top: 0, bottom: 0 }), getClientRects: () => [] });   // put away
+        const records = new Map([['task', { root, summaryButtonEl: head, items: [], historyIds: new Set(['progress:9']) }]]);
+        env.doc.getSelection = () => ({ isCollapsed: true });
+        assert.deepEqual([...protectedHistoryRows(feed, records)], []);
+        root.dataset.readingHelper = '1';
+        assert.deepEqual([...protectedHistoryRows(feed, records)], ['progress:9']);
+        // What its reader left there waits for the return: the line its Details stood at, the row its selected words are in.
+        const line = env.el('div', { dataset: { historyId: 'progress:13' } }), words = env.el('b'), selected = env.el('div', { dataset: { historyId: 'progress:20' } }, words);
+        const other = env.el('div', { dataset: { historyId: 'progress:21' } });
+        const timeline = env.el('div', { dataset: { liveTimeline: '1' } }, line, selected, other);
+        for (const node of [timeline, line, selected, other]) Object.assign(node, { getBoundingClientRect: () => ({ top: 0, bottom: 0 }), getClientRects: () => [] });
+        root.append(timeline);
+        records.get('task').left = { place: { child: line }, words: [words, 0, words, 4] };
+        assert.deepEqual([...protectedHistoryRows(feed, records)].sort(), ['progress:13', 'progress:20', 'progress:9']);
+        delete root.dataset.readingHelper;
+        assert.deepEqual([...protectedHistoryRows(feed, records)], [], 'let go once they are back');
+        root.dataset.readingHelper = '1';
+        boxed(root, 500, 700);
+        assert.deepEqual([...protectedHistoryRows(feed, records)], [], 'off the screen it can retire');
     } finally { env.restore(); }
 });
 
@@ -551,6 +580,51 @@ test('a quote landing in a map member opens that member and an earlier episode\'
     } finally { env.restore(); }
 });
 
+test('a landing among the words of a task whose helper is read asks its map for them before it asks whether they show', () => {
+    const env = installDomDouble();
+    try {
+        const feed = env.el('div'), address = 'row:7@then#dddddddddddd', helpers = 'row:7@then#eeeeeeeeeeee';
+        env.doc.body.append(feed);
+        const line = env.el('div', { className: 'chat-live-line', dataset: { rowAddress: address } });
+        const inner = env.el('div', { className: 'chat-live-line', dataset: { rowAddress: helpers } });
+        const kid = env.el('div', { className: 'chat-live-card subagent', dataset: { taskId: 'k', expanded: '1' } }, inner);
+        const root = env.el('div', { className: 'chat-live-card', dataset: { taskId: 't', expanded: '1', readingHelper: '1' } },
+            env.el('div', { className: 'chat-live-timeline' }, line),
+            env.el('div', { className: 'chat-subagents', dataset: { map: '1', subagentsFor: 't' } }, kid));
+        feed.append(root);
+        line.getClientRects = () => (root.dataset.readingHelper ? [] : [1]);
+        const records = new Map([['t', { groupId: 't', root }], ['k', { groupId: 'k', root: kid, parentGroupId: 't', isSubagent: true }]]);
+        const asked = [];
+        const reveal = createHistoryReveal({ feed, records, present: () => true, reading: {}, pager: {}, expand() {}, hydrate() {},
+            surface(node) { asked.push(node); if (node === line) delete root.dataset.readingHelper; return node; } });
+        assert.equal(reveal.exact(helpers), inner);
+        assert.deepEqual([asked.splice(0), root.dataset.readingHelper], [[inner], '1'], 'the helper read stays');
+        assert.equal(reveal.exact(address), line);
+        assert.equal(asked[0], line);
+    } finally { env.restore(); }
+});
+
+test('Back to reading a line of a task whose helper is read brings the task\'s words back first', async () => {
+    const env = installDomDouble();
+    try {
+        const feed = env.el('div'), line = env.el('div', { className: 'chat-live-line', dataset: { liveLineKey: 'l1' } });
+        const timeline = env.el('div', { className: 'chat-live-timeline', dataset: { liveTimeline: '1' } }, line);
+        const kid = env.el('div', { className: 'chat-live-card subagent', dataset: { taskId: 'k' } });
+        const root = env.el('div', { className: 'chat-live-card', dataset: { taskId: 't', expanded: '1', readingHelper: '1' } },
+            timeline, env.el('div', { className: 'chat-subagents', dataset: { map: '1', subagentsFor: 't' } }, kid));
+        env.doc.body.append(feed); feed.append(root);
+        const record = { groupId: 't', root, timelineEl: timeline, items: [{ lineKey: 'l1' }] }, asked = [];
+        const reveal = createHistoryReveal({ feed, records: new Map([['t', record]]), present: () => true, reading: {}, pager: {}, expand() {}, hydrate() {},
+            surface(node) { asked.push(node); delete root.dataset.readingHelper; return node; } });
+        const place = { anchor: { lineKey: 'l1', cardChain: [{ taskId: 't' }] } };
+        assert.equal(await reveal.prepareReturn(place, () => true), true);
+        assert.deepEqual([asked, root.dataset.readingHelper], [[timeline], undefined]);
+        root.dataset.readingHelper = '1';
+        assert.equal(await reveal.prepareReturn({ anchor: { cardChain: [{ taskId: 't' }] } }, () => true), true);
+        assert.equal(asked.length, 1, 'a place on the card itself leaves its helper read');
+    } finally { env.restore(); }
+});
+
 // Continue (task_episodes.js) and a team's map at once: the earlier attempt's quote lands on the work's shown card, its
 // helper's on that helper's own card, read under the earlier map inside the successor's Details. A look (app.js asks it
 // before it shows the room) says so first and opens, reads or picks nothing.
@@ -589,6 +663,54 @@ test('an earlier attempt and its helper land without a read: the look moves noth
             'the successor opens to show the episode; the lead holding the helper only through the map stays as it was');
         history.hidden = true;  // its earlier episodes' pages left (task_episodes.js)
         assert.deepEqual([reveal.draws('task:p-b'), reveal.exact('task:p-b'), reveal.draws('task:p')], [false, null, true]);
+    } finally { env.restore(); }
+});
+
+// Main keeps no card of silent work (task_origin.js createQuietCards), only its record: whoever comes to the card, to a
+// line or a helper in it, to its earlier attempt or back to where he read it, or had it below the line he read, finds it
+// standing; a look asks for nothing.
+test('a card out of the feed stands again for every landing in it, asked of the outermost one, and for no look', async () => {
+    const env = installDomDouble();
+    try {
+        const feed = env.el('div');
+        env.doc.body.append(feed);
+        const line = 'row:7@then#bbbbbbbbbbbb';
+        const helper = env.el('div', { className: 'chat-live-card subagent', dataset: { taskId: 'h' } });
+        const wake = env.el('div', { className: 'chat-live-card', dataset: { taskId: 'w', rowAddress: 'task:w' } }, helper);
+        const before = env.el('div', { className: 'chat-live-card', dataset: { taskId: 'e', rowAddress: 'task:e', episodeOf: 'w' } });
+        before.hidden = true;
+        const records = new Map([[wake, ''], [helper, 'w'], [before, '']].map(([root, parentGroupId]) => [root.dataset.taskId,
+            { groupId: root.dataset.taskId, root, parentGroupId, isSubagent: root === helper, items: [], replyable: true }]));
+        records.get('h').items = [{ replyAddress: line }];
+        const asked = [];
+        const reveal = createHistoryReveal({ feed, records, present: () => true, reading: { claim: () => () => true },
+            pager: { around: async () => ({ status: 'applied', anchor: {} }) },
+            expand: (record) => { if (record.groupId === 'h') helper.dataset.rowAddress = line; },
+            show: (record) => { asked.push(record.groupId); feed.append(record.root); } });
+        const lands = async (landing, target) => {
+            wake.remove();
+            assert.equal(await landing(), target);
+            assert.deepEqual(asked.splice(0).filter((id) => id !== 'w'), [], 'the outermost card alone');
+            assert.equal(wake.isConnected, true);
+        };
+        assert.deepEqual(['task:w', 'task:h', 'task:e'].map((address) => reveal.draws(address)), [true, true, true], 'its landings need no read');
+        assert.deepEqual([asked, wake.isConnected], [[], false]);
+        // One that left because nothing of its work is left to show keeps its address, and no landing finds it.
+        records.get('w').replyable = false;
+        assert.equal(reveal.draws('task:w'), false);
+        records.get('w').replyable = true;
+        await lands(() => reveal.exact('task:w'), wake);
+        await lands(() => reveal.exact('task:h'), helper);
+        await lands(() => reveal.exact('task:e'), wake);
+        await lands(() => reveal.exact(line), helper);
+        await lands(async () => (await reveal.task('w', () => true)).target, wake);
+        await lands(() => reveal.prepareReturn({ anchor: { cardChain: [{ taskId: 'w' }] } }, () => true), true);
+        const below = (className) => ({ anchor: { cardChain: [], fallbacks: [{ node: env.el('div', { className, dataset: { taskId: 'w' } }) }] } });
+        await lands(() => reveal.prepareReturn(below('chat-live-card'), () => true), true);  // by its work: a page read again draws a new node
+        // A message of that work he had below his line (its letter to another Ouroboros) stands by itself and brings no card.
+        wake.remove();
+        await reveal.prepareReturn(below('chat-bubble peer-letter-card'), () => true);
+        assert.deepEqual([asked, wake.isConnected], [[], false]);
     } finally { env.restore(); }
 });
 

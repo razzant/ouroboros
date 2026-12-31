@@ -13,11 +13,13 @@
 
 import { fmt, fmtInto, tr } from './i18n.js';
 import { bindDialogFocus } from './ui_interactions.js';
+import { bindDialogLayer } from './layers.js';
 import { bindScrollFade } from './scroll_fade.js';
 import { SHELL_ICONS } from './page_icons.js';
 import { getMessageActions } from './message_actions.js';
 import { mountChatMarkdown } from './chat_markdown.js';
 import { readAppText, readCardBody } from './chat_cards.js';
+import { failureSentence } from './harness_presentation.js';
 import { copyTextToClipboard, downloadBlobViaHostBridge } from './ui_helpers.js';
 import { extensionRoutePath, fetchJson } from './api_client.js';
 import { hostCall, isTelegramHost } from './host_telegram.js';
@@ -109,7 +111,7 @@ export async function cardFile(described, { doc, win, readCard = readCardBody, r
     pages = { componentsPage, appPage } } = {}) {
     let body;
     try { body = await readCard(described.id, Number(described.revision) || 0); } catch (error) {
-        return { refused: error?.status === 404 ? 'gone' : 'unreadable', reason: reasonOf(error) };
+        return { refused: error?.status === 404 ? 'gone' : 'unreadable', reason: failureSentence(error) };
     }
     if (!alive()) return { refused: 'closed' };
     const material = described.node?.isConnected ? described.node : null;
@@ -835,6 +837,7 @@ export function registerMessageShare({ registry = getMessageActions(), win = glo
         if (typeof dialog.showModal === 'function') dialog.showModal(); else dialog.setAttribute('open', '');
         current.disposeFocus = bindDialogFocus(dialog, { initialFocus: current.body, returnFocus, onEscape: () => close(),
             preventScroll: true });
+        current.disposers.push(bindDialogLayer(dialog, close));
         return true;
     }
 

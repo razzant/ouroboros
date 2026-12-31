@@ -1,0 +1,142 @@
+{
+  "id": "access",
+  "name": ["Права доступа и проверки", "Access and safety checks"],
+  "sub": [
+    "Ограничения на изменение системы и выбор действий для проверки перед запуском.",
+    "Control what Ouroboros may modify and which actions are checked before running."
+  ],
+  "min": 4,
+  "what": [
+    "Уровень доступа (`Access`) определяет, что Ouroboros может менять в собственном коде. Работу с вашими файлами уровень доступа не ограничивает: в задачах Ouroboros читает и меняет файлы и запускает команды. `Safety Supervisor` проверяет действия до запуска, а свои запреты вы пишете в `Your rules`.",
+    "The access level (`Access`) sets what Ouroboros may change in its own code. It does not limit your files: in tasks Ouroboros reads and edits files and runs commands. `Safety Supervisor` checks actions before they run, and your own bans go in `Your rules`."
+  ],
+  "need": [
+    [
+      "Для проверок действий и итогов нужны модели в `Settings` → `Models` или `Settings` → `Agents`.",
+      "Safety and result checks need models in `Settings` → `Models` or `Settings` → `Agents`."
+    ]
+  ],
+  "when": [
+    [
+      "Нужно запретить Ouroboros менять свой код или, наоборот, разрешить правки в главном коде и на этом компьютере.",
+      "You want to limit Ouroboros to your projects or allow edits to its own code and this computer."
+    ],
+    [
+      "Требуется отдельно настроить проверки для ваших задач и для фоновой работы.",
+      "You want separate check levels for your tasks and background work."
+    ],
+    [
+      "Нужно записать постоянные запреты обычными словами или включить второе мнение.",
+      "You want to write standing rules in plain words or add a second check."
+    ]
+  ],
+  "table": {
+    "title": ["Уровни доступа в самом Ouroboros", "Access levels for Ouroboros itself"],
+    "head": [
+      ["Уровень", "Level"],
+      ["Что Ouroboros может менять в себе", "What Ouroboros may change in itself"],
+      ["Проверка своих правок", "Self-edit check"]
+    ],
+    "rows": [
+      [
+        ["`Light`", "`Light`"],
+        ["Ничего, работает только с вашими проектами", "Nothing, it works only on your projects"],
+        ["Свой код менять нельзя", "Its own code stays locked"]
+      ],
+      [
+        ["`Advanced` (по умолчанию)", "`Advanced` (default)"],
+        ["Свои навыки и вспомогательный код", "Its skills and helper code"],
+        ["Проверка перед сохранением, ядро закрыто", "Review before saving, core locked"]
+      ],
+      [
+        ["`Pro`", "`Pro`"],
+        ["Также главный код самого Ouroboros", "Also its protected core code"],
+        ["Проверка перед сохранением", "Review before saving"]
+      ],
+      [
+        ["`Cyber Pro`", "`Cyber Pro`"],
+        ["Весь свой код и этот компьютер", "All of its own code and this computer"],
+        ["Проверка на своё усмотрение", "Checks when it decides"]
+      ]
+    ]
+  },
+  "steps": [
+    {
+      "t": ["Выберите уровень доступа", "Choose the access level"],
+      "p": [
+        "Откройте `Settings` → `Permissions and checks` и выберите уровень `Access` из таблицы выше. Повышение прав требует подтверждения и вступает в силу после `Restart`.",
+        "Open `Settings` → `Permissions and checks` and pick an `Access` level from the table above. Raising access asks you to confirm and takes effect after `Restart`."
+      ]
+    },
+    {
+      "t": ["Настройте проверки `Safety Supervisor`", "Choose what `Safety Supervisor` checks"],
+      "p": [
+        "В блоке `Who watches its actions` задайте проверки для ваших задач и фоновой работы. `Outgoing` проверяет исходящие действия, а `+ Commands` ещё и выбранные команды с правками.",
+        "Under `Who watches its actions`, set levels for your tasks and background work. `Outgoing` checks outgoing actions, while `+ Commands` also checks selected commands and edits."
+      ]
+    },
+    {
+      "t": ["Напишите свои правила", "Write your own rules"],
+      "p": [
+        "Откройте `Settings` → `Your rules`, впишите запреты обычным текстом и сохраните. А в `Permissions and checks` рядом настраиваются модель проверки, `Second check` и проверка итогов.",
+        "Open `Settings` → `Your rules`, write standing bans in plain words, and save. Nearby in `Permissions and checks`, you can set the supervisor model, `Second check`, and result checks."
+      ]
+    }
+  ],
+  "know": [
+    [
+      "На новой установке в `Access` выбран уровень `Advanced`, для ваших задач стоит `Outgoing`, для фоновой работы `+ Commands`, а `Second check` выключен.",
+      "Defaults on a fresh install: `Access` is `Advanced`, your tasks use `Outgoing`, background work uses `+ Commands`, and `Second check` is off."
+    ],
+    [
+      "Уровень `+ Commands` проверяет опасные команды и правки заранее, но не ограничивает запущенную программу при чтении файлов. Строгие запреты пишите в `Your rules`.",
+      "`+ Commands` inspects selected commands and edits before they run, but it does not restrict what running apps read. Put strict limits in `Your rules`."
+    ],
+    [
+      "Жёсткие правила в коде защищают главные файлы, даже если `Safety Supervisor` поставлен на `Off`. Вне `Cyber Pro` Ouroboros не может сам снизить защиту.",
+      "Built-in code rules protect core safety files even when `Safety Supervisor` is set to `Off`. Outside `Cyber Pro`, Ouroboros cannot lower its own checks."
+    ],
+    [
+      "`Second check` — повторная проверка другой моделью. Она запускается, только когда первая нашла риск, и не видит её вывода.",
+      "`Second check` is a second look by another model. It runs only when the first check finds a risk and does not see the first verdict."
+    ],
+    [
+      "`Results of your tasks` определяет, проверяют ли другие модели готовую работу: `Off` (нет), `Auto` (решает Ouroboros) или `Required` (каждый результат).",
+      "`Results of your tasks` sets whether other models review finished work: `Off` (no), `Auto` (Ouroboros decides) or `Required` (every result)."
+    ]
+  ],
+  "fix": [
+    {
+      "q": [
+        "Уровень доступа сменили, но права остались прежними",
+        "An access level change did not take effect yet"
+      ],
+      "a": [
+        "Новый уровень `Access` применяется только после перезапуска. Нажмите `Restart` в верхней панели чата или в настройках.",
+        "`Access` takes effect only after restarting Ouroboros. Click `Restart` in the chat header or on Settings Home."
+      ]
+    },
+    {
+      "q": [
+        "Проверка заблокировала обычную команду или сообщение",
+        "Safety checks blocked a normal command or message"
+      ],
+      "a": [
+        "Модель проверки посчитала шаг рискованным по общим правилам. Добавьте пояснение в `Your rules`, уточните запрос или переключите `Work you gave it` с `+ Commands` на `Outgoing`.",
+        "The supervisor flagged it under default rules. Add guidance in `Your rules`, clarify your request, or switch `Work you gave it` from `+ Commands` to `Outgoing`."
+      ]
+    },
+    {
+      "q": ["Проверка действий выдаёт ошибку модели или ключей", "Safety checks fail with model or key errors"],
+      "a": [
+        "Откройте `Supervisor model` в `Settings` → `Permissions and checks` и проверьте выбранную модель. Очистите выбор, чтобы работала модель `Light` или `Main`.",
+        "Open `Supervisor model` under `Settings` → `Permissions and checks` and check the selected model and keys, or clear it to use your working `Light` or `Main` model."
+      ]
+    }
+  ],
+  "rel": ["evolution", "skills", "models", "stop"],
+  "keys": [
+    "безопасность, надзор, цензор, песочница, блокировка, политика, аудит",
+    "security, guardrails, policy, restrictions, audit, trust level, protection"
+  ]
+}

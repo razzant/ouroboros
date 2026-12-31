@@ -20,14 +20,23 @@ from typing import Any, Dict, List, Optional
 from ouroboros.tools.arg_feedback import argument_refusal
 from ouroboros.tools.registry import ToolContext, ToolEntry
 
+_CHECKOUT_REVIEW = ("For a paid review of a registered source checkout, use "
+                    "review_change(subject='worktree', workspace_root='<its folder>').")
+
 
 def _handle_preflight_review(
     ctx: ToolContext, reviewer: str = "", commit_message: str = "", goal: str = "", scope: str = "",
     review_rebuttal: str = "", paths: Optional[List[str]] = None, deterministic_only: bool = False,
     source: str = "",
 ) -> str:
+    from ouroboros.deployment_policy import body_status
+    from ouroboros.launch_roots import packaged_body
     from ouroboros.tools.commit_gate import commit_preflight_choice_error, release_diagnostics
 
+    # Only a running package needs to inspect the target before source validation: Git might see an enclosing repo.
+    if packaged_body() and packaged_body(ctx.repo_dir):
+        return ("⚠️ PACKAGED_INSTALLATION: Ouroboros has no worktree or index here to look at. "
+                + body_status() + " " + _CHECKOUT_REVIEW)
     if deterministic_only:
         return json.dumps(release_diagnostics(ctx, paths, source), ensure_ascii=False, indent=2)
     reviewer = str(reviewer or "").strip()
@@ -43,16 +52,20 @@ def _handle_preflight_review(
                                  review_rebuttal=review_rebuttal)
 
 
-def _next_step() -> str:
+def _next_step(packaged: bool) -> str:
     from ouroboros.tools.review_helpers import cyber_review_authority
 
+    if packaged:  # its commit tools refuse, while a checkout that shares this data goes on with its own attempts
+        return ("This package has no checkout of its own, so it cannot commit. Recorded reviews stay readable here. "
+                "Continue a recorded commit attempt in its original source checkout. " + _CHECKOUT_REVIEW)
     if cyber_review_authority():
         return ("Cyber Pro: whether and how to commit is your judgment; findings, missing evidence and pending "
                 "operations stay recorded, and this is not a PASS.")
-    return ("When the edits are complete, run commit_reviewed(commit_message='...'): the deterministic checks, "
-            "applicable tests and panel precede the author decision. Choose test options per call; "
-            "preflight_reviewer='<enabled row>' optionally buys one early look first, from the same paid "
-            "allowance as the panel (a new panel wave keeps the last one; a matching earlier look is reused free).")
+    return ("For another checkout, select its repo_key. Only for Ouroboros's own body, use "
+            "commit_reviewed(commit_message='...'): free checks, applicable tests and panel before your decision. "
+            "Choose tests per call. Optional preflight_reviewer='<enabled row>' shares the panel's allowance "
+            "(the last new wave goes to the panel; a matching earlier look is free). If copy preparation was "
+            "stopped, check the attempt's reason before retrying.")
 
 
 def _predecessor_attempt_rows(ctx, canonical, repo_key, task_filter, tool_name="", wave_key=""):
@@ -186,6 +199,7 @@ def _handle_review_status(
     ctx: ToolContext, repo_key: str = "", tool_name: str = "", task_id: str = "",
     attempt: Optional[int] = None, include_raw: bool = False,
 ) -> str:
+    from ouroboros.launch_roots import packaged_body
     from ouroboros.review_ledger import ledger_root
     from ouroboros.review_state import make_repo_key
     from ouroboros.review_status_projection import build_review_projection, build_review_status_payload
@@ -218,7 +232,11 @@ def _handle_review_status(
         # commit gate reads it (canonical root, no migration); a filter for another checkout, another kind of review
         # or another task reads nothing more for it.
         projection.update(allowance_field(ctx, resolve_root_task_id(ctx), "commit_reviewed"))
-    payload = build_review_status_payload(projection, next_step=_next_step(), include_raw=include_raw)
+    packaged = packaged_body(repo_dir or None)
+    step = _next_step(packaged)
+    payload = build_review_status_payload(projection, next_step=step, include_raw=include_raw)
+    if packaged and (payload.get("review_reference") or {}).get("surface") == "commit":
+        payload["next_step"] = step  # a checkout's attempt: the commit it would go on to is refused here
     text = json.dumps(payload, ensure_ascii=False, indent=2)
     wave = payload.get("wave_record") or {}
     if (payload.get("review_reference") or {}).get("surface") == "result" and wave.get("aggregate"):
@@ -259,20 +277,19 @@ def _preflight_review_params() -> Dict[str, Any]:
 
 
 _PREFLIGHT_DESCRIPTION = (
-    "Optional paid early look at the system worktree by ONE named enabled catalog row, in the review pool or "
-    "not; deterministic_only is the free diagnostic form. Reads the system "
-    "worktree via review_change(subject=worktree, surface=preflight, reviewers=[reviewer]), also used by "
-    "commit_reviewed(preflight_reviewer=...). Informational, never a gate or an answer for the commit panel; "
-    "unchanged worktree reuses its settled record free; a new look spends the paid code-review allowance "
-    "review_change and the commit panel share. No tests here. commit_reviewed runs applicable tests. "
+    "Optional paid early look at the system worktree by ONE enabled catalog row, in the review pool or not: "
+    "review_change(subject=worktree, surface=preflight, reviewers=[reviewer]), as in "
+    "commit_reviewed(preflight_reviewer=...). It neither gates nor replaces the panel. A task stop or deadline during "
+    "copying ends the call. An unchanged worktree reuses its settled record free; a new look spends "
+    "the code-review allowance shared with review_change and the panel. No tests here. "
     "deterministic_only=True requires source=worktree|index and returns free release diagnostics plus a separately "
     "labelled worktree book balance instead. Returns a review record or the free diagnostic JSON."
 )
 
 _REVIEW_STATUS_DESCRIPTION = (
-    "Read-only checkout review status; a change, result or skill attempt adds its own record (`wave_record`) "
-    "and its $0 read (`wave_reader`). Includes recorded Continue predecessors "
-    "(`predecessor_attempts_gap` names any not read), the last matching attempt's block reason and guidance; "
+    "Read-only status for the system checkout or repo_key. Change, result and skill: `wave_record` and $0 "
+    "`wave_reader`. Includes Continue predecessors (`predecessor_attempts_gap` names any not read), the last "
+    "matching block reason (including interrupted commit preparation) and guidance; "
     "the newest preflight look (`preflight`) and whether the worktree "
     "moved since it (`stale_from_edit`, its editor when a tool recorded the edit); where this drive keeps the "
     "retired advisory lane's and obligation layer's rows (`advisory_run_archive`, `obligation_archive`, history "

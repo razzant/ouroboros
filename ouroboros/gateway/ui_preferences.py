@@ -14,25 +14,35 @@ gets an empty 304; identical bytes on a fresh read let it skip parsing and norma
 """
 from __future__ import annotations
 
+import asyncio
 import copy
 import hashlib
 import json
 import logging
 import pathlib
+import threading
+import weakref
 from contextlib import contextmanager
+from itertools import islice
 from typing import Any
 
+from starlette.concurrency import run_in_threadpool
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
+from ouroboros.contracts.chat_id_policy import WEB_UI_CHAT_ID
 from ouroboros.extension_ui_validation import WIDGET_START_MODES
 from ouroboros.installation_stop import confirm_absent
+from ouroboros.platform_layer import IS_WINDOWS
 from ouroboros.store import StoreError
-from ouroboros.gateway._helpers import json_error, request_drive_root, request_json_or
-from ouroboros.utils import atomic_write_json, read_json_dict
+from ouroboros.gateway._helpers import json_error, request_drive_root, request_json_or, run_sync_to_completion
+from ouroboros.utils import atomic_write_json, read_json_dict, read_json_strict, read_text_across_replace
 
 log = logging.getLogger(__name__)
 _READ_HEADERS = {"Cache-Control": "private, no-store"}
+# Only holders and waiters keep a lock alive. A contended lock itself retains its loop.
+_POST_LOCKS: weakref.WeakValueDictionary = weakref.WeakValueDictionary()
+_POST_LOCKS_GUARD = threading.Lock()
 
 DEFAULT_UI_PREFERENCES: dict[str, Any] = {
     "widget_order": [],
@@ -158,7 +168,7 @@ def _preferences_lock(path: pathlib.Path):
 
     lock_path = path.with_name(path.name + ".lock")
     path.parent.mkdir(parents=True, exist_ok=True)
-    fd = acquire_exclusive_file_lock(lock_path, timeout_sec=4.0)
+    fd = acquire_exclusive_file_lock(lock_path, timeout_sec=4.0, recover_released=True)
     if fd is None:
         raise TimeoutError(f"could not lock UI preferences: {lock_path}")
     try:
@@ -317,13 +327,13 @@ def _normalize_preferences(
             raise ValueError("project_seen_revision must be an object of {project_id: revision}")
         else:
             cleaned: dict[str, int] = {}
-            for pid, revision in list(value.items())[:_MAX_PROJECT_CURSORS]:
-                key = str(pid or "").strip()[:_MAX_PROJECT_ID_LENGTH]
-                if not key:
+            for pid, revision in islice(value.items(), _MAX_PROJECT_CURSORS):
+                key = str(pid or "").strip()
+                if not key or len(key) > _MAX_PROJECT_ID_LENGTH:  # a prefix can be another room
                     continue
                 try:
                     cleaned[key] = max(0, int(revision or 0))
-                except (TypeError, ValueError):
+                except (TypeError, ValueError, OverflowError):
                     raise ValueError("project_seen_revision values must be integers")
             prefs["project_seen_revision"] = cleaned
     if "main_seen_revision" in raw:
@@ -372,40 +382,94 @@ def _merged(intervals: Any) -> list[list[int]]:
     return merged
 
 
-def _room_cursors(drive_root: Any, prefs: dict) -> dict[int, tuple[int, int]]:
-    """``{chat_id: (read cursor, room revision)}`` for Main and every reserved Project."""
+def _room_revision(drive_root: Any, chat_id: int) -> int:
+    """The dialogue store owns the count. A Project's registry row can carry an old import value."""
     from ouroboros import dialogue_store
-    from ouroboros.projects_registry import list_reserved_projects
 
-    revisions = {room["chat_id"]: int(room.get("revision") or 0) for room in dialogue_store.rooms(drive_root)}
-    seen = prefs.get("project_seen_revision") or {}
-    cursors = {1: (int(prefs.get("main_seen_revision") or 0), revisions.get(1, 0))}
-    for project in list_reserved_projects(drive_root):
-        chat = int(project.get("chat_id") or 0)
-        cursors[chat] = (int(seen.get(str(project.get("id") or "")) or 0), revisions.get(chat, 0))
-    return cursors
+    room = dialogue_store.room(drive_root, chat_id)
+    revision = 0 if room is None else room.get("revision")
+    if type(revision) is not int or revision < 0:
+        raise StoreError("invalid room revision")
+    return revision
 
 
-def _record_shared_reads(drive_root: Any, prefs: dict, addresses: list[str]) -> None:
-    """Add each wholly shown message's room revisions above that room's cursor, then drop what
-    each room's own cursor now covers. A room the store or registry does not name keeps its facts."""
+def _shared_revisions(drive_root: Any, addresses: list[str]) -> dict[int, set[int]]:
+    """Only a resolved row's own stamp says where it counted. Group before looking up any room."""
     from ouroboros.chat_chain import resolve_row
 
-    cursors = _room_cursors(drive_root, prefs)
-    ahead = {key: _merged(value) for key, value in (prefs.get("read_ahead_revisions") or {}).items()}
-    for address in addresses:
-        row, _resolution = resolve_row(drive_root, address)  # a store that cannot answer raises: 503
+    stamped: dict[int, set[int]] = {}
+    for address in dict.fromkeys(addresses):
+        try:
+            row, _resolution = resolve_row(drive_root, address)
+        except OverflowError as exc:
+            raise ValueError("shared_read chat id is out of range") from exc
         stamp = (row or {}).get("room_revisions")
-        for chat, revision in (stamp.items() if isinstance(stamp, dict) else ()):
-            cursor, held = cursors.get(int(chat), (0, 0)) if str(chat).lstrip("-").isdigit() else (0, 0)
-            if type(revision) is int and cursor < revision <= held:
-                ahead[str(chat)] = _merged([*ahead.get(str(chat), []), [revision, revision]])
-    for chat, spans in list(ahead.items()):
-        cursor = cursors.get(int(chat), (0, 0))[0] if chat.lstrip("-").isdigit() else 0
-        ahead[chat] = [[max(lo, cursor + 1), hi] for lo, hi in spans if hi > cursor]
-        if not ahead[chat]:
-            del ahead[chat]
-    prefs["read_ahead_revisions"] = ahead
+        if not isinstance(stamp, dict):
+            continue
+        for key, revision in stamp.items():
+            if type(revision) is not int or revision <= 0:
+                continue
+            try:
+                chat = int(key)
+            except (TypeError, ValueError):
+                continue
+            if 0 < chat < 2**63 and str(chat) == key:  # visible, canonical SQLite room id
+                stamped.setdefault(chat, set()).add(revision)
+    return stamped
+
+
+def _merge_reads(drive_root: Any, prefs: dict, incoming: dict, addresses: list[str]) -> None:
+    """Merge under the preferences lock. Read each addressed room once, after resolving the rows."""
+    from ouroboros.projects_registry import read_mark_rooms
+
+    stamped = _shared_revisions(drive_root, addresses) if addresses else {}
+    held: dict[int, int] = {}
+    requested = incoming.pop("project_seen_revision", {})
+    try:
+        projects, reserved = read_mark_rooms(drive_root, requested, stamped.keys() - {WEB_UI_CHAT_ID})
+    except (ValueError, OSError, StoreError, RecursionError) as exc:
+        raise StoreError("cannot verify the Project address") from exc
+    if requested:
+        seen = prefs["project_seen_revision"]
+        for pid, revision in requested.items():  # keep the request's insertion order at the cursor bound
+            chat = projects.get(pid)
+            if chat is None or not WEB_UI_CHAT_ID < chat < 2**63:  # a legacy Project cannot read Main
+                continue
+            held[chat] = _room_revision(drive_root, chat)
+            seen[pid] = max(seen.get(pid, 0), min(revision, held[chat]))
+        if len(seen) > _MAX_PROJECT_CURSORS:
+            prefs["project_seen_revision"] = dict(list(seen.items())[-_MAX_PROJECT_CURSORS:])
+    main = incoming.pop("main_seen_revision", None)
+    if main is not None:
+        # Main's cursor alone tolerates an unavailable store. A shared read must be retryable.
+        current = (_room_revision(drive_root, WEB_UI_CHAT_ID) if WEB_UI_CHAT_ID in stamped
+                   else main_room_revision(drive_root))
+        if current is not None:
+            held[WEB_UI_CHAT_ID] = current
+            prefs["main_seen_revision"] = max(prefs["main_seen_revision"] or 0, min(main, current))
+
+    ahead = prefs["read_ahead_revisions"]
+    chats = list(stamped)
+    chats.extend(chat for chat in held if chat not in stamped and str(chat) in ahead)
+    for chat in chats:
+        if chat == WEB_UI_CHAT_ID:
+            cursor = prefs["main_seen_revision"] or 0
+        elif chat in reserved:
+            cursor = prefs["project_seen_revision"].get(reserved[chat], 0)
+        else:
+            continue
+        visible = held[chat] if chat in held else _room_revision(drive_root, chat)
+        cursor = min(cursor, visible)
+        key = str(chat)
+        spans = ahead.get(key, [])
+        additions = [[rev, rev] for rev in stamped.get(chat, ()) if cursor < rev <= visible]
+        if additions:
+            spans = _merged([*spans, *additions])
+        remaining = [[max(lo, cursor + 1), hi] for lo, hi in spans if hi > cursor]
+        if remaining:
+            ahead[key] = remaining
+        else:
+            ahead.pop(key, None)
 
 
 def read_ahead_spans(drive_root: Any, chat_id: Any) -> list[list[int]]:
@@ -420,9 +484,7 @@ def read_ahead_spans(drive_root: Any, chat_id: Any) -> list[list[int]]:
 def main_room_revision(drive_root: Any) -> int | None:
     """Main's room revision in the dialogue store (its standalone messages), None while unreadable."""
     try:
-        from ouroboros import dialogue_store
-
-        return max(0, int((dialogue_store.room(drive_root, 1) or {}).get("revision") or 0))
+        return _room_revision(drive_root, WEB_UI_CHAT_ID)
     except Exception:
         return None
 
@@ -431,6 +493,8 @@ def _read_preferences_bytes(path: pathlib.Path) -> bytes | None:
     """Read a regular file once; only confirmed absence returns None."""
     try:
         if path.is_file():
+            if IS_WINDOWS:  # an open can meet a concurrent replace even when both versions are intact
+                return read_text_across_replace(path).encode("utf-8")
             return path.read_bytes()
     except FileNotFoundError:
         pass
@@ -442,6 +506,12 @@ def _read_preferences_bytes(path: pathlib.Path) -> bytes | None:
 def _stored_preferences(path: pathlib.Path) -> dict[str, Any]:
     """Saved preferences; ``None`` from the read (absent, unreadable or no object) is the defaults."""
     return _preferences_of(read_json_dict(path))
+
+
+def _preferences_to_change(path: pathlib.Path) -> dict[str, Any]:
+    """What a write starts from. A read that failed raises its ``OSError``: from the defaults the write would keep its
+    own group and lose every other choice. A damaged file holds none of them, and starts anew."""
+    return _preferences_of(read_json_strict(path, anew=True))
 
 
 def _preferences_of(stored: dict[str, Any] | None) -> dict[str, Any]:
@@ -464,14 +534,34 @@ def record_model_recent(drive_root: Any, model: str, use_local: bool = False) ->
     route = {key: choice[key] for key in ("model", "use_local")}
     path = pathlib.Path(drive_root) / "state" / "ui_preferences.json"
     with _preferences_lock(path):
-        prefs = _stored_preferences(path)
+        prefs = _preferences_to_change(path)
         prefs["model_recents"] = [route, *(item for item in prefs["model_recents"] if item != route)][:_MAX_MODEL_RECENTS]
         atomic_write_json(path, prefs, trailing_newline=True)
 
 
+def _read_preferences(path: pathlib.Path, asked: set[str],
+                      memo: tuple[bytes, str] | None) -> tuple[Response, tuple[bytes, str] | None]:
+    """Read, normalize and encode in the pool. Only the loop updates the app's validator and warning state."""
+    data = _read_preferences_bytes(path)
+    if data is None:
+        return JSONResponse(_preferences_of(None), headers=_READ_HEADERS), None
+    digest = hashlib.sha256(data).digest()
+    if memo is not None and memo[0] == digest and memo[1].removeprefix("W/") in asked:
+        tag = memo[1]
+    else:
+        stored = json.loads(data.decode("utf-8"))
+        if not isinstance(stored, dict):
+            raise ValueError("saved preferences must be a JSON object")
+        response = JSONResponse(_preferences_of(stored), headers=_READ_HEADERS)
+        tag = f'W/"{hashlib.sha256(response.body).hexdigest()}"'
+        if tag.removeprefix("W/") not in asked:
+            response.headers["ETag"] = tag
+            return response, (digest, tag)
+    return Response(status_code=304, headers={**_READ_HEADERS, "ETag": tag}), (digest, tag)
+
+
 async def api_ui_preferences_get(request: Request) -> Response:
-    drive_root = request_drive_root(request)
-    path = pathlib.Path(drive_root) / "state" / "ui_preferences.json"
+    path = request_drive_root(request) / "state" / "ui_preferences.json"
     # Compare named tags weakly. A wildcard does not identify a copy the client holds.
     asked = {
         item.strip().removeprefix("W/")
@@ -480,26 +570,7 @@ async def api_ui_preferences_get(request: Request) -> Response:
     } if request.method == "GET" else set()
     state = request.app.state
     try:
-        data = _read_preferences_bytes(path)
-        if data is None:
-            state.ui_preferences_unreadable = False
-            return JSONResponse(_preferences_of(None), headers=_READ_HEADERS)
-        digest = hashlib.sha256(data).digest()
-        # The last proven snapshot: file digest and response tag, never either body.
-        memo = getattr(state, "ui_preferences_etag", None)
-        if memo is not None and memo[0] == digest and memo[1].removeprefix("W/") in asked:
-            tag = memo[1]
-        else:
-            stored = json.loads(data.decode("utf-8"))
-            if not isinstance(stored, dict):
-                raise ValueError("saved preferences must be a JSON object")
-            response = JSONResponse(_preferences_of(stored), headers=_READ_HEADERS)
-            tag = f'W/"{hashlib.sha256(response.body).hexdigest()}"'
-            state.ui_preferences_etag = (digest, tag)
-            if tag.removeprefix("W/") not in asked:
-                response.headers["ETag"] = tag
-                state.ui_preferences_unreadable = False
-                return response
+        response, memo = await run_in_threadpool(_read_preferences, path, asked, getattr(state, "ui_preferences_etag", None))
     except (OSError, ValueError, TypeError, OverflowError, RecursionError):
         # The defaults stand in for a saved file that cannot be read, or that may exist where it cannot be looked up
         # (without rewriting its bytes); they are not owner choices (Costs starts no widget on them).
@@ -507,14 +578,26 @@ async def api_ui_preferences_get(request: Request) -> Response:
             state.ui_preferences_unreadable = True
             log.warning("Could not load UI preferences %s", path, exc_info=True)
         return JSONResponse({**DEFAULT_UI_PREFERENCES, "unreadable": True}, headers=_READ_HEADERS)
+    if memo is not None:
+        state.ui_preferences_etag = memo  # file digest and response tag, never either body
     state.ui_preferences_unreadable = False
-    return Response(status_code=304, headers={**_READ_HEADERS, "ETag": tag})
+    return response
 
 
 async def api_ui_preferences_post(request: Request) -> JSONResponse:
     body = await request_json_or(request, None)
     if not isinstance(body, dict):
         return json_error("request body must be a JSON object", 400)
+    # Queue in body order before dispatch. The file lock covers other writers but cannot order workers.
+    root = request_drive_root(request)
+    with _POST_LOCKS_GUARD:
+        lock = _POST_LOCKS.setdefault((asyncio.get_running_loop(), root), asyncio.Lock())
+    async with lock:
+        return await run_sync_to_completion(_post_preferences, root, body)
+
+
+def _post_preferences(drive_root: pathlib.Path, body: dict) -> JSONResponse:
+    """One worker owns the locked merge and the notification after a successful write, even on cancellation."""
     shared = body.pop("shared_read", None)
     unknown = sorted(set(body) - _KNOWN_KEYS)
     if unknown:
@@ -526,14 +609,13 @@ async def api_ui_preferences_post(request: Request) -> JSONResponse:
     if shared is not None and (not isinstance(shared, list) or len(shared) > _MAX_SHARED_READS
                                or any(not isinstance(item, str) or not item.startswith("row:") for item in shared)):
         return json_error(f"shared_read must be a list of at most {_MAX_SHARED_READS} row addresses", 400)
-    drive_root = request_drive_root(request)
-    path = pathlib.Path(drive_root) / "state" / "ui_preferences.json"
+    path = drive_root / "state" / "ui_preferences.json"
     changed = [group for group in ("contributions", "model_pins") if group in body]
     try:
         visibility = _contribution_visibility_ops(body)
         pins = _model_pin_ops(body)
         with _preferences_lock(path):
-            prefs = _stored_preferences(path)
+            prefs = _preferences_to_change(path)
             incoming = _normalize_preferences(body, fill_defaults=False)
             for group in ("voice", "contributions"):
                 if group in incoming:
@@ -552,29 +634,8 @@ async def api_ui_preferences_post(request: Request) -> JSONResponse:
                 if len(kept) > _MAX_MODEL_PINS:
                     raise ValueError(f"at most {_MAX_MODEL_PINS} models can be pinned; unpin one first")
                 prefs["model_pins"] = kept
-            if "project_seen_revision" in incoming:
-                from ouroboros.projects_registry import get_project
-
-                merged = dict(prefs.get("project_seen_revision") or {})
-                for project_id, requested in incoming.pop("project_seen_revision").items():
-                    project = get_project(drive_root, project_id)
-                    if project is None:
-                        continue
-                    current = max(0, int(project.get("visible_revision") or 0))
-                    acknowledged = min(max(0, int(requested or 0)), current)
-                    merged[project_id] = max(int(merged.get(project_id) or 0), acknowledged)
-                if len(merged) > _MAX_PROJECT_CURSORS:
-                    # Bound retained cursors by insertion order; active-only writes
-                    # ensure tombstones/unknown ids are not newly admitted here.
-                    merged = dict(list(merged.items())[-_MAX_PROJECT_CURSORS:])
-                prefs["project_seen_revision"] = merged
-            if "main_seen_revision" in incoming:
-                requested = incoming.pop("main_seen_revision")
-                current = main_room_revision(drive_root) if requested is not None else None
-                if current is not None:
-                    # Never past what Main holds, never backwards; an unreadable store moves nothing.
-                    stored = prefs.get("main_seen_revision")
-                    prefs["main_seen_revision"] = max(int(stored or 0), min(requested, current))
+            if shared or "project_seen_revision" in incoming or "main_seen_revision" in incoming:
+                _merge_reads(drive_root, prefs, incoming, shared or [])
             if "widget_size" in incoming:
                 # Merge by card: a write names only the cards it changes, a null value
                 # deletes one, a null map clears them all. A changed key moves last,
@@ -588,17 +649,10 @@ async def api_ui_preferences_post(request: Request) -> JSONResponse:
                         sizes[key] = size
                 prefs["widget_size"] = dict(list(sizes.items())[-_MAX_WIDGET_SIZE_ITEMS:])
             prefs.update(incoming)
-            if shared:
-                _record_shared_reads(drive_root, prefs, list(dict.fromkeys(shared)))
-            elif prefs.get("read_ahead_revisions") and ("project_seen_revision" in body or "main_seen_revision" in body):
-                try:  # a cursor ACK drops what it now covers; an unreadable store or registry keeps every read fact
-                    _record_shared_reads(drive_root, prefs, [])
-                except (StoreError, OSError, ValueError):
-                    pass
             atomic_write_json(path, prefs, trailing_newline=True)
     except ValueError as exc:
         return json_error(str(exc), 400)
-    except TimeoutError as exc:
+    except OSError as exc:  # busy, not read or not written: nothing was saved
         return json_error(str(exc), 503)
     except StoreError as exc:
         return json_error(f"dialogue history unavailable: {exc}", 503)

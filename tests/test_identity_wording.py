@@ -33,7 +33,6 @@ def test_live_task_message_marker_uses_my_human_wording(tmp_path):
         )
         rendered[provenance] = lines[0]
     assert all("human" not in text for text in rendered.values()), rendered
-    assert rendered[PROVENANCE_INDEPENDENT_TASK].startswith(
-        "[Message from independent task t-source]")
+    assert rendered[PROVENANCE_INDEPENDENT_TASK].startswith("[Note from another work of mine: work t-source; context only,")
     assert rendered["ancestor_task"].startswith("[Message from ancestor task t-source]")
     assert rendered[""] == rendered["ancestor_task"], "unknown provenance keeps the tree fallback"

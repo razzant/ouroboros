@@ -722,7 +722,7 @@ def test_safety_pause_does_not_end_the_loop_or_replay_a_tool(tmp_path, monkeypat
                 {"source": "ddgs", "backend": "ddgs", "model": ""},
             ],
         })
-        monkeypatch.setattr(search, "_search_target", lambda *_: {"api_key": "synthetic-key"})
+        monkeypatch.setattr(search, "_search_target", lambda *_: {"provider": "openrouter", "api_key": "synthetic-key"})
         monkeypatch.setattr(search, "_web_search_ddgs", lambda *_: pytest.fail("paid refusal entered fallback"))
         monkeypatch.setattr(queue_observation, "dispatch_probe", lambda *_: {
             "generation": "repaired", "budget_root_fences": [], "members": {}})
@@ -830,7 +830,7 @@ def test_safety_pause_does_not_end_the_loop_or_replay_a_tool(tmp_path, monkeypat
     else:
         monkeypatch.setattr(review_pause, "live_detached_operations", lambda _: ["synthetic-review"])
         monkeypatch.setattr(owner_wait, "park_owner_pause_warm", park)
-        monkeypatch.setattr(owner_wait, "consume_warm_resume", lambda _ctx: True)
+        monkeypatch.setattr(owner_wait, "consume_warm_resume", lambda *_a: True)  # one that raises is asked again for ever
         result, usage, _trace = _run(loop, registry, tmp_path, task_id)
     assert len(parks) == (1 if path == "warm" else 0)
     assert result == "finished"
@@ -908,7 +908,7 @@ def test_a_raw_authority_refusal_after_a_written_file_parks_the_whole_batch_and_
     monkeypatch.setattr(search, "resolve_web_search_route", lambda **_: {"source": "auto", "unavailable": [], "legs": [
         {"source": "openrouter", "backend": "openrouter_server_tool", "model": "test/search"},
         {"source": "ddgs", "backend": "ddgs", "model": ""}]})
-    monkeypatch.setattr(search, "_search_target", lambda *_: {"api_key": "synthetic-key"})
+    monkeypatch.setattr(search, "_search_target", lambda *_: {"provider": "openrouter", "api_key": "synthetic-key"})
     monkeypatch.setattr(search, "_web_search_ddgs", lambda *_: pytest.fail("a refused paid leg entered the fallback"))
     monkeypatch.setattr(queue_observation, "dispatch_probe", lambda *_: {
         "generation": "repaired", "budget_root_fences": [], "members": {}})

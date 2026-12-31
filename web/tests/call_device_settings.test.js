@@ -50,7 +50,7 @@ test('leaving a retained form stops its test but keeps the controls bound for re
     let resolve, stopped = 0;
     const f = fixture(() => new Promise(done => { resolve = done; }));
     const track = () => Object.assign(new EventTarget(), { stop() { stopped++; } });
-    const levelShown = path => f.env.dispatchEvent(new CustomEvent('ouro:settings-page-shown', { detail: { path, place:'skills' } }));
+    const levelShown = path => f.env.dispatchEvent(new CustomEvent('ouro:settings-page-shown', { detail: { path } }));
     try {
         f.click('mic');
         levelShown('skill/live_conversation');
@@ -71,6 +71,15 @@ test('leaving a retained form stops its test but keeps the controls bound for re
         resolve({getTracks:() => [track()]});
         await settle();
         assert.equal(stopped, 2);
+
+        f.root.rects = [{}];
+        f.click('mic');
+        f.root.closest = selector => (selector === '[data-leaving]' ? {} : null);  // the window folds away, its page still drawn
+        f.env.dispatchEvent(new CustomEvent('ouro:page-shown', { detail: { page: 'chat' } }));
+        assert.equal(currentHolder(), null, 'the closing press ends the test, a prompt still open too');
+        resolve({getTracks:() => [track()]});
+        await settle();
+        assert.equal(stopped, 3, 'a permission that comes late starts nothing');
     } finally { f.restore(); }
 });
 
@@ -115,4 +124,29 @@ test('a cancelled microphone test cannot attach to the next test while audio res
         contexts[1].finishResume(); await settle();
         assert.equal(contexts[1].analysers,1);
     } finally { contexts.forEach(context => context.finishResume()); f.restore(); }
+});
+
+test('a camera test that cannot open the camera says the camera; the microphone test keeps the microphone’s words', async () => {
+    const track = Object.assign(new EventTarget(), {stop() {}});
+    let failure = {name:'NotAllowedError'};
+    const f = fixture(async () => { if (failure) throw failure; return {getTracks:() => [track]}; });
+    const status = () => f.node('[data-call-device-status]').textContent;
+    let holder;
+    try {
+        f.click('camera'); await settle();
+        assert.equal(status(), 'Camera access was denied. Allow it in your browser or system settings.');
+        failure = {name:'NotFoundError'};
+        f.click('camera'); await settle();
+        assert.equal(status(), 'No camera is available. Connect one and try again.');
+        f.click('mic'); await settle();
+        assert.equal(status(), 'No microphone is available. Connect one and try again.');
+        failure = {name:'NotAllowedError'};
+        f.click('mic'); await settle();
+        assert.equal(status(), 'Microphone access was denied. Allow it in your browser or system settings.');
+        // Another holder of the camera is named as written, in the camera's sentence.
+        failure = null;
+        holder = await acquire({kind:'camera', owner:'live-call', label:'Live Conversation', keepWhenHidden:true});
+        f.click('camera'); await settle();
+        assert.equal(status(), 'The camera is in use by Live Conversation.');
+    } finally { holder?.release?.(); f.restore(); }
 });

@@ -27,6 +27,7 @@ import {
     normalizeProfileName,
     promptProfileName,
     quotaSummary,
+    removeAccountConfirmBody,
     refreshActionKind,
     refreshActionLabel,
     runtimeActionLabel,
@@ -36,6 +37,7 @@ import {
     unreadFacets,
     harnessFamilyMarkup,
     refreshHarnessStatus,
+    vendorCredentialRetainedNotice,
     verificationBadge,
     wakeDaemon,
 } from '../modules/harness_accounts.js';
@@ -64,8 +66,10 @@ import {
     submitLoginInput,
 } from '../modules/harness_login_cards.js';
 import { applyPayload, currentPayload, pendingMisses } from '../modules/i18n.js';
+import { escapeHtmlAttr } from '../modules/utils.js';
 import { setup } from './dashboard_dom_fixture.js';
 import { Stub, settle } from './helpers/settings_dom.js';
+import { overlaid } from './helpers/overlay_page.js';
 
 test('account actions stack at the app shell compact breakpoint', () => {
     const css = readFileSync(new URL('../style.css', import.meta.url), 'utf8')
@@ -408,6 +412,7 @@ test('stale quota does not become a current percentage beside its typed gap', ()
         exhausted: false,
         resetsAt: '',
         tone: 'muted',
+        quoted: 'next poll is paced',
     });
 });
 
@@ -1897,6 +1902,36 @@ test('Settings explicit Connect recreates a cached controller disposed by recove
     }
 });
 
+test('Settings signs ChatGPT in as setup does: its ordinary page in the desktop app, a code in a browser, the other way beside once the engine has said which it is', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const prior = { document: globalThis.document, window: globalThis.window, fetch: globalThis.fetch };
+    for (const [bridge, way, flow, other] of [[{ pywebview: { api: {} } }, 'browser_callback', 'chatgpt', 'Sign in with a code'],
+        [{}, 'device_auth', 'chatgptDeviceCode', 'Sign in without a code']]) {
+        const { elements, doc, win } = mountSection();
+        const asked = [];
+        Object.assign(globalThis, { document: doc, window: Object.assign(doc.defaultView = win, bridge), fetch: async (url, init = {}) => {
+            if (init.method === 'POST') asked.push([url, JSON.parse(init.body)]);
+            return fakeResponse(200, { job_id: 'invented-job', job: { state: 'waiting_for_input' },
+                ...(init.method === 'POST' ? {} : { deviceCode: { flow, verificationUrl: 'https://auth.example/', userCode: '' } }) });
+        } });
+        const store = createClaudexorStatusStore({ doc, fetchImpl: async () => fakeResponse(200, {
+            daemon: { state: 'running', runtime: {} }, harnesses: [{ id: 'codex' }], profiles: { profiles: [] }, quota: [] }) });
+        try {
+            await initHarnessAccounts({ store });
+            await startLogin('codex', '');
+            assert.deepEqual(asked, [['/api/claudexor/login', { harness: 'codex', login_flow: way }]]);
+            assert.doesNotMatch(elements['harness-login-card'].innerHTML, /data-login-other-way/, way);
+            t.mock.timers.tick(3000);
+            for (let i = 0; i < 60; i += 1) await Promise.resolve();
+            assert.ok(elements['harness-login-card'].innerHTML.includes(`data-login-other-way>${other}<`), way);
+        } finally {
+            destroyHarnessAccounts();
+            store.dispose();
+            Object.assign(globalThis, prior);
+        }
+    }
+});
+
 // ---------------------------------------------------------------------------
 // Provenance invariants carried over from the pre-store panel (9 review
 // rounds), re-bound to the store-oriented structure: daemonAnswered /
@@ -2005,10 +2040,10 @@ test('a lower pin under a newer engine is never promised to activate', () => {
     assert.ok(!/keeps serving/.test(gap.text), gap.text);
     assert.match(gap.text, /[Aa]gent accounts were not read/);
     assert.match(gap.text, /pins older Claudexor 4\.3\.0/);
-    // Recovery-only facts still ride the line, which never turns green; the action stays plain Connect.
+    // A recovery still rides the line, which never turns green; the action stays plain Connect.
     const recovering = daemonStatusLine({ ...read, daemon: { ...read.daemon, servingMode: 'recovery_only' } }, {});
     assert.equal(recovering.tone, 'warn');
-    assert.match(recovering.text, /Recovery only; product work is not admitted/);
+    assert.match(recovering.text, /Claudexor is recovering after its start and takes no new work until it is ready\. This page updates by itself\.$/);
     assert.equal(runtimeActionLabel(read), 'Connect');
 });
 
@@ -2039,6 +2074,31 @@ test('the server says where the engine stands after going back, in place of the 
     const plain = { daemon: { state: 'stale', runtime: { state: 'ready', version: '4.3.0' } } };
     assert.match(daemonStatusLine(plain, {}).text, /It starts automatically on the next login or delegated run\.$/);
     assert.equal(runtimeActionLabel({ daemon: { runtime: { state: 'update_available' } } }), 'Update & connect');
+});
+
+test('a live agent daemon that does not answer is not called stopped; a stopped one keeps its words', () => {
+    const line = (daemon) => {
+        const snapshot = { daemon: { state: 'stale', runtime: { state: 'ready', version: '4.3.0' }, ...daemon } };
+        const { tone, text } = serviceBannerLine({ snapshot, reads: { catalog: 'not_read', accounts: 'not_read', quota: 'not_read' },
+            error: '', loading: false, everSettled: true, unavailableNote: () => ({ tone: 'muted', text: 'a general gap' }) });
+        return [tone, text];
+    };
+    const silent = 'Claudexor 4.3.0 is installed; the agent daemon is running but not answering yet.';
+    const stopped = 'Claudexor 4.3.0 is installed; the agent daemon is not running.';
+    assert.deepEqual(line({ self_started: true }), ['muted', `${silent} Ouroboros checks again by itself.`]);
+    assert.deepEqual(line({ self_started: true, engine_standing: 'It stands.' }), ['muted', `${silent} It stands.`]);
+    // Nobody here can see the process of an engine that something else started: the line claims no running engine.
+    for (const state of ['stale', 'unreachable']) {
+        assert.deepEqual(line({ state, self_started: false, silent: true }),
+            ['muted', 'Claudexor 4.3.0 is not answering. Ouroboros checks again by itself.'], state);
+    }
+    assert.equal(line({ state: 'unreachable', silent: false })[0], 'error');
+    assert.deepEqual(line({ state: 'unreachable', self_started: true, silent: false }),
+        ['muted', `${silent} Ouroboros checks again by itself.`]);
+    assert.equal(line({ state: 'foreign_daemon', self_started: true, silent: false })[0], 'warn');
+    for (const daemon of [{ self_started: false, silent: false }, {}]) {
+        assert.deepEqual(line(daemon), ['muted', `${stopped} It starts automatically on the next login or delegated run.`]);
+    }
 });
 
 test('every stopped line says the server standing in place of its local guess, and keeps its words without one', () => {
@@ -2152,6 +2212,48 @@ test('a facet that failed without the aggregate hearing it is still reported', (
     assert.equal(daemonStatusLine(neverAsked, {}).tone, 'ok');
 });
 
+test('an account keeps its name, its e-mail and the engine\'s words as written, and none is asked of the translator', () => {
+    const wrapper = (profile_id, display_name) => ({ profile: { harness_id: 'codex', profile_id, display_name },
+        identity: { email: 'quill@private.test', plan: 'pro' }, status: { verification: 'passed', verification_source: 'vendor',
+            last_verified_at: new Date(Date.now() - 5 * 60_000).toISOString() } });
+    const payload = { quota: [], quota_absences: [{ subject: { harness: 'codex', subject_id: 'first' }, reason: 'refresh_failed', detail: 'Settings' },
+        { subject: { harness: 'codex', subject_id: 'second' }, reason: 'rate_limited', detail: 'Quill: HTTP 429' }],
+    profiles: { profiles: [wrapper('first', 'Settings'), wrapper('second', 'Quill')],
+        accountPools: [{ harness_id: 'codex', next_up: { kind: 'profile', profileId: 'quill-second' } }] } };
+    const rows = accountRows(payload);
+    const { page, asked } = overlaid(() => harnessFamilyMarkup({ harness: 'codex', label: 'Codex', rows, status: familyStatus(rows) }, payload));
+    assert.deepEqual(asked.filter((key) => /quill/i.test(key)), []);
+    assert.deepEqual(page.querySelectorAll('strong').map((node) => node.textContent), ['Settings', 'Quill']);
+    assert.equal(page.querySelector('[data-harness-toggle]').getAttribute('aria-label'), 'Use Settings in rotation');
+    assert.deepEqual(page.querySelectorAll('.meta-fact').slice(0, 4).map((node) => node.textContent),
+        ['Usage refresh failed · Settings', 'Pro', 'quill@private.test', 'checked 5m ago'], 'the English line is as it was');
+    for (const key of ['Use {name} in rotation', 'Next up: {name}', 'Usage refresh failed', 'Usage check rate-limited', 'Pro', 'checked {n}m ago']) {
+        assert.ok(asked.includes(key), `${key} is asked for`);
+    }
+});
+
+test('an error the engine gives rides in the service line and the account notices as a value: only their own words are asked for', () => {
+    const reads = { catalog: 'failed', accounts: 'ok', quota: 'ok' }, error = 'quill: /Users/quill/broken';
+    const daemon = (state, extra = {}) => daemonStatusLine({ daemon: { state, ...extra }, reads }).text;
+    const said = () => [
+        daemon('running', { last_error: error }), daemon('unreachable', { last_error: error }), daemon('running', { ownership_problem: error }),
+        daemon('stale', { runtime: { state: 'error', last_error: error } }),
+        daemon('unreachable', { last_error: error, runtime: { state: 'update_staged', staged_version: '6.10.0' } }),
+        daemon('unreachable', { last_error: error, engine_version: '6.10.0', runtime: { state: 'newer_serving', target_version: '6.9.0' } }),
+        serviceBannerLine({}, { wakeError: error }).text,
+        daemon('running', { servingMode: 'recovery_only', store: { migration: { phase: 'importing', currentPartition: 'quill-room', completedPartitions: 1, totalPartitions: 2, processedBytes: 1, totalBytes: 2 } } }),
+        removeAccountConfirmBody('Quill', 'Codex'),
+        vendorCredentialRetainedNotice({ vendorCredentialDisposition: { owner: 'vendor', state: 'left_unchanged', scope: 'os_user' } }, 'Quill', 'Codex'),
+    ];
+    const { page, asked } = overlaid(() => said().map((line) => `<p>${escapeHtmlAttr(line)}</p>`).join(''));
+    assert.deepEqual(page.children.map((node) => node.textContent), said(), 'each sentence reads as it did');
+    assert.deepEqual(asked.filter((key) => /quill/i.test(key)), []);
+    for (const key of ['Claudexor is running, but {names} were not read{failure}. What those cover is unknown.', 'agents',
+        'This daemon home is not managed from here: {problem}', 'Claudexor needs repair: {error}. {next}',
+        'Connect retries automatically. Agents were not read.', 'Could not start the agent daemon: {error}',
+        'Claudexor is moving its saved data to a new format after its start: {done} of {all} parts, {read} of {size} MiB. It takes no new work until it is ready. This page updates by itself.']) assert.ok(asked.includes(key), `${key} is asked for`);
+});
+
 test('a partial refusal is not announced as a dead daemon', () => {
     // The aggregate reports `unreachable` whenever ANY read refused, so the
     // status line printed red "Daemon unreachable" directly above the account
@@ -2193,6 +2295,38 @@ const WAKE_UP = {
     config_dir: '/home/agent', harnesses: [], profiles: {}, quota: [],
     reads: { catalog: 'ok', accounts: 'ok', quota: 'ok' },
 };
+
+test('a press whose recovery outlasted the wait reads as a recovery, never as a failed start', async () => {
+    const { elements, doc, win } = mountSection();
+    const priorDoc = globalThis.document;
+    const priorWin = globalThis.window;
+    globalThis.document = doc;
+    globalThis.window = win;
+    let statusBody = WAKE_STILL_DOWN;
+    const store = createClaudexorStatusStore({
+        fetchImpl: async (url, init = {}) => {
+            if ((init.method || 'GET') !== 'POST') return fakeResponse(200, statusBody);
+            statusBody = { ...WAKE_UP, daemon: { ...WAKE_UP.daemon, servingMode: 'recovery_only' },
+                reads: { catalog: 'failed', accounts: 'failed', quota: 'failed' },
+                facets: Object.fromEntries(['catalog', 'accounts', 'quota'].map((name) => [name, { error: 'daemon_recovery_only' }])) };
+            return fakeResponse(503, { error: 'daemon_recovery_only: still recovering', code: 'daemon_recovery_only' });
+        },
+        doc,
+    });
+    const banner = () => elements['agents-service-banner'].textContent;
+    try {
+        assert.equal(await initHarnessAccounts({ store }), true);
+        await store.refresh();
+        await wakeDaemon();
+        assert.match(banner(), /^Claudexor is recovering after its start/);
+        assert.doesNotMatch(banner(), /Could not start the agent daemon|daemon_recovery_only/);
+    } finally {
+        await destroyHarnessAccounts();
+        store.dispose();
+        globalThis.document = priorDoc;
+        globalThis.window = priorWin;
+    }
+});
 
 test('the wake is a store method: single-flighted and serialized against the poll in both orders', async () => {
     // Two writers, two orders — now both inside the ONE store, which is what

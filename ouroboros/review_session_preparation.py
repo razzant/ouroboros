@@ -12,7 +12,7 @@ import logging
 import math
 import subprocess
 import uuid
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from fractions import Fraction
 from pathlib import Path
@@ -20,6 +20,8 @@ from typing import Any, Callable, Dict, Optional
 
 from ouroboros.deadline_utils import bounded_seconds
 from ouroboros.delegate_start_instructions import HOST_FACTS_INSTRUCTION, SHARED_ENVIRONMENT_INSTRUCTION
+from ouroboros.launch_roots import packaged_body
+from ouroboros.review_copy_write import TIME_OVER, CopyWatch
 from ouroboros.route_spec import is_model_context_selector
 from ouroboros.triad_review import default_output_contract, request_output_shape
 
@@ -47,9 +49,11 @@ def render_review_session_prompt(request: Any, slot: Any, task: str) -> str:
     ))
 
 
-# Claudexor 6.7.0's HTTP body reader defaults to 10 MiB for runs and thread turns. Its catalog only
-# declares some harnesses' text limits. Recheck at an engine pin: too high brings back HTTP 413 for
-# busy rooms; too low sends more of the discussion by file.
+# Claudexor through 6.12.0 uses the same 10 MiB HTTP body limit to create or look up runs and thread
+# turns. Its catalog only declares some harnesses' text limits. Recheck all four routes at an engine
+# pin: too high brings back HTTP 413 for busy rooms; too low sends more of the discussion by file.
+# ``delegate_accepted.decide_unclaimed`` uses this bound to prove a larger request was never accepted:
+# before lowering it here, give that proof a bound of its own.
 ENGINE_POST_BODY_BYTES = 10 * 1024 * 1024
 # What a turn's body carries beside its prompt and instructions: options, paths, the execution grant, a schema.
 _POST_OPTIONS_BYTES = 64 * 1024
@@ -281,6 +285,32 @@ def review_first_start_window(window: Optional[float], opened_at: float, now: Ca
         _FIRST_START_WINDOW.reset(token)
 
 
+SEAT_REGISTRATION_WAIT_SEC = 300.0
+
+
+@contextmanager
+def outwait_peers(state: Dict[str, Any]):
+    """The seats of a wave start together and queue for the same registration locks, each held over a durable write:
+    on a slow disk the last of them outlasts an ordinary start's wait and is sent nothing, while its peers answer for
+    minutes. So a seat waits longer, counted from its first such lock (its own code copy, however long it took to
+    write, spends none of it), until its start is on record (``state``). A seat with
+    a window of its own keeps the ordinary wait: its request's limit is set before the last of these locks."""
+    import time
+
+    from ouroboros.delegate_custody_usage import registration_wait
+
+    until: Optional[float] = None
+
+    def left() -> float:
+        nonlocal until
+        if until is None:
+            until = time.monotonic() + SEAT_REGISTRATION_WAIT_SEC
+        started = state.get("pending_invocation_id") or state.get("delegated_run_id")
+        return 0.0 if started or first_start_remaining() is not None else until - time.monotonic()
+    with registration_wait(left):
+        yield
+
+
 def first_start_remaining() -> Optional[Fraction]:
     reading = _FIRST_START_WINDOW.get()
     if reading is None:
@@ -387,7 +417,8 @@ def prepare_review_session_request(invocation: Any, route: Any, *,
                                    source_root: Any = None, delivery_facts: Optional[dict] = None,
                                    gateway: Any = None, capabilities: Optional[dict] = None,
                                    admitted_context: Optional[dict] = None) -> Dict[str, Any]:
-    """Prepare the request; a remote result seat fits text with its final map before the paid boundary.
+    """Prepare the request; a remote seat of a result or an installed body fits its text with its final map before the
+    paid boundary.
 
     ``shape`` is the seat's run shape (read-only unless its configured access is
     writable); a writable seat names its private checking copy in ``execution``
@@ -445,6 +476,17 @@ def prepare_review_session_request(invocation: Any, route: Any, *,
         run_request, route_id=route.route_id, gateway=gateway, capabilities=catalog)
     remote = bool(getattr(gateway, "stages_workspace", False))
     remote_sources = getattr(invocation, "host_sources", None) if remote else None
+    plan = getattr(invocation, "surface", None) == "plan_review"
+    task, drive = invocation.task_id or "review", str(source_root or facts.get("data_root") or "")
+    # An installed body (``uv tool install``) is its installer's folder: a seat that reads it in place gets no page
+    # there. The page stays in the task's store, as a plan's does; a remote engine is sent it beside the staged copy,
+    # as a result seat's pages are.
+    installed = not plan and not (execution or {}).get("workspaceRoot") and packaged_body(root)
+    if installed and remote and not remote_sources:
+        from ouroboros.artifacts import task_artifact_dir_path
+
+        remote_sources = {"_host_inputs": [], "_result_source": {
+            "neutral": False, "task_id": task, "drive": drive, "store": str(task_artifact_dir_path(drive, task))}}
     if remote_sources:
         run_request["_host_inputs"] = copy.deepcopy(remote_sources["_host_inputs"])
         run_request["_result_source"] = dict(remote_sources["_result_source"])
@@ -484,7 +526,6 @@ def prepare_review_session_request(invocation: Any, route: Any, *,
         # the instructions page first, and the prompt only when they cannot make room. A plan page stays in the task's
         # store at an absolute path, read there or, managed, from its copy (``plan_work_copy``): nothing is written
         # into the project or the seat's copy.
-        plan = getattr(invocation, "surface", None) == "plan_review"
 
         def fits():
             if bounded and _turn_chars(run_request) > budget:
@@ -498,13 +539,12 @@ def prepare_review_session_request(invocation: Any, route: Any, *,
             return True
 
         if not fits():
-            task, drive = invocation.task_id or "review", str(source_root or facts.get("data_root") or "")
             kept = _kept_instruction_chars(shape.access != "readonly")
             laid_out = ((not bounded or len(prompt) + kept <= budget)
                         and session_post_bytes(prompt, kept) <= ENGINE_POST_BODY_BYTES)
             first = plan and (len(run_request["instructions"]) > kept or laid_out)
             for key in ("instructions", "prompt") if first else _page_order(run_request):
-                run_request[key], source, _ = _page_turn_part(run_request, key, task, drive, local=plan)
+                run_request[key], source, _ = _page_turn_part(run_request, key, task, drive, local=plan or installed)
                 facts.setdefault("turn_sources", {})[key] = source
                 if fits():
                     break
@@ -517,6 +557,108 @@ def prepare_review_session_request(invocation: Any, route: Any, *,
             serialized = json.dumps(run_request, ensure_ascii=False)
             facts.update(first_send_chars=len(serialized), first_send_bytes=len(serialized.encode("utf-8")))
     return run_request
+
+
+def _review_author_stop(source, *, replay=False, propagate_busy=False):
+    """Live intent (including retry aliases) and terminal cancellation on the actual sender's task."""
+    from ouroboros.review_custody import review_stop_cause
+    from ouroboros.review_operation import current_review_operation, operation_stop_state
+    from ouroboros.tool_access_paths import canonical_data_root
+
+    if not getattr(source, "task_id", ""):
+        return ""
+    from ouroboros.owner_pause import _member_coordinates
+
+    _, tree, task = _member_coordinates(source)
+    probe = {"propagate_busy": True} if propagate_busy else {}
+    if cause := review_stop_cause(source, tree_root_id=tree if tree != task else "", **probe):
+        return cause
+    # A replay can share a wave with another task's decision. Never borrow that operation's cached Stop.
+    operation = None if replay else current_review_operation()
+    stopped = (operation.control(strict_current=True, **probe) if operation is not None
+               else operation_stop_state(canonical_data_root(source), source.task_id, **probe))
+    return {"cancelled": "stopped", "unknown": "stop_unreadable"}.get(stopped, stopped)
+
+
+def _author_stop_now(source) -> str:
+    """``_review_author_stop``'s question for a wait that repeats it: this task's own Stop or Wrap up (both are listed
+    before anyone acts on them), Restart, a Stop above it and a settled cancellation. It opens no task document and
+    waits for no busy store; what it cannot read ends nothing, and the send asks again, strictly."""
+    from ouroboros.cancel_intents import active_intent
+    from ouroboros.cancel_stop_observation import live_stop_reason
+    from ouroboros.delegate_recovery import owner_restart_in_progress
+    from ouroboros.owner_pause import _member_coordinates
+    from ouroboros.store import acquisition_budget
+    from ouroboros.tool_access_paths import canonical_data_root
+
+    _, tree, task = _member_coordinates(source)
+    if not task:
+        return ""
+    root = canonical_data_root(source)
+    if active_intent(root, task) is not None:
+        return "stopped"
+    if owner_restart_in_progress(root):
+        return "owner_restart"
+    with acquisition_budget(0):
+        return "stopped" if live_stop_reason(root, task, tree_root_id=tree) in ("cancelled", "task_cancelled") else ""
+
+
+def require_replay_author(source, *, interrupted=False, propagate_busy=False):
+    """Only this original author's confirmed Stop can explain a cancelled launch wait."""
+    from ouroboros.review_execution import ReviewRouteUnavailable
+
+    cause = _review_author_stop(source, replay=True, propagate_busy=propagate_busy)
+    if cause and (not interrupted or cause == "stopped"):
+        raise ReviewRouteUnavailable("The owning task no longer admits this review start's replay.",
+                                     code="review_replay_author_fenced")
+
+
+def require_review_start_current(launch_source, *, continuing=False, replay_source=None, propagate_busy=False, interrupted=False):
+    """At handoff or egress a selected successor uses its deciding task, a replay its original task."""
+    if replay_source is not None:
+        return require_replay_author(replay_source, interrupted=interrupted, propagate_busy=propagate_busy)
+    cause = _review_author_stop(launch_source, replay=interrupted, propagate_busy=propagate_busy)
+    if interrupted and cause != "stopped":
+        return
+    if cause:
+        raise _start_refused(cause, continuing)
+
+
+def _start_refused(cause: str, continuing: bool) -> Exception:
+    from ouroboros.review_execution import ReviewRouteUnavailable
+
+    if continuing:
+        return ReviewRouteUnavailable("The deciding task no longer admits this continuation's send.",
+                                      code="review_continuation_author_fenced")
+    return ReviewRouteUnavailable(f"The owning task does not admit this review start ({cause}).", code=cause)
+
+
+def continuation_window_ended() -> Exception:
+    """Only a confirmed local closure can replace the original uncertainty about this start."""
+    from ouroboros.review_execution import ReviewRouteUnavailable
+
+    reason = "this continuation's original review window ended before its recorded start was sent"
+    refusal = ReviewRouteUnavailable(f"{reason}; a POST now could begin new work, so its outcome stays unknown and "
+                                     "it is never re-posted", code="continuation_window_ended")
+    refusal.if_unsent = (refusal.code, "The original review window ended. This continuation was never sent.")
+    return refusal
+
+
+def continuation_budget_refusal(admission: dict) -> Exception:
+    """Keep the payer's fence and remedy even when the claim sender proves nothing left."""
+    from ouroboros.review_execution import ReviewRouteUnavailable
+    from ouroboros.tools.review_helpers import review_wave_binding_fence
+
+    fence, remedy = review_wave_binding_fence(admission)
+    unread = admission.get("reason") == "billing_authority_unavailable"
+    reason = fence if unread else "known spend has reached the " + fence
+    retry = f"To review again, {remedy} first."
+    refusal = ReviewRouteUnavailable(
+        f"{reason}, so this continuation's recorded start was not POSTed: its outcome stays unknown, its key and "
+        f"bytes kept, and no collection re-posts it. {retry}",
+        code="continuation_billing_authority_unavailable" if unread else "continuation_budget_insufficient")
+    refusal.if_unsent = (refusal.code, f"{reason}. This continuation was never sent. {retry}")
+    return refusal
 
 
 def fresh_review_seconds(*, frozen: Optional[int] = None, remote: bool = False) -> Optional[int]:
@@ -538,6 +680,59 @@ def fresh_review_seconds(*, frozen: Optional[int] = None, remote: bool = False) 
     if frozen is not None and frozen > seconds:
         raise _deadline_exhausted_error("the recorded review start no longer fits the remaining window")
     return seconds
+
+
+def review_copy_watch(invocation: Any, launch_source: Any, data_root: Any, *, remote: bool = False,
+                      end: Optional[float] = None) -> CopyWatch:
+    """The code copy written for ``invocation``'s send ends with a Stop or Wrap up of the task that sends it, or with
+    the time of that send: a first send's task deadline and the seat's own window, a continuation's ``end``
+    (``time.monotonic()``). Each gives the answer it gives at the send."""
+    import time
+
+    from ouroboros.review_execution import ReviewRouteUnavailable, _deadline_exhausted_error
+    from ouroboros.review_session_custody import _review_start_clock, continuation_send
+
+    continuing = continuation_send(invocation)
+
+    def control() -> str:
+        with suppress(Exception):  # an unread Stop hides no ended time
+            if cause := _author_stop_now(launch_source):
+                return cause
+        if end is not None and end <= time.monotonic():
+            return "execution_deadline"
+        try:
+            if not continuing:
+                _review_start_clock(invocation)  # by the calendar: a window's clock stands while the machine sleeps
+            fresh_review_seconds(remote=remote)
+        except ReviewRouteUnavailable:
+            return "execution_deadline"
+        return ""
+
+    def refusal(watch: CopyWatch) -> Exception:
+        if watch.ended != TIME_OVER:
+            return _start_refused(watch.cause, continuing)
+        if end is not None and end <= time.monotonic():
+            return continuation_window_ended()
+        return _deadline_exhausted_error("the review's time ran out while the reviewer's code copy was being written; "
+                                         "its unfinished copy is kept, nothing was sent")
+
+    return CopyWatch(f"{getattr(invocation, 'reviewer', '') or 'The reviewer'}'s code copy", data_root=data_root,
+                     task_id=str(getattr(launch_source, "task_id", "") or ""), control=control,
+                     progress=getattr(invocation, "progress", None), refusal=refusal)
+
+
+def seat_checking(gateway: Any, invocation: Any, launch_source: Any, custody_drive: Any, *, root: str, route: Any,
+                  shape: Any, use_thread: bool, facts: Dict[str, Any], delivery_facts: Dict[str, Any]) -> Dict[str, Any]:
+    """The private copy and binding of one writable seat's first start (``review_checking.session_checking``), named by
+    its ``invocation``: a thread refreshes its own copy, a run gets a copy per operation."""
+    from ouroboros.review_checking import session_checking
+
+    remote = bool(getattr(gateway, "stages_workspace", False))
+    return session_checking(
+        gateway, custody_drive=custody_drive, task_id=invocation.task_id, operation_id=str(invocation.operation_id or ""),
+        root=root, source=invocation.checking_source, shape=shape, route_id=route.route_id, facts=facts,
+        thread_seat=f"{invocation.surface}:{invocation.slot_id}" if use_thread else "", thread_id=invocation.thread_id,
+        delivery_facts=delivery_facts, watch=review_copy_watch(invocation, launch_source, custody_drive, remote=remote))
 
 
 def review_poll_window(timeout_sec: Optional[float], generation_end: Optional[float], *, fresh_credit: bool) -> float:
@@ -672,7 +867,7 @@ def _fit_remote_result_turn(request, original, render, facts):
 
 @contextmanager
 def prepare_review_transfer(gateway, request, invocation_id, facts):
-    """Hold a fresh remote result's staged transfer through launch; a replay uses its saved request."""
+    """Hold a fresh remote seat's staged transfer (``_result_source``) through launch; a replay uses its saved request."""
     if not request.get("_result_source"):
         yield None
         return

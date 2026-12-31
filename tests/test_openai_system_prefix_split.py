@@ -11,7 +11,7 @@ system message while the mutable rest rides as ONE ``[SYSTEM NOTICE]`` message.
 Production seams under test — each docstring names the line a guard would catch:
 
 * ``llm_messages.split_leading_system_prefix`` — the pure projection and every shape it
-  must leave alone (its guard clauses, the whitespace-tail filter, both placements).
+  must leave alone (its guard clauses, the whitespace-tail filter, every placement).
 * ``llm_openai_compatible._OpenAICompatibleLaneMixin._build_remote_kwargs`` — the
   ``_project_openai_family_system`` call (``openai_family_route`` gate →
   ``project_declared_system_prefix``), placed BEFORE the direct/OpenRouter split.
@@ -49,6 +49,7 @@ from ouroboros.llm_attempt import openai_family_model, openai_family_route
 from ouroboros.llm_messages import (
     HOST_CONTEXT_NOTICE_AFTER_TASK,
     HOST_CONTEXT_NOTICE_BEFORE_TASK,
+    HOST_CONTEXT_NOTICE_IN_SYSTEM,
     SHARED_HEAD_KEY,
     STABLE_PREFIX_BLOCKS_KEY,
     SYSTEM_PREFIX_SPLIT_PLACEMENTS,
@@ -70,7 +71,7 @@ _OPENAI_FAMILY_ROUTES = [
 ]
 _OTHER_FAMILY_ROUTES = [
     ("anthropic/claude-opus-5", _OPENROUTER),
-    ("google/gemini-3.8-flash", _OPENROUTER),
+    ("x-ai/grok-4.7", _OPENROUTER),
     ("deepseek::deepseek-v4", {"DEEPSEEK_API_KEY": "unused"}),
     ("openai-compatible::gpt-6", {"OPENAI_COMPATIBLE_API_KEY": "unused",
                                   "OPENAI_COMPATIBLE_BASE_URL": "https://compat.invalid/v1"}),
@@ -242,8 +243,9 @@ def test_openai_family_route_never_admits_a_compatible_server_serving_the_family
 # ---------------------------------------------------------------------------
 def test_declared_system_prefix_is_left_whole_on_every_other_family(subtests, monkeypatch):
     """Catches ``openai_family_route`` admitting too much: a predicate returning True for
-    an Anthropic/Gemini OpenRouter id, direct DeepSeek or an OpenAI-compatible server
-    would split these systems and stamp ``wire_layout``. Also catches the
+    an Anthropic or Grok OpenRouter id, direct DeepSeek or an OpenAI-compatible server
+    would split these systems and stamp ``wire_layout`` (Gemini on OpenRouter has a copy of its
+    own: ``tests/test_gemini_closed_prefix.py``). Also catches the
     ``_copy_messages_with_cache_policy`` pop: the declaration must not reach these wires."""
     for model, env in _OTHER_FAMILY_ROUTES:
         with subtests.test(model=model, env=env), monkeypatch.context() as monkeypatch:
@@ -372,9 +374,8 @@ def test_every_undeclared_or_degenerate_shape_stays_whole_on_the_openai_family(s
             messages = _UNSPLIT_SHAPES[shape]()
             before = copy.deepcopy(messages)
 
-            projected, moved = split_leading_system_prefix(messages)
-            assert moved == 0
-            assert projected == before and messages == before
+            for placement in SYSTEM_PREFIX_SPLIT_PLACEMENTS:
+                assert split_leading_system_prefix(messages, placement=placement) == (before, 0) and messages == before
 
             client = LLMClient(api_key="unused")
             target = _target(monkeypatch, client, "openai/gpt-6-sol", _OPENROUTER)
@@ -429,7 +430,8 @@ def test_keep_marked_keeps_only_leading_marked_blocks_as_separate_system_items(s
     that carries its own marker stays a separate system item (its explicit breakpoint is
     written and looked up on its own); the first unmarked block ends the extension, and
     without ``keep_marked`` the declared count alone decides (the implicit-only routes)."""
-    for placement in SYSTEM_PREFIX_SPLIT_PLACEMENTS:
+    for placement, header in zip(SYSTEM_PREFIX_SPLIT_PLACEMENTS, (
+            HOST_CONTEXT_NOTICE_BEFORE_TASK, HOST_CONTEXT_NOTICE_AFTER_TASK, HOST_CONTEXT_NOTICE_IN_SYSTEM), strict=True):
         with subtests.test(placement=placement):
             messages = _declared()
             before = copy.deepcopy(messages)
@@ -439,8 +441,8 @@ def test_keep_marked_keeps_only_leading_marked_blocks_as_separate_system_items(s
             assert (moved, plain_moved) == (1, 2)
             assert [_system_texts(message) for message in kept[:2]] == [[STABLE], [MEMORY]]
             assert all(message["content"][0]["cache_control"] == {"type": "ephemeral"} for message in kept[:2])
-            assert [_system_texts(message) for message in plain[:1]] == [[STABLE]] and plain[1]["role"] != "system"
-            header = HOST_CONTEXT_NOTICE_AFTER_TASK if placement == "after_task" else HOST_CONTEXT_NOTICE_BEFORE_TASK
+            assert [_system_texts(message) for message in plain[:1]] == [[STABLE]]
+            assert (plain[1]["role"] == "system") is (placement == "in_system")
             assert _notice(header, EVIDENCE) in [message["content"] for message in kept]
             assert _notice(header, MEMORY, EVIDENCE) in [message["content"] for message in plain]
             # An unmarked block between ends the extension: nothing after it is kept.
@@ -560,8 +562,43 @@ def test_after_task_placement_puts_a_developer_notice_right_after_the_first_user
 
     with pytest.raises(ValueError, match="unknown system prefix placement"):
         split_leading_system_prefix(messages, placement="sideways")
-    assert set(SYSTEM_PREFIX_SPLIT_PLACEMENTS) == {"before_task", "after_task"}
-    assert HOST_CONTEXT_NOTICE_BEFORE_TASK != HOST_CONTEXT_NOTICE_AFTER_TASK
+    assert set(SYSTEM_PREFIX_SPLIT_PLACEMENTS) == {"before_task", "after_task", "in_system"}
+    assert len({HOST_CONTEXT_NOTICE_BEFORE_TASK, HOST_CONTEXT_NOTICE_AFTER_TASK, HOST_CONTEXT_NOTICE_IN_SYSTEM}) == 3
+
+
+@pytest.mark.parametrize("handbook", [False, True])
+@pytest.mark.parametrize("cut", [False, True])
+def test_in_system_placement_ends_the_leading_items_with_the_changing_block(cut, handbook):
+    """Pins the ``in_system`` branch of ``split_leading_system_prefix`` and the count it leaves on the send's target:
+    every item and row is the default placement's but one, the changing block, now the last system item under a header of
+    its own. The request counts the items really sent before it, resident memory's two and the handbook's too, never the
+    declared blocks. Only Claude Code takes the option: to Codex the same target sends what it always sent."""
+    from ouroboros.claudexor_model_source import CACHE_OPTIONS_KEY
+    from ouroboros.llm_claudexor import _request
+
+    messages = _resident(**({} if cut else {"chars": 0})) + [{"role": "assistant", "content": "ack"}]
+    if handbook:
+        messages[0]["content"].insert(1, {"type": "text", "text": "handbook"})
+        messages[0][STABLE_PREFIX_BLOCKS_KEY] += 1
+    before, ahead = copy.deepcopy(messages), 2 + cut + handbook
+
+    (inside, moved), (default, _moved) = (split_leading_system_prefix(messages, **kwargs) for kwargs in (
+        {"placement": "in_system"}, {}))
+    assert messages == before and moved == 1
+    assert inside[ahead] == {"role": "system", "content": _notice(HOST_CONTEXT_NOTICE_IN_SYSTEM, EVIDENCE)}
+    assert default[ahead] == {"role": "user", "content": _notice(HOST_CONTEXT_NOTICE_BEFORE_TASK, EVIDENCE)}
+    assert [*inside[:ahead], *inside[ahead + 1:]] == [*default[:ahead], *default[ahead + 1:]]
+    assert [row["role"] for row in inside] == ["system"] * (ahead + 1) + ["user", "assistant"]
+
+    for source, role in (("claude", "system"), ("codex", "user")):
+        target = {**_codex_target(), "source": source, CACHE_OPTIONS_KEY: ["cacheSystemMessages"]}
+        payload = _request(target, messages, None, dict(_CODEX_PARAMETERS))
+        count = {"cacheSystemMessages": ahead} if role == "system" else {}
+        assert payload["options"] == {"reasoningEffort": "high", **count}
+        assert payload["messages"][ahead]["role"] == role and len(payload["messages"]) == ahead + 3
+        assert target["wire_layout"] == {"system_prefix_split": True, "moved_blocks": 1,
+                                         **({"shared_system_rows": ahead} if count else {})}
+    assert messages == before
 
 
 # ---------------------------------------------------------------------------
@@ -593,7 +630,7 @@ def test_round_two_wire_extends_round_one_byte_for_byte_under_one_session(monkey
     assert round1["messages"][2] == round2["messages"][2], "the notice is byte-identical across rounds"
     assert round1["tools"] == round2["tools"]
     assert round1["extra_body"]["session_id"] == round2["extra_body"]["session_id"]
-    for header in (HOST_CONTEXT_NOTICE_BEFORE_TASK, HOST_CONTEXT_NOTICE_AFTER_TASK):
+    for header in (HOST_CONTEXT_NOTICE_BEFORE_TASK, HOST_CONTEXT_NOTICE_AFTER_TASK, HOST_CONTEXT_NOTICE_IN_SYSTEM):
         assert not any(ch.isdigit() for ch in header), "no clocks, hashes or ids in the notice"
 
 

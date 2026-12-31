@@ -200,7 +200,7 @@ def test_room_stamps_follow_full_readers_across_tail_metadata_refill(tmp_path, m
     monkeypatch.setattr(mi, "_FILL_ROWS", batch)
     assert mi.fill_tail(tmp_path, lambda: True) == {"state": "pending", "items": batch}
     partial = store.tail_state()
-    assert partial["source"]["meta"] == 16 and not partial["complete"] and mi.tail_owed(tmp_path)
+    assert partial["source"]["meta"] == mi._META_VERSION and not partial["complete"] and mi.tail_owed(tmp_path)
     check(filling=True)
     assert store.tail_state() == partial
     assert mi.fill_tail(tmp_path, lambda: False) == {"state": "done", "items": 1}
@@ -338,6 +338,23 @@ def test_bound_owner_messages_are_the_project_source_refs(tmp_path):
     assert any(facts.projects_by_source_key.values())
 
 
+def test_a_lens_reads_legacy_spellings_an_effect_refuses():
+    from ouroboros.project_dialogue import lens_bindings
+    from ouroboros.store_bindings import room_address
+
+    rooms = {"exact": 101, "text": " 101 ", "cut": 101.5, "flag": True, "blank": "", "word": "room", "list": [101]}
+    rows = {name: {"task_id": name, "project_chat_id": chat} for name, chat in rooms.items()}
+    rows.update(missing={"task_id": "missing"}, null=None)
+
+    def lens(chat):
+        return [row["task_id"] for row in lens_bindings(rows, chat)]
+
+    assert lens(101) == lens("101") == ["exact", "text", "cut"]
+    assert lens(1) == ["flag"] and lens(0) == lens(None) == ["blank", "missing"]
+    assert lens("room") == lens([101]) == []
+    assert [name for name, chat in rooms.items() if room_address(chat)] == ["exact"]
+
+
 def test_a_binding_naming_its_project_by_a_numeric_string_is_read_alike_by_every_reader(tmp_path):
     """A binding naming its Project by a numeric string (a legacy spelling the store keeps; its writers now store an
     integer): the ordinary read, the room's last position and a task page's selection take the opening it names alike
@@ -356,13 +373,78 @@ def test_a_binding_naming_its_project_by_a_numeric_string_is_read_alike_by_every
     opening = shared.msg("2026-09-05T00:01:00+00:00", "Open it again later", client_message_id="late-opening")
     dialogue_store.append(tmp_path, "chat", opening)
     ref, _words = owner_row_source(opening)
-    save_bindings(tmp_path, {"bindings": {"t-late": {"task_id": "t-late", "project_id": project["id"],
-                                                     "project_chat_id": str(room), "source_ref": ref}}})
+    binding = {"task_id": "t-late", "project_id": project["id"], "project_chat_id": str(room), "source_ref": ref}
+    save_bindings(tmp_path, {"bindings": {"t-late": binding}})
     whole = list(chat_chain.iter_room_rows(tmp_path, str(room)))
     assert [row["text"] for _a, row, _p in whole] == ["the work", "Open it again later"]
     assert chat_chain.last_room_position(tmp_path, str(room)) == whole[-1][2]
     found = chronicle_task_coverage.task_rows(tmp_path, str(room), ["t-late"])
     assert [(a["row_sha256"], p) for a, _r, p in found] == [(a["row_sha256"], p) for a, _r, p in whole]
+    # A dated display can still select that opening beside a malformed legacy binding.
+    save_bindings(tmp_path, {"bindings": {"t-late": binding, "null": None}})
+    assert list(chat_chain.iter_room_rows(tmp_path, room, period={"from": opening["ts"]})) == whole[1:]
+
+
+@pytest.mark.parametrize("period", [None, {"from": "2026-09-01T00:05:00+00:00"}])
+def test_one_room_read_places_openings_and_answers_by_the_same_map(tmp_path, monkeypatch, period):
+    from ouroboros import store_bindings
+    from ouroboros.owner_relay import owner_row_source
+
+    chat = shared.world(tmp_path, activate=False)["alpha"]
+    opening = next(row for _, row, _ in chat_chain.iter_rows(tmp_path) if row.get("client_message_id") == "m1")
+    ref, text = owner_row_source(opening)
+    move = {"task_id": "t2", "project_id": "alpha", "project_chat_id": chat, "source_ref": ref, "source_text": text}
+    current = store_bindings._current
+
+    def move_after_read(*args):
+        rows = current(*args)
+        store_bindings.bind(tmp_path, move, {"source_ref": ref})
+        return rows
+
+    def shown():
+        return [row["text"] for _, row, _ in chat_chain.iter_room_rows(tmp_path, chat, period=period)]
+
+    before = shown()
+    assert shared.ORIGIN in before and "bound work" in before and text not in before
+    with monkeypatch.context() as patch:
+        patch.setattr(store_bindings, "_current", move_after_read)
+        assert shown() == before
+    assert {text, "a long reply\n## with a heading"} <= set(shown())
+    _, origins, _, _ = chat_chain.room_keys(tmp_path, chat, binding=move)
+    assert [entry.row for entry in origins.values()] == [opening]
+
+
+def test_a_display_keeps_its_last_map_but_an_outbound_choice_needs_current_bindings(tmp_path, monkeypatch):
+    from ouroboros import store, store_bindings
+    from ouroboros.project_dialogue import source_refs_for_project
+    from tests._bindings import break_bindings
+
+    chat = shared.world(tmp_path, activate=False)["alpha"]
+
+    def shown(period=None):
+        return [row["text"] for _, row, _ in chat_chain.iter_room_rows(tmp_path, chat, period=period)]
+
+    def busy(*args, **kwargs):
+        raise store.StoreBusy("database is locked", reason="contention")
+
+    def candidates():
+        return chat_chain.recent_outbound_task_ids(tmp_path, chat, row_limit=9, task_limit=9)
+
+    period = {"from": "2026-09-01T00:05:00+00:00"}
+    whole, dated = shown(), shown(period)
+    assert {shared.ORIGIN, "bound work", "alpha again"} <= set(dated)
+    with monkeypatch.context() as patch:
+        patch.setattr(store_bindings, "_current", busy)
+        patch.setattr(store_bindings, "_selection", busy)
+        assert shown() == whole and shown(period) == dated
+        with pytest.raises(store.StoreBusy):
+            source_refs_for_project(tmp_path, chat)
+        with pytest.raises(store.StoreBusy):
+            candidates()
+    assert candidates() == ["bound", "ta"]
+    break_bindings(tmp_path)  # failed import, no last-known map
+    assert shown() == ["alpha question", "alpha answer", "alpha again"]
+    assert shown(period) == ["alpha again"]
 
 
 def _main_span_world(root):

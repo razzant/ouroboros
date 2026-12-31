@@ -1,11 +1,13 @@
-"""Emitting one control event, and waiting for its durable handler outcome.
+"""Emitting one control event, and the last proven fact its tool may report.
 
 A control tool states an intent; the supervisor decides. This module owns that
-boundary: the serialization pre-check, the live queue with its deferred
-``pending_events`` fallback, and the confirmation reads that turn an emission
-into a receipt the tool may report — the task-result admission record for a
-promotion, the exact chat annotation for a manual target or a steer. A tool
-never reports work as scheduled on the strength of having emitted an event.
+boundary: the serialization pre-check and the live queue with its deferred
+``pending_events`` fallback. An act on ANOTHER work (a note, a start) is saved,
+sent and answered at once as ``queued`` (``send_act``): its landing is told by a
+later host row, its refusal by a letter to whoever asked. An act on this very
+work (a move, a model switch, a restart) keeps one short look at its recorded
+outcome, since the caller's next step depends on it. A tool never reports work
+as started or words as delivered on the strength of having emitted an event.
 """
 
 from __future__ import annotations
@@ -352,59 +354,74 @@ def _routing_status_root(ctx: ToolContext) -> Path:
     return Path(str(getattr(ctx, "budget_drive_root", "") or ctx.drive_root))
 
 
-def _wait_for_promotion_admission(
-    ctx: ToolContext,
-    task_id: str,
-    routing_token: str,
-    *,
-    client_message_id: str = "",
-    timeout_sec: float = _PROMOTE_CONFIRM_TIMEOUT_SEC,
-) -> Dict[str, Any]:
-    """Wait for matching-token admission (SSOT moved to routing_wait, #198)."""
-    from ouroboros.routing_wait import wait_for_promotion_admission
+def _remember_act(ctx: ToolContext, evt: Dict[str, Any], *, about_work: str = "", label: str = "",
+                  letter: bool = False) -> None:
+    """Keep the exact identity of an act whose outcome is still to come: a later round tells what became of it once
+    (``routing_wait.append_sent_acts``), even for an act no owner message carries (an agent-steer id, a wake's start).
+    A note keeps the room it keyed its receipt in, so that later read names one row. ``about_work``: the work a reply
+    of this owner turn may name as the one it is about. ``letter``: its refusal comes back as a letter."""
+    from ouroboros.routing_wait import relay_receipt_scope
 
-    return wait_for_promotion_admission(
-        _routing_status_root(ctx), task_id, routing_token,
-        client_message_id=client_message_id, timeout_sec=timeout_sec,
-        poll_sec=_PROMOTE_CONFIRM_POLL_SEC,
-    )
+    acts = getattr(ctx, "unconfirmed_routing_acts", None)
+    if isinstance(acts, list):
+        acts.append({
+            "action": str(evt.get("type") or ""),
+            "client_message_id": str(evt.get("client_message_id") or ""),
+            "routing_token": str(evt.get("routing_token") or ""),
+            "target": str(evt.get("task_id") or evt.get("target_task_id") or ""),
+            **relay_receipt_scope(evt),
+            **({"target_label": label} if label else {}),
+            **({"about_work": about_work} if about_work else {}),
+            **({"letter": True} if letter else {}),
+        })
 
 
-def _wait_for_routing_annotation(
-    ctx: ToolContext,
-    client_message_id: str,
-    routing_token: str,
-    *,
-    timeout_sec: float = _PROMOTE_CONFIRM_TIMEOUT_SEC,
-    source_chat_id: int | None = None,
-    source_row_address: str = "",
-) -> Dict[str, Any]:
-    """Wait for an exact chat-annotation receipt (SSOT in routing_wait, #198)."""
+def _handed_to(ctx: ToolContext | None, work: str) -> bool:
+    """Whether this owner turn sent WORK a note or started it: a reply about it is addressed there, landed or not."""
+    from ouroboros.tools.control_routing import ISSUER_OWNER_TURN, _routing_issuer
+
+    return (any(act.get("about_work") == work for act in getattr(ctx, "unconfirmed_routing_acts", None) or ())
+            and _routing_issuer(ctx)["kind"] == ISSUER_OWNER_TURN)
+
+
+# Where a refusal of a queued act finds its sender (``supervisor.steering``): one sentence, true of every sender.
+RETURN_PROMISE = "If it is refused, that comes back here while this work runs, later to its room or its result."
+
+
+def send_act(ctx: ToolContext, evt: Dict[str, Any], *, about_work: str = "", label: str = "") -> Dict[str, Any]:
+    """Send one start or one note and answer its last proven fact at once: ``queued``, or ``rejected`` when it never
+    left. It is saved before it is sent (a start in its own task record, a note as an owed row), so no restart loses
+    it, and nothing here waits for the supervisor: a landed act is told once by a later round, a refused one by the
+    letter that comes back to its sender (``supervisor.steering``)."""
+    from ouroboros import obligations
+    from ouroboros.promotion_intent import prepare_promotion_intent
+    from ouroboros.tool_custody import forget_unemitted_control, record_control_handoff
+
+    root, token = _routing_status_root(ctx), str(evt["routing_token"])
+    start = evt["type"] == "promote_chat_to_task"
+    try:
+        if start:
+            prepare_promotion_intent(root, evt)
+        else:
+            obligations.add(root, obligations.SENT_NOTES, token, {"event": evt})
+    except Exception as exc:
+        return {"status": "rejected", "reason": "intent_persist_failed",
+                "detail": f"It could not be saved, so it was not sent: {type(exc).__name__}: {exc}"}
+    record_control_handoff(evt)
+    if _emit_control_event(ctx, evt) == "serialization_failed":
+        forget_unemitted_control(evt)
+        if not start:
+            obligations.remove(root, obligations.SENT_NOTES, token)
+        return {"status": "rejected", "reason": "event_serialization_failed", "detail": "The event was not emitted"}
+    _remember_act(ctx, evt, about_work=about_work, label=label, letter=True)
+    return {"status": "queued"}
+
+
+def _emit_and_wait_for_routing(ctx: ToolContext, evt: Dict[str, Any]) -> tuple[str, Dict[str, Any]]:
+    """Emit the placement of this very work and look once, shortly, for its recorded outcome."""
     from ouroboros.routing_wait import wait_for_routing_annotation
+    from ouroboros.tool_custody import forget_unemitted_control, record_control_handoff
 
-    return wait_for_routing_annotation(
-        _routing_status_root(ctx), client_message_id, routing_token,
-        timeout_sec=timeout_sec, poll_sec=_PROMOTE_CONFIRM_POLL_SEC, source_chat_id=source_chat_id,
-        source_row_address=source_row_address,
-    )
-
-
-def _emit_and_wait_for_routing(
-    ctx: ToolContext,
-    evt: Dict[str, Any],
-    *, about_work: str = "",
-) -> tuple[str, Dict[str, Any]]:
-    """Emit one routing event and return only its durable handler outcome."""
-    from ouroboros.tool_custody import record_control_handoff, forget_unemitted_control
-
-    if str(evt.get("type") or "") == "promote_chat_to_task":
-        from ouroboros.promotion_intent import prepare_promotion_intent
-
-        try:
-            prepare_promotion_intent(_routing_status_root(ctx), evt)
-        except Exception as exc:
-            return "intent_persist_failed", {"status": "rejected", "reason": "intent_persist_failed",
-                                             "detail": f"New work was not emitted: {type(exc).__name__}: {exc}"}
     record_control_handoff(evt)
     mode = _emit_control_event(ctx, evt)
     if mode == "serialization_failed":
@@ -414,41 +431,9 @@ def _emit_and_wait_for_routing(
             "reason": "event_serialization_failed",
             "detail": "The routing event was not emitted.",
         }
-    timeout = _PROMOTE_CONFIRM_TIMEOUT_SEC if mode == "live" else 0.0
-    kind = str(evt.get("type") or "")
-    from ouroboros.routing_wait import relay_receipt_scope
-
-    scope = relay_receipt_scope(evt)
-    if kind == "promote_chat_to_task":
-        receipt = _wait_for_promotion_admission(
-            ctx,
-            str(evt.get("task_id") or ""),
-            str(evt.get("routing_token") or ""),
-            client_message_id=str(evt.get("client_message_id") or ""),
-            timeout_sec=timeout,
-        )
-    else:
-        receipt = _wait_for_routing_annotation(
-            ctx,
-            str(evt.get("client_message_id") or ""),
-            str(evt.get("routing_token") or ""),
-            timeout_sec=timeout,
-            **scope,
-        )
-    # Emitted, but its outcome was not seen in time: it may still land, or already
-    # has. The turn keeps the exact identity, so a later acting round reports the
-    # recorded outcome (``routing_wait.append_routing_receipts``), even for an
-    # act no owner message carries (an agent-steer id, a wake's promote). A note's
-    # relay keeps the room it keyed its receipt in, so that later read names one row.
-    if str(receipt.get("status") or "unconfirmed") == "unconfirmed" and kind in {"promote_chat_to_task", "steer_task"}:
-        acts = getattr(ctx, "unconfirmed_routing_acts", None)
-        if isinstance(acts, list):
-            acts.append({
-                "action": kind if kind == "steer_task" or not evt.get("routed_from_main") else "route_to_project",
-                "client_message_id": str(evt.get("client_message_id") or ""),
-                "routing_token": str(evt.get("routing_token") or ""),
-                "target": str(evt.get("task_id") or evt.get("target_task_id") or ""),
-                **scope,
-                **({"about_work": about_work} if about_work else {}),
-            })
+    receipt = wait_for_routing_annotation(
+        _routing_status_root(ctx), str(evt.get("client_message_id") or ""), str(evt.get("routing_token") or ""),
+        timeout_sec=_PROMOTE_CONFIRM_TIMEOUT_SEC if mode == "live" else 0.0, poll_sec=_PROMOTE_CONFIRM_POLL_SEC)
+    if str(receipt.get("status") or "unconfirmed") == "unconfirmed":
+        _remember_act(ctx, evt)  # it may still land, or already has: a later round tells it once
     return mode, receipt

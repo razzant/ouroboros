@@ -22,11 +22,10 @@ from ouroboros.utils import utc_now_iso
 
 log = logging.getLogger(__name__)
 
-# FR2: ONE shared from-scratch git tree per task-tree for cooperative acting-subagent
-# builds, keyed by root_task_id. Process-local cache so multiple fan-out waves of the
-# SAME parent route children into the SAME tree (the parent worker schedules them all).
-_COOP_SHARED_ROOTS: Dict[str, str] = {}
-_COOP_LOCK = threading.Lock()
+# The address of the ONE from-scratch git tree a work's cooperative helpers share, on the work's first record.
+COOPERATIVE_WORKSPACE = "cooperative_workspace"
+_MINT_LOCK = threading.Lock()  # helpers of one response are scheduled at once: the first mints, the others find its tree
+_ASK_AGAIN = "ask again, and pass write_root explicitly only if it stays so"  # another folder would split the work
 
 
 @dataclass(frozen=True)
@@ -270,12 +269,8 @@ def depth_provenance_for_schedule(
             max(0, int(new_depth) - 1) + max(0, remaining),
         )
     inherited_permitted = _bounded_permitted_depth(inherited.get("permitted_depth"))
-    if inherited_permitted is None:
-        permitted = current_permitted
-    else:
-        # A persisted admission fact survives ordinary Settings changes, but
-        # never exceeds the immutable host ceiling.
-        permitted = inherited_permitted
+    # A persisted admission fact has its own rule: it survives ordinary Settings changes, not the global zero.
+    permitted = current_permitted if inherited_permitted is None else admitted_depth_cap(budget, max_depth)
     try:
         attempted = max(0, int(new_depth))
     except (TypeError, ValueError):
@@ -699,51 +694,106 @@ def profile_from_task_constraint(task_constraint: Dict[str, Any]) -> str:
 
 
 def ensure_cooperative_shared_root(ctx: Any, root_task_id: str, admit: Any = None) -> str:
-    """Mint (once per task-tree) ONE shared from-scratch git tree for a cooperative
-    acting-subagent build, reusing ``genesis_project.provision_genesis_project``
-    (a durable standalone repo under the projects root, outside repo/ and data/).
-    Cached by ``root_task_id`` so multiple fan-out waves share ONE tree. Children
-    write into it via ``write_surface=external_workspace``; deeper descendants inherit
-    it automatically through ``parent_workspace_root``. Returns the tree path, or a
-    ``⚠️`` error string for the LLM.
+    """The ONE shared from-scratch git tree of a work's cooperative acting helpers: minted by the first of them
+    (``genesis_project.provision_genesis_project``, a durable standalone repo under the projects root, outside
+    repo/ and data/), its address then kept on the work's first record (``COOPERATIVE_WORKSPACE``). Every later wave
+    reads it there, whichever worker schedules it and under a Continue's new root too. Children write into it via
+    ``write_surface=external_workspace``; deeper descendants inherit it through ``parent_workspace_root``.
+    Returns the tree path, or a ``⚠️`` error string for the LLM.
 
     ``admit(root)``, when given, answers this child's own checks with a ``⚠️`` refusal or "": first with ""
-    (before a fresh tree exists, so what needs no folder refuses without one), then with the tree, before it
-    is registered: a refused fresh tree is removed unregistered. A registered tree stays shared either way."""
-    key = str(root_task_id or "").strip() or str(getattr(ctx, "task_id", "") or "").strip()
-    # Hold the lock across BOTH the cache check AND the mint so two concurrent fan-out
-    # waves of the same root cannot each provision a tree (no double-mint / orphan tree).
-    # The mint is a one-time `git init` on an empty dir, so serializing it is cheap.
-    with _COOP_LOCK:
-        cached = _COOP_SHARED_ROOTS.get(key)
-        if cached and pathlib.Path(cached).is_dir():
-            return (admit(cached) if admit else "") or cached
+    (before a fresh tree exists, so what needs no folder refuses without one), then with the tree, before its
+    address is kept: a refused fresh tree is removed. A kept tree stays shared either way."""
+    from ouroboros.body_candidate import serving_repo_dir_for
+    from ouroboros.genesis_project import provision_genesis_project, remove_genesis_project
+    from ouroboros.tool_access_paths import canonical_data_root
+
+    task_id = str(getattr(ctx, "task_id", "") or "").strip()
+    try:
+        data_dir = canonical_data_root(ctx)
+        work_id, shared, why_not = _kept_shared_tree(data_dir, str(root_task_id or "").strip() or task_id)
+    except Exception as exc:
+        return _coop_error(f"could not read this work's shared folder address ({type(exc).__name__}: {exc})", _ASK_AGAIN)
+    if why_not:
+        return _coop_error(why_not)
+    if not shared:
         if admit and (refusal := admit("")):
             return refusal
         try:
-            from ouroboros.body_candidate import serving_repo_dir_for
-            from ouroboros.genesis_project import provision_genesis_project, remove_genesis_project
-            from ouroboros.tool_access_paths import optional_canonical_data_root
-
-            data_dir = optional_canonical_data_root(ctx)
-            handle = provision_genesis_project(
-                repo_dir=serving_repo_dir_for(ctx),
-                task_id=key or uuid.uuid4().hex[:8],
-                parent_task_id=str(getattr(ctx, "task_id", "") or ""),
-                dir_name=f"coop_{key[:12]}" if key else "coop",
-                data_dir=data_dir,
-            )
+            shared = provision_genesis_project(
+                repo_dir=serving_repo_dir_for(ctx), task_id=work_id, parent_task_id=task_id,
+                dir_name=f"coop_{work_id[:12]}", data_dir=data_dir).path
         except Exception as exc:
-            return (
-                "⚠️ COOP_WORKSPACE_ERROR: could not provision a shared cooperative workspace "
-                f"({type(exc).__name__}: {exc}); pass write_root explicitly or schedule read-only children."
-            )
-        path = str(handle.path)
-        if admit and (refusal := admit(path)):
-            remove_genesis_project(path, data_dir=data_dir)
+            return _coop_error(f"could not provision a shared cooperative workspace ({type(exc).__name__}: {exc})")
+        if admit and (refusal := admit(shared)):
+            remove_genesis_project(shared, data_dir=data_dir)
             return refusal
-        _COOP_SHARED_ROOTS[key] = path
-        return path
+        try:
+            kept = _keep_shared_tree(data_dir, work_id, shared)
+        except Exception as exc:  # written or not is unknown: the next wave reads the record, this one gets no tree
+            return _coop_error(f"could not keep the address of the new shared folder {shared} "
+                               f"({type(exc).__name__}: {exc})", _ASK_AGAIN)
+        if kept == shared:
+            return shared
+        remove_genesis_project(shared, data_dir=data_dir)  # ours and unused: another helper of this work was first
+        shared = kept
+    return (admit(shared) if admit else "") or shared
+
+
+def _coop_error(why: str, way_on: str = "pass write_root explicitly or schedule read-only children") -> str:
+    return f"⚠️ COOP_WORKSPACE_ERROR: {why}; {way_on}."
+
+
+def _kept_shared_tree(data_dir: Any, root_id: str) -> tuple[str, str, str]:
+    """``(work id, its shared tree, why it cannot be used)``: no tree and no reason before one is minted.
+
+    A Continue is a new root of the same work and names the first one (``continuation.work_id``). A missing tree is
+    named and never replaced: an empty folder in its place would look like the work's own."""
+    from ouroboros.genesis_project import genesis_head
+    from ouroboros.task_store import read_document
+
+    record = read_document(data_dir, root_id) or {}
+    metadata = record.get("metadata") if isinstance(record.get("metadata"), dict) else {}
+    continuation = metadata.get("continuation") if isinstance(metadata.get("continuation"), dict) else {}
+    work_id = str(continuation.get("work_id") or root_id)
+    if work_id != root_id:
+        record = read_document(data_dir, work_id) or {}
+    if not record:
+        raise LookupError(f"no stored record of work {work_id!r}")
+    shared = str(record.get(COOPERATIVE_WORKSPACE) or "")
+    gone = "" if not shared or genesis_head(shared) else (
+        f"this work's shared folder {shared} is missing or Git finds no commit in it, and nothing was created in its place")
+    return work_id, shared, gone
+
+
+def _keep_shared_tree(data_dir: Any, work_id: str, path: str) -> str:
+    """The work's shared tree after this write: the first address kept wins."""
+    from ouroboros.task_store import patch_document
+
+    return str(patch_document(data_dir, work_id, lambda current: (
+        {**current, COOPERATIVE_WORKSPACE: path} if current and not current.get(COOPERATIVE_WORKSPACE) else None))[COOPERATIVE_WORKSPACE])
+
+
+def writer_folder_refusal(ctx: Any, folder: Any, *, copy: bool) -> str:
+    """The call's own answer for a writing child whose folder lies inside a Git worktree, "" for any other. Admission asks
+    the same check (``workspace_admission.inspect_workspace_root``) again when the child starts and decides everything else,
+    a Git that cannot be asked now included; this one refusal nothing later lifts, and its repair is known here: said by
+    the call, it costs no failed child."""
+    from ouroboros.body_candidate import serving_repo_dir_for
+    from ouroboros.delegate_custody import custody_root
+    from ouroboros.tool_access import resource_root_path
+    from ouroboros.workspace_admission import child_source_hint, inspect_workspace_root
+
+    if ctx is None or not folder:
+        return ""
+    try:
+        inspect_workspace_root(folder, system_repo_dir=serving_repo_dir_for(ctx), drive_root=custody_root(ctx),
+                               copy_source_area=resource_root_path(ctx, "task_drive") if copy else None)
+    except Exception as exc:  # noqa: BLE001 -- only the one definite geometry answers here; admission meets the rest
+        if git_root := getattr(exc, "git_root", ""):
+            return (f"⚠️ TOOL_ARG_ERROR (schedule_subagent): {folder} lies inside the Git worktree {git_root}, so no writing "
+                    f"child can take it and none was scheduled{child_source_hint(exc, operation='copy' if copy else 'in_place')}")
+    return ""
 
 
 def resolve_cooperative_write_root(
@@ -752,8 +802,8 @@ def resolve_cooperative_write_root(
 ) -> tuple[str, str, str]:
     """Resolve the effective acting write_root and the caller profile for a scheduled
     wave. A flat parent (no inherited workspace) requesting external_workspace with no
-    write_root builds cooperatively from scratch, so the host mints ONE shared tree
-    (``admit``: ``ensure_cooperative_shared_root``).
+    write_root builds cooperatively from scratch in the work's ONE shared tree
+    (``ensure_cooperative_shared_root``, ``admit`` too).
     Returns ``(effective_write_root, caller_profile, error_or_empty)``. Gated on the
     mutative toggle so a disabled setup falls through to the disabled message rather
     than minting an unused tree."""
@@ -771,7 +821,8 @@ def resolve_cooperative_write_root(
 
         if get_allow_mutative_subagents("external_workspace"):
             key = str((metadata or {}).get("root_task_id") or getattr(ctx, "task_id", "") or "").strip()
-            shared = ensure_cooperative_shared_root(ctx, key, admit)
+            with _MINT_LOCK:
+                shared = ensure_cooperative_shared_root(ctx, key, admit)
             if isinstance(shared, str) and shared.startswith("⚠️"):
                 return "", caller_profile, shared
             effective = shared
@@ -884,17 +935,15 @@ def _move_to_project(ctx: ToolContext, project_name: str = "", project_id: str =
     lineage = contract.get("lineage") or {}
     if str(meta.get("delegation_role") or lineage.get("delegation_role") or "") == "subagent":
         return "⚠️ TOOL_ERROR (move_to_project): subagents inherit the parent's project scope."
-    from ouroboros.project_facts import explicit_project_id_ok, project_id_from_display_name
-    from ouroboros.project_naming import clean_model_title
+    from ouroboros.project_facts import explicit_project_id_ok
     from ouroboros.project_dialogue import AGENT_RECEIPT_ID_PREFIX
     from ouroboros.tools.control import _attach_origin_from_metadata, _emit_and_wait_for_routing
 
-    name = clean_model_title(project_name) or str(project_name or "").strip()
+    name = str(project_name or "").strip()  # whole: placement decides what a room can store of it
     pid = str(project_id or "").strip()
     if pid and not explicit_project_id_ok(pid):
         return "⚠️ TOOL_ARG_ERROR (move_to_project): project_id must be filesystem-clean."
-    pid = pid or project_id_from_display_name(name)
-    if not name and not str(project_id or "").strip():
+    if not name and not pid:
         return "⚠️ TOOL_ARG_ERROR (move_to_project): provide project_name or project_id."
     tid = str(getattr(ctx, "task_id", "") or "")
     if not tid:
@@ -903,7 +952,8 @@ def _move_to_project(ctx: ToolContext, project_name: str = "", project_id: str =
     from ouroboros.tool_access import canonical_data_root
 
     try:
-        basis = placement_basis(canonical_data_root(ctx), tid, pid)
+        basis = placement_basis(canonical_data_root(ctx), tid, pid, name=name)
+        pid = pid or basis["project_id"]
     except Exception as exc:
         return f"⚠️ SCOPE_REJECTED: placement could not be prepared ({type(exc).__name__}: {exc})."
     token = uuid.uuid4().hex
@@ -911,17 +961,18 @@ def _move_to_project(ctx: ToolContext, project_name: str = "", project_id: str =
         "type": "ensure_project_scope", "task_id": tid, "project_id": pid,
         "project_name": name, "routing_token": token, "_project_admission": basis,
         "client_message_id": f"{AGENT_RECEIPT_ID_PREFIX}{token}", "ts": utc_now_iso(),
+        **({} if str(project_id or "").strip() else {"project_by_name": True}),
     }
     _attach_origin_from_metadata(ctx, evt)
-    mode, receipt = _emit_and_wait_for_routing(ctx, evt)
+    _mode, receipt = _emit_and_wait_for_routing(ctx, evt)
     status = str(receipt.get("status") or "unconfirmed")
     if status == "delivered":
-        actual = str(receipt.get("target") or pid)
-        return (f"OK: this work ({tid}) lives in project '{actual}'. "
+        actual, label = str(receipt.get("target") or pid), str(receipt.get("target_label") or "")
+        address = f", room:{receipt['project_chat_id']}" if receipt.get("project_chat_id") else ""
+        return (f"OK: this work ({tid}) lives in project '{label or actual}' ({actual}{address}). "
                 "Its routing, journal and knowledge now use that room; folder and writer lease "
                 "change at its next execution boundary. Knowledge is not automatically reloaded.")
-    reason = str(receipt.get("reason") or "confirmation_pending")
     if status in {"rejected", "needs_manual_target"}:
-        return f"⚠️ SCOPE_REJECTED ({reason}): {receipt.get('detail') or 'placement did not complete'}."
-    return (f"SCOPE_UNCONFIRMED: placement of this work in '{pid}' is pending ({mode}, {reason}). "
-            "Its durable binding remains the authority; move_to_project can reconcile it.")
+        return (f"⚠️ SCOPE_REJECTED ({receipt.get('reason') or 'no reason recorded'}): "
+                f"{receipt.get('detail') or 'placement did not complete'}.")
+    return f"Move of this work to project '{pid}' requested; until it lands this work stays in its present room."

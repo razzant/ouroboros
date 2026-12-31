@@ -98,7 +98,7 @@ def test_the_invocation_id_is_reused_on_retry_and_fresh_per_intended_start(
         bodies.append(json.loads(request.read()))
         action = script.pop(0)
         if action == "transport_error":
-            raise httpx.ConnectError("daemon fell over mid-POST")
+            raise httpx.ReadTimeout("daemon fell over mid-POST")
         if action == "definite_refusal":
             return httpx.Response(400, json={"code": "bad_request", "message": "no"})
         return httpx.Response(200, json={"runId": f"run-{len(keys)}"})
@@ -236,7 +236,7 @@ def test_a_retry_testifies_about_the_stored_invocation_not_the_current_config(
         bodies.append(json.loads(request.read()))
         action = script.pop(0)
         if action == "transport_error":
-            raise httpx.ConnectError("daemon fell over mid-POST")
+            raise httpx.ReadTimeout("daemon fell over mid-POST")
         if action == "definite_refusal":
             return httpx.Response(400, json={"code": "bad_request", "message": "no"})
         return httpx.Response(200, json={"runId": f"run-{len(keys)}"})
@@ -613,7 +613,7 @@ def test_reconciliation_recovers_a_pending_invocation_whose_worker_died(tmp_path
         assert path == "/v2/runs", path
         posted.append((request.headers.get("Idempotency-Key"), json.loads(request.read())))
         if script.pop(0) == "transport_error":
-            raise httpx.ConnectError("daemon fell over mid-POST")
+            raise httpx.ReadTimeout("daemon fell over mid-POST")
         return httpx.Response(200, json={"runId": "run-recovered"})
 
     real_gateway = cx.ClaudexorGateway
@@ -869,7 +869,6 @@ def test_a_queued_handle_with_no_run_id_names_its_registration_like_its_twin(tmp
 def test_shared_project_retirement_defers_quietly_for_non_canonical_sharers(tmp_path):
     """Any unsettled sibling defers every sharer QUIETLY; once all settle
     the LOWEST-run_id sharer carries the retry lane."""
-    import json as _json
 
     import ouroboros.delegate_custody as dc
     from ouroboros.gateways.claudexor import ClaudexorUnavailable
@@ -905,20 +904,13 @@ def test_shared_project_retirement_defers_quietly_for_non_canonical_sharers(tmp_
     custody_a = dc.replay(tmp_path)["run-aa"]
     dc.retire_project(tmp_path, gateway, custody_a)
     assert gateway.removals == []
-    # Sibling settles: canonical attempts; refusal is typed.
+    # Sibling settles: canonical attempts; the engine's refusal over work it finds is an ordinary answer, no failure.
     dc.emit(tmp_path, dc.SETTLED, {"run_id": "run-bb", "task_id": "t-2", "route": "r"})
     dc._CUSTODY.clear()
     custody_a = dc.replay(tmp_path)["run-aa"]
     dc.retire_project(tmp_path, gateway, custody_a)
-    assert gateway.removals == ["prj-shared"]
-    rows = [
-        _json.loads(line)
-        for line in (tmp_path / "logs" / "events.jsonl").read_text(encoding="utf-8").splitlines()
-        if line.strip()
-    ]
-    failed = [r for r in rows if r.get("type") == "delegate_run_project_retire_failed"]
-    assert len(failed) == 1
-    assert "live runs" in str(failed[0].get("reason"))
+    assert gateway.removals == ["prj-shared"] and custody_a.project_owned is True
+    assert "delegate_run_project_retire_failed" not in _event_types(tmp_path)
 
     # Once the daemon accepts, the canonical sharer discharges the registration.
     gateway.refuse = False

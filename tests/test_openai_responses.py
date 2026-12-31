@@ -39,6 +39,7 @@ from ouroboros.openai_responses_custody import (
 )
 from ouroboros.request_wire_contract import canonical_sha256
 from ouroboros.usage_accounting import PhysicalAttemptCapture
+from tests._api_provider_testing import transport as transport
 
 MODEL = "gpt-6.1-terra"
 
@@ -1104,18 +1105,15 @@ def test_replaced_responses_bill_flows_through_the_actual_client(tmp_path, monke
     assert ua.usage_projection(tmp_path)["unresolved_upper_bound_usd"] == (0 if expected is not None else 1)
 
 
-@pytest.mark.parametrize("async_send", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize("before, amount", [
     pytest.param((), None, id="clean-tier-refusal"),
     pytest.param(({"type": "response.output_text.delta", "delta": "partial"},), None, id="earlier-delta"),
     pytest.param(({"type": "response.queued", "response": _body(status="queued", usage={"cost": .03})},),
                  .03, id="earlier-bill"),
 ])
-def test_responses_standard_retry_needs_its_assemblys_no_work(tmp_path, monkeypatch, async_send, before, amount):
-    import asyncio
-
+def test_responses_standard_retry_needs_its_assemblys_no_work(tmp_path, monkeypatch, before, amount):
     import httpx
-    from openai import AsyncOpenAI, OpenAI
+    from openai import OpenAI
 
     from ouroboros import usage_accounting as ua
     from tests._shared import saved_settings
@@ -1139,14 +1137,7 @@ def test_responses_standard_retry_needs_its_assemblys_no_work(tmp_path, monkeypa
             {"type": "response.completed", "response": _body(_message("ok"), usage={"cost": 0})},)
         return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, content=_sse(*events))
 
-    async def send_async():
-        async with httpx.AsyncClient(transport=httpx.MockTransport(serve), trust_env=False) as http:
-            sdk = AsyncOpenAI(api_key="synthetic", base_url=route["base_url"], http_client=http, max_retries=0)
-            return await client._create_chat_completion_with_retries_async(sdk.responses.create, kwargs, route)
-
     def send():
-        if async_send:
-            return asyncio.run(send_async())
         with httpx.Client(transport=httpx.MockTransport(serve), trust_env=False) as http:
             sdk = OpenAI(api_key="synthetic", base_url=route["base_url"], http_client=http, max_retries=0)
             return client._create_chat_completion_with_retries(sdk.responses.create, kwargs, route)
@@ -1165,6 +1156,97 @@ def test_responses_standard_retry_needs_its_assemblys_no_work(tmp_path, monkeypa
     if not before:
         [second] = rest
         assert first["settle_reason"] == "processing_not_started" and second["cost_usd"] == 0
+
+
+# The typed fields of ``llm_attempt._uncoded_flex_refusal``; the wording is no part of the proof.
+UNCODED_FLEX_REFUSAL = {"message": "no", "type": "invalid_request_error", "param": "service_tier", "code": None}
+
+
+@pytest.mark.parametrize("case", ["clean", "billed", "in-a-stream"])
+def test_an_ordinary_turn_repeats_an_uncoded_flex_refusal_once_and_only_an_unbilled_http_400(tmp_path, monkeypatch, case):
+    import httpx
+    from openai import BadRequestError, OpenAI
+
+    from ouroboros import usage_accounting as ua
+    from tests._shared import saved_settings
+    from tests._usage_store_testing import ledger_rows
+
+    saved_settings(monkeypatch, tmp_path, TOTAL_BUDGET=100, OPENAI_API_KEY="synthetic")
+    monkeypatch.setattr(ua, "_reservation_cost", lambda _: 1.0)
+    client, posts = LLMClient(api_key="synthetic"), []
+    route = _target(base_url="https://responses.invalid/v1", processing_preference="economy",
+                    processing_native_origin="preference")
+    kwargs = {"model": MODEL, "input": [{"role": "user", "content": "go"}], "stream": True, "service_tier": "flex"}
+
+    def stream(event, body):
+        return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, content=_sse(
+            {"type": event, "response": body}))
+
+    refused = {
+        "clean": httpx.Response(400, json={"error": UNCODED_FLEX_REFUSAL}),
+        "billed": httpx.Response(400, json={"error": UNCODED_FLEX_REFUSAL, "usage": {"cost": .02}}),
+        "in-a-stream": stream("response.failed", _body(
+            status="failed", usage=None, error={**UNCODED_FLEX_REFUSAL, "status_code": 400})),
+    }[case]
+
+    def serve(request):
+        posts.append(json.loads(request.content))
+        return refused if len(posts) == 1 else stream(
+            "response.completed", _body(_message("ok"), usage={"cost": 0}))
+
+    with (httpx.Client(transport=httpx.MockTransport(serve), trust_env=False) as http,
+          ua.usage_scope(ua.UsageScope(drive_root=tmp_path, task_id="flex-fixture", root_task_id="flex-fixture"))):
+        sdk = OpenAI(api_key="synthetic", base_url=route["base_url"], http_client=http, max_retries=0)
+        if case == "billed":
+            with pytest.raises(BadRequestError):
+                client._create_chat_completion_with_retries(sdk.responses.create, kwargs, route)
+        else:
+            reply = client._create_chat_completion_with_retries(sdk.responses.create, kwargs, route)
+            assert reply.body["status"] == ("completed" if case == "clean" else "failed")
+    assert [post["service_tier"] for post in posts] == (["flex", "default"] if case == "clean" else ["flex"])
+    first, *_rest = ledger_rows(tmp_path)
+    assert (first["state"], first["cost_usd"], first.get("settle_reason")) == {
+        "clean": ("settled", None, "processing_not_started"),
+        "billed": ("settled", .02, None), "in-a-stream": ("settled", None, None)}[case]
+
+
+def test_an_uncoded_flex_error_reporting_400_inside_http_200_does_not_retry(transport):
+    import httpx
+
+    from tests._usage_store_testing import ledger_rows
+
+    root, client, sent = transport
+    route = _target(processing_preference="economy", processing_native_origin="preference")
+    payload = {"model": MODEL, "input": [{"role": "user", "content": "go"}], "service_tier": "flex"}
+    reply = httpx.Response(200, json={"error": {**UNCODED_FLEX_REFUSAL, "status_code": 400}})
+
+    def create(**candidate):
+        sent.append(candidate["service_tier"])
+        return reply
+
+    assert client._create_chat_completion_with_retries(create, payload, route) is reply
+    [attempt] = ledger_rows(root)
+    assert sent == ["flex"] and attempt.get("settle_reason") != "processing_not_started"
+
+
+@pytest.mark.parametrize(("target", "wire"), [
+    ({"provider": "openrouter", "api_surface": "chat_completions"}, {}),
+    ({"api_surface": "chat_completions"}, {}),
+    ({}, {"param": "model"}),  # the answer itself names another field than the decoded error
+], ids=["openrouter", "openai-chat", "contradicted"])
+def test_an_uncoded_flex_refusal_counts_only_on_openais_responses_and_uncontradicted(target, wire):
+    import httpx
+    from openai import BadRequestError
+
+    from ouroboros.llm_attempt import ProcessingNotStarted, processing_refusal
+
+    def read(target, wire):
+        answer = httpx.Response(400, json={"error": {**UNCODED_FLEX_REFUSAL, **wire}},
+                                request=httpx.Request("POST", "https://api.openai.com/v1/responses"))
+        error = BadRequestError("refused", response=answer, body=UNCODED_FLEX_REFUSAL)
+        return processing_refusal(_target(**target), {"service_tier": "flex"}, error)
+
+    assert isinstance(read({}, {}), ProcessingNotStarted) and isinstance(read(target, wire), BadRequestError)
 
 
 @pytest.mark.parametrize(("events", "outcome"), [
@@ -1282,30 +1364,29 @@ def test_provider_test_exercises_a_function_call_through_the_selected_api(monkey
     assert budget >= 1024
 
 
-def test_public_async_call_sends_responses_and_keeps_the_one_shot_rule(tmp_path, monkeypatch):
-    """The async lane takes the same API and reading: a real attempt through the usage ledger, the exact items
-    retained, and a tool-less intermediate reply refused before any caller parses it."""
-    import asyncio
-
+def test_the_public_call_sends_responses_and_keeps_the_one_shot_rule(tmp_path, monkeypatch):
+    """A real attempt through the usage ledger, the exact items retained, and a tool-less intermediate reply refused
+    before any caller parses it."""
     from ouroboros.usage_accounting import UsageScope, usage_scope
 
     client = LLMClient(api_key="k")
     captured, replies = [], [_body(REASONING, _message("Reading.", "commentary"), _call()),
                              _body(_message("Plan first.", "commentary"))]
 
-    async def create(**kwargs):
+    def create(**kwargs):
         captured.append(kwargs)
         return _Response(replies.pop(0))
 
+    def ask(**options):
+        return client.chat(messages=[{"role": "user", "content": "go"}], model="openai::gpt-6.1-terra", **options)
+
     remote = SimpleNamespace(responses=SimpleNamespace(create=create))
     monkeypatch.setattr(client, "_resolve_remote_target", lambda _model: _target())
-    monkeypatch.setattr(client, "_get_async_remote_client", lambda _target: remote)
-    monkeypatch.setattr(client, "_make_no_proxy_async_client", lambda *_a, **_k: (remote, None))
-    with usage_scope(UsageScope(drive_root=tmp_path, task_id="async-responses")):
-        message, usage = asyncio.run(client.chat_async([{"role": "user", "content": "go"}], "openai::gpt-6.1-terra",
-                                                       tools=[_tool()]))
+    monkeypatch.setattr(client, "_get_remote_client", lambda _target: remote)
+    with usage_scope(UsageScope(drive_root=tmp_path, task_id="public-responses")):
+        message, usage = ask(tools=[_tool()])
         with pytest.raises(UnusableReplyError):
-            asyncio.run(client.chat_async([{"role": "user", "content": "go"}], "openai::gpt-6.1-terra"))
+            ask()
     assert captured[0]["store"] is False and "messages" not in captured[0]
     assert message["tool_calls"][0]["id"] == "call_1" and RESPONSES_RECEIPT_KEY in message
     assert len(usage["ledger_attempt_ids"]) == 1 and usage["response_status"] == "completed"

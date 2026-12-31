@@ -116,17 +116,16 @@ EXPECT = {  # scenario: (uploads, notices, final error code or None)
 
 
 @pytest.mark.parametrize("name", list(EXPECT))
-@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
-def test_real_wire_transport(replay, monkeypatch, name, asynchronous):
+def test_real_wire_transport(replay, monkeypatch, name):
     f = replay(name)
     uploads, delivered, code = EXPECT[name]
     kwargs = {"model_account_override": "a"} if name == "pin" else {}
     if code is None:
-        answer, usage = call(f, asynchronous, **kwargs)
+        answer, usage = call(f, **kwargs)
         assert answer["content"] == "served by b" and len(usage["ledger_attempt_ids"]) == 2
     else:
         with pytest.raises(transport.ClaudexorModelError) as raised:
-            call(f, asynchronous, **kwargs)
+            call(f, **kwargs)
         assert raised.value.code == code
     assert len(f.uploads) == len(set(f.ids)) == uploads
     assert len(ledger_rows(f.root)) == uploads
@@ -180,11 +179,8 @@ def test_an_ordinary_round_send_keeps_the_grant(replay, fits):
     assert len(judged) == 2
 
 
-@pytest.mark.parametrize(("reject_on", "asynchronous"), [
-    pytest.param(1, False, id='first_send-sync'),
-    pytest.param(2, True, id='correlated_send-async'),
-])
-def test_a_bound_check_refusal_is_the_original_refusal_only_after_a_grant(replay, asynchronous, reject_on):
+@pytest.mark.parametrize("reject_on", [pytest.param(1, id='first_send'), pytest.param(2, id='correlated_send')])
+def test_a_bound_check_refusal_is_the_original_refusal_only_after_a_grant(replay, reject_on):
     from ouroboros.usage_accounting import PhysicalAttemptPreconditionFailed, bind_physical_attempt_context
 
     f = replay("serve")
@@ -197,18 +193,14 @@ def test_a_bound_check_refusal_is_the_original_refusal_only_after_a_grant(replay
     expected = PhysicalAttemptPreconditionFailed if reject_on == 1 else transport.ClaudexorModelError
     with bind_physical_attempt_context(None, candidate_predicate=bound):
         with pytest.raises(expected) as raised:
-            call(f, asynchronous)
+            call(f)
     assert len(f.uploads) == reject_on - 1 and len(judged) == reject_on
     if reject_on == 2:
         assert raised.value.code == "model_capability_refused" and len(raised.value.ledger_attempt_ids) == 2
 
 
-@pytest.mark.parametrize(("control", "asynchronous"), [
-    pytest.param("deadline", False, id='deadline-sync'),
-    pytest.param("cancelled", True, id='cancelled-async'),
-    pytest.param("owner_pause", False, id='owner_pause-sync'),
-])
-def test_a_control_before_the_correlated_send_stays_that_control(replay, monkeypatch, asynchronous, control):
+@pytest.mark.parametrize("control", ["deadline", "cancelled", "owner_pause"])
+def test_a_control_before_the_correlated_send_stays_that_control(replay, monkeypatch, control):
     """Stop, Pause or a spent deadline between the grant and the correlated send is the task's
     own control, never the original refusal."""
     from ouroboros.usage_accounting import bind_physical_attempt_context
@@ -236,12 +228,11 @@ def test_a_control_before_the_correlated_send_stays_that_control(replay, monkeyp
     monkeypatch.setattr(transport, "_accounted_request", prepare)
     with bind_physical_attempt_context(None, candidate_predicate=lambda request: None):
         with pytest.raises(model_wait.ModelWaitInterrupted) as raised:
-            call(f, asynchronous)
+            call(f)
     assert raised.value.control_reason == control and len(f.uploads) == 1
 
 
-@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
-def test_a_failed_preparation_of_the_correlated_send_stays_that_failure(replay, monkeypatch, asynchronous):
+def test_a_failed_preparation_of_the_correlated_send_stays_that_failure(replay, monkeypatch):
     from ouroboros import observability
     from ouroboros.usage_accounting import (
         PhysicalAttemptPreconditionFailed, PhysicalAttemptPreparationFailed, bind_physical_attempt_context)
@@ -257,7 +248,7 @@ def test_a_failed_preparation_of_the_correlated_send_stays_that_failure(replay, 
     monkeypatch.setattr(observability, "persist_physical_candidate", persist)
     with bind_physical_attempt_context(None, candidate_predicate=lambda request: None):
         with pytest.raises(PhysicalAttemptPreparationFailed) as raised:
-            call(f, asynchronous)
+            call(f)
     assert not isinstance(raised.value, PhysicalAttemptPreconditionFailed)
     assert isinstance(raised.value.__cause__, OSError) and len(f.uploads) == 1
 

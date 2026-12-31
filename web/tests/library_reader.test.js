@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { Element } from './helpers/card_dom.js';
 import { mountLibraryReader } from '../modules/library_reader.js';
-import { findOffsets, readingRuns, presentText } from '../modules/library_reader_text.js';
+import { findOffsets as scanOffsets, readingRuns, presentText } from '../modules/library_reader_text.js';
 
 function fixture(t) {
     const prior = globalThis.ResizeObserver;
@@ -149,4 +149,41 @@ test('find offsets are literal, case insensitive and point to UTF-16 DOM positio
     assert.deepEqual(findOffsets(text, '[A+B]?'), [text.indexOf('['), text.lastIndexOf('[')]);
     assert.deepEqual(findOffsets(text, '.*'), []);
     assert.deepEqual(findOffsets(text, ''), []);
+});
+
+function findOffsets(text, query) {
+    const scan = scanOffsets(text, query);
+    const batch = scan.next();
+    assert.ok(batch.done);
+    return Array.from({ length: batch.value.length }, (_, i) => batch.value.offset(i));
+}
+
+test('frequent hits yield and are addressable in both directions across checkpoints', () => {
+    const scan = scanOffsets('x?'.repeat(50000), '?');
+    let batch = scan.next();
+    assert.equal(batch.done, false);
+    while (!batch.done) batch = scan.next();
+    assert.equal(batch.value.length, 50000);
+    for (const n of [49999, 8192, 256, 255, 0]) assert.equal(batch.value.offset(n), 2 * n + 1);
+});
+
+test('a removed cursor offers a fresh list with the same collection', async t => {
+    const { root, get } = fixture(t);
+    const { calls, send } = pending();
+    const dispose = mountLibraryReader(root, 'memory', { list: send, read: assert.fail });
+    get('[data-library-continue]').onclick();
+    const collection = get('[data-library-group]');
+    collection.value = 'People';
+    collection.onchange();
+    calls[1].resolve({ items: [], next_cursor: 'gone' });
+    await tick();
+    const more = get('[data-library-more]');
+    void more.onclick({ detail: 1 });
+    calls[2].reject({ status: 400 });
+    await tick();
+    assert.equal(more.textContent, 'Refresh list');
+    void more.onclick({ detail: 1 });
+    assert.equal(calls[3].cursor, '');
+    assert.equal(calls[3].group, 'People');
+    dispose();
 });

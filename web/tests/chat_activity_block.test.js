@@ -22,6 +22,7 @@ import * as settledCard from '../modules/settled_card.js';
 import { summarizeChatLiveEvent } from '../modules/log_events.js';
 import { clock } from '../modules/work_status.js';
 import { ElementStub, installDom, PREVIEW_SCOPE, restoreDom, walkCard } from './chat_dom_fixture.js';
+import { socketListeners } from './helpers/socket_listeners.js';
 import { projection, room, work } from './work_fixture.js';
 
 // The folded row a sequence of observations produces, with no DOM in the way.
@@ -82,11 +83,10 @@ function fixture(history = [], detail = { active_direct_turns: [] }, chatId = 1,
             ? { profile_scope: PREVIEW_SCOPE, messages: history, window: { complete: true } }
             : detail };
     }, dom);
-    const handlers = new Map();
+    const handlers = socketListeners();
     let generation = 0;
     const instance = createChatInstance({
-        ws: { on(type, fn) { handlers.set(type, fn); return () => handlers.delete(type); },
-            isConnected: () => true, send() {} },
+        ws: { on: handlers.on, isConnected: () => true, send() {} },
         state: { activePage: 'chat', projectChatIds: new Set(), unreadCount: 0 },
         updateUnreadBadge() {}, chatId, idPrefix: 'chat', mountEl: env.mount,
         stateSnapshots: { begin: () => ({ generation: ++generation, requestedAt: Date.now() }), gate() { return Promise.resolve(this.begin()); },
@@ -846,7 +846,7 @@ test('a recovered tool error on replay keeps a block that names the error', asyn
 // or cancelled (a sticky flag written from two places, live and on replay).
 // The predicate needs no such writer: a terminal outcome other than Done is
 // itself a reason to exist, so the honest chip survives every source.
-test('a zero-tool turn that ended failed keeps its block live and after a reload', async () => {
+test('a zero-tool turn that was cut off keeps its block live and after a reload', async () => {
     const failed = { ...final, task_terminal_status: 'failed',
         outcome_axes: { lifecycle: { status: 'failed' }, execution: { status: 'failed' } } };
     const phaseOf = (card) => card?.querySelector('[data-live-phase]')?.dataset?.phase;
@@ -856,11 +856,11 @@ test('a zero-tool turn that ended failed keeps its block live and after a reload
         f.emit('chat', failed);
         f.log({ ...failed, type: 'task_done', status: 'failed' });
         assert.ok(f.card(), 'a terminal outcome other than Done is its own reason to exist');
-        assert.equal(phaseOf(f.card()), 'error');
+        assert.equal(phaseOf(f.card()), 'cancelled');
         assert.equal(f.card().querySelector('[data-live-title]').textContent, '', 'a failed greeting keeps no title placeholder');
         assert.equal(f.card().querySelector('[data-turn-into-project]'), null, 'and offers no conversion: it did no work');
         assert.equal(f.rows().length, 1, 'only the terminal note, which the predicate never counts as content');
-        assert.match(f.rows()[0].innerHTML, />Failed</);
+        assert.match(f.rows()[0].innerHTML, />Stopped</);
     } finally { f.close(); }
     const g = fixture([
         { role: 'user', text: 'run it', ts: TS, chat_id: 1 },
@@ -871,7 +871,7 @@ test('a zero-tool turn that ended failed keeps its block live and after a reload
     try {
         await g.instance.refreshHistory({ revision: 1 });
         assert.ok(g.card(), 'presence is the same on reload, with no replay-only force branch');
-        assert.equal(phaseOf(g.card()), 'error');
+        assert.equal(phaseOf(g.card()), 'cancelled');
         assert.equal(g.card().querySelector('[data-turn-into-project]'), null);
     } finally { g.close(); }
 });
@@ -2745,6 +2745,7 @@ test('a reconnect keeps the count a minimum through a held read and a missed cal
         let open;
         dom.historyGate = new Promise(resolve => { open = resolve; });
         f.emit('close', {});
+        assert.equal(f.card().querySelector('[data-live-phase]').textContent, 'Activity unconfirmed', 'the room heard its socket close');
         f.emit('open', { previouslyConnected: true });
         await new Promise(setImmediate);
         assert.match(f.meta(), /≥2 tool calls/, 'the frames of the gap may hold calls');

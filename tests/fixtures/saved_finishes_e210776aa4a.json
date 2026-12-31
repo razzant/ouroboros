@@ -1,0 +1,2051 @@
+{
+ "finish_with_the_code": {
+  "task_id": "author-task",
+  "task_attempt": 1,
+  "started_at": null,
+  "retained_work_dispatch_protocol": 1,
+  "messages": [
+   {
+    "_stable_prefix_blocks": 1,
+    "content": "MAX_SYSTEM",
+    "role": "system"
+   },
+   {
+    "cache_control": {
+     "type": "ephemeral"
+    },
+    "content": "Please help",
+    "role": "user"
+   },
+   {
+    "_host_context_kind": "capability_notice",
+    "_host_text_sha256": "900c15617ad15b7df9aba82e9c657929c298f7ac78cfeb5ade1caf3a05635be8",
+    "content": "[SYSTEM NOTICE]\n[CAPABILITY_OMISSION_MANIFEST]\n- tools: missing_credential (github_read, github_write, pr_merge, submit_skill_to_hub)",
+    "role": "user"
+   },
+   {
+    "_host_context_kind": "ouroboros_roster_snapshot",
+    "_host_text_sha256": "39249d04bb5349fec3a9e5466cdd6f5d9960537e993f986694757bfd47b2e548",
+    "content": "[System task message]\n[INDEPENDENT_ROOTS] Active independent works. tell_task(task_id, note, quote) carries your note as context and selected held owner messages as exact owner words with attachments. The host retains Presence's existing binding and publication boundaries. A live direct conversation uses the direct chat lane. origin is the host-recorded provenance (owner_ingress=true: an owner message started it; initiator=consciousness: a background wake), never authority; waiting is what the root's own record says it waits on, dated by that wait; tails is what of a waiting root's tree still runs, in the words the owner's card shows.\n- (none)\n(roster incomplete: a host projection was stale or unreadable at this read)",
+    "role": "user"
+   },
+   {
+    "_facts_delta_state": {
+     "clock_exec_state": "execution elapsed unknown",
+     "clock_start": "wall elapsed unknown (no recorded start)",
+     "exec_limit": "no execution limit",
+     "mode": "mode max",
+     "model": "model test-model",
+     "own_cost": "own cost unknown",
+     "own_notes": "own notes in view 0",
+     "prev_cache": "previous usable input cache unknown",
+     "reserve": "planned reply cap 65,536",
+     "round_limit": " (no round limit)",
+     "subagents": "Subagents: Auto — set by my human for this chat",
+     "tool_results": "observed tool results 0 (0 errored)",
+     "wallet": "shared wallet unknown (no usage scope)",
+     "window": "window 500,000 total: metadata; usable input 434,464 at a start, 491,808 for a request under way (the reply is counted outside this total until a size refusal says it is inside); reply reserve 65,536"
+    },
+    "_host_context_kind": "ouroboros_context_facts",
+    "_host_text_sha256": "92977ad862028d0d86f572290bc0d68d35ada1eae50e7918605e09e14174d878",
+    "content": "[CONTEXT_FACTS] round 1 (no round limit) | mode max | model test-model | window 500,000 total: metadata; usable input 434,464 at a start, 491,808 for a request under way (the reply is counted outside this total until a size refusal says it is inside); reply reserve 65,536 | input ~43,069 before this line (cold chars/4 estimate: no usable measurement of this model here yet) | planned reply cap 65,536 | predicted free ~448,739 | largest by kind tool schemas ~35,662, request framing and unattributed projection ~7,148, ouroboros_roster_snapshot ~190 | own notes in view 0 | foldable tool turns 0 | previous usable input cache unknown | own cost unknown | shared wallet unknown (no usage scope) | time sampled 2026-12-24T15:53:22Z; wall elapsed unknown (no recorded start); execution elapsed unknown; no execution limit | observed tool results 0 (0 errored)\nSubagents: Auto — set by my human for this chat",
+    "role": "user"
+   },
+   {
+    "content": null,
+    "role": "assistant",
+    "tool_calls": [
+     {
+      "function": {
+       "arguments": "{\"action\": \"finish\", \"acceptance_subject\": {\"owner_source_sha256\": \"1d09ff96664a8eb3d9162c86c25424242d45829b32c95cca04c0ab9bbbbd81a3\", \"effective_criteria\": \"The report.\"}, \"answer\": \"Saved draft.\\nExact bytes: \\u0451  \\nEnd.\"}",
+       "name": "finish_task"
+      },
+      "id": "complete",
+      "type": "function"
+     }
+    ]
+   },
+   {
+    "_tool_result_record": {
+     "content_sha256": "3a4336e65b0aa9cbe27d16b91962785c392c76612bd1ffbb3d18d9a5ff998fe8",
+     "facts": {
+      "code": "OK",
+      "exit_code": null,
+      "is_error": false,
+      "status": "ok"
+     },
+     "invocation": {
+      "args_source_ref": {
+       "call_id": "tool_dispatch_edc7c97f11a24c178793c92fef3c38be",
+       "path": "/older/data/observability/calls/author-task/tool_dispatch_edc7c97f11a24c178793c92fef3c38be.json",
+       "sha256": "b8d83e4e6c9b874eab2fd949b356075001c3c24c7e7c4cc328fdbc7f831b4de8"
+      },
+      "args_source_status": "ready",
+      "chronicle_lead_rule": null,
+      "invocation_id": "edc7c97f11a24c178793c92fef3c38be",
+      "round_id": null,
+      "task_attempt": 1,
+      "tool_call_id": "complete"
+     },
+     "source_ref": {},
+     "tool": "finish_task",
+     "trace_ref": {
+      "call_id": "tool_call_edc7c97f11a24c178793c92fef3c38be",
+      "full_payload_redacted": true,
+      "manifest_ref": {
+       "call_id": "tool_call_edc7c97f11a24c178793c92fef3c38be",
+       "path": "/older/data/observability/calls/author-task/tool_call_edc7c97f11a24c178793c92fef3c38be.json",
+       "sha256": "4d477a91c8663aab4f15d860a81dd54a9b7bc65a4048725d3a9c98e5e6fd77a4"
+      },
+      "redacted_projection_ref": {
+       "compressed_size": 0,
+       "encoding": "gzip",
+       "kind": "json",
+       "path": "/older/data/observability/blobs/f3c6a3f67fade636a582de7dadf5642731fb447af1d039434bd35eccb09ace11.json.gz",
+       "sha256": "f3c6a3f67fade636a582de7dadf5642731fb447af1d039434bd35eccb09ace11",
+       "size": 675,
+       "task_id": "author-task"
+      },
+      "redaction": {
+       "count": 0,
+       "redacted": false,
+       "rules": []
+      }
+     },
+     "version": 1
+    },
+    "content": "{\"status\": \"completion_requested\", \"completion_control\": true, \"action\": \"finish\"}",
+    "role": "tool",
+    "tool_call_id": "complete"
+   }
+  ],
+  "trace": {
+   "reasoning_notes": [],
+   "tool_calls": [
+    {
+     "args": {
+      "acceptance_subject": {
+       "effective_criteria": "The report.",
+       "owner_source_sha256": "1d09ff96664a8eb3d9162c86c25424242d45829b32c95cca04c0ab9bbbbd81a3"
+      },
+      "action": "finish",
+      "answer": "Saved draft.\nExact bytes: ё  \nEnd."
+     },
+     "completion_control": true,
+     "is_error": false,
+     "result": "{\"status\": \"completion_requested\", \"completion_control\": true, \"action\": \"finish\"}",
+     "status": "ok",
+     "tool": "finish_task",
+     "tool_call_id": "complete",
+     "tool_result_code": "OK",
+     "tool_result_meta": {},
+     "tool_result_status": "ok",
+     "trace_ref": {
+      "call_id": "tool_call_edc7c97f11a24c178793c92fef3c38be",
+      "full_payload_redacted": true,
+      "manifest_ref": {
+       "call_id": "tool_call_edc7c97f11a24c178793c92fef3c38be",
+       "path": "/older/data/observability/calls/author-task/tool_call_edc7c97f11a24c178793c92fef3c38be.json",
+       "sha256": "4d477a91c8663aab4f15d860a81dd54a9b7bc65a4048725d3a9c98e5e6fd77a4"
+      },
+      "redacted_projection_ref": {
+       "compressed_size": 0,
+       "encoding": "gzip",
+       "kind": "json",
+       "path": "/older/data/observability/blobs/f3c6a3f67fade636a582de7dadf5642731fb447af1d039434bd35eccb09ace11.json.gz",
+       "sha256": "f3c6a3f67fade636a582de7dadf5642731fb447af1d039434bd35eccb09ace11",
+       "size": 675,
+       "task_id": "author-task"
+      },
+      "redaction": {
+       "count": 0,
+       "redacted": false,
+       "rules": []
+      }
+     }
+    }
+   ],
+   "late_tool_unavailable": [],
+   "accepted_routes": [
+    {
+     "at": "2026-12-24T15:53:22.346552+00:00",
+     "from_binding": null,
+     "model_route": {},
+     "status": "accepted_response",
+     "to_binding": [
+      "test-model",
+      false,
+      ""
+     ]
+    }
+   ]
+  },
+  "usage": {
+   "_task_attempt": 1,
+   "initial_model_request": {
+    "model": "test-model",
+    "use_local": false
+   },
+   "_round_money_observation": {
+    "round": 1,
+    "wallet": {
+     "status": "unknown",
+     "reason": "no usage scope",
+     "observed_at": "2026-12-24T15:53:21.898837Z"
+    },
+    "tree": null
+   },
+   "_transport_wait_redial": false,
+   "_transport_wait_refusal_redial": false,
+   "_transport_wait_vendor_paced": false,
+   "_slot_waited_sec": 0.0,
+   "execution_id": "exec_77c80d8f241d4732b43a7871c99792c6",
+   "_context_route_fp": "route-a",
+   "_context_prompt_estimate": 43303,
+   "_context_fit_mode": "max",
+   "_context_profile": "owner_max",
+   "_context_measurement_basis": "cold_estimate",
+   "_context_measurement_density": 1.0,
+   "_context_raw_input_tokens": 43303,
+   "_context_reply_allowance_tokens": 65536,
+   "_context_response_reserve_tokens": 65536,
+   "_context_target_total_tokens": null,
+   "_context_capacity_total_tokens": 557344,
+   "_context_target_deficit_tokens": null,
+   "_context_capacity_deficit_tokens": 0,
+   "_context_reclaim_goal_tokens": 0,
+   "_context_target_miss": false,
+   "_context_automatic_pass_used": false,
+   "_context_predicted_capacity_miss": false,
+   "_context_anchor_input_tokens": null,
+   "_context_anchor_round": null,
+   "_context_anchor_rewritten": false,
+   "_context_accepted_input_tokens": null,
+   "_context_window_reading_tokens": 500000,
+   "_context_window": {
+    "tokens": 500000,
+    "kind": "total",
+    "reserve": 65536,
+    "source": "metadata",
+    "observed_at": "",
+    "contradiction": null,
+    "retired_ack": {},
+    "usable": 434464,
+    "admitted": 491808,
+    "text": "window 500,000 total: metadata; usable input 434,464 at a start, 491,808 for a request under way (the reply is counted outside this total until a size refusal says it is inside); reply reserve 65,536",
+    "basis": ""
+   },
+   "_context_required_book_tokens": 0,
+   "_context_target_input_tokens": null,
+   "_attempt_prefix": {
+    "departs": "first",
+    "origins": [
+     "route_rebind"
+    ]
+   },
+   "_context_facts_round": 1,
+   "_context_facts_key": [
+    1,
+    "test-model",
+    "max",
+    "medium",
+    "route-a",
+    "confirmed",
+    false,
+    500000,
+    "42d9ab9561e93c951dd464afe530974c88fd4f6ac2ed1e1b950a2f23692b425d",
+    "absent",
+    "Subagents: Auto — set by my human for this chat",
+    "",
+    "absent",
+    ""
+   ],
+   "_context_facts_line": "[CONTEXT_FACTS] round 1 (no round limit) | mode max | model test-model | window 500,000 total: metadata; usable input 434,464 at a start, 491,808 for a request under way (the reply is counted outside this total until a size refusal says it is inside); reply reserve 65,536 | input ~43,069 before this line (cold chars/4 estimate: no usable measurement of this model here yet) | planned reply cap 65,536 | predicted free ~448,739 | largest by kind tool schemas ~35,662, request framing and unattributed projection ~7,148, ouroboros_roster_snapshot ~190 | own notes in view 0 | foldable tool turns 0 | previous usable input cache unknown | own cost unknown | shared wallet unknown (no usage scope) | time sampled 2026-12-24T15:53:22Z; wall elapsed unknown (no recorded start); execution elapsed unknown; no execution limit | observed tool results 0 (0 errored)\nSubagents: Auto — set by my human for this chat",
+   "_prefix_answer_seen": 0,
+   "accepted_routes": [
+    {
+     "at": "2026-12-24T15:53:22.346552+00:00",
+     "from_binding": null,
+     "model_route": {},
+     "status": "accepted_response",
+     "to_binding": [
+      "test-model",
+      false,
+      ""
+     ]
+    }
+   ],
+   "_model_substitution_notified": [],
+   "memory_reading": {
+    "spans_exact": true,
+    "rooms": {},
+    "events": [],
+    "messages": [],
+    "nodes": [],
+    "windows": {},
+    "pending": [],
+    "revisions": {},
+    "gists": {},
+    "here": null
+   },
+   "read_spans": {
+    "room": null,
+    "spans": [],
+    "events": [],
+    "messages": []
+   },
+   "_pacing_tool_activity": {
+    "finish_task": {
+     "calls": 1,
+     "error_calls": 0,
+     "duration_observations": 0,
+     "reported_duration_ms": null
+    }
+   }
+  },
+  "cost_ceiling": {
+   "state": "disabled",
+   "ceiling_usd": null,
+   "root_cap_usd": null,
+   "planning_margin_usd": null,
+   "basis": ""
+  },
+  "model_wait": {},
+  "cognition": null,
+  "nanny_activity": {
+   "_nanny_metered_progress": null,
+   "_nanny_delegate_baseline": null
+  },
+  "context_model_role": "main",
+  "context_start": [
+   "",
+   ""
+  ],
+  "round_idx": 1,
+  "tool_schemas": [
+   {
+    "function": {
+     "description": "An ordinary reply finishes as plain text without this tool. Every visible finish or stop selects exactly one of answer (complete reply) or a host-offered answer_sha256; stop also requires rationale. Neither summary nor prose beside the call is the answer; a permitted silent finish needs neither.\n\nOn a root task or self-started run, `summary` is my gist of the run for my human and my later self, in my human's language; in a tight window it stands for this work's replies. Its first sentence says what the run did, found or decided: a clean finish shows it on the card, room row and portal, and that sentence represents this work in my other conversations. Further sentences, when the work needs them, keep what a later reader needs without the rows: numbers, paths, decisions, promises, what remains and whose step it is.\n\nUse finish when nothing of this work is left for you; use stop when a step is still yours (a deadline, a budget or a round limit). A full window is not such a limit: after a real size refusal the host can renew this task's view from its exact record with custody and budget kept; an irreducible or non-shrinking view, or a directly required handbook's own excess, can still refuse. A root's stop records unfinished work for explicit Continue under the same limits (a reached deadline or money limit refuses it): your human's Continue or a later focus's continue_task starts a new root that reads this one, with a root's work room, also from a chat turn; continue_in_background keeps this turn and its work room. Continue does not reopen an ordinary finish or a final reply without this tool, even when its text calls it partial. Ending closes browser, task-session connections, unkept services and their links; if work waits on your human, a live root calls escalate(wait_for_answer=true) first. Successful page, note, mark and addressed-message writes may ride with finish; read other results first. Where finish owes no words (wake, schedule-born root without a place, turn answering its place, a program's note or a refused act, letter's root, or root whose live message answered its human), silent=true sends no message (any answer stays your internal note); a host notice may still be owed. Silence is refused while your human awaits a reply and changes no result, review or control.",
+     "name": "finish_task",
+     "parameters": {
+      "properties": {
+       "about_work": {
+        "description": "For a final about a task this owner turn started or told, select its exact id so a Reply addresses it. Omit for prose not about that handoff.",
+        "type": "string"
+       },
+       "acceptance_subject": {
+        "properties": {
+         "effective_criteria": {
+          "type": "string"
+         },
+         "material_tool_indices": {
+          "items": {
+           "type": "integer"
+          },
+          "type": "array"
+         },
+         "owner_source_sha256": {
+          "type": "string"
+         }
+        },
+        "required": [
+         "owner_source_sha256"
+        ],
+        "type": "object"
+       },
+       "action": {
+        "enum": [
+         "finish",
+         "stop"
+        ],
+        "type": "string"
+       },
+       "answer": {
+        "description": "Complete answer with corrections; a child reports to its parent, a root replies in its owner chat or Presence conversation, as context names. [words](row:…) by memory_read's address: the app opens that row, Telegram shows words.",
+        "type": "string"
+       },
+       "answer_sha256": {
+        "description": "Exact offered retained or whole held response hash.",
+        "type": "string"
+       },
+       "fold_read": {
+        "default": false,
+        "description": "With summary, when this run read words here and owes nothing: my other conversations read the words this run was shown whole here as this gist with their address, until a page seals them. My human's words stay whole; nothing is sealed.",
+        "type": "boolean"
+       },
+       "pending_review": {
+        "description": "For a finish while your result's review still runs: wait (the default) for its verdict, or, where offered, finish now with a rationale saying why; the result then shows Done with warnings and the reviewers' late verdict is kept for you. A stop waits for nothing and this has no effect on it: to wait for a review of yours that still runs, do not end; collect it with its review_reference, a $0 call that waits for seats still running in this process; after a restart it returns what is recorded, possibly still pending.",
+        "enum": [
+         "wait",
+         "finish"
+        ],
+        "type": "string"
+       },
+       "rationale": {
+        "description": "For stop, what remains unfinished, whose step it is and why you end now; for a finish with pending_review=finish (required there) or over reviewers' findings, why you accept it now. The owner reads it on the task row.",
+        "type": "string"
+       },
+       "silent": {
+        "default": false,
+        "description": "Send no message where allowed above (wake_silent); see tool description.",
+        "type": "boolean"
+       },
+       "summary": {
+        "default": "",
+        "description": "The gist, as this tool's description says; a held cause takes precedence. Its lead may title unnamed self-started runs, including schedule-born roots without Presence. Authored titles and ordinary task names stay. The gist appears on the schedule last-run or Consciousness row, reaches the next run/wake and other foci beside this room until a page seals its rows. Full answer stays as written. A child's sentence is dropped and disclosed (ignored: summary).",
+        "type": "string"
+       },
+       "swarm_comparison": {
+        "description": "Optional solo-versus-swarm comparison in your own words, attributed to you separately from measured tree facts.",
+        "type": "string"
+       }
+      },
+      "required": [
+       "action"
+      ],
+      "type": "object"
+     }
+    },
+    "type": "function"
+   },
+   {
+    "function": {
+     "description": "Retrieve live and archived chat messages. Supports exact provenance/date filters, substring search or words, and pagination.",
+     "name": "chat_history",
+     "parameters": {
+      "additionalProperties": false,
+      "properties": {
+       "account_id": {
+        "default": "",
+        "description": "Transport account ID",
+        "type": "string"
+       },
+       "actor_id": {
+        "default": "",
+        "description": "Platform actor ID",
+        "type": "string"
+       },
+       "conversation_id": {
+        "default": "",
+        "description": "Transport conversation ID",
+        "type": "string"
+       },
+       "count": {
+        "default": 100,
+        "description": "How many rows to return. With words, the first of the requested order; otherwise the latest.",
+        "type": "integer"
+       },
+       "date_from": {
+        "default": "",
+        "description": "Inclusive ISO-8601 start",
+        "type": "string"
+       },
+       "date_to": {
+        "default": "",
+        "description": "Inclusive ISO-8601 end",
+        "type": "string"
+       },
+       "offset": {
+        "default": 0,
+        "description": "How many rows to skip in that order. Without words, skip that many from the latest.",
+        "type": "integer"
+       },
+       "order": {
+        "description": "With words: newest (default) or oldest first by recorded time; oldest puts an original before its later restatements.",
+        "enum": [
+         "newest",
+         "oldest"
+        ],
+        "type": "string"
+       },
+       "provider": {
+        "default": "",
+        "description": "Transport provider",
+        "type": "string"
+       },
+       "room_id": {
+        "description": "With words: one room's chat id (1 is Main).",
+        "type": "string"
+       },
+       "search": {
+        "default": "",
+        "description": "Ignores case; not with words, room_id, voice or order. Without dates it reads every row.",
+        "type": "string"
+       },
+       "snapshot": {
+        "default": "",
+        "description": "Opaque token of the first page; reuse with offset to refuse shifted/mixed pages",
+        "type": "string"
+       },
+       "thread_id": {
+        "default": "",
+        "description": "Transport thread ID",
+        "type": "string"
+       },
+       "voice": {
+        "description": "With words: only rows of my human's own words, a card they answered included.",
+        "enum": [
+         "owner"
+        ],
+        "type": "string"
+       },
+       "words": {
+        "description": "Each item is one alternative (any may match): word prefixes that must all occur, in any order, in one field of one row (its text, a card's question, an option, the comment); a quoted part is an exact word or phrase. search instead finds a literal piece of the rendered row (an id, a label, part of a word, text written without spaces).",
+        "items": {
+         "type": "string"
+        },
+        "type": "array"
+       }
+      },
+      "required": [],
+      "type": "object"
+     }
+    },
+    "type": "function"
+   }
+  ],
+  "actor_loaded_tool_names": [],
+  "seen": [],
+  "owner_directives": [
+   {
+    "content": "Please help",
+    "source": "initial_text"
+   }
+  ],
+  "owner_evidence": [],
+  "sleep_interaction_seen": {},
+  "held_dependencies_seen": {},
+  "held_dependencies_order": {},
+  "held_dependency_sources": {},
+  "wake_sources": {},
+  "read_coverage": {},
+  "pending_task_wait": null,
+  "wait_attention_cursors": {},
+  "open_relays": {},
+  "held_state_seed": null,
+  "unconfirmed_routing_acts": [],
+  "restart": {
+   "request": {},
+   "reason": null,
+   "evolution": false
+  },
+  "route": {
+   "active_model": "test-model",
+   "active_effort": "medium",
+   "active_use_local": false,
+   "active_context_mode": "max",
+   "active_model_override": null,
+   "active_effort_override": null,
+   "active_use_local_override": null,
+   "active_role_override": null,
+   "_switch_role": null,
+   "route_wait_on_primary": false,
+   "primary_route": {
+    "model": "test-model",
+    "use_local": false,
+    "role": "main"
+   },
+   "_route_facts_pending": "",
+   "route_choice": {
+    "kind": "following",
+    "role": "main"
+   },
+   "_pending_handover_reason": null,
+   "_lead_episode": null,
+   "_lead_cause": "",
+   "_lead_return_from": null,
+   "_lead_role": null,
+   "_owner_model_applied_id": null,
+   "_owner_processing_applied_id": null,
+   "work_route_options": null
+  },
+  "delivery_candidate": null,
+  "delivery": {
+   "_delivery_candidate_revision": 0,
+   "_delivery_control_required": false,
+   "_delivery_evidence_revision": 0,
+   "_delivery_evidence_fingerprint": "",
+   "_completion_request": {
+    "action": "finish",
+    "answer": "Saved draft.\nExact bytes: ё  \nEnd.",
+    "rationale": "",
+    "acceptance_subject": {
+     "owner_source_sha256": "1d09ff96664a8eb3d9162c86c25424242d45829b32c95cca04c0ab9bbbbd81a3",
+     "effective_criteria": "The report."
+    },
+    "allow_empty": false,
+    "source": "finish_task",
+    "reply_later": false,
+    "observation": {
+     "subject": {
+      "owner_source_sha256": "1d09ff96664a8eb3d9162c86c25424242d45829b32c95cca04c0ab9bbbbd81a3",
+      "owner_row_count": 1,
+      "owner_generation": null,
+      "fence_token": null,
+      "queue_generation": null,
+      "tool_count": 0
+     },
+     "model": "test-model",
+     "tool_count": 0,
+     "owner_source_sha256": "1d09ff96664a8eb3d9162c86c25424242d45829b32c95cca04c0ab9bbbbd81a3",
+     "owner_row_count": 1
+    }
+   },
+   "_completion_conflict": false,
+   "_completion_observation": {
+    "subject": {
+     "owner_source_sha256": "1d09ff96664a8eb3d9162c86c25424242d45829b32c95cca04c0ab9bbbbd81a3",
+     "owner_row_count": 1,
+     "owner_generation": null,
+     "fence_token": null,
+     "queue_generation": null,
+     "tool_count": 0
+    },
+    "model": "test-model",
+    "tool_count": 0,
+    "owner_source_sha256": "1d09ff96664a8eb3d9162c86c25424242d45829b32c95cca04c0ab9bbbbd81a3",
+    "owner_row_count": 1
+   },
+   "_completion_held_sha256": "",
+   "_acceptance_observation": {
+    "owner_source_sha256": "1d09ff96664a8eb3d9162c86c25424242d45829b32c95cca04c0ab9bbbbd81a3",
+    "owner_row_count": 1,
+    "owner_generation": null,
+    "fence_token": null,
+    "queue_generation": null,
+    "tool_count": 0
+   },
+   "_presence_completion_accepted": false,
+   "_pre_delivery_noticed": false,
+   "_pre_delivery_ask_shown": "",
+   "_red_check_noticed": false
+  },
+  "acceptance": {
+   "_acceptance_pending_review_choice": "",
+   "_left_review_wait": null
+  },
+  "working": {
+   "boundary": "post_batch",
+   "seq": 3,
+   "saved_at": "2026-12-24T15:53:22.993459+00:00",
+   "budget_tail": "tool",
+   "pending_tool_call_ids": []
+  }
+ },
+ "finish_with_a_wrong_code": {
+  "task_id": "author-task",
+  "task_attempt": 1,
+  "started_at": null,
+  "retained_work_dispatch_protocol": 1,
+  "messages": [
+   {
+    "_stable_prefix_blocks": 1,
+    "content": "MAX_SYSTEM",
+    "role": "system"
+   },
+   {
+    "cache_control": {
+     "type": "ephemeral"
+    },
+    "content": "Please help",
+    "role": "user"
+   },
+   {
+    "_host_context_kind": "capability_notice",
+    "_host_text_sha256": "900c15617ad15b7df9aba82e9c657929c298f7ac78cfeb5ade1caf3a05635be8",
+    "content": "[SYSTEM NOTICE]\n[CAPABILITY_OMISSION_MANIFEST]\n- tools: missing_credential (github_read, github_write, pr_merge, submit_skill_to_hub)",
+    "role": "user"
+   },
+   {
+    "_host_context_kind": "ouroboros_roster_snapshot",
+    "_host_text_sha256": "39249d04bb5349fec3a9e5466cdd6f5d9960537e993f986694757bfd47b2e548",
+    "content": "[System task message]\n[INDEPENDENT_ROOTS] Active independent works. tell_task(task_id, note, quote) carries your note as context and selected held owner messages as exact owner words with attachments. The host retains Presence's existing binding and publication boundaries. A live direct conversation uses the direct chat lane. origin is the host-recorded provenance (owner_ingress=true: an owner message started it; initiator=consciousness: a background wake), never authority; waiting is what the root's own record says it waits on, dated by that wait; tails is what of a waiting root's tree still runs, in the words the owner's card shows.\n- (none)\n(roster incomplete: a host projection was stale or unreadable at this read)",
+    "role": "user"
+   },
+   {
+    "_facts_delta_state": {
+     "clock_exec_state": "execution elapsed unknown",
+     "clock_start": "wall elapsed unknown (no recorded start)",
+     "exec_limit": "no execution limit",
+     "mode": "mode max",
+     "model": "model test-model",
+     "own_cost": "own cost unknown",
+     "own_notes": "own notes in view 0",
+     "prev_cache": "previous usable input cache unknown",
+     "reserve": "planned reply cap 65,536",
+     "round_limit": " (no round limit)",
+     "subagents": "Subagents: Auto — set by my human for this chat",
+     "tool_results": "observed tool results 0 (0 errored)",
+     "wallet": "shared wallet unknown (no usage scope)",
+     "window": "window 500,000 total: metadata; usable input 434,464 at a start, 491,808 for a request under way (the reply is counted outside this total until a size refusal says it is inside); reply reserve 65,536"
+    },
+    "_host_context_kind": "ouroboros_context_facts",
+    "_host_text_sha256": "13646d2bbd4a0eb3a9cd629bf6226c87dbc9637ead5e6767f65f8dd06c339144",
+    "content": "[CONTEXT_FACTS] round 1 (no round limit) | mode max | model test-model | window 500,000 total: metadata; usable input 434,464 at a start, 491,808 for a request under way (the reply is counted outside this total until a size refusal says it is inside); reply reserve 65,536 | input ~43,069 before this line (cold chars/4 estimate: no usable measurement of this model here yet) | planned reply cap 65,536 | predicted free ~448,739 | largest by kind tool schemas ~35,662, request framing and unattributed projection ~7,148, ouroboros_roster_snapshot ~190 | own notes in view 0 | foldable tool turns 0 | previous usable input cache unknown | own cost unknown | shared wallet unknown (no usage scope) | time sampled 2026-12-24T15:53:24Z; wall elapsed unknown (no recorded start); execution elapsed unknown; no execution limit | observed tool results 0 (0 errored)\nSubagents: Auto — set by my human for this chat",
+    "role": "user"
+   },
+   {
+    "content": null,
+    "role": "assistant",
+    "tool_calls": [
+     {
+      "function": {
+       "arguments": "{\"action\": \"finish\", \"acceptance_subject\": {\"owner_source_sha256\": \"0000000000000000000000000000000000000000000000000000000000000000\", \"extra\": 1}, \"answer\": \"Saved draft.\\nExact bytes: \\u0451  \\nEnd.\"}",
+       "name": "finish_task"
+      },
+      "id": "complete",
+      "type": "function"
+     }
+    ]
+   },
+   {
+    "_tool_result_record": {
+     "content_sha256": "3a4336e65b0aa9cbe27d16b91962785c392c76612bd1ffbb3d18d9a5ff998fe8",
+     "facts": {
+      "code": "OK",
+      "exit_code": null,
+      "is_error": false,
+      "status": "ok"
+     },
+     "invocation": {
+      "args_source_ref": {
+       "call_id": "tool_dispatch_9f65a01bbc0d4fd0977b13225ab22289",
+       "path": "/older/data/observability/calls/author-task/tool_dispatch_9f65a01bbc0d4fd0977b13225ab22289.json",
+       "sha256": "5b3909ceaf634739be0d36311a3a86f3e0d881de7ef1ba332db4b1aa8dd01c64"
+      },
+      "args_source_status": "ready",
+      "chronicle_lead_rule": null,
+      "invocation_id": "9f65a01bbc0d4fd0977b13225ab22289",
+      "round_id": null,
+      "task_attempt": 1,
+      "tool_call_id": "complete"
+     },
+     "source_ref": {},
+     "tool": "finish_task",
+     "trace_ref": {
+      "call_id": "tool_call_9f65a01bbc0d4fd0977b13225ab22289",
+      "full_payload_redacted": true,
+      "manifest_ref": {
+       "call_id": "tool_call_9f65a01bbc0d4fd0977b13225ab22289",
+       "path": "/older/data/observability/calls/author-task/tool_call_9f65a01bbc0d4fd0977b13225ab22289.json",
+       "sha256": "193cd8f205b5daba1d6c3e4f3a3dc81b5de3ca201a9497696fa8c48a848304a3"
+      },
+      "redacted_projection_ref": {
+       "compressed_size": 0,
+       "encoding": "gzip",
+       "kind": "json",
+       "path": "/older/data/observability/blobs/9be7e9b9c11ea34224535b611c6d03bd38f682e73006b375c01cdb9851cb38b5.json.gz",
+       "sha256": "9be7e9b9c11ea34224535b611c6d03bd38f682e73006b375c01cdb9851cb38b5",
+       "size": 650,
+       "task_id": "author-task"
+      },
+      "redaction": {
+       "count": 0,
+       "redacted": false,
+       "rules": []
+      }
+     },
+     "version": 1
+    },
+    "content": "{\"status\": \"completion_requested\", \"completion_control\": true, \"action\": \"finish\"}",
+    "role": "tool",
+    "tool_call_id": "complete"
+   }
+  ],
+  "trace": {
+   "reasoning_notes": [],
+   "tool_calls": [
+    {
+     "args": {
+      "acceptance_subject": {
+       "extra": 1,
+       "owner_source_sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+      },
+      "action": "finish",
+      "answer": "Saved draft.\nExact bytes: ё  \nEnd."
+     },
+     "completion_control": true,
+     "is_error": false,
+     "result": "{\"status\": \"completion_requested\", \"completion_control\": true, \"action\": \"finish\"}",
+     "status": "ok",
+     "tool": "finish_task",
+     "tool_call_id": "complete",
+     "tool_result_code": "OK",
+     "tool_result_meta": {},
+     "tool_result_status": "ok",
+     "trace_ref": {
+      "call_id": "tool_call_9f65a01bbc0d4fd0977b13225ab22289",
+      "full_payload_redacted": true,
+      "manifest_ref": {
+       "call_id": "tool_call_9f65a01bbc0d4fd0977b13225ab22289",
+       "path": "/older/data/observability/calls/author-task/tool_call_9f65a01bbc0d4fd0977b13225ab22289.json",
+       "sha256": "193cd8f205b5daba1d6c3e4f3a3dc81b5de3ca201a9497696fa8c48a848304a3"
+      },
+      "redacted_projection_ref": {
+       "compressed_size": 0,
+       "encoding": "gzip",
+       "kind": "json",
+       "path": "/older/data/observability/blobs/9be7e9b9c11ea34224535b611c6d03bd38f682e73006b375c01cdb9851cb38b5.json.gz",
+       "sha256": "9be7e9b9c11ea34224535b611c6d03bd38f682e73006b375c01cdb9851cb38b5",
+       "size": 650,
+       "task_id": "author-task"
+      },
+      "redaction": {
+       "count": 0,
+       "redacted": false,
+       "rules": []
+      }
+     }
+    }
+   ],
+   "late_tool_unavailable": [],
+   "accepted_routes": [
+    {
+     "at": "2026-12-24T15:53:24.350720+00:00",
+     "from_binding": null,
+     "model_route": {},
+     "status": "accepted_response",
+     "to_binding": [
+      "test-model",
+      false,
+      ""
+     ]
+    }
+   ]
+  },
+  "usage": {
+   "_task_attempt": 1,
+   "initial_model_request": {
+    "model": "test-model",
+    "use_local": false
+   },
+   "_round_money_observation": {
+    "round": 1,
+    "wallet": {
+     "status": "unknown",
+     "reason": "no usage scope",
+     "observed_at": "2026-12-24T15:53:23.886770Z"
+    },
+    "tree": null
+   },
+   "_transport_wait_redial": false,
+   "_transport_wait_refusal_redial": false,
+   "_transport_wait_vendor_paced": false,
+   "_slot_waited_sec": 0.0,
+   "execution_id": "exec_a03e2fed64364d31a06efc583882fbd3",
+   "_context_route_fp": "route-a",
+   "_context_prompt_estimate": 43303,
+   "_context_fit_mode": "max",
+   "_context_profile": "owner_max",
+   "_context_measurement_basis": "cold_estimate",
+   "_context_measurement_density": 1.0,
+   "_context_raw_input_tokens": 43303,
+   "_context_reply_allowance_tokens": 65536,
+   "_context_response_reserve_tokens": 65536,
+   "_context_target_total_tokens": null,
+   "_context_capacity_total_tokens": 557344,
+   "_context_target_deficit_tokens": null,
+   "_context_capacity_deficit_tokens": 0,
+   "_context_reclaim_goal_tokens": 0,
+   "_context_target_miss": false,
+   "_context_automatic_pass_used": false,
+   "_context_predicted_capacity_miss": false,
+   "_context_anchor_input_tokens": null,
+   "_context_anchor_round": null,
+   "_context_anchor_rewritten": false,
+   "_context_accepted_input_tokens": null,
+   "_context_window_reading_tokens": 500000,
+   "_context_window": {
+    "tokens": 500000,
+    "kind": "total",
+    "reserve": 65536,
+    "source": "metadata",
+    "observed_at": "",
+    "contradiction": null,
+    "retired_ack": {},
+    "usable": 434464,
+    "admitted": 491808,
+    "text": "window 500,000 total: metadata; usable input 434,464 at a start, 491,808 for a request under way (the reply is counted outside this total until a size refusal says it is inside); reply reserve 65,536",
+    "basis": ""
+   },
+   "_context_required_book_tokens": 0,
+   "_context_target_input_tokens": null,
+   "_attempt_prefix": {
+    "departs": "first",
+    "origins": [
+     "route_rebind"
+    ]
+   },
+   "_context_facts_round": 1,
+   "_context_facts_key": [
+    1,
+    "test-model",
+    "max",
+    "medium",
+    "route-a",
+    "confirmed",
+    false,
+    500000,
+    "42d9ab9561e93c951dd464afe530974c88fd4f6ac2ed1e1b950a2f23692b425d",
+    "absent",
+    "Subagents: Auto — set by my human for this chat",
+    "",
+    "absent",
+    ""
+   ],
+   "_context_facts_line": "[CONTEXT_FACTS] round 1 (no round limit) | mode max | model test-model | window 500,000 total: metadata; usable input 434,464 at a start, 491,808 for a request under way (the reply is counted outside this total until a size refusal says it is inside); reply reserve 65,536 | input ~43,069 before this line (cold chars/4 estimate: no usable measurement of this model here yet) | planned reply cap 65,536 | predicted free ~448,739 | largest by kind tool schemas ~35,662, request framing and unattributed projection ~7,148, ouroboros_roster_snapshot ~190 | own notes in view 0 | foldable tool turns 0 | previous usable input cache unknown | own cost unknown | shared wallet unknown (no usage scope) | time sampled 2026-12-24T15:53:24Z; wall elapsed unknown (no recorded start); execution elapsed unknown; no execution limit | observed tool results 0 (0 errored)\nSubagents: Auto — set by my human for this chat",
+   "_prefix_answer_seen": 0,
+   "accepted_routes": [
+    {
+     "at": "2026-12-24T15:53:24.350720+00:00",
+     "from_binding": null,
+     "model_route": {},
+     "status": "accepted_response",
+     "to_binding": [
+      "test-model",
+      false,
+      ""
+     ]
+    }
+   ],
+   "_model_substitution_notified": [],
+   "memory_reading": {
+    "spans_exact": true,
+    "rooms": {},
+    "events": [],
+    "messages": [],
+    "nodes": [],
+    "windows": {},
+    "pending": [],
+    "revisions": {},
+    "gists": {},
+    "here": null
+   },
+   "read_spans": {
+    "room": null,
+    "spans": [],
+    "events": [],
+    "messages": []
+   },
+   "_pacing_tool_activity": {
+    "finish_task": {
+     "calls": 1,
+     "error_calls": 0,
+     "duration_observations": 0,
+     "reported_duration_ms": null
+    }
+   }
+  },
+  "cost_ceiling": {
+   "state": "disabled",
+   "ceiling_usd": null,
+   "root_cap_usd": null,
+   "planning_margin_usd": null,
+   "basis": ""
+  },
+  "model_wait": {},
+  "cognition": null,
+  "nanny_activity": {
+   "_nanny_metered_progress": null,
+   "_nanny_delegate_baseline": null
+  },
+  "context_model_role": "main",
+  "context_start": [
+   "",
+   ""
+  ],
+  "round_idx": 1,
+  "tool_schemas": [
+   {
+    "function": {
+     "description": "An ordinary reply finishes as plain text without this tool. Every visible finish or stop selects exactly one of answer (complete reply) or a host-offered answer_sha256; stop also requires rationale. Neither summary nor prose beside the call is the answer; a permitted silent finish needs neither.\n\nOn a root task or self-started run, `summary` is my gist of the run for my human and my later self, in my human's language; in a tight window it stands for this work's replies. Its first sentence says what the run did, found or decided: a clean finish shows it on the card, room row and portal, and that sentence represents this work in my other conversations. Further sentences, when the work needs them, keep what a later reader needs without the rows: numbers, paths, decisions, promises, what remains and whose step it is.\n\nUse finish when nothing of this work is left for you; use stop when a step is still yours (a deadline, a budget or a round limit). A full window is not such a limit: after a real size refusal the host can renew this task's view from its exact record with custody and budget kept; an irreducible or non-shrinking view, or a directly required handbook's own excess, can still refuse. A root's stop records unfinished work for explicit Continue under the same limits (a reached deadline or money limit refuses it): your human's Continue or a later focus's continue_task starts a new root that reads this one, with a root's work room, also from a chat turn; continue_in_background keeps this turn and its work room. Continue does not reopen an ordinary finish or a final reply without this tool, even when its text calls it partial. Ending closes browser, task-session connections, unkept services and their links; if work waits on your human, a live root calls escalate(wait_for_answer=true) first. Successful page, note, mark and addressed-message writes may ride with finish; read other results first. Where finish owes no words (wake, schedule-born root without a place, turn answering its place, a program's note or a refused act, letter's root, or root whose live message answered its human), silent=true sends no message (any answer stays your internal note); a host notice may still be owed. Silence is refused while your human awaits a reply and changes no result, review or control.",
+     "name": "finish_task",
+     "parameters": {
+      "properties": {
+       "about_work": {
+        "description": "For a final about a task this owner turn started or told, select its exact id so a Reply addresses it. Omit for prose not about that handoff.",
+        "type": "string"
+       },
+       "acceptance_subject": {
+        "properties": {
+         "effective_criteria": {
+          "type": "string"
+         },
+         "material_tool_indices": {
+          "items": {
+           "type": "integer"
+          },
+          "type": "array"
+         },
+         "owner_source_sha256": {
+          "type": "string"
+         }
+        },
+        "required": [
+         "owner_source_sha256"
+        ],
+        "type": "object"
+       },
+       "action": {
+        "enum": [
+         "finish",
+         "stop"
+        ],
+        "type": "string"
+       },
+       "answer": {
+        "description": "Complete answer with corrections; a child reports to its parent, a root replies in its owner chat or Presence conversation, as context names. [words](row:…) by memory_read's address: the app opens that row, Telegram shows words.",
+        "type": "string"
+       },
+       "answer_sha256": {
+        "description": "Exact offered retained or whole held response hash.",
+        "type": "string"
+       },
+       "fold_read": {
+        "default": false,
+        "description": "With summary, when this run read words here and owes nothing: my other conversations read the words this run was shown whole here as this gist with their address, until a page seals them. My human's words stay whole; nothing is sealed.",
+        "type": "boolean"
+       },
+       "pending_review": {
+        "description": "For a finish while your result's review still runs: wait (the default) for its verdict, or, where offered, finish now with a rationale saying why; the result then shows Done with warnings and the reviewers' late verdict is kept for you. A stop waits for nothing and this has no effect on it: to wait for a review of yours that still runs, do not end; collect it with its review_reference, a $0 call that waits for seats still running in this process; after a restart it returns what is recorded, possibly still pending.",
+        "enum": [
+         "wait",
+         "finish"
+        ],
+        "type": "string"
+       },
+       "rationale": {
+        "description": "For stop, what remains unfinished, whose step it is and why you end now; for a finish with pending_review=finish (required there) or over reviewers' findings, why you accept it now. The owner reads it on the task row.",
+        "type": "string"
+       },
+       "silent": {
+        "default": false,
+        "description": "Send no message where allowed above (wake_silent); see tool description.",
+        "type": "boolean"
+       },
+       "summary": {
+        "default": "",
+        "description": "The gist, as this tool's description says; a held cause takes precedence. Its lead may title unnamed self-started runs, including schedule-born roots without Presence. Authored titles and ordinary task names stay. The gist appears on the schedule last-run or Consciousness row, reaches the next run/wake and other foci beside this room until a page seals its rows. Full answer stays as written. A child's sentence is dropped and disclosed (ignored: summary).",
+        "type": "string"
+       },
+       "swarm_comparison": {
+        "description": "Optional solo-versus-swarm comparison in your own words, attributed to you separately from measured tree facts.",
+        "type": "string"
+       }
+      },
+      "required": [
+       "action"
+      ],
+      "type": "object"
+     }
+    },
+    "type": "function"
+   },
+   {
+    "function": {
+     "description": "Retrieve live and archived chat messages. Supports exact provenance/date filters, substring search or words, and pagination.",
+     "name": "chat_history",
+     "parameters": {
+      "additionalProperties": false,
+      "properties": {
+       "account_id": {
+        "default": "",
+        "description": "Transport account ID",
+        "type": "string"
+       },
+       "actor_id": {
+        "default": "",
+        "description": "Platform actor ID",
+        "type": "string"
+       },
+       "conversation_id": {
+        "default": "",
+        "description": "Transport conversation ID",
+        "type": "string"
+       },
+       "count": {
+        "default": 100,
+        "description": "How many rows to return. With words, the first of the requested order; otherwise the latest.",
+        "type": "integer"
+       },
+       "date_from": {
+        "default": "",
+        "description": "Inclusive ISO-8601 start",
+        "type": "string"
+       },
+       "date_to": {
+        "default": "",
+        "description": "Inclusive ISO-8601 end",
+        "type": "string"
+       },
+       "offset": {
+        "default": 0,
+        "description": "How many rows to skip in that order. Without words, skip that many from the latest.",
+        "type": "integer"
+       },
+       "order": {
+        "description": "With words: newest (default) or oldest first by recorded time; oldest puts an original before its later restatements.",
+        "enum": [
+         "newest",
+         "oldest"
+        ],
+        "type": "string"
+       },
+       "provider": {
+        "default": "",
+        "description": "Transport provider",
+        "type": "string"
+       },
+       "room_id": {
+        "description": "With words: one room's chat id (1 is Main).",
+        "type": "string"
+       },
+       "search": {
+        "default": "",
+        "description": "Ignores case; not with words, room_id, voice or order. Without dates it reads every row.",
+        "type": "string"
+       },
+       "snapshot": {
+        "default": "",
+        "description": "Opaque token of the first page; reuse with offset to refuse shifted/mixed pages",
+        "type": "string"
+       },
+       "thread_id": {
+        "default": "",
+        "description": "Transport thread ID",
+        "type": "string"
+       },
+       "voice": {
+        "description": "With words: only rows of my human's own words, a card they answered included.",
+        "enum": [
+         "owner"
+        ],
+        "type": "string"
+       },
+       "words": {
+        "description": "Each item is one alternative (any may match): word prefixes that must all occur, in any order, in one field of one row (its text, a card's question, an option, the comment); a quoted part is an exact word or phrase. search instead finds a literal piece of the rendered row (an id, a label, part of a word, text written without spaces).",
+        "items": {
+         "type": "string"
+        },
+        "type": "array"
+       }
+      },
+      "required": [],
+      "type": "object"
+     }
+    },
+    "type": "function"
+   }
+  ],
+  "actor_loaded_tool_names": [],
+  "seen": [],
+  "owner_directives": [
+   {
+    "content": "Please help",
+    "source": "initial_text"
+   }
+  ],
+  "owner_evidence": [],
+  "sleep_interaction_seen": {},
+  "held_dependencies_seen": {},
+  "held_dependencies_order": {},
+  "held_dependency_sources": {},
+  "wake_sources": {},
+  "read_coverage": {},
+  "pending_task_wait": null,
+  "wait_attention_cursors": {},
+  "open_relays": {},
+  "held_state_seed": null,
+  "unconfirmed_routing_acts": [],
+  "restart": {
+   "request": {},
+   "reason": null,
+   "evolution": false
+  },
+  "route": {
+   "active_model": "test-model",
+   "active_effort": "medium",
+   "active_use_local": false,
+   "active_context_mode": "max",
+   "active_model_override": null,
+   "active_effort_override": null,
+   "active_use_local_override": null,
+   "active_role_override": null,
+   "_switch_role": null,
+   "route_wait_on_primary": false,
+   "primary_route": {
+    "model": "test-model",
+    "use_local": false,
+    "role": "main"
+   },
+   "_route_facts_pending": "",
+   "route_choice": {
+    "kind": "following",
+    "role": "main"
+   },
+   "_pending_handover_reason": null,
+   "_lead_episode": null,
+   "_lead_cause": "",
+   "_lead_return_from": null,
+   "_lead_role": null,
+   "_owner_model_applied_id": null,
+   "_owner_processing_applied_id": null,
+   "work_route_options": null
+  },
+  "delivery_candidate": null,
+  "delivery": {
+   "_delivery_candidate_revision": 0,
+   "_delivery_control_required": false,
+   "_delivery_evidence_revision": 0,
+   "_delivery_evidence_fingerprint": "",
+   "_completion_request": {
+    "action": "finish",
+    "answer": "Saved draft.\nExact bytes: ё  \nEnd.",
+    "rationale": "",
+    "acceptance_subject": {
+     "owner_source_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+     "extra": 1
+    },
+    "allow_empty": false,
+    "source": "finish_task",
+    "reply_later": false,
+    "observation": {
+     "subject": {
+      "owner_source_sha256": "1d09ff96664a8eb3d9162c86c25424242d45829b32c95cca04c0ab9bbbbd81a3",
+      "owner_row_count": 1,
+      "owner_generation": null,
+      "fence_token": null,
+      "queue_generation": null,
+      "tool_count": 0
+     },
+     "model": "test-model",
+     "tool_count": 0,
+     "owner_source_sha256": "1d09ff96664a8eb3d9162c86c25424242d45829b32c95cca04c0ab9bbbbd81a3",
+     "owner_row_count": 1
+    }
+   },
+   "_completion_conflict": false,
+   "_completion_observation": {
+    "subject": {
+     "owner_source_sha256": "1d09ff96664a8eb3d9162c86c25424242d45829b32c95cca04c0ab9bbbbd81a3",
+     "owner_row_count": 1,
+     "owner_generation": null,
+     "fence_token": null,
+     "queue_generation": null,
+     "tool_count": 0
+    },
+    "model": "test-model",
+    "tool_count": 0,
+    "owner_source_sha256": "1d09ff96664a8eb3d9162c86c25424242d45829b32c95cca04c0ab9bbbbd81a3",
+    "owner_row_count": 1
+   },
+   "_completion_held_sha256": "",
+   "_acceptance_observation": {
+    "owner_source_sha256": "1d09ff96664a8eb3d9162c86c25424242d45829b32c95cca04c0ab9bbbbd81a3",
+    "owner_row_count": 1,
+    "owner_generation": null,
+    "fence_token": null,
+    "queue_generation": null,
+    "tool_count": 0
+   },
+   "_presence_completion_accepted": false,
+   "_pre_delivery_noticed": false,
+   "_pre_delivery_ask_shown": "",
+   "_red_check_noticed": false
+  },
+  "acceptance": {
+   "_acceptance_pending_review_choice": "",
+   "_left_review_wait": null
+  },
+  "working": {
+   "boundary": "post_batch",
+   "seq": 3,
+   "saved_at": "2026-12-24T15:53:24.984811+00:00",
+   "budget_tail": "tool",
+   "pending_tool_call_ids": []
+  }
+ },
+ "offered_draft": {
+  "task_id": "author-task",
+  "task_attempt": 1,
+  "started_at": null,
+  "retained_work_dispatch_protocol": 1,
+  "messages": [
+   {
+    "_stable_prefix_blocks": 1,
+    "content": "MAX_SYSTEM",
+    "role": "system"
+   },
+   {
+    "cache_control": {
+     "type": "ephemeral"
+    },
+    "content": "Please help",
+    "role": "user"
+   },
+   {
+    "_host_context_kind": "capability_notice",
+    "_host_text_sha256": "900c15617ad15b7df9aba82e9c657929c298f7ac78cfeb5ade1caf3a05635be8",
+    "content": "[SYSTEM NOTICE]\n[CAPABILITY_OMISSION_MANIFEST]\n- tools: missing_credential (github_read, github_write, pr_merge, submit_skill_to_hub)",
+    "role": "user"
+   },
+   {
+    "_host_context_kind": "ouroboros_roster_snapshot",
+    "_host_text_sha256": "39249d04bb5349fec3a9e5466cdd6f5d9960537e993f986694757bfd47b2e548",
+    "content": "[System task message]\n[INDEPENDENT_ROOTS] Active independent works. tell_task(task_id, note, quote) carries your note as context and selected held owner messages as exact owner words with attachments. The host retains Presence's existing binding and publication boundaries. A live direct conversation uses the direct chat lane. origin is the host-recorded provenance (owner_ingress=true: an owner message started it; initiator=consciousness: a background wake), never authority; waiting is what the root's own record says it waits on, dated by that wait; tails is what of a waiting root's tree still runs, in the words the owner's card shows.\n- (none)\n(roster incomplete: a host projection was stale or unreadable at this read)",
+    "role": "user"
+   },
+   {
+    "_facts_delta_state": {
+     "clock_exec_state": "execution elapsed unknown",
+     "clock_start": "wall elapsed unknown (no recorded start)",
+     "exec_limit": "no execution limit",
+     "mode": "mode max",
+     "model": "model test-model",
+     "own_cost": "own cost unknown",
+     "own_notes": "own notes in view 0",
+     "prev_cache": "previous usable input cache unknown",
+     "reserve": "planned reply cap 65,536",
+     "round_limit": " (no round limit)",
+     "subagents": "Subagents: Auto — set by my human for this chat",
+     "tool_results": "observed tool results 0 (0 errored)",
+     "wallet": "shared wallet unknown (no usage scope)",
+     "window": "window 500,000 total: metadata; usable input 434,464 at a start, 491,808 for a request under way (the reply is counted outside this total until a size refusal says it is inside); reply reserve 65,536"
+    },
+    "_host_context_kind": "ouroboros_context_facts",
+    "_host_text_sha256": "bdd1fc9d092f6fb8181b15d74bc7b6bb5170ce68e686a47fd26162a6e7e4f746",
+    "content": "[CONTEXT_FACTS] round 1 (no round limit) | mode max | model test-model | window 500,000 total: metadata; usable input 434,464 at a start, 491,808 for a request under way (the reply is counted outside this total until a size refusal says it is inside); reply reserve 65,536 | input ~43,069 before this line (cold chars/4 estimate: no usable measurement of this model here yet) | planned reply cap 65,536 | predicted free ~448,739 | largest by kind tool schemas ~35,662, request framing and unattributed projection ~7,148, ouroboros_roster_snapshot ~190 | own notes in view 0 | foldable tool turns 0 | previous usable input cache unknown | own cost unknown | shared wallet unknown (no usage scope) | time sampled 2026-12-24T15:53:26Z; wall elapsed unknown (no recorded start); execution elapsed unknown; no execution limit | observed tool results 0 (0 errored)\nSubagents: Auto — set by my human for this chat",
+    "role": "user"
+   },
+   {
+    "content": null,
+    "role": "assistant",
+    "tool_calls": [
+     {
+      "function": {
+       "arguments": "{\"action\": \"finish\", \"acceptance_subject\": {\"owner_source_sha256\": \"1d09ff96664a8eb3d9162c86c25424242d45829b32c95cca04c0ab9bbbbd81a3\"}, \"answer\": \"Saved draft.\\nExact bytes: \\u0451  \\nEnd.\"}",
+       "name": "finish_task"
+      },
+      "id": "complete",
+      "type": "function"
+     }
+    ]
+   },
+   {
+    "_tool_result_record": {
+     "content_sha256": "3a4336e65b0aa9cbe27d16b91962785c392c76612bd1ffbb3d18d9a5ff998fe8",
+     "facts": {
+      "code": "OK",
+      "exit_code": null,
+      "is_error": false,
+      "status": "ok"
+     },
+     "invocation": {
+      "args_source_ref": {
+       "call_id": "tool_dispatch_4bf94e0af8324cd9a68aa6392de81daa",
+       "path": "/older/data/observability/calls/author-task/tool_dispatch_4bf94e0af8324cd9a68aa6392de81daa.json",
+       "sha256": "929e0bec06c7a5a7520db9cc9be38462be9d8f534f5b833e857834c8e1718683"
+      },
+      "args_source_status": "ready",
+      "chronicle_lead_rule": null,
+      "invocation_id": "4bf94e0af8324cd9a68aa6392de81daa",
+      "round_id": null,
+      "task_attempt": 1,
+      "tool_call_id": "complete"
+     },
+     "source_ref": {},
+     "tool": "finish_task",
+     "trace_ref": {
+      "call_id": "tool_call_4bf94e0af8324cd9a68aa6392de81daa",
+      "full_payload_redacted": true,
+      "manifest_ref": {
+       "call_id": "tool_call_4bf94e0af8324cd9a68aa6392de81daa",
+       "path": "/older/data/observability/calls/author-task/tool_call_4bf94e0af8324cd9a68aa6392de81daa.json",
+       "sha256": "6424912aa2a92f098ed33f427fa33b42f3efcc0d25690ade5f533fca30bb3434"
+      },
+      "redacted_projection_ref": {
+       "compressed_size": 0,
+       "encoding": "gzip",
+       "kind": "json",
+       "path": "/older/data/observability/blobs/f0facbad04907dd5bb83b7905b9ec45cd171756ac465ca947bb3406e58f562f4.json.gz",
+       "sha256": "f0facbad04907dd5bb83b7905b9ec45cd171756ac465ca947bb3406e58f562f4",
+       "size": 638,
+       "task_id": "author-task"
+      },
+      "redaction": {
+       "count": 0,
+       "redacted": false,
+       "rules": []
+      }
+     },
+     "version": 1
+    },
+    "content": "{\"status\": \"completion_requested\", \"completion_control\": true, \"action\": \"finish\"}",
+    "role": "tool",
+    "tool_call_id": "complete"
+   },
+   {
+    "content": "[SYSTEM NOTICE] Completion held: owner_input_unread {\"named\": \"1d09ff96664a8eb3d9162c86c25424242d45829b32c95cca04c0ab9bbbbd81a3\", \"observed\": {\"fence_token\": null, \"owner_generation\": null, \"owner_source_sha256\": \"1d09ff96664a8eb3d9162c86c25424242d45829b32c95cca04c0ab9bbbbd81a3\", \"queue_generation\": null}, \"pending_kinds\": [\"owner_text\"], \"pending_quiz_comment\": false}; the whole answer this call offered is kept unselected as answer_sha256=7bab74c201b1db01ea87798f147a0d50a7d710e60c6cfa88015a20be51042f4e: after reading the new input, select it by that hash with the fresh owner-source selector, or supply complete bytes",
+    "role": "user"
+   },
+   {
+    "_host_context_kind": "owner_words",
+    "content": "[Message from my human]: Read this clarification.",
+    "role": "user"
+   },
+   {
+    "acceptance_observation": true,
+    "content": "[ACCEPTANCE_SUBJECT_OBSERVATION]\n{\"fence_token\": null, \"owner_generation\": null, \"owner_source_sha256\": \"c0b36faf88d2d28be27748b4b1cb8b8d7ca468648131928080d6b87cf457902d\", \"queue_generation\": null}\nWhen selecting a completion, use this source selector. In your ordinary decision, use acceptance_subject.owner_source_sha256 above to acknowledge this exact source. Keep effective_criteria/material_tool_indices when the subject is unchanged; supply complete effective_criteria or exact material_tool_indices when it changed, even if the answer text is unchanged. New read-only observations can matter. Raw owner messages stay evidence; their count is not a change in requirements. While a review is running, answer status questions through send_user_message and keep the retained deliverable; a short progress reply is not its replacement. This observation supersedes an earlier source selector, not the owner's words. Read the new input before choosing the unselected draft answer_sha256=7bab74c201b1db01ea87798f147a0d50a7d710e60c6cfa88015a20be51042f4e. To keep it, use that hash and set acceptance_subject.owner_source_sha256 to the owner_source_sha256 shown above, even if the same hash is also shown as retained. Or give a complete revised answer.",
+    "role": "user"
+   },
+   {
+    "_facts_delta_state": {
+     "tool_results": "observed tool results 1 (0 errored)"
+    },
+    "_host_context_kind": "ouroboros_context_facts",
+    "_host_text_sha256": "56b8b45978ee13c33d8084fd8998ad1489b5395a71b246d11e3ceacc51f86269",
+    "content": "[CONTEXT_FACTS] round 2 | input ~43,942 before this line (cold chars/4 estimate: no usable measurement of this model here yet) | predicted free ~447,866 | largest by kind tool schemas ~35,662, request framing and unattributed projection ~7,148, other delivered rows ×2 ~498 | foldable tool turns 1 | time sampled 2026-12-24T15:53:27Z | observed tool results 1 (0 errored)",
+    "role": "user"
+   },
+   {
+    "content": null,
+    "role": "assistant",
+    "tool_calls": [
+     {
+      "function": {
+       "arguments": "{}",
+       "name": "chat_history"
+      },
+      "id": "chat_history",
+      "type": "function"
+     }
+    ]
+   },
+   {
+    "_tool_result_record": {
+     "content_sha256": "259aa8ef98a8b91de574cd904138ef643240c23080cf24da4793a6f10a43fa9d",
+     "facts": {
+      "code": "OK",
+      "exit_code": null,
+      "is_error": false,
+      "status": "ok"
+     },
+     "invocation": {
+      "args_source_ref": {
+       "call_id": "tool_dispatch_968900183d8f4f6394b4fe049310ea8a",
+       "path": "/older/data/observability/calls/author-task/tool_dispatch_968900183d8f4f6394b4fe049310ea8a.json",
+       "sha256": "4f9daa3fcd7bb08c46d5a0234bf6378bfa68c08c161faac6aab7b63f13f089c7"
+      },
+      "args_source_status": "ready",
+      "chronicle_lead_rule": null,
+      "invocation_id": "968900183d8f4f6394b4fe049310ea8a",
+      "round_id": null,
+      "task_attempt": 1,
+      "tool_call_id": "chat_history"
+     },
+     "source_ref": {},
+     "tool": "chat_history",
+     "trace_ref": {
+      "call_id": "tool_call_968900183d8f4f6394b4fe049310ea8a",
+      "full_payload_redacted": true,
+      "manifest_ref": {
+       "call_id": "tool_call_968900183d8f4f6394b4fe049310ea8a",
+       "path": "/older/data/observability/calls/author-task/tool_call_968900183d8f4f6394b4fe049310ea8a.json",
+       "sha256": "9c179705fd5b7b74cdff79bc97a432a30f335390dcbe01983b59ad012986de55"
+      },
+      "redacted_projection_ref": {
+       "compressed_size": 0,
+       "encoding": "gzip",
+       "kind": "json",
+       "path": "/older/data/observability/blobs/19c285f30cc3cbbc1dbc50205feb161be827d9324311cbff1165e0acd3cf1182.json.gz",
+       "sha256": "19c285f30cc3cbbc1dbc50205feb161be827d9324311cbff1165e0acd3cf1182",
+       "size": 374,
+       "task_id": "author-task"
+      },
+      "redaction": {
+       "count": 0,
+       "redacted": false,
+       "rules": []
+      }
+     },
+     "version": 1
+    },
+    "content": "history",
+    "role": "tool",
+    "tool_call_id": "chat_history"
+   }
+  ],
+  "trace": {
+   "reasoning_notes": [],
+   "tool_calls": [
+    {
+     "args": {
+      "acceptance_subject": {
+       "owner_source_sha256": "1d09ff96664a8eb3d9162c86c25424242d45829b32c95cca04c0ab9bbbbd81a3"
+      },
+      "action": "finish",
+      "answer": "Saved draft.\nExact bytes: ё  \nEnd."
+     },
+     "completion_control": true,
+     "is_error": false,
+     "result": "{\"status\": \"completion_requested\", \"completion_control\": true, \"action\": \"finish\"}",
+     "status": "ok",
+     "tool": "finish_task",
+     "tool_call_id": "complete",
+     "tool_result_code": "OK",
+     "tool_result_meta": {},
+     "tool_result_status": "ok",
+     "trace_ref": {
+      "call_id": "tool_call_4bf94e0af8324cd9a68aa6392de81daa",
+      "full_payload_redacted": true,
+      "manifest_ref": {
+       "call_id": "tool_call_4bf94e0af8324cd9a68aa6392de81daa",
+       "path": "/older/data/observability/calls/author-task/tool_call_4bf94e0af8324cd9a68aa6392de81daa.json",
+       "sha256": "6424912aa2a92f098ed33f427fa33b42f3efcc0d25690ade5f533fca30bb3434"
+      },
+      "redacted_projection_ref": {
+       "compressed_size": 0,
+       "encoding": "gzip",
+       "kind": "json",
+       "path": "/older/data/observability/blobs/f0facbad04907dd5bb83b7905b9ec45cd171756ac465ca947bb3406e58f562f4.json.gz",
+       "sha256": "f0facbad04907dd5bb83b7905b9ec45cd171756ac465ca947bb3406e58f562f4",
+       "size": 638,
+       "task_id": "author-task"
+      },
+      "redaction": {
+       "count": 0,
+       "redacted": false,
+       "rules": []
+      }
+     }
+    },
+    {
+     "args": {},
+     "is_error": false,
+     "result": "history",
+     "status": "ok",
+     "tool": "chat_history",
+     "tool_call_id": "chat_history",
+     "tool_result_code": "OK",
+     "tool_result_meta": {},
+     "tool_result_status": "ok",
+     "trace_ref": {
+      "call_id": "tool_call_968900183d8f4f6394b4fe049310ea8a",
+      "full_payload_redacted": true,
+      "manifest_ref": {
+       "call_id": "tool_call_968900183d8f4f6394b4fe049310ea8a",
+       "path": "/older/data/observability/calls/author-task/tool_call_968900183d8f4f6394b4fe049310ea8a.json",
+       "sha256": "9c179705fd5b7b74cdff79bc97a432a30f335390dcbe01983b59ad012986de55"
+      },
+      "redacted_projection_ref": {
+       "compressed_size": 0,
+       "encoding": "gzip",
+       "kind": "json",
+       "path": "/older/data/observability/blobs/19c285f30cc3cbbc1dbc50205feb161be827d9324311cbff1165e0acd3cf1182.json.gz",
+       "sha256": "19c285f30cc3cbbc1dbc50205feb161be827d9324311cbff1165e0acd3cf1182",
+       "size": 374,
+       "task_id": "author-task"
+      },
+      "redaction": {
+       "count": 0,
+       "redacted": false,
+       "rules": []
+      }
+     }
+    }
+   ],
+   "late_tool_unavailable": [],
+   "accepted_routes": [
+    {
+     "at": "2026-12-24T15:53:26.815741+00:00",
+     "from_binding": null,
+     "model_route": {},
+     "status": "accepted_response",
+     "to_binding": [
+      "test-model",
+      false,
+      ""
+     ]
+    }
+   ],
+   "completion_refusals": [
+    {
+     "reason": "owner_input_unread {\"named\": \"1d09ff96664a8eb3d9162c86c25424242d45829b32c95cca04c0ab9bbbbd81a3\", \"observed\": {\"fence_token\": null, \"owner_generation\": null, \"owner_source_sha256\": \"1d09ff96664a8eb3d9162c86c25424242d45829b32c95cca04c0ab9bbbbd81a3\", \"queue_generation\": null}, \"pending_kinds\": [\"owner_text\"], \"pending_quiz_comment\": false}",
+     "request": {
+      "acceptance_subject": {
+       "owner_source_sha256": "1d09ff96664a8eb3d9162c86c25424242d45829b32c95cca04c0ab9bbbbd81a3"
+      },
+      "action": "finish",
+      "allow_empty": false,
+      "answer": "Saved draft.\nExact bytes: ё  \nEnd.",
+      "observation": {
+       "model": "test-model",
+       "owner_row_count": 1,
+       "owner_source_sha256": "1d09ff96664a8eb3d9162c86c25424242d45829b32c95cca04c0ab9bbbbd81a3",
+       "subject": {
+        "fence_token": null,
+        "owner_generation": null,
+        "owner_row_count": 1,
+        "owner_source_sha256": "1d09ff96664a8eb3d9162c86c25424242d45829b32c95cca04c0ab9bbbbd81a3",
+        "queue_generation": null,
+        "tool_count": 0
+       },
+       "tool_count": 0
+      },
+      "rationale": "",
+      "reply_later": false,
+      "source": "finish_task"
+     }
+    }
+   ]
+  },
+  "usage": {
+   "_task_attempt": 1,
+   "initial_model_request": {
+    "model": "test-model",
+    "use_local": false
+   },
+   "_round_money_observation": {
+    "round": 2,
+    "wallet": {
+     "status": "unknown",
+     "reason": "no usage scope",
+     "observed_at": "2026-12-24T15:53:27.414068Z"
+    },
+    "tree": null
+   },
+   "_transport_wait_redial": false,
+   "_transport_wait_refusal_redial": false,
+   "_transport_wait_vendor_paced": false,
+   "_slot_waited_sec": 0.0,
+   "execution_id": "exec_f5847dab441248059ad4422778b3e5ff",
+   "_context_route_fp": "route-a",
+   "_context_prompt_estimate": 44042,
+   "_context_fit_mode": "max",
+   "_context_profile": "owner_max",
+   "_context_measurement_basis": "cold_estimate",
+   "_context_measurement_density": 1.0,
+   "_context_raw_input_tokens": 44042,
+   "_context_reply_allowance_tokens": 65536,
+   "_context_response_reserve_tokens": 65536,
+   "_context_target_total_tokens": null,
+   "_context_capacity_total_tokens": 557344,
+   "_context_target_deficit_tokens": null,
+   "_context_capacity_deficit_tokens": 0,
+   "_context_reclaim_goal_tokens": 0,
+   "_context_target_miss": false,
+   "_context_automatic_pass_used": false,
+   "_context_predicted_capacity_miss": false,
+   "_context_anchor_input_tokens": null,
+   "_context_anchor_round": null,
+   "_context_anchor_rewritten": false,
+   "_context_accepted_input_tokens": null,
+   "_context_window_reading_tokens": 500000,
+   "_context_window": {
+    "tokens": 500000,
+    "kind": "total",
+    "reserve": 65536,
+    "source": "metadata",
+    "observed_at": "",
+    "contradiction": null,
+    "retired_ack": {},
+    "usable": 434464,
+    "admitted": 491808,
+    "text": "window 500,000 total: metadata; usable input 434,464 at a start, 491,808 for a request under way (the reply is counted outside this total until a size refusal says it is inside); reply reserve 65,536",
+    "basis": ""
+   },
+   "_context_required_book_tokens": 0,
+   "_context_target_input_tokens": null,
+   "_attempt_prefix": {
+    "departs": "append",
+    "origins": [
+     "route_rebind"
+    ],
+    "base_at": 1798127606.5
+   },
+   "_context_facts_round": 2,
+   "_context_facts_key": [
+    2,
+    "test-model",
+    "max",
+    "medium",
+    "route-a",
+    "confirmed",
+    false,
+    500000,
+    "d266a6a5c979597cb1b79e390711b5595da2d61f526d680a0c98863a7f9cd03e",
+    "absent",
+    "Subagents: Auto — set by my human for this chat",
+    "",
+    "absent",
+    ""
+   ],
+   "_context_facts_line": "[CONTEXT_FACTS] round 2 | input ~43,942 before this line (cold chars/4 estimate: no usable measurement of this model here yet) | predicted free ~447,866 | largest by kind tool schemas ~35,662, request framing and unattributed projection ~7,148, other delivered rows ×2 ~498 | foldable tool turns 1 | time sampled 2026-12-24T15:53:27Z | observed tool results 1 (0 errored)",
+   "_prefix_answer_seen": 0,
+   "accepted_routes": [
+    {
+     "at": "2026-12-24T15:53:26.815741+00:00",
+     "from_binding": null,
+     "model_route": {},
+     "status": "accepted_response",
+     "to_binding": [
+      "test-model",
+      false,
+      ""
+     ]
+    }
+   ],
+   "_model_substitution_notified": [],
+   "memory_reading": {
+    "spans_exact": true,
+    "rooms": {},
+    "events": [],
+    "messages": [],
+    "nodes": [],
+    "windows": {},
+    "pending": [],
+    "revisions": {},
+    "gists": {},
+    "here": null
+   },
+   "read_spans": {
+    "room": null,
+    "spans": [],
+    "events": [],
+    "messages": []
+   },
+   "_pacing_tool_activity": {
+    "finish_task": {
+     "calls": 1,
+     "error_calls": 0,
+     "duration_observations": 0,
+     "reported_duration_ms": null
+    },
+    "chat_history": {
+     "calls": 1,
+     "error_calls": 0,
+     "duration_observations": 0,
+     "reported_duration_ms": null
+    }
+   }
+  },
+  "cost_ceiling": {
+   "state": "disabled",
+   "ceiling_usd": null,
+   "root_cap_usd": null,
+   "planning_margin_usd": null,
+   "basis": ""
+  },
+  "model_wait": {},
+  "cognition": null,
+  "nanny_activity": {
+   "_nanny_metered_progress": null,
+   "_nanny_delegate_baseline": null
+  },
+  "context_model_role": "main",
+  "context_start": [
+   "",
+   ""
+  ],
+  "round_idx": 2,
+  "tool_schemas": [
+   {
+    "function": {
+     "description": "An ordinary reply finishes as plain text without this tool. Every visible finish or stop selects exactly one of answer (complete reply) or a host-offered answer_sha256; stop also requires rationale. Neither summary nor prose beside the call is the answer; a permitted silent finish needs neither.\n\nOn a root task or self-started run, `summary` is my gist of the run for my human and my later self, in my human's language; in a tight window it stands for this work's replies. Its first sentence says what the run did, found or decided: a clean finish shows it on the card, room row and portal, and that sentence represents this work in my other conversations. Further sentences, when the work needs them, keep what a later reader needs without the rows: numbers, paths, decisions, promises, what remains and whose step it is.\n\nUse finish when nothing of this work is left for you; use stop when a step is still yours (a deadline, a budget or a round limit). A full window is not such a limit: after a real size refusal the host can renew this task's view from its exact record with custody and budget kept; an irreducible or non-shrinking view, or a directly required handbook's own excess, can still refuse. A root's stop records unfinished work for explicit Continue under the same limits (a reached deadline or money limit refuses it): your human's Continue or a later focus's continue_task starts a new root that reads this one, with a root's work room, also from a chat turn; continue_in_background keeps this turn and its work room. Continue does not reopen an ordinary finish or a final reply without this tool, even when its text calls it partial. Ending closes browser, task-session connections, unkept services and their links; if work waits on your human, a live root calls escalate(wait_for_answer=true) first. Successful page, note, mark and addressed-message writes may ride with finish; read other results first. Where finish owes no words (wake, schedule-born root without a place, turn answering its place, a program's note or a refused act, letter's root, or root whose live message answered its human), silent=true sends no message (any answer stays your internal note); a host notice may still be owed. Silence is refused while your human awaits a reply and changes no result, review or control.",
+     "name": "finish_task",
+     "parameters": {
+      "properties": {
+       "about_work": {
+        "description": "For a final about a task this owner turn started or told, select its exact id so a Reply addresses it. Omit for prose not about that handoff.",
+        "type": "string"
+       },
+       "acceptance_subject": {
+        "properties": {
+         "effective_criteria": {
+          "type": "string"
+         },
+         "material_tool_indices": {
+          "items": {
+           "type": "integer"
+          },
+          "type": "array"
+         },
+         "owner_source_sha256": {
+          "type": "string"
+         }
+        },
+        "required": [
+         "owner_source_sha256"
+        ],
+        "type": "object"
+       },
+       "action": {
+        "enum": [
+         "finish",
+         "stop"
+        ],
+        "type": "string"
+       },
+       "answer": {
+        "description": "Complete answer with corrections; a child reports to its parent, a root replies in its owner chat or Presence conversation, as context names. [words](row:…) by memory_read's address: the app opens that row, Telegram shows words.",
+        "type": "string"
+       },
+       "answer_sha256": {
+        "description": "Exact offered retained or whole held response hash.",
+        "type": "string"
+       },
+       "fold_read": {
+        "default": false,
+        "description": "With summary, when this run read words here and owes nothing: my other conversations read the words this run was shown whole here as this gist with their address, until a page seals them. My human's words stay whole; nothing is sealed.",
+        "type": "boolean"
+       },
+       "pending_review": {
+        "description": "For a finish while your result's review still runs: wait (the default) for its verdict, or, where offered, finish now with a rationale saying why; the result then shows Done with warnings and the reviewers' late verdict is kept for you. A stop waits for nothing and this has no effect on it: to wait for a review of yours that still runs, do not end; collect it with its review_reference, a $0 call that waits for seats still running in this process; after a restart it returns what is recorded, possibly still pending.",
+        "enum": [
+         "wait",
+         "finish"
+        ],
+        "type": "string"
+       },
+       "rationale": {
+        "description": "For stop, what remains unfinished, whose step it is and why you end now; for a finish with pending_review=finish (required there) or over reviewers' findings, why you accept it now. The owner reads it on the task row.",
+        "type": "string"
+       },
+       "silent": {
+        "default": false,
+        "description": "Send no message where allowed above (wake_silent); see tool description.",
+        "type": "boolean"
+       },
+       "summary": {
+        "default": "",
+        "description": "The gist, as this tool's description says; a held cause takes precedence. Its lead may title unnamed self-started runs, including schedule-born roots without Presence. Authored titles and ordinary task names stay. The gist appears on the schedule last-run or Consciousness row, reaches the next run/wake and other foci beside this room until a page seals its rows. Full answer stays as written. A child's sentence is dropped and disclosed (ignored: summary).",
+        "type": "string"
+       },
+       "swarm_comparison": {
+        "description": "Optional solo-versus-swarm comparison in your own words, attributed to you separately from measured tree facts.",
+        "type": "string"
+       }
+      },
+      "required": [
+       "action"
+      ],
+      "type": "object"
+     }
+    },
+    "type": "function"
+   },
+   {
+    "function": {
+     "description": "Retrieve live and archived chat messages. Supports exact provenance/date filters, substring search or words, and pagination.",
+     "name": "chat_history",
+     "parameters": {
+      "additionalProperties": false,
+      "properties": {
+       "account_id": {
+        "default": "",
+        "description": "Transport account ID",
+        "type": "string"
+       },
+       "actor_id": {
+        "default": "",
+        "description": "Platform actor ID",
+        "type": "string"
+       },
+       "conversation_id": {
+        "default": "",
+        "description": "Transport conversation ID",
+        "type": "string"
+       },
+       "count": {
+        "default": 100,
+        "description": "How many rows to return. With words, the first of the requested order; otherwise the latest.",
+        "type": "integer"
+       },
+       "date_from": {
+        "default": "",
+        "description": "Inclusive ISO-8601 start",
+        "type": "string"
+       },
+       "date_to": {
+        "default": "",
+        "description": "Inclusive ISO-8601 end",
+        "type": "string"
+       },
+       "offset": {
+        "default": 0,
+        "description": "How many rows to skip in that order. Without words, skip that many from the latest.",
+        "type": "integer"
+       },
+       "order": {
+        "description": "With words: newest (default) or oldest first by recorded time; oldest puts an original before its later restatements.",
+        "enum": [
+         "newest",
+         "oldest"
+        ],
+        "type": "string"
+       },
+       "provider": {
+        "default": "",
+        "description": "Transport provider",
+        "type": "string"
+       },
+       "room_id": {
+        "description": "With words: one room's chat id (1 is Main).",
+        "type": "string"
+       },
+       "search": {
+        "default": "",
+        "description": "Ignores case; not with words, room_id, voice or order. Without dates it reads every row.",
+        "type": "string"
+       },
+       "snapshot": {
+        "default": "",
+        "description": "Opaque token of the first page; reuse with offset to refuse shifted/mixed pages",
+        "type": "string"
+       },
+       "thread_id": {
+        "default": "",
+        "description": "Transport thread ID",
+        "type": "string"
+       },
+       "voice": {
+        "description": "With words: only rows of my human's own words, a card they answered included.",
+        "enum": [
+         "owner"
+        ],
+        "type": "string"
+       },
+       "words": {
+        "description": "Each item is one alternative (any may match): word prefixes that must all occur, in any order, in one field of one row (its text, a card's question, an option, the comment); a quoted part is an exact word or phrase. search instead finds a literal piece of the rendered row (an id, a label, part of a word, text written without spaces).",
+        "items": {
+         "type": "string"
+        },
+        "type": "array"
+       }
+      },
+      "required": [],
+      "type": "object"
+     }
+    },
+    "type": "function"
+   }
+  ],
+  "actor_loaded_tool_names": [],
+  "seen": [
+   "2a886489c19349b583622ff86f418b6f"
+  ],
+  "owner_directives": [
+   {
+    "content": "Please help",
+    "source": "initial_text"
+   },
+   {
+    "content": "Read this clarification.",
+    "mail_kind": "owner_text",
+    "msg_id": "2a886489c19349b583622ff86f418b6f",
+    "received": "2026-12-24T15:53:26.770885+00:00",
+    "source": "owner_mailbox"
+   }
+  ],
+  "owner_evidence": [],
+  "sleep_interaction_seen": {},
+  "held_dependencies_seen": {},
+  "held_dependencies_order": {},
+  "held_dependency_sources": {},
+  "wake_sources": {},
+  "read_coverage": {},
+  "pending_task_wait": null,
+  "wait_attention_cursors": {},
+  "open_relays": {},
+  "held_state_seed": null,
+  "unconfirmed_routing_acts": [],
+  "restart": {
+   "request": {},
+   "reason": null,
+   "evolution": false
+  },
+  "route": {
+   "active_model": "test-model",
+   "active_effort": "medium",
+   "active_use_local": false,
+   "active_context_mode": "max",
+   "active_model_override": null,
+   "active_effort_override": null,
+   "active_use_local_override": null,
+   "active_role_override": null,
+   "_switch_role": null,
+   "route_wait_on_primary": false,
+   "primary_route": {
+    "model": "test-model",
+    "use_local": false,
+    "role": "main"
+   },
+   "_route_facts_pending": "",
+   "route_choice": {
+    "kind": "following",
+    "role": "main"
+   },
+   "_pending_handover_reason": null,
+   "_lead_episode": null,
+   "_lead_cause": "",
+   "_lead_return_from": null,
+   "_lead_role": null,
+   "_owner_model_applied_id": null,
+   "_owner_processing_applied_id": null,
+   "work_route_options": null
+  },
+  "delivery_candidate": null,
+  "delivery": {
+   "_delivery_candidate_revision": 0,
+   "_delivery_control_required": false,
+   "_delivery_evidence_revision": 0,
+   "_delivery_evidence_fingerprint": "",
+   "_completion_conflict": false,
+   "_completion_observation": {
+    "subject": {
+     "owner_source_sha256": "c0b36faf88d2d28be27748b4b1cb8b8d7ca468648131928080d6b87cf457902d",
+     "owner_row_count": 2,
+     "owner_generation": null,
+     "fence_token": null,
+     "queue_generation": null,
+     "tool_count": 1
+    },
+    "model": "test-model",
+    "tool_count": 1,
+    "owner_source_sha256": "c0b36faf88d2d28be27748b4b1cb8b8d7ca468648131928080d6b87cf457902d",
+    "owner_row_count": 2
+   },
+   "_completion_held_sha256": "",
+   "_completion_offered": {
+    "answer_sha256": "7bab74c201b1db01ea87798f147a0d50a7d710e60c6cfa88015a20be51042f4e",
+    "answer": "Saved draft.\nExact bytes: ё  \nEnd.",
+    "refusal": "owner_input_unread",
+    "author": {}
+   },
+   "_completion_riding_send": false,
+   "_acceptance_observation": {
+    "owner_source_sha256": "c0b36faf88d2d28be27748b4b1cb8b8d7ca468648131928080d6b87cf457902d",
+    "owner_row_count": 2,
+    "owner_generation": null,
+    "fence_token": null,
+    "queue_generation": null,
+    "tool_count": 1
+   },
+   "_presence_completion_accepted": false,
+   "_pre_delivery_noticed": false,
+   "_pre_delivery_ask_shown": "",
+   "_red_check_noticed": false
+  },
+  "acceptance": {
+   "_acceptance_pending_review_choice": "",
+   "_left_review_wait": null
+  },
+  "working": {
+   "boundary": "post_batch",
+   "seq": 6,
+   "saved_at": "2026-12-24T15:53:27.948001+00:00",
+   "budget_tail": "tool",
+   "pending_tool_call_ids": []
+  }
+ }
+}

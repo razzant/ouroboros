@@ -1,8 +1,7 @@
 """Model-wait ownership, controls and execution clocks preserve the live task."""
 
 import contextvars
-from concurrent.futures import Future, ThreadPoolExecutor
-import asyncio
+from concurrent.futures import ThreadPoolExecutor
 import json
 from types import SimpleNamespace
 from datetime import datetime, timedelta, timezone
@@ -14,7 +13,8 @@ from ouroboros import dialogue_store, model_wait
 from ouroboros.gateways.claudexor import ClaudexorUnavailable
 from ouroboros.task_results import load_task_result, write_task_result
 from tests._native_model_testing import MODEL, live_wait as live_wait, main_call as main_call, result, setup as setup
-from tests.test_llm_claudexor import ledger
+from tests._usage_store_testing import attempt_rows_in_start_order, ledger_rows as ledger
+from tests._native_model_testing import ANOTHER_MODEL, substituted
 from ouroboros.store import StoreError
 from tests._store_shared import result_signature, seed_result, unreadable_result
 from tests import _dialogue as dialogue_test
@@ -75,6 +75,70 @@ def test_direct_presence_and_bounded_returns_never_open_account_selection(tmp_pa
         assert control.waits_allowed is False
         assert model_wait.owner_wait_allowed(control, "quota") is False
         assert model_wait.owner_wait_allowed(control, "auth") is False
+
+
+@pytest.mark.parametrize("redos, chosen", [
+    pytest.param(2, (MODEL, MODEL), id="for the same model"),
+    pytest.param(1, (ANOTHER_MODEL, MODEL), id="with another model in between"),
+])
+def test_a_call_without_a_turn_keeps_its_redos_over_its_waits(live_wait, monkeypatch, redos, chosen):
+    """Twice a redo finds the quota spent and the call waits. The answers of other models discarded before a wait stay
+    counted after it, for each model alone: the call buys no more of them than without the waits."""
+    from ouroboros import config
+    from ouroboros.llm_claudexor import ClaudexorModelError
+
+    root, transport, client, controller, _events, _decide = live_wait
+    monkeypatch.setattr(config, "get_model_substitution_redos", lambda: redos)
+    spent = result(outcome="failed", route={}, problem={
+        "code": "credential_pool_exhausted", "message": "Every compatible account is at its limit.", "retryable": False,
+        "context": {"source": "codex", "poolCause": "quota"}})
+    first, second, third = (substituted({**result()["route"], "credentialProfileId": name, "accountFingerprint": name})
+                            for name in ("account-a", "account-b", "account-c"))
+    transport.results = [first, spent, second, spent, third, result()]
+    transport.dispatch = ["response_received", "not_started"] * 3
+    models = iter(chosen)
+    monkeypatch.setattr(controller, "wait", lambda _client, _error, values: {**values, "model": next(models)})
+    with pytest.raises(ClaudexorModelError) as raised:
+        client.chat([{"role": "user", "content": "go"}], MODEL, model_role="light")
+    context = raised.value.problem["context"]
+    assert (raised.value.code, context["reason"], context["redos"]) == ("model_substituted", "redos_exhausted", redos)
+    rows = attempt_rows_in_start_order(root)
+    assert [row["state"] for row in rows] == ["settled", "released", "settled", "released", "settled"]
+    assert raised.value.ledger_attempt_ids == [row["attempt_id"] for row in rows]
+    assert model_wait.WAITED_CALL.get() is None  # nothing of it is left to the next call
+
+
+@pytest.mark.parametrize("abandoned", [False, True])
+def test_a_call_names_each_attempt_once_over_its_waits_and_an_abandoned_one_only_its_own(live_wait, monkeypatch, abandoned):
+    """An attempt only its capture names counts too. An abandoned call names only what may still run."""
+    from ouroboros.llm_claudexor import ClaudexorModelNotDispatched
+
+    _root, _transport, _client, controller, _events, _decide = live_wait
+    names, told = iter("abcde"), []
+
+    class Receiver:
+        @model_wait.model_waitable
+        def chat(self, model, model_role, model_poll_control=None):
+            own = next(names)
+            if own == "e":
+                error = RuntimeError("ended")
+                error.receiver_abandoned = abandoned
+            else:
+                error = ClaudexorModelNotDispatched({"code": "subscription_window_exhausted", "message": "quota"})
+                error.physical_attempt_capture = SimpleNamespace(attempt_id=own, state="released")
+            if own != "d":
+                error.ledger_attempt_ids = [own]
+            raise error
+
+    def waited(_receiver, error, values):
+        told.append("".join(error.ledger_attempt_ids))
+        return values
+
+    monkeypatch.setattr(controller, "wait", waited)
+    with pytest.raises(RuntimeError, match="ended") as raised:
+        Receiver().chat(MODEL, "light")
+    assert told == ["a", "ab", "abc", "abc"]  # the last one is named by its capture beside them
+    assert raised.value.ledger_attempt_ids == (["e"] if abandoned else [*"abcde"])
 
 
 class _WaitReached(Exception):
@@ -432,42 +496,18 @@ def test_a_wait_on_the_local_runtime_observes_no_subscription_access(live_wait):
         assert ("availability_observation" in waiting, "access_reason" in waiting) == (local, not local), local
 
 
-def test_async_cancellation_resolves_only_its_wait_and_keeps_shared_task(live_wait, monkeypatch):
+def test_a_callers_own_control_resolves_only_its_wait_and_keeps_shared_task(live_wait):
+    """The task did not stop: its shared controller stays open and serves the caller's next call."""
     root, transport, client, controller, events, _decide = live_wait
-    transport.results = [_refusal()]
-    transport.dispatch = ["not_started"]
-    entered, resolved = Future(), Future()
-
-    def catalog(*_, **_kw):
-        if not entered.done():
-            entered.set_result(None)
-        raise ClaudexorUnavailable("subscription_window_exhausted", "not ready")
-
-    original_put = events.put
-
-    def record(event):
-        original_put(event)
-        if event["state"] == "resolved" and not resolved.done():
-            resolved.set_result(event)
-
-    monkeypatch.setattr(client, "claudexor_model_catalog", catalog)
-    monkeypatch.setattr(events, "put", record)
-
-    async def run():
-        task = asyncio.create_task(client.chat_async([{"role": "user", "content": "hi"}], MODEL, model_role="main"))
-        try:
-            await asyncio.wrap_future(entered)
-            task.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await task
-        finally:
-            task.cancel()
-        terminal = await asyncio.wrap_future(resolved)
-        assert terminal["resolution"] == "caller_cancelled"
-
-    asyncio.run(asyncio.wait_for(run(), timeout=30))
+    transport.results, transport.dispatch = [_refusal(), result()], ["not_started", "response_received"]
+    messages = [{"role": "user", "content": "hi"}]
+    with pytest.raises(model_wait.ModelWaitInterrupted, match="cancelled"):
+        client.chat(messages, MODEL, model_role="main",
+                    model_poll_control=lambda: "cancelled" if controller.waits else None)
+    assert list(events.queue)[-1]["resolution"] == "cancelled"
     assert not controller.closed and len(transport.accepted_operations) == 1
     assert all(row["state"] == "resolved" for row in load_task_result(root, "task-one")["model_waits"].values())
+    assert client.chat(messages, MODEL, model_role="main")[0] == result()["message"]
 
 
 def test_auth_wait_does_not_pause_execution_clock(live_wait, monkeypatch):
@@ -638,6 +678,49 @@ def test_two_waits_can_receive_same_request_id_without_control_collision(live_wa
     assert controller.auto_continue == {"main": False, "light": False}
 
 
+@pytest.mark.parametrize("role", ["main", "light", "reviewer:one"])
+def test_update_pending_wait_keeps_application_separate_from_settings(live_wait, monkeypatch, role):
+    from ouroboros import config, review_operation, settings_tier_boot as boot
+
+    root, _, _, controller, events, decide = live_wait
+    path = root / "settings.json"
+    monkeypatch.setattr(config, "SETTINGS_PATH", path)
+    seat = {"subagent_id": "one", "recommended_use": "Reviews.", "review_eligible": True,
+            "route": {"kind": "api_model", "target_id": MODEL}}
+    path.write_text(json.dumps({"OUROBOROS_MODEL": MODEL, "OUROBOROS_MODEL_SAFETY": "fixed/checker",
+                                "OUROBOROS_SUBAGENTS": json.dumps({"enabled": True, "items": [seat]})}))
+    before = path.read_bytes()
+    row = {"wait_id": "wait-one", "revision": 1, "task_attempt": 1, "state": "waiting", "role": role}
+    direct = role == "reviewer:one"
+    if direct:
+        controller = review_operation._OperationWait(task=controller.task, drive_root=root, event_queue=events,
+                                                     worker_slot_held=False)
+        controller.owner_id = "fixture-review"
+        row.update(model_wait_owner_id=controller.owner_id, review_operation={"owner_id": controller.owner_id})
+        monkeypatch.setattr(review_operation, "review_operation_controller", lambda *_: controller)
+    controller.mutate_row("wait-one", lambda _: row)
+    action = _action_for({**row, "task_id": "task-one"}, "switch", model="openai::fixture",
+                         credential_profile_id="", use_local=False, persist_role=True)
+
+    def pending(*args, **kwargs):
+        if direct:  # A review can apply the published claim while the Settings writer is still running.
+            controller._publish(dict(row), applied_request_id=action["request_id"], resolution="model_switched")
+        raise boot.ProcessingUpdatePending()
+
+    monkeypatch.setattr(config, "serialize_settings", pending)
+    response = decide(action)
+    reply = json.loads(response.body)
+    assert (response.status_code, reply["reason_code"]) == (409, boot.CODE)
+    assert reply["applied"] is direct and reply["saved"] is False
+    assert "pending_action" not in reply["wait"] and "Update" in reply["error"]
+    assert ("uncheck" in reply["error"]) is (not direct)
+    assert not mailbox._mailbox_path(root, "task-one").exists()
+    if not direct:
+        assert decide({**action, "persist_role": False, "request_id": "temporary",
+                       "revision": reply["wait"]["revision"]}).status_code == 202
+    assert path.read_bytes() == before
+
+
 @pytest.mark.parametrize("role", ["main", "reviewer:main"])
 def test_main_wait_confirms_settings_before_exposing_switch(live_wait, monkeypatch, role):
     from ouroboros import config
@@ -703,7 +786,7 @@ def test_main_wait_confirms_settings_before_exposing_switch(live_wait, monkeypat
     monkeypatch.setattr(owner_settings, "_owner_update_settings", writer)
     second = {**action, "decision_id": "model_wait:task-one:wait-two", "revision": 2}
 
-    def before_replace(*_):
+    def before_replace(*_args, **_kwargs):
         raise OSError("fixture Settings replace refused")
 
     with monkeypatch.context() as fault:
@@ -949,7 +1032,7 @@ def test_invalid_persistent_choice_and_failed_revalidation_do_not_wedge_action(l
             assert mailbox.write_owner_message(root, json.dumps(control), "task-one", msg_id=msg_id,
                                                kind=mailbox.KIND_MODEL_WAIT, once=True)
 
-        def fail_replace(target, _value):
+        def fail_replace(target, _value, **_how):
             assert target == path
             raise OSError("fixture Settings replace refused")
 
@@ -1305,8 +1388,8 @@ def test_a_waiting_row_names_the_processing_tier_its_call_pays(elapsed_quota_wai
     assert rows[0]["state"] == "waiting" and rows[0]["processing_preference"] == tier
 
 
-@pytest.mark.parametrize(("dispatch", "asynchronous"), [("not_started", False), ("response_received", True)])
-def test_confirmed_mixed_pool_waits_and_heals_on_the_same_live_call(elapsed_quota_wait, dispatch, asynchronous):
+@pytest.mark.parametrize("dispatch", ["not_started", "response_received"])
+def test_confirmed_mixed_pool_waits_and_heals_on_the_same_live_call(elapsed_quota_wait, dispatch):
     root, transport, client, controller, events, _decide = elapsed_quota_wait
     transport.results = [result(outcome="failed", problem={
         "code": "credential_pool_exhausted", "retryable": False,
@@ -1315,8 +1398,7 @@ def test_confirmed_mixed_pool_waits_and_heals_on_the_same_live_call(elapsed_quot
     }), result()]
     transport.dispatch = [dispatch, "response_received"]
     messages = [{"role": "user", "content": "Keep completed work"}]
-    answer, usage = (asyncio.run(client.chat_async(messages, MODEL, model_role="light")) if asynchronous
-                     else client.chat(messages, MODEL, model_role="light"))
+    answer, usage = client.chat(messages, MODEL, model_role="light")
     assert answer == result()["message"]
     assert transport.uploads[0][0]["messages"] == transport.uploads[1][0]["messages"]
     assert len(usage["ledger_attempt_ids"]) == 2
@@ -1385,12 +1467,8 @@ def test_mixed_pool_wait_keeps_calendar_deadline_and_existing_quota_union(live_w
     assert list(events.queue)[-1]["resolution"] == "deadline"
 
 
-@pytest.mark.parametrize(("code", "asynchronous"), [
-    ("auth_required", False),
-    ("subscription_window_exhausted", True),
-    ("credential_pool_exhausted", False),
-])
-def test_call_can_decline_resource_wait_without_losing_task_binding(live_wait, code, asynchronous):
+@pytest.mark.parametrize("code", ["auth_required", "subscription_window_exhausted", "credential_pool_exhausted"])
+def test_call_can_decline_resource_wait_without_losing_task_binding(live_wait, code):
     from ouroboros.llm_claudexor import ClaudexorModelError
 
     root, transport, client, controller, events, _decide = live_wait
@@ -1403,8 +1481,7 @@ def test_call_can_decline_resource_wait_without_losing_task_binding(live_wait, c
     messages = [{"role": "user", "content": "Return an unavailable advisory, retaining the owner"}]
 
     def call(**kwargs):
-        return (asyncio.run(client.chat_async(messages, MODEL, model_role="light", **kwargs)) if asynchronous
-                else client.chat(messages, MODEL, model_role="light", **kwargs))
+        return client.chat(messages, MODEL, model_role="light", **kwargs)
 
     with controller.defer_resource_wait("light") as deferred, pytest.raises(ClaudexorModelError) as caught:
         call(wait_for_resources=False)
@@ -1429,17 +1506,12 @@ def test_call_can_decline_resource_wait_without_losing_task_binding(live_wait, c
     assert controller.overrides["light"]["model_account_override"] == ""
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
-def test_declining_resource_wait_still_honors_owner_control(live_wait, monkeypatch, asynchronous):
+def test_declining_resource_wait_still_honors_owner_control(live_wait, monkeypatch):
     _root, transport, client, controller, events, _decide = live_wait
-    monkeypatch.setattr(controller, "control_reason", lambda: "finalize_requested")
+    monkeypatch.setattr(controller, "control_reason", lambda *, strict_current=False: "finalize_requested")
     with pytest.raises(model_wait.ModelWaitInterrupted) as caught:
         args = ([{"role": "user", "content": "Respect Stop"}], MODEL)
-        kwargs = {"model_role": "light", "wait_for_resources": False}
-        if asynchronous:
-            asyncio.run(client.chat_async(*args, **kwargs))
-        else:
-            client.chat(*args, **kwargs)
+        client.chat(*args, model_role="light", wait_for_resources=False)
     assert caught.value.control_reason == "finalize_requested"
     assert not transport.accepted_operations and not controller.waits and events.empty()
 

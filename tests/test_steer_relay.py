@@ -21,8 +21,8 @@ def test_two_notes_keep_their_own_words_and_distinct_relay_ids(tmp_path, monkeyp
     row, handle = source(tmp_path)
     ctx = context(tmp_path, row)
     events = []
-    monkeypatch.setattr("ouroboros.tools.control_routing._emit_and_wait_for_routing",
-                        lambda ctx, event: (events.append(event) or "live", {"status": "delivered"}))
+    monkeypatch.setattr("ouroboros.tools.control_routing.send_act",
+                        lambda ctx, event, **_kw: events.append(event) or {"status": "queued"})
     _tell_task(ctx, "receiver", "first")
     _tell_task(ctx, "receiver", "second")
     assert [event["message"] for event in events] == ["first", "second"]
@@ -227,7 +227,9 @@ def test_told_owner_words_reach_the_next_safety_reading(tmp_path, monkeypatch, s
            "client_message_id": "museum-owner-note", "text": words}
     dialogue_store.append(tmp_path, "chat", row)
     handle = format_address(row_address(row))
-    assert "QUOTE_NOT_HELD" in _tell_task(teller, target, "Catalog note", quote=[handle])
+    mine = {**row, "direction": "out", "client_message_id": "museum-own-note"}  # the same words said by me are no word of theirs
+    dialogue_store.append(tmp_path, "chat", mine)
+    assert "QUOTE_NOT_HELD" in _tell_task(teller, target, "Catalog note", quote=[format_address(row_address(mine))])
     assert not emitted and not drain_owner_entries(tmp_path, target)
     assert retain_owner_message(teller, row) is not None
 
@@ -242,7 +244,7 @@ def test_told_owner_words_reach_the_next_safety_reading(tmp_path, monkeypatch, s
     def tell_and_drain(note, quote=None):
         before = set(held_owner_messages(h.ctx))
         result = _tell_task(teller, target, note, quote=quote)
-        assert result.startswith("Message written"), result
+        assert result.startswith("Queued for"), result
         [entry] = drain_owner_entries(tmp_path, target, set(seen))
         assert entry["text"] == note
         assert [owner_row_address(item) for item in entry["owner_rows"]] == (quote or [])
@@ -308,7 +310,7 @@ def test_tell_task_distinguishes_refusal_and_lost_mailbox_confirmation(tmp_path,
 
     from ouroboros import owner_mailbox, utils
     from ouroboros.routing_wait import recorded_act_receipt, relay_receipt_scope
-    from supervisor import queue as q, workers
+    from supervisor import queue as q, steering, workers
 
     row, address = source(tmp_path)
     supervisor = _supervisor_ctx(tmp_path, [])
@@ -323,7 +325,8 @@ def test_tell_task_distinguishes_refusal_and_lost_mailbox_confirmation(tmp_path,
         direct = SimpleNamespace(_owner_message_admission_lock=RLock(), _owner_message_generation=3,
                                  _busy=True, _accepting_owner_messages=True, _current_task_id="t-target")
         monkeypatch.setattr(workers, "get_direct_chat_agent", lambda target: direct if target == "t-target" else None)
-        monkeypatch.setattr(workers, "direct_chat_turn", lambda _target: supervisor.RUNNING["t-target"]["task"])
+        monkeypatch.setattr(workers, "direct_chat_turn",
+                            lambda target: supervisor.RUNNING["t-target"]["task"] if target == "t-target" else None)
     fence = {"status": "active", "owner_message_generation": 3}
     monkeypatch.setitem(q.ACCEPTANCE_FENCES, "t-target", fence)
     append = utils.append_jsonl
@@ -345,25 +348,26 @@ def test_tell_task_distinguishes_refusal_and_lost_mailbox_confirmation(tmp_path,
         raise OSError("synthetic mailbox read error")
 
     monkeypatch.setattr(utils, "append_jsonl", faulted_append)
-    if fault == "readback-error":
-        monkeypatch.setattr(owner_mailbox, "_holds", unreadable)
-    text = _tell_task(ctx, "t-target", "update", [address] if quote else [])
+    with monkeypatch.context() as mailboxes:
+        if fault == "readback-error":
+            mailboxes.setattr(owner_mailbox, "_holds", unreadable)
+        text = _tell_task(ctx, "t-target", "update", [address] if quote else [])
     [event] = emitted
     token = event["routing_token"]
     receipt = recorded_act_receipt(tmp_path, {**event, **relay_receipt_scope(event)})
     assert attempts == [f"relay:{token}:t-target"] and not publications
     saved = owner_mailbox.drain_owner_entries(tmp_path, "t-target", include_acknowledged=True)
     assert len(saved) == int(fault in {"full", "readback-error"})
-    result = ctx._active_builtin_tool_result
+    assert text.startswith("Queued for delivery to t-target") and token in text and ctx._active_builtin_tool_result is None
+    steering.return_letters(supervisor)  # the tick, for a letter whose own mailbox could not be read either
+    [returned] = [row["text"] for row in owner_mailbox.drain_owner_entries(tmp_path, ctx.task_id)]
     if fault in {"prewrite", "torn"}:
         assert (receipt["status"], receipt["reason"]) == ("needs_manual_target", "mailbox_write_failed")
-        assert text.startswith("TELL_REJECTED") and "Nothing was delivered" in text
-        assert result.meta["operation_outcome"] == "completed_no_effect"
+        assert "was not delivered: the message could not be saved." in returned
     else:
         assert (receipt["status"], receipt["reason"], receipt["routing_token"]) == (
             "unconfirmed", "mailbox_write_unconfirmed", token)
-        assert text.startswith("TELL_UNCONFIRMED") and token in text and "Nothing was delivered" not in text
-        assert result.meta["routing_token"] == token and "operation_outcome" not in result.meta
+        assert returned.startswith("The program cannot tell whether the note from turn-1 to t-target, sent "), returned
     assert fence["owner_message_generation"] == 3 + int(fault in {"full", "readback-error"} and quote and route == "queue")
     assert persisted == ([{"reason": "acceptance_fence_owner_message"}] if fence["owner_message_generation"] == 4 else [])
     if route == "direct":
@@ -412,7 +416,7 @@ def test_relay_read_between_mailbox_append_and_sender_receipt_stays_read(tmp_pat
     if lost_receipt:
         monkeypatch.setattr(utils, "append_jsonl", write_without_confirmation)
     monkeypatch.setattr(steering, "_steer_receipt", receive_first)
-    assert _tell_task(sender, receiver.task_id, "Read this", [address]).startswith("Message written")
+    assert _tell_task(sender, receiver.task_id, "Read this", [address]).startswith("Queued for")
     [event], [live] = emitted, frames
     saved = recorded_act_receipt(tmp_path, {**event, **relay_receipt_scope(event)})
     for receipt in (saved, live):
@@ -477,7 +481,7 @@ def test_tell_task_upgrades_a_late_helpers_inherited_unconfirmed_project_copy_on
     host.RUNNING = {"teller": {"task": {"id": "teller", "chat_id": room, "root_task_id": "teller"}}}
     sender = _live_tool_ctx(tmp_path, host, [])
     retain_owner_message(sender, row)
-    assert _tell_task(sender, "teller", "This work should use the pot", [address]).startswith("Message written")
+    assert _tell_task(sender, "teller", "This work should use the pot", [address]).startswith("Queued for")
     [entry] = drain_owner_entries(tmp_path, child.task_id, include_acknowledged=True)
     assert entry["msg_id"] == f"relay:carry:{address}:{child.task_id}" and entry["host_carried"] == {"went_to": ""}
     assert wake_reason(child, {"any_mail": True}) == "control:relay_entry"

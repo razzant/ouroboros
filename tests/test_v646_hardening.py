@@ -12,6 +12,7 @@ import json
 
 def test_resolve_or_provider_presets_and_raw(monkeypatch):
     from ouroboros.llm import _resolve_or_provider
+    from ouroboros.llm_route_options import unusable_owner_rule
 
     monkeypatch.delenv("OUROBOROS_OR_PROVIDER", raising=False)
     assert _resolve_or_provider() == {}
@@ -25,8 +26,9 @@ def test_resolve_or_provider_presets_and_raw(monkeypatch):
     monkeypatch.setenv("OUROBOROS_OR_PROVIDER", json.dumps({"order": ["openai"], "allow_fallbacks": False}))
     assert _resolve_or_provider() == {"order": ["openai"], "allow_fallbacks": False}
 
-    monkeypatch.setenv("OUROBOROS_OR_PROVIDER", "not-json-not-a-preset")
-    assert _resolve_or_provider() == {}  # invalid -> no routing (fail-safe)
+    for word, stops in (("not-json-not-a-preset", True), ("google-vertex", True), ("off", False), ("None", False), ("", False)):
+        monkeypatch.setenv("OUROBOROS_OR_PROVIDER", word)
+        assert _resolve_or_provider() == {} and bool(unusable_owner_rule()) is stops, word  # no rule, or one nobody can use
 
 
 # --- Generative context-probe gating (fail-closed, no network) ---------------

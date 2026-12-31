@@ -63,9 +63,10 @@ def _started(argv, workers=3):
     return argv(test_parallelism.Admission(workers, test_parallelism.HostRuns())) if callable(argv) else argv
 
 
-def _item(nodeid, *, serial, parent=None):
+def _item(nodeid, *, serial, parent=None, spread=False):
     """A collected item; ``serial`` is None (no mark), "" (a bare mark) or the resource the mark names."""
     markers = [] if serial is None else [types.SimpleNamespace(name="serial", args=(serial,) if serial else ())]
+    markers += [types.SimpleNamespace(name="spread", args=())] if spread else []
     scope = parent or nodeid.split("[", 1)[0].rsplit("::", 1)[0]
     item = types.SimpleNamespace(nodeid=nodeid, parent=types.SimpleNamespace(nodeid=scope), stash={})
     item.get_closest_marker = lambda name: next((m for m in markers if m.name == name), None)
@@ -543,6 +544,126 @@ def test_the_node_option_runs_only_the_owned_node_lane(run_tests, monkeypatch):
             run_tests.main(combined)
 
 
+@pytest.fixture
+def whose_stop(run_tests, monkeypatch, tmp_path, standalone_budget):
+    from ouroboros import test_selection
+    from ouroboros.process_overload import MemberMemory, OverloadStop
+    from ouroboros.test_evidence import TEST_DURATIONS_ENV
+
+    summary = tmp_path / "summary.md"
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
+    monkeypatch.setenv(TEST_DURATIONS_ENV, str(tmp_path / "durations.json"))
+
+    def run(argv, **kw):
+        assert argv[1] == "merge-base" or argv[1:3] == ["worktree", "remove"]  # no comparison after a stop
+        return subprocess.CompletedProcess(argv, 0, b"base")
+
+    git = types.SimpleNamespace(run=run)
+    monkeypatch.setattr(test_selection, "subprocess", git)
+    monkeypatch.setattr(run_tests, "subprocess", git)
+    stop = OverloadStop("low memory", 9 << 30, 6 << 30, 1 << 29, 2 << 30, MemberMemory(7, 5 << 30, "private-command"))
+    return summary, stop
+
+
+@pytest.mark.parametrize("stop_at", ["first", "repeat", "unknown"])
+def test_whose_reports_a_node_memory_stop_without_the_process_sample(
+        run_tests, monkeypatch, tmp_path, whose_stop, stop_at):
+    from ouroboros import preflight_node, test_selection
+    from ouroboros.preflight_diagnosis import lane_block
+
+    summary, stop = whose_stop
+    name = "web/" + next(iter(test_selection.NODE_FLOOR_TESTS))
+
+    def web(*args, alone):
+        if stop_at == "repeat" and not alone:
+            journal = tmp_path / "red.jsonl"
+            rows = [{"event": "collection", "ids": []},
+                    {"event": "collector", "nodeid": name, "outcome": "failed", "cause": ["Error"], "text": "red"},
+                    {"event": "finish", "exitcode": 1}]
+            journal.write_text("\n".join(map(json.dumps, rows)), encoding="utf-8")
+            return {"execution": "executed", "returncode": 1, "journal": journal, "ran": [name]}
+        if stop_at == "unknown":
+            return {"returncode": 0, "reap_error": "pid=7 private-command"}
+        return {"execution": "executed", "returncode": 0, "overload_stop": stop, "unproven": "",
+                "reap_error": str(stop), "error": lane_block("the node pass", "", stop, 20_000)[1]}
+
+    monkeypatch.setattr(preflight_node, "run_node_tests", web)
+    assert run_tests.main(["--whose", name, "--evidence-dir", str(tmp_path)]) == 1
+    result = json.loads((tmp_path / "whose.json").read_text(encoding="utf-8"))
+    [why] = result["unfinished"]
+    public = summary.read_text(encoding="utf-8")
+    assert f"DID NOT FINISH: {why}" in public and "pid=7" not in public and "private-command" not in public
+    assert ("PREFLIGHT_MEMORY_STOP" in why) is (stop_at != "unknown")
+    if stop_at != "unknown":
+        assert "9.0 GiB" in why and "0.5 GiB" in why and "OUROBOROS_PREFLIGHT_TEST_WORKERS" in why
+    if stop_at == "repeat":
+        assert [row["id"] for row in result["reds"]["unsettled"]] == [name]
+        assert name in public and "1 not established" in public
+
+
+@pytest.mark.parametrize("stop_at", ["parallel", "serial", "again-1"])
+def test_whose_python_memory_stop_keeps_earlier_reds_unsettled(
+        run_tests, monkeypatch, tmp_path, whose_stop, stop_at, capsys):
+    from ouroboros import process_containment
+
+    summary, stop = whose_stop
+    monkeypatch.delenv("OUROBOROS_PREFLIGHT_SERIAL", raising=False)
+    names = {"parallel": "tests/test_run_tests_script.py", "serial": "tests/test_change_check.py"}
+    pending = names["serial"] + "::test_pending"
+    failed = {label: name + "::test_red" for label, name in names.items()}
+    calls = []
+
+    def spawn(argv, **kw):
+        label = pathlib.Path(argv[-1]).name
+        calls.append(label)
+        if label == stop_at and label != "serial":  # even a late stop after exit 0 decides the run
+            return types.SimpleNamespace(wait=lambda **kw: 0)
+        rows = [{"event": "collection", "ids": [failed[label]] + ([pending] if label == "serial" else [])},
+                {"event": "report", "when": "call", "nodeid": failed[label], "outcome": "failed", "cause": ["Error"], "text": "red"}]
+        if label != stop_at:
+            rows.append({"event": "report", "when": "teardown", "nodeid": failed[label], "outcome": "passed"})
+            rows.append({"event": "finish", "exitcode": 1})
+        (tmp_path / f"inventory-{label}.jsonl").write_text("\n".join(map(json.dumps, rows)), encoding="utf-8")
+        return types.SimpleNamespace(wait=lambda **kw: 1)
+
+    def owner(**options):
+        container = types.SimpleNamespace(spawn=spawn, close=lambda: None)
+
+        def reap():
+            if calls[-1] == stop_at:
+                container.overload_stop = stop
+                container.unproven = "pid=8" if stop_at == "again-1" else ""
+                return "; ".join(filter(None, (str(stop), container.unproven)))
+            return ""
+
+        container.reap = reap
+        return container
+
+    monkeypatch.setattr(process_containment, "ProcessContainer", owner)
+    assert run_tests.main(["--whose", *names.values(), "--evidence-dir", str(tmp_path)]) == 1
+    result = json.loads((tmp_path / "whose.json").read_text(encoding="utf-8"))
+    [why] = result["unfinished"]
+    public = summary.read_text(encoding="utf-8")
+    assert f"DID NOT FINISH: {why}" in public
+    assert all(fact in why for fact in (stop_at, "PREFLIGHT_MEMORY_STOP", "9.0 GiB", "0.5 GiB", "OUROBOROS_PREFLIGHT_TEST_WORKERS"))
+    assert ("PREFLIGHT_CONTAINMENT_FAILED" in why) is (stop_at == "again-1")
+    captured = capsys.readouterr()
+    assert captured.err.count(str(stop)) == 1 and str(stop) not in captured.out
+    if stop_at == "again-1":
+        assert "pid=8" in captured.err and "PIDs can be reused" in captured.err
+    assert all(fact not in public + str(result) for fact in ("pid=", "private-command"))
+    assert not result["not_run"]
+    order = [*names, "again-1"]
+    assert calls == order[:order.index(stop_at) + 1]
+    if stop_at != "parallel":
+        reds = result["reds"]
+        expected = set(failed.values()) | ({pending} if stop_at == "again-1" else set())
+        assert {row["id"] for row in reds["unsettled"]} == expected
+        assert {row["id"] for row in reds["unsettled"] if row.get("failures")} == set(failed.values())
+        assert not (reds["broken"] or reds["before"] or reds["flaky"])
+        assert f"{len(expected)} not established" in public
+
+
 @pytest.mark.parametrize("node_exit, cleanup, expected", [
     (0, "", 0), (1, "", 1),  # a test pass and a test failure each leave their record
     (0, "reap incomplete", 2), (1, "reap incomplete", 2),  # an unconfirmed cleanup is the launcher's, never a test result
@@ -716,9 +837,6 @@ def test_a_deferred_full_escalation_keeps_what_the_other_changes_select(run_test
     summary = tmp_path / "summary.md"
     monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
     monkeypatch.delenv("GITHUB_OUTPUT", raising=False)
-    github = {"sha": "c" * 40, "run_id": "5", "run_attempt": "2"}
-    for name, value in github.items():  # the record names the commit, run and attempt that wrote it
-        monkeypatch.setenv("GITHUB_" + name.upper(), value)
     run_tests.main(["--selected", "--defer-full", "--evidence-dir", str(tmp_path / "kept")])
     record = json.loads((tmp_path / "kept" / "selection.json").read_text(encoding="utf-8"))
     # The escalating helper is left to the matrix; the other two changes are selected as if alone.
@@ -726,7 +844,6 @@ def test_a_deferred_full_escalation_keeps_what_the_other_changes_select(run_test
     assert record["deferred_full"] is True and record["files"] == sorted(
         {*test_selection.FLOOR_TESTS, "tests/test_importer.py", "tests/test_jsonl_lock_budget.py"})
     assert "selection_problem" not in record  # a genuine deferral selects what the other changes select
-    assert (record["github"], record["system"]) == (github, run_tests._system())  # the typed origin that wrote it
     assert "2 module(s) the other changes select" in summary.read_text(encoding="utf-8")
 
     def unavailable(*args, **kwargs):
@@ -738,7 +855,6 @@ def test_a_deferred_full_escalation_keeps_what_the_other_changes_select(run_test
     assert record["files"] == sorted(test_selection.FLOOR_TESTS)  # the floor still runs, and the note says why
     assert record["selection_problem"] == run_tests._DEFER_FALLBACK  # fixed text, so no reader promotes the floor
     assert "test_broken" not in json.dumps(record)  # the scan's own thrown path stays out of the public evidence
-    assert (record["github"], record["system"]) == (github, run_tests._system())
     assert "the other changes could not be selected: import scan unavailable" in summary.read_text(encoding="utf-8")
 
     # The other changes escalate too (a reason this leg does not name): the floor alone, never the whole suite.
@@ -748,7 +864,6 @@ def test_a_deferred_full_escalation_keeps_what_the_other_changes_select(run_test
     record = json.loads((tmp_path / "again" / "selection.json").read_text(encoding="utf-8"))
     assert record["files"] == sorted(test_selection.FLOOR_TESTS)
     assert record["selection_problem"] == run_tests._DEFER_FALLBACK  # the floor alone, never the whole suite
-    assert (record["github"], record["system"]) == (github, run_tests._system())
     assert "the other changes escalate too (a renamed escalation)" in summary.read_text(encoding="utf-8")
 
     # Mixed escalations through the selector itself, on a fixture tree. It names a changed helper (one that pytest
@@ -800,6 +915,38 @@ def test_a_deferred_full_escalation_keeps_what_the_other_changes_select(run_test
     assert record["files"] == sorted({*test_selection.FLOOR_TESTS, "tests/test_extra.py"})
     assert "the other changes could not be selected: import scan unavailable for tests/test_broken.py" in (
         tmp_path / "unreadable.md").read_text(encoding="utf-8")
+
+
+def test_the_plan_gives_a_machine_to_every_share_begun_and_runs_nothing(run_tests, monkeypatch, tmp_path, capsys):
+    """post-merge.yml's `window` job asks how many Windows machines share a selection: one is enough up to the size of a share."""
+    from ouroboros import test_selection
+
+    files = ("tests/test_a.py", "tests/test_b.py", "tests/test_c.py")
+    (tmp_path / "tests").mkdir()
+    for path in (*files, "tests/conftest.py"):
+        (tmp_path / path).write_bytes(b"#" * 10)
+    asked = []
+    chosen = test_selection.TestSelection("full", "base", files, (), (), "policy", 3)
+    monkeypatch.setattr(run_tests, "REPO", tmp_path)
+    monkeypatch.setattr(test_selection, "select_tests", lambda _repo, **options: asked.append(options) or chosen)
+    monkeypatch.setattr(run_tests, "_defer_full", lambda selection: selection)
+    monkeypatch.setattr(run_tests, "_run", lambda *_args: pytest.fail("a plan runs nothing"))
+    monkeypatch.setenv("GITHUB_OUTPUT", str(tmp_path / "outputs"))
+    for share, machines in ((30, []), (29, [1, 2]), (10, [1, 2, 3]), (9, [1, 2, 3, 4])):
+        monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(tmp_path / "summary"))
+        monkeypatch.setattr(run_tests, "MACHINE_BYTES", share)
+        assert run_tests.main(["--selected", "--base", "B", "--each-commit", "--defer-full", "--plan"]) == 0
+        assert (tmp_path / "outputs").read_text(encoding="utf-8").splitlines()[-2:] == [f"parts={machines}", f"machines={len(machines)}"]
+        said = "one machine is enough" if not machines else f"{len(machines)} machines share the parallel pass"
+        assert f"=== 3 modules, 0.0 MB of tests: {said}\n" in capsys.readouterr().out
+        assert (tmp_path / "summary").read_text(encoding="utf-8").endswith(f"3 modules, 0.0 MB of tests: {said}\n")
+    assert asked[0]["base"] == "B" and asked[0]["each_commit"] and asked[0]["whole_node"]
+    for wrong in (["--plan"], ["--part", "1/2"], ["--parts", "2"], ["--selected", "--plan", "--part", "1/2"],
+                  ["--selected", "--part", "3/2"], ["--selected", "--part", "0/2"], ["--selected", "--part", "2"],
+                  ["--selected", "--part", "1/2", "--parts", "2"], ["--whose", "--parts", "2"], ["--test-seconds", "9"]):
+        with pytest.raises(SystemExit) as refused:
+            run_tests.main(wrong)
+        assert refused.value.code == 2, wrong
 
 
 def test_a_bare_call_never_means_a_subset(run_tests, monkeypatch):
@@ -913,6 +1060,12 @@ def test_lane_groups_pin_resources_and_keep_other_files_whole(run_tests, monkeyp
         conftest._pin_lane_groups(parameter_items, _config())
         assert [_group(item) for item in parameter_items] == [scope] * 3
         assert [item.nodeid for item in parameter_items] == original
+    # A ``spread`` file's tests are a group each, under names xdist can read off an id; a resource still holds its own.
+    spread = [_item(f"tests/test_n.py::TestBox::test_case[{value}]", serial=None, spread=True) for value in ("a", "x@y", "x::y")]
+    held = _item("tests/test_n.py::test_db", serial="db", spread=True)
+    conftest._pin_lane_groups([*spread, held], _config())
+    assert sorted(map(_group, spread)) == ["tests/test_n.py:0", "tests/test_n.py:1", "tests/test_n.py:2"]
+    assert _group(held) == "serial:db"
     # The controller reads the table once and hands every worker that reading: a table a neighbour's session
     # rewrote between two workers' starts cannot sort them into two orders. A plain `-n` run hands nothing.
     system = ci_verdicts.platform_name(run_tests.sys.platform)

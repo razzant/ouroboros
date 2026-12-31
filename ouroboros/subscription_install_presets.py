@@ -1,4 +1,6 @@
-"""Pure sibling compilers for Available subagents and the review pool.
+"""Proposes the first agents and reviewers for the accounts that setup found, all or nothing.
+
+Pure sibling compilers for Available subagents and the review pool.
 
 The caller supplies already-normalized settings and, only when subscriptions
 were declared, one verified live discovery snapshot. Task actors consume every
@@ -10,8 +12,8 @@ same rows its core-only projection does. ``factory_review_rows`` mints the
 shipped API default panel into catalog rows for the migration and the wizard.
 
 No settings or transport are read here. Exact discovery misses are typed
-refusals with no partial output; a policy's explicit ordered successor (Codex:
-Sol 6.2 → 6.1 → 5.6; Cursor: Grok 4.7 → 4.6; Agy: Hydrogen → Flash 3.8 → Helium) answers only
+refusals with no partial output; a policy's explicit ordered successor (Claude: Opus 5.6 → 5.5;
+Codex: Sol 6.2 → 6.1 → 5.6; Cursor: Grok 4.7 → 4.6; Agy: Hydrogen → Flash 3.8 → Helium) answers only
 from discovery, said in the receipt and diagnostics. Rows are unpinned by default so Claudexor owns
 compatible account rotation; Cursor and Agy keep effort in both their compound
 model slug and the explicit row field.
@@ -48,13 +50,13 @@ from ouroboros.provider_models import (
     model_has_credentials_in_settings,
     parse_model_route,
 )
-from ouroboros.route_spec import ROUTE_KIND_AGENT_SESSION, ROUTE_KIND_API_MODEL, RouteSpec
+from ouroboros.route_spec import ROUTE_KIND_AGENT_SESSION, ROUTE_KIND_API_MODEL, RouteSpec, api_model_named_effort
 
-# The marker written beside the applied preset. Its ABSENCE is not authority to
-# apply anything (every pre-preset install lacks it too); the server-side
-# fresh-install latch is. Bumping this string marks a NEW preset generation.
+# Only the server's fresh-install check authorizes a preset. Older installs can lack this marker too.
 SUBSCRIPTION_PRESET_VERSION = "4"
 PRESET_MARKER_KEY = "OUROBOROS_SUBSCRIPTION_PRESET_VERSION"
+MAIN_WITHOUT_ROW = ("An agent row cannot use this Main route. "
+                    "Choose another Main model or set up reviewers yourself.")
 
 HARNESS_CLAUDE = "claude"
 HARNESS_CODEX = "codex"
@@ -80,6 +82,7 @@ _EFFORT_IN_MODEL_ID = frozenset({HARNESS_CURSOR, HARNESS_AGY})
 # different model or to the harness default (a policy's explicit ``then`` is).
 _MODEL_ALIASES: Dict[str, Dict[str, Tuple[str, ...]]] = {
     HARNESS_CLAUDE: {
+        "opus-5.6": ("claude-opus-5-6",),
         "opus-5.5": ("claude-opus-5-5",),
     },
     HARNESS_CODEX: {
@@ -105,8 +108,7 @@ _MODEL_ALIASES: Dict[str, Dict[str, Tuple[str, ...]]] = {
 
 @dataclass(frozen=True)
 class HarnessDiscovery:
-    """One connected harness and its eligible catalog: the discovered ids a preset seat may take (Codex: those
-    its subscription accounts list, ``gateway/onboarding.verified_harness_discoveries``)."""
+    """A program and the ids listed by its subscription accounts or its flat catalog."""
 
     harness_id: str
     model_ids: Tuple[str, ...] = ()
@@ -209,14 +211,16 @@ def _surface(preference: str, effort: str, then: Tuple[str, ...] = ()) -> Surfac
 
 # Codex prefers 6.2 Sol, then 6.1 Sol, then 5.6 Sol, each only when its eligible catalog lacks the earlier
 # (owner 2026-11-22); Cursor prefers the standard (not -fast) Grok 4.7 the same way, Grok 4.6 next (2026-11-16).
+# Claude Code prefers Opus 5.6, then Opus 5.5, the same way (its catalog listed both ids on 2026-12-27).
+_CLAUDE_OPUS = _surface("opus-5.6", "medium", ("opus-5.5",))
 _CODEX_SOL = _surface("gpt-6.2-sol", "medium", ("gpt-6.1-sol", "gpt-5.6-sol"))
 _GROK = ("grok-4.6",)
 
 
 _REVIEWER_POLICIES: Dict[str, ReviewerHarnessPolicy] = {
     HARNESS_CLAUDE: ReviewerHarnessPolicy(
-        triad=_surface("opus-5.5", "medium"),
-        scope=_surface("opus-5.5", "medium"),
+        triad=_CLAUDE_OPUS,
+        scope=_CLAUDE_OPUS,
     ),
     HARNESS_CODEX: ReviewerHarnessPolicy(
         triad=_CODEX_SOL,
@@ -229,7 +233,7 @@ _REVIEWER_POLICIES: Dict[str, ReviewerHarnessPolicy] = {
 }
 
 _TASK_POLICIES: Dict[str, SurfacePolicy] = {
-    HARNESS_CLAUDE: _surface("opus-5.5", "medium"),
+    HARNESS_CLAUDE: _CLAUDE_OPUS,
     HARNESS_CODEX: _CODEX_SOL,
     HARNESS_CURSOR: _surface("grok-4.7", "high", _GROK),
     HARNESS_AGY: _surface("gemini-4-hydrogen", "high", ("gemini-3.8-flash", "gemini-helium")),
@@ -497,11 +501,11 @@ def _runtime_main(settings: Mapping[str, Any]) -> str:
 
 
 def role_route_binding(settings: Mapping[str, Any], role: str = "main") -> Dict[str, Any]:
-    """Main's (or Light's) model as a catalog row runs it — the reachable route in full identity
-    (the ``(local)`` label), a managed source's account pin and any processing the row can store — or ``{}``
-    without access."""
+    """A proposed row keeps the reachable role's lane, account pin and portable tier.
+    A role's acceleration requires its payer witness. Copying it here would give a new
+    helper or reviewer its own unconditional override."""
     from ouroboros.model_slots import (
-        MODEL_ACCOUNTS_KEY, PROCESSING_PREFERENCES, model_role_option, resolve_processing_preference,
+        ACCELERATED_TIERS, MODEL_ACCOUNTS_KEY, model_role_option, resolve_processing_preference,
     )
     from ouroboros.provider_models import provider_for_model
 
@@ -516,8 +520,9 @@ def role_route_binding(settings: Mapping[str, Any], role: str = "main") -> Dict[
         pin = processing = ""
     if pin and provider_for_model(model) == "claudexor":
         route["credential_profile_id"] = pin
-    # Main Ultrafast reaches new helpers through the work that starts them.
-    return {"route": route, **({"processing_preference": processing} if processing in PROCESSING_PREFERENCES else {})}
+    if processing and processing not in ACCELERATED_TIERS:
+        return {"route": route, "processing_preference": processing}
+    return {"route": route}
 
 
 def _row_binding(settings: Mapping[str, Any], role: str) -> Dict[str, Any]:
@@ -541,28 +546,20 @@ def main_without_row(doc: Mapping[str, Any]) -> bool:
         not own_lane_text(main, local) or bool(claudexor_engine(main, use_local=local)))
 
 
-def factory_review_rows(doc: Mapping[str, Any]) -> List[Dict[str, Any]]:
-    """The factory review pool for THIS settings document, as catalog rows (pure).
+def factory_review_rows(doc: Mapping[str, Any], *, recovery: bool = False) -> List[Dict[str, Any]]:
+    """Build native, review-eligible factory rows for the document's Main (owner 4A).
 
-    The panel follows the Main the document runs (owner 4A), whatever other access sits beside
-    it: a reachable OpenRouter Main → OpenRouter's three ``OPENROUTER_REVIEW_DEFAULTS`` on Main's connection; a
-    reachable direct Main → its provider's ``DIRECT_PROVIDER_REVIEW_ROLES`` panel (one Main row;
-    MiniMax's Main, Light, Light), each seat in its ROLE's whole binding (a Light seat runs Light's,
-    never Main's by a shared model name; a blank or another provider's Light leaves the provider's
-    shipped Light standing in, plain); any other reachable Main (compatible, local, managed) → ONE
-    row of it, in its whole binding
-    (``role_route_binding``: ``(local)`` label, account pin, processing): copies of one model would
-    multiply every review's cost without a second opinion, so its one answer decides (quorum 1 of
-    1, recorded as ``single_reviewer_no_diversity``). With no configured access at all the shipped
-    OpenRouter Main keeps its panel (the defaults before any provider is chosen). A Main the
-    configured access cannot run — several direct keys and none chosen, or an explicit route
-    without access — mints nothing rather than a panel derived from another default; the read
-    seam names the setting. Every row is marked (``review_eligible``), ``minted_from:
-    factory_default``, reads natively (the catalog's default delivery), and carries a non-empty
-    effort: the document's ``OUROBOROS_EFFORT_REVIEW`` when it is on the scale, else ``high``
-    (Astra F7). Ids are the first free ``review-<n>`` against the document's own catalog. Nothing
-    is read from the process environment; task actors are ``factory_actor_rows``, never a
-    reviewer template.
+    OpenRouter uses its three defaults on Main's connection, even before setup.
+    With access configured but Main unreachable, mint nothing and let the read name the setting.
+    Direct providers normally use DIRECT_PROVIDER_REVIEW_ROLES (Main alone, or Main and two
+    Lights for MiniMax). Each role keeps its pin and portable tier even on a shared model. A blank or
+    other-provider Light uses the provider's shipped Light without overrides.
+
+    Recovery requires a reachable Main that fits a row. Outside OpenRouter it uses Main alone,
+    as compatible, local and managed routes normally do. Copies cost more for one opinion
+    (quorum one, ``single_reviewer_no_diversity``). Effort is a valid OUROBOROS_EFFORT_REVIEW
+    or high, omitted in recovery when the model id sets it. Each factory_default row takes the
+    first free review-<n> id. Only GigaChat's launch token supplies access from the environment.
     """
     from ouroboros.config import EFFORT_SCALE
     from ouroboros.provider_models import (
@@ -576,12 +573,22 @@ def factory_review_rows(doc: Mapping[str, Any]) -> List[Dict[str, Any]]:
     router_panel = list(OPENROUTER_REVIEW_DEFAULTS["triad"])
     bindings = {role: _row_binding(settings, role) for role in ("main", "light")}
     main = bindings["main"]["route"]["target_id"] if bindings["main"] else main
-    router_main = provider_for_model(main) == "openrouter"
+    provider = provider_for_model(main)
+    router_main = provider == "openrouter"
+    if recovery:
+        from ouroboros.model_slots import MODEL_ACCOUNTS_KEY, model_role_option
+
+        if not bindings["main"]:
+            if main_without_row(settings):
+                raise ValueError(MAIN_WITHOUT_ROW)
+            raise ValueError("Choose a Main model with access in this setup before using it for reviews.")
+        if provider != "claudexor" and model_role_option(MODEL_ACCOUNTS_KEY, "main", settings=settings):
+            raise ValueError("A Main account pin requires a managed model source.")
     # The router panel runs on Main's connection: a named OpenRouter Main's key and routing pay for it.
     router_panel = [route_on_connection(model, "openrouter", parse_model_route(main).connection)
                     for model in router_panel] if router_main else router_panel
     if bindings["main"] and not router_main:
-        seats = compute_direct_review_seats(provider_for_model(main), main, light) or [("main", main)]
+        seats = [("main", main)] if recovery else compute_direct_review_seats(provider, main, light) or [("main", main)]
     else:  # a router Main reviews on the diverse router panel, never as twins of itself
         reachable = router_main and (bindings["main"] or not has_startup_ready_provider(settings))
         seats = [("", model) for model in router_panel] if reachable else []
@@ -598,7 +605,7 @@ def factory_review_rows(doc: Mapping[str, Any]) -> List[Dict[str, Any]]:
             "subagent_id": row_id,
             "recommended_use": _REVIEW_SEAT_RECOMMENDATION,
             "route": dict(binding["route"]) if binding else {"kind": ROUTE_KIND_API_MODEL, "target_id": model},
-            "effort": effort,
+            **({} if recovery and api_model_named_effort(model) else {"effort": effort}),
             **({"processing_preference": binding["processing_preference"]}
                if "processing_preference" in binding else {}),
             "review_eligible": True,
@@ -683,8 +690,8 @@ def compile_available_subagents(
     one composition policy. A minted ACTOR row carries no ``effort`` — Auto, so
     the owner's effort range decides — unless its model id spells the level
     (``_EFFORT_IN_MODEL_ID``); reviewer seats keep their explicit levels. An
-    API/local row runs its role's whole binding (``role_route_binding``), and a
-    row's identity is that whole binding, its route however spelled
+    API/local row uses ``role_route_binding``. Its identity includes every
+    option the row actually carries, its route however spelled
     (``_row_identity``): rows alike in every setting are one,
     a Light on Main's model with its own account pin or processing is a second.
     Main is read as the runtime runs it (a saved blank is the shipped Main); a
@@ -764,6 +771,8 @@ def compile_available_subagents(
         })
 
     if not actors:
+        if main_without_row(settings):
+            return None, ({"code": "main_without_row", "message": MAIN_WITHOUT_ROW},)
         return None, ({
             "code": "main_without_access",
             "message": ("Main (OUROBOROS_MODEL) has no access in this setup, and the Light model does not "
@@ -969,6 +978,7 @@ __all__ = [
     "HARNESS_CLAUDE",
     "HARNESS_CODEX",
     "HARNESS_CURSOR",
+    "MAIN_WITHOUT_ROW",
     "PRESET_HARNESSES",
     "PRESET_MARKER_KEY",
     "REVIEWER_PRESET_HARNESSES",

@@ -1,6 +1,6 @@
 """Named ingress acceptance: one canonical inbound row per message id, its dispatch an obligation.
 
-The owner of a named owner/skill message's acceptance (ARCHITECTURE 04 "WebSocket chat", 12
+The owner of a named owner/skill message's acceptance (ARCHITECTURE §4.1 "WebSocket chat", §12
 "Operation correlation"). The accepted row, its receipt and the dispatch it owes are ONE
 transaction in ``state/dialog.sqlite`` (``dialogue_store.append``): the row lands with the
 obligation ``pending``, ``claim_dispatch`` is the durable "entered" mark taken by exactly one
@@ -33,6 +33,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 from ouroboros import dialogue_retry, dialogue_store, host_notice
 from ouroboros.chat_uploads import attachment_placeholder, attachment_views, local_message_words, same_message, stored_refs
 from ouroboros.dialogue_provenance import agent_note_text, author_words, declared_author
+from ouroboros.owner_commands import read_command
 from ouroboros.store import StoreBusy, StoreError, StoreMigrating, acquisition_budget
 from ouroboros.subagent_messages import CARD_ROW_PLACEMENTS, SUBAGENT_MESSAGE_FIELDS
 from ouroboros.utils import read_json_dict, utc_now_iso
@@ -186,6 +187,18 @@ def delivery_facts(row: dict, chat_id: int, *, drive_root=None) -> dict:
     return {}
 
 
+def call_engine_fact(role: Any, system_type: Any, host_fact: Any) -> dict:
+    """A call's opening row (system, ``call_open``, its own typed host fact) as its echo and history row name the
+    engine and model: ``{"call_engine": {engine, model, vision}}``, so the call card says them in the reader's
+    language. Nothing for any other row, an opening written before the fact carried them, or a malformed value."""
+    if not (role == "system" and system_type == "call_open" and isinstance(host_fact, dict) and host_fact.get("kind") == "call_open"):
+        return {}
+    engine, model, vision = host_fact.get("engine"), host_fact.get("model"), host_fact.get("vision")
+    if not isinstance(vision, bool) or not all(isinstance(name, str) and name.strip() for name in (engine, model)):
+        return {}
+    return {"call_engine": {"engine": engine, "model": model, "vision": vision}}
+
+
 # --- a pressed control: the press is my human's, the command it composed is not -----------------
 
 def ui_control_fact(raw: Any, *, pressed_at: str = "", command: str = "", owner_text: bool = True) -> Optional[Dict[str, str]]:
@@ -194,7 +207,7 @@ def ui_control_fact(raw: Any, *, pressed_at: str = "", command: str = "", owner_
     Stamped only by the producer that composed the text (a Web button, a Telegram inline button), so typed
     chat and CLI commands keep being my human's words. ``name`` says which control; ``owner_text`` is what
     my human typed into it, exactly (an Evolution objective): the press and those words are theirs, the
-    command around them is the host's, so they ride only a slash ``command`` the host executes, and only through a
+    command around them is the host's, so they ride only a ``command`` the host executes, and only through a
     door that allows them (``owner_text=False``: a skill's control speaks for no one). A malformed mark raises
     ``ValueError``: a producer's bug is refused, never logged as typed words.
     """
@@ -206,8 +219,8 @@ def ui_control_fact(raw: Any, *, pressed_at: str = "", command: str = "", owner_
         raise ValueError("ui_control must be {name: <control, at most 64 characters>, owner_text?: <string>}")
     if text.strip() and not owner_text:
         raise ValueError("ui_control.owner_text is not accepted here: a control's press carries no owner words")
-    if text.strip() and not str(command or "").lstrip().startswith("/"):
-        raise ValueError("ui_control.owner_text rides only a slash command the host executes")
+    if text.strip() and not read_command(command).name:
+        raise ValueError("ui_control.owner_text rides only a command the host executes")
     return {"name": name.strip(), **({"owner_text": text} if text.strip() else {}),
             **({"pressed_at": pressed_at} if pressed_at else {})}
 
@@ -338,6 +351,8 @@ def _chat_record(
                 record["reply_attempt"] = reply_attempt  # a first attempt's is 0 (``ToolContext.authoring_attempt``)
             if type(task_attempt) is int and task_attempt >= 0:  # its own ending's attempt (``recorded_attempt``)
                 record["task_attempt"] = task_attempt
+            if meta.get("terminal_origin"):  # a child's own final (``events_chat_delivery``), whatever ends it later
+                record["terminal_origin"] = str(meta["terminal_origin"])
         if direction == "out" and task_id and record_type != "relay_entry" and "reply_to" not in meta:
             from ouroboros.chat_references import origin_reply
             meta["reply_to"] = origin_reply(root, task_id, meta, chat_id=chat_id, display_row={**meta, **record, "quiz": quiz})
@@ -352,7 +367,12 @@ def _chat_record(
             record["reply_to_relay"] = str(meta["reply_to_relay"])
         if direction == "out" and isinstance(meta.get("answers_owner_rows"), list):
             record["answers_owner_rows"] = [str(address) for address in meta["answers_owner_rows"]]
-        if (direction == "out" or direction == "system" and record_type == "restart_notice") and isinstance(
+        from ouroboros.attachment_access_rows import stored as stored_access
+        authored_answer = (direction == "out" and record.get("role") != "system") or (
+            direction == "system" and record_type == "project_completion_summary" and bool(meta.get("completion_answer")))
+        if authored_answer and (access := stored_access(meta.get("attachment_access"))):
+            record["attachment_access"] = access  # what the answering model received of each owner file
+        if (direction == "out" or direction == "system" and record_type in ("restart_notice", "model_capability_notice")) and isinstance(
                 meta.get("about_work_task_id"), str) and meta["about_work_task_id"]:
             record["about_work_task_id"] = meta["about_work_task_id"]
         if isinstance(meta.get("presence_contact"), dict):
@@ -511,11 +531,14 @@ def accept_chat(chat_id: int, user_id: int, text: str, *, dispatch: Optional[Dic
                 **fields: Any) -> "dialogue_store.Receipt":
     """A named acceptance's canonical write: the inbound row, its dedup, the room and the dispatch
     obligation in ONE transaction, answered with the store's receipt (``duplicate`` when an
-    earlier delivery's row answered). A store failure is ``RuntimeError`` (nothing landed)."""
+    earlier delivery's row answered). A busy store that proves nothing landed is ``NotAccepted``:
+    the same delivery can come again. Any other store failure is a plain ``RuntimeError``."""
     root, record = _chat_record("in", chat_id, user_id, text, require_write=True, **fields)
     try:
         receipt = dialogue_store.append(root, "chat", record, dispatch=dispatch, **_shown_elsewhere(root, record, False))
     except (StoreError, OSError, ValueError) as exc:
+        if isinstance(exc, (StoreBusy, StoreMigrating)) and getattr(exc, "rollback_confirmed", False) is True:
+            raise NotAccepted("the store was busy before this attempt was accepted") from exc
         raise RuntimeError("canonical message acceptance could not be persisted") from exc
     if not receipt.duplicate:
         from ouroboros.notice_receipts import record as record_notice_receipt
@@ -579,7 +602,7 @@ def hand_over(root: Path, chat_id: int, message_id: str, name: Optional[str], *,
 
 def accept_local_message(bridge, drive_root, text: str, *, retain_inputs=None, dispatch=None, author=None,
                          label_digest: str = "", report_digest: str = "", letter_id: str = "", before_accept=None,
-                         room_echo: bool = False, **message) -> tuple[dict, bool]:
+                         room_echo: bool = False, recipient=None, **message) -> tuple[dict, bool]:
     """Accept a named skill delivery once, then schedule/queue its exact source: ``(row, rejoined)``.
     The ingress lock serializes receipt-before-dispatch. A same-id retry rejoins without dispatch
     unless the row's dispatch is still owed (``pending``: the acceptor died before the handoff):
@@ -621,14 +644,10 @@ def accept_local_message(bridge, drive_root, text: str, *, retain_inputs=None, d
         try:
             row = accepted_chat_message(root, chat_id, message_id)
         except (StoreBusy, StoreMigrating) as exc:
-            if not exact:
-                raise
             raise NotAccepted("the store was busy before this attempt was accepted") from exc
         try:
             reply = ingress_reply(root, task_metadata, accepted=row, strict_transient=exact)
         except (StoreBusy, StoreMigrating) as exc:
-            if not exact:
-                raise
             raise NotAccepted("the store was busy before this attempt was accepted") from exc
         if row is None:
             if reply and exact:
@@ -655,6 +674,14 @@ def accept_local_message(bridge, drive_root, text: str, *, retain_inputs=None, d
         if row is None:
             if before_accept is not None:
                 before_accept()
+            attachment_route = None
+            if late_answer:  # its winner's own recipient, never the room's choice at this delivery
+                winner = (late_answer.get("answer_snapshot") or {}).get("quiz") or {}
+                pin = winner.get("_attachment_route")
+                if refs and isinstance(pin, dict) and "task_id" not in pin:  # an old work's pin is not a room pin
+                    attachment_route = pin
+            elif recipient is not None and not (author or report_digest or press):
+                attachment_route = recipient(reply)
             attempted = True
             try:
                 receipt = message_bus.accept_chat(
@@ -663,12 +690,15 @@ def accept_local_message(bridge, drive_root, text: str, *, retain_inputs=None, d
                     transport=transport, drive_root=root, room_echo=room_echo,
                     message_meta={"attachments": refs, "text_placeholder": placeholder, "reply_to": reply,
                                   **({"late_answer": late_answer} if late_answer else {}), **({"card_press": press} if press else {}),
-                                  "execution_transport": (message.get("task_metadata") or {}).get("execution_transport"),
+                                  "execution_transport": task_metadata.get("execution_transport"), "_attachment_route": attachment_route,
                                   **({"declared_author": author, **(note or {})} if author else {}),
                                   **({"late_report_sha256": report_digest, "late_report_id": letter_id} if report_digest else {})},
                     dispatch=obligation(name, "" if author else text, message))  # canonical receipt holds program data
+            except NotAccepted:
+                retain_inputs = None  # proven unwritten: the copies stay the request's, and the next delivery brings its own
+                raise
             finally:
-                # Once the write is attempted, failure may have left the canonical row: transfer input
+                # Once the write is attempted, any other failure may have left the canonical row: transfer input
                 # custody without claiming acceptance or queue success.
                 if retain_inputs is not None:
                     retain_inputs()
@@ -847,6 +877,16 @@ def record_inbound_message(bridge, message: dict, *, chat_id: int, user_id: int,
             chat_id=chat_id, client_message_id=client_message_id, ts=ts, text=text)
         if not row:
             message["_origin_unkept"] = True
+    # The canonical acceptance alone confers the original's recipient. An exact work Reply uses its own relay.
+    pin, metadata = (row or {}).get("_attachment_route"), message.get("task_metadata") or {}
+    kept = {"_attachment_route": dict(pin)} if isinstance(pin, dict) and not pin.get("task_id") else {}
+    if uploads := metadata.get("chat_attachment_uploads"):  # each copy staged from them keeps this row's word
+        from ouroboros.tools.vision_media_recipient import row_admitted_to
+
+        if word := row_admitted_to(row):
+            kept["chat_attachment_uploads"] = [{**spec, **word} for spec in uploads]
+    if kept or "_attachment_route" in metadata:
+        message["task_metadata"] = {**{k: v for k, v in metadata.items() if k != "_attachment_route"}, **kept}
     from ouroboros.chat_references import owner_frame_fields
     author = declared_author(row)
     if author or source != "web":
@@ -941,8 +981,8 @@ def handle_web_message(
     # fact never owner words. A sender's caption is words on the named-source writers above.
     placeholder = call_open or not clean_text
     # The canonical row precedes echo/dispatch: neither WS nor Queue survives restart.
-    # The row, its receipt and the dispatch obligation are ONE store transaction; the
-    # returned witness lets dequeue validation avoid any chat read.
+    # The row, its receipt and the dispatch obligation are ONE store transaction;
+    # the returned witness lets dequeue validation avoid any chat read.
     name = dispatcher_name(dispatch)
     message = dict(
         chat_id=thread_id, user_id=1, source="web",
@@ -952,7 +992,9 @@ def handle_web_message(
     )
     with _INGRESS_LOCK:
         row = accepted_chat_message(bus.DATA_DIR, thread_id, client_message_id) if client_message_id else None
-        reply = ingress_reply(bus.DATA_DIR, metadata, accepted=row, route_work=True)
+        reply = ingress_reply(bus.DATA_DIR, metadata, accepted=row, route_work=True,
+                              web_chat_id=chat_id if dispatch is None and not call_open and not (
+                                  metadata.get("ui_control") or read_command(clean_text).name) else None)
         if reply:  # the obligation of a fresh acceptance replays the same reference
             metadata["reply_reference"] = reply
         fresh = False
@@ -963,8 +1005,6 @@ def handle_web_message(
                 shown=shown_recipient)
             if new_work:
                 metadata["new_work"] = new_work  # the obligation replays this same answer
-            if attachment_route:
-                metadata["_attachment_route"] = attachment_route
             attachments = claim_refs(metadata.get("chat_attachments"), bus.DATA_DIR)  # DELETE refuses them now
             receipt = bus.accept_chat(
                 thread_id, 1, log_text, ts=ts, source="web",
@@ -999,10 +1039,12 @@ def handle_web_message(
         if handed:
             if row.get("reply_to"):  # an owed dispatch carries the first acceptance's capture, not the retry's identity
                 metadata["reply_reference"] = delivery_reply(row["reply_to"], reply)
-            if isinstance(row.get("new_work"), dict):  # likewise what the first acceptance assigned, whatever a repeat names
-                metadata["new_work"] = dict(row["new_work"])
-            if isinstance(row.get("_attachment_route"), dict):
-                metadata["_attachment_route"] = dict(row["_attachment_route"])
+            for key in ("new_work", "_attachment_route"):  # only the winning row speaks, also after a duplicate insert
+                value = row.get(key)
+                if isinstance(value, dict) and not value.get("task_id"):
+                    metadata[key] = dict(value)
+                else:
+                    metadata.pop(key, None)
             ref, _ = owner_row_source(row)
             message["accepted_source_ref"] = ref
             if dispatch is None and (not fresh or hand_over(bus.DATA_DIR, thread_id, message_id, name)):
@@ -1028,6 +1070,7 @@ def handle_web_message(
                 echo["text_placeholder"] = True
             if row.get("system_type"):
                 echo["system_type"] = row["system_type"]
+                echo.update(call_engine_fact(echo["role"], row["system_type"], row.get("host_fact")))
             # Positive call-entry evidence, never the acceptance stamp alone; a deferred dispatch is still pending.
             echo.update(delivery_facts(row, thread_id))
             echo.update(projection_fields(row, bus.DATA_DIR), **frame_rooms(bus.DATA_DIR, row))  # a Reply a Project also shows

@@ -8,13 +8,16 @@ import test from 'node:test';
 
 import { SAFETY_LEVELS } from '../modules/consciousness_words.js';
 import { getNotifier } from '../modules/notifications.js';
+import { createSectionLevels } from '../modules/section_levels.js';
 import { forgetSettingRows, outcomeLine, readSettings, settingsRow } from '../modules/settings_controls.js';
 import { settingsPageFor } from '../modules/settings_pages.js';
 import { policyValueLabel } from '../modules/settings_policy.js';
 import { HOME_ROWS, ROWS, rowById, rowsOf } from '../modules/settings_rows.js';
-import { forgetUnsavedRules, rulesSaveWords, spareWords } from '../modules/settings_safety.js';
+import { forgetUnsavedRules, mountRulesPage, rulesSaveWords, spareWords } from '../modules/settings_safety.js';
 import { tunePermissionRows, voiceFacts } from '../modules/settings_ui.js';
+import { pendingMisses } from '../modules/i18n.js';
 import { NodeStub, setup } from './dashboard_dom_fixture.js';
+import { ENGLISH, RUSSIAN, overlaid, speak } from './helpers/overlay_page.js';
 
 const MY_PAGES = ['permissions', 'permissions/second-check', 'rules', 'appearance', 'notifications', 'voice', 'computer', 'computer/advanced', 'computer/about'];
 const response = (data, status = 200) => ({ ok: status < 400, status, json: async () => structuredClone(data) });
@@ -60,7 +63,18 @@ function fakeServer(routes, values = {}) {
     route('/api/owner/safety-mode', ({ mode, kind }) => ({ ok: true, safety_mode: mode,
         changes: write({ [kind === 'consciousness' ? 'OUROBOROS_CONSCIOUSNESS_SAFETY_MODE' : 'OUROBOROS_SAFETY_MODE']: mode }) }));
     route('/api/owner/safety-rules', ({ rules }) => ({ ok: true, rules, changes: write({ OUROBOROS_SAFETY_OWNER_RULES: rules }) }));
-    route('/api/owner/safety-model', ({ settings }) => ({ ok: true, changes: write(settings || {}) }));
+    route('/api/owner/safety-model', ({ settings, role_options }) => {
+        if (role_options === 'safety_recheck') server.fastProof = 'confirmed';
+        if (settings && 'OUROBOROS_MODEL_SAFETY_RECHECK' in settings && server.values.OUROBOROS_SUBAGENTS) {
+            const raw = server.values.OUROBOROS_SUBAGENTS;
+            const parsed = typeof raw === 'string' ? JSON.parse(raw) : structuredClone(raw);
+            if (Array.isArray(parsed?.items)) {
+                parsed.items = parsed.items.map(({ rechecks_flags, ...rest }) => rest);
+                server.values.OUROBOROS_SUBAGENTS = typeof raw === 'string' ? JSON.stringify(parsed) : parsed;
+            }
+        }
+        return { ok: true, changes: write(settings || {}) };
+    });
     route('/api/owner/auto-grant', ({ enabled }) => ({ ok: true, enabled, changes: write({ OUROBOROS_AUTO_GRANT_REVIEWED_SKILLS: String(enabled) }) }));
     server.revealed = [];
     routes.set('/api/settings/secret', async (_url, init) => {
@@ -93,7 +107,7 @@ async function open(t, path, { values = {}, answer = true, routes = {}, configur
     await shown();
     t.after(() => handle?.unmount?.());
     const row = (id) => container.querySelectorAll('[data-setting-row]').find((node) => node.dataset.settingRow === id);
-    return { ...env, server, asked, opened, container, handle, shown, row,
+    return { ...env, server, asked, opened, container, ctx, handle, shown, row,
         meta: (id) => row(id).querySelector('[data-setting-meta]').textContent,
         line: (id) => row(id).querySelector('[data-setting-result]').textContent,
         option: (id, value) => row(id).querySelectorAll('[data-setting-value]').find((button) => button.dataset.settingValue === value),
@@ -317,6 +331,7 @@ test('lowering a Safety level asks first and raising one does not', async (t) =>
     const page = await open(t, 'permissions');
     await page.press(page.option('OUROBOROS_SAFETY_MODE', 'light'));
     assert.deepEqual(page.asked.map((dialog) => [dialog.title, dialog.danger]), [['Lower a safety level', true]]);
+    assert.match(page.asked[0].body, /not every unchecked step has a log entry/, 'the question promises no fuller log than its row');
     assert.match(page.asked[0].body, /^Lower the safety level for work you gave it from \+ Commands to Outgoing\?/);
     assert.deepEqual(page.server.writes('/api/owner/safety-mode'), [{ mode: 'light' }]);
     assert.equal(page.line('OUROBOROS_SAFETY_MODE'), 'Saved · applies to new tasks · was + Commands');
@@ -396,6 +411,223 @@ test('Permissions and checks: three questions and what it is trusted with, doors
     await kept.press(kept.option(CAP, '4'));
     assert.deepEqual(kept.server.writes('/api/settings'), [{ [CAP]: '5' }, { [CAP]: '4' }]);
 });
+
+async function openHeldSecondCheck(t, { initial = {}, connections, withheld = [], subagentsFast } = {}) {
+    const { Stub, world, settle } = await import('./helpers/settings_dom.js');
+    const { mountSecondCheckPage } = await import('../modules/settings_safety.js');
+    const { createModelCatalogStore } = await import('../modules/model_catalog_store.js');
+    const { env } = world(t);
+    const host = new Stub(); env.document.body.append(host);
+    const catalog = createModelCatalogStore();
+    const ceiling = deferred();
+    const server = fakeServer(env.routes, initial);
+    server.connections = connections;
+    server.subagentsFast = subagentsFast;
+    const calls = [];
+    env.routes.set('/api/model-catalog?view=sources', () => {
+        calls.push('/api/model-catalog?view=sources');
+        return ceiling.promise;
+    });
+    const editor = mountSecondCheckPage(host, { ctx: { readSettings: async () => {
+        const doc = server.document();
+        if (server.connections) doc._meta.connections = structuredClone(server.connections);
+        doc._meta.role_fast_withheld = [...withheld];
+        doc._meta.setup_contract = { scopedModelCatalogs: true };
+        doc._meta.tokens = Object.fromEntries(Object.keys(secondCheckSettings()).map(key => [key, `read-${doc[key] || ''}`]));
+        if (doc.OUROBOROS_SUBAGENTS !== undefined) {
+            const rawSub = typeof doc.OUROBOROS_SUBAGENTS === 'string' ? doc.OUROBOROS_SUBAGENTS : JSON.stringify(doc.OUROBOROS_SUBAGENTS);
+            doc._meta.tokens.OUROBOROS_SUBAGENTS = `read-${rawSub}`;
+        }
+        if (server.subagentsFast) doc._meta.available_subagents = { fast: structuredClone(server.subagentsFast) };
+        if (server.fastProof) doc._meta.tokens.OUROBOROS_MODEL_SAFETY_RECHECK_PROCESSING += '-' + server.fastProof;
+        return doc;
+    } }, catalog });
+    t.after(() => editor.unmount());
+    await settle();
+    const find = (selector) => host.querySelector(`[data-${selector}]`);
+    return { editor, host, catalog, server, ceiling, calls, writes: () => server.writes('/api/owner/safety-model').map(({ settings }) => settings),
+        source: find('recheck-source'), model: find('recheck-model'), account: find('recheck-account'),
+        tier: find('recheck-processing'), save: find('editor-save'), off: find('recheck-off') };
+}
+
+function secondCheckSettings(model, account, tier) {
+    return { OUROBOROS_MODEL_SAFETY_RECHECK: model, OUROBOROS_MODEL_SAFETY_RECHECK_ACCOUNT: account,
+        OUROBOROS_MODEL_SAFETY_RECHECK_PROCESSING: tier };
+}
+
+test('Second check keeps Fast within a key, restores it on return and clears it on a new source', async (t) => {
+    const { source, model, tier, host, save, writes, server } = await openHeldSecondCheck(t, {
+        initial: secondCheckSettings('openai@one::a', '', 'fast'),
+    });
+    const note = host.querySelector('[data-fast-reset]');
+    for (const [value, expected] of [['b', 'fast'], ['openai@two::b', ''], ['openai@one::c', 'fast']]) {
+        model.value = value;
+        await model.fire('input', { target: model });
+        assert.deepEqual([tier.value, note.hidden], [expected, Boolean(expected)]);
+    }
+    model.value = 'c';
+    await model.fire('input', { target: model });
+    source.value = 'anthropic';
+    await source.fire('change', { target: source });
+    assert.equal(tier.value, '');
+    assert.equal(note.hidden, false);
+    await save.fire('click');
+    assert.deepEqual(writes(), [secondCheckSettings('anthropic::c', '', '')]);
+    assert.ok(!('role_options' in server.writes('/api/owner/safety-model')[0]));
+    assert.equal(note.hidden, true);
+});
+
+test('Second check shows the pasted key before Fast is picked again on it', async (t) => {
+    const connections = ['one', 'two'].map(name => ({ id: 'openai@' + name, kind: 'openai', name, configured: true,
+        revision: 'openai@' + name + '#' + 'a'.repeat(24) }));
+    const { source, model, tier, host, save, server } = await openHeldSecondCheck(t, {
+        initial: secondCheckSettings('openai@one::a', '', 'fast'), connections,
+    });
+    model.value = 'openai@two::b';
+    await model.fire('input', { target: model, inputType: 'insertFromPaste' });
+    assert.deepEqual([source.value, model.value, tier.value], ['openai@two', 'b', '']);
+    tier.value = 'fast';
+    await tier.fire('change', { target: tier });
+    assert.ok(host.querySelector('[data-fast-reset]').hidden);
+    globalThis.window.dispatchEvent(new CustomEvent('ouro:settings-page-shown', { detail: { path: 'permissions/second-check' } }));
+    await settle();
+    await save.fire('click');
+    const endpoint = '/api/owner/safety-model';
+    assert.deepEqual(server.writes(endpoint), [{
+        settings: secondCheckSettings('openai@two::b', '', 'fast'), role_options: 'safety_recheck',
+        if_unchanged: { ...secondCheckSettings('read-openai@one::a', 'read-', 'read-fast'), connection: connections[1].revision },
+    }]);
+    model.value = 'c';
+    await model.fire('input', { target: model });
+    await save.fire('click');
+    assert.deepEqual(server.writes(endpoint)[1], {
+        settings: secondCheckSettings('openai@two::c', '', 'fast'),
+        if_unchanged: { ...secondCheckSettings('read-openai@two::b', 'read-', 'read-fast-confirmed'), connection: connections[1].revision },
+    });
+});
+
+test('Second check marks Fast picked from Default on a subscription with only the three field guards', async (t) => {
+    const route = 'claudexor::codex=fixture';
+    const { tier, save, server, ceiling } = await openHeldSecondCheck(t, {
+        initial: secondCheckSettings(route, 'first', ''),
+    });
+    ceiling.resolve(response({ items: [], model_sources_complete: true, model_sources: [{ id: 'codex', processingPreferences: ['fast'] }] }));
+    await settle();
+    tier.value = 'fast';
+    await tier.fire('change', { target: tier });
+    await save.fire('click');
+    assert.deepEqual(server.writes('/api/owner/safety-model'), [{
+        settings: secondCheckSettings(route, 'first', 'fast'), role_options: 'safety_recheck',
+        if_unchanged: secondCheckSettings('read-' + route, 'read-first', 'read-'),
+    }]);
+});
+
+test('an unchanged active Fast cannot settle a lost Second check reselection', async t => {
+    const { tier, save, server, editor, host } = await openHeldSecondCheck(t, {
+        initial: secondCheckSettings('openai::a', '', 'fast'),
+        connections: [{ id: 'openai', kind: 'openai', configured: true, revision: 'openai#' + 'a'.repeat(24) }],
+    });
+    for (const value of ['', 'fast']) {
+        tier.value = value;
+        await tier.fire('change', { target: tier });
+    }
+    server.refuse.set('/api/owner/safety-model', [{ saved: null, error: 'reply lost' }, 502]);
+    await save.fire('click');
+    assert.equal(server.writes('/api/owner/safety-model')[0].role_options, 'safety_recheck');
+    assert.match(host.querySelector('[data-editor-result]').textContent, /Outcome unknown/);
+    assert.ok(editor.unsaved());
+});
+
+test('a stale Second check save keeps the draft and its original guards until Discard', async (t) => {
+    const key = { id: 'openai', kind: 'openai', configured: true, revision: 'openai#' + 'a'.repeat(24) };
+    const { host, editor, server, model, tier, save } = await openHeldSecondCheck(t, {
+        initial: secondCheckSettings('openai::a', '', 'fast'), connections: [key],
+    });
+    const endpoint = '/api/owner/safety-model';
+    model.value = 'b';
+    await model.fire('input', { target: model });
+    Object.assign(server.values, secondCheckSettings('anthropic::other', '', 'economy'));
+    globalThis.window.dispatchEvent(new CustomEvent('ouro:settings-page-shown', { detail: { path: 'permissions/second-check' } }));
+    await settle();
+    server.refuse.set(endpoint, [{ error: 'changed', code: 'settings_changed_elsewhere', saved: false }, 409]);
+    await save.fire('click');
+    assert.deepEqual(server.writes(endpoint)[0].if_unchanged, { ...secondCheckSettings('read-openai::a', 'read-', 'read-fast'),
+        connection: key.revision });
+    assert.deepEqual([editor.unsaved(), model.value, tier.value], [true, 'b', 'fast']);
+    assert.match(host.querySelector('[data-editor-result]').textContent, /Changed elsewhere/);
+    server.connections = [{ ...key, revision: 'openai#' + 'b'.repeat(24) }];
+    globalThis.window.dispatchEvent(new CustomEvent('ouro:settings-page-shown', { detail: { path: 'permissions/second-check' } }));
+    await settle();
+    await save.fire('click');
+    assert.match(host.querySelector('[data-editor-result]').textContent, /API key changed/);
+    assert.deepEqual([editor.unsaved(), model.value, tier.value], [true, 'b', 'fast']);
+    await host.querySelector('[data-editor-discard]').fire('click');
+    assert.deepEqual([editor.unsaved(), model.value, tier.value], [false, 'other', 'economy']);
+    assert.equal(server.writes(endpoint).length, 1);
+});
+
+test('Second check uses fresh subscription source evidence at selection and at Save', async (t) => {
+    const { source, model, tier, save, ceiling, calls, writes } = await openHeldSecondCheck(t);
+    source.value = 'subscription:claude';
+    await source.fire('change', { target: source });
+    assert.ok(tier.querySelector('option[value="fast"]'), 'unknown evidence does not exclude Fast');
+    model.value = 'fixture';
+    await model.fire('input', { target: model });
+    assert.deepEqual(calls, ['/api/model-catalog?view=sources']);
+    tier.value = 'fast';
+    const attempt = save.fire('click');
+    assert.deepEqual(writes(), [], 'Save waits for the already requested ceiling');
+    ceiling.resolve(response({ items: [], model_sources_complete: true, model_sources: [{ id: 'claude', processingPreferences: [] }] }));
+    await attempt;
+    assert.deepEqual(writes(), [], 'even a stale field value cannot save an unsupported tier');
+    assert.equal(model.value, 'fixture');
+    assert.equal(tier.querySelector('option[value="fast"]').hasAttribute('disabled'), true, 'the incompatible draft remains visible');
+    tier.value = 'standard';
+    await tier.fire('change', { target: tier });
+    assert.deepEqual(tier.querySelectorAll('option').map((item) => item.getAttribute('value')), ['', 'standard']);
+    await save.fire('click');
+    assert.deepEqual(writes(), [secondCheckSettings('claudexor::claude=fixture', '', 'standard')]);
+});
+
+for (const change of ['none', 'account', 'clear', 'edit and revert', 'read', 'off', 'unmount']) {
+    test(`Second check binds a pending Save to its press: ${change}`, async (t) => {
+        const route = 'claudexor::codex=fixture';
+        const { account, tier, save, off, ceiling, calls, writes, editor, catalog, server } = await openHeldSecondCheck(t, {
+            initial: secondCheckSettings(route, 'first', 'fast'),
+        });
+        const attempt = save.fire('click');
+        assert.deepEqual(writes(), [], 'no POST before the requested source evidence arrives');
+        const editAccount = async (value) => { account.value = value; await account.fire('input', { target: account }); };
+        if (change === 'account') await editAccount('second');
+        if (change === 'clear') await editAccount('');
+        if (change === 'edit and revert') { await editAccount('second'); await editAccount('first'); }
+        if (change === 'read') {
+            server.values.OUROBOROS_MODEL_SAFETY_RECHECK_ACCOUNT = 'second';
+            globalThis.window.dispatchEvent(new CustomEvent('ouro:settings-page-shown', { detail: { path: 'permissions/second-check' } }));
+            await settle();
+            assert.equal(account.value, 'second', 'the clean editor adopted a different saved account');
+        }
+        if (change === 'off') await off.fire('click');
+        if (change === 'unmount') editor.unmount();
+        const known = change !== 'clear';
+        const sources = [{ id: 'codex', ...(known ? { processingPreferences: ['fast'] } : {}) }];
+        ceiling.resolve(response({ items: [], model_sources_complete: true, model_sources: sources }));
+        await attempt;
+        assert.deepEqual(catalog.index().tiers({ model: route, use_local: false })?.ceiling ?? null, known ? ['fast'] : null);
+        if (change === 'off') assert.deepEqual(writes(), [secondCheckSettings('', '', '')]);
+        else if (change === 'none') assert.deepEqual(writes(), [secondCheckSettings(route, 'first', 'fast')]);
+        else {
+            assert.deepEqual(writes(), [], 'a different draft or a closed page cannot turn the old press into a write');
+            if (change !== 'unmount') {
+                assert.equal(tier.value, 'fast');
+                await save.fire('click');
+                const expected = { account: 'second', clear: '', 'edit and revert': 'first', read: 'second' }[change];
+                assert.deepEqual(writes(), [secondCheckSettings(route, expected, 'fast')]);
+            }
+        }
+        assert.deepEqual(calls, ['/api/model-catalog?view=sources'], 'every allowed press uses the same source read');
+    });
+}
 
 test('Second check says its state in one phrase and opens the dedicated permissions/second-check page', async (t) => {
     const page = await open(t, 'permissions', { values: { OUROBOROS_SUBAGENTS: { enabled: true, items: [] } } });
@@ -591,6 +823,53 @@ test('Second check says its state in one phrase and opens the dedicated permissi
     assert.match(customBox.querySelector('[data-editor-result]').textContent, /Saved · Second check is off from the next task/);
 });
 
+test('Second check left half made comes back as it was left, and so does what became of its Save meanwhile', async (t) => {
+    forgetSettingRows();
+    const env = setup(t), server = fakeServer(env.routes, { OUROBOROS_MODEL_SAFETY_RECHECK: '' });
+    const path = 'permissions/second-check', pane = new NodeStub(), save = '/api/owner/safety-model';
+    const levels = createSectionLevels({ pane, shown: () => true, ctx: { readSettings } });
+    t.after(() => levels.destroy());
+    const show = async () => { levels.open(path); levels.showTop(); levels.announce(); await settle(); };
+    const leave = () => levels.closeLevels(0);
+    const part = (hook) => pane.querySelector(`[data-${hook}]`);
+    const typed = { 'recheck-source': 'anthropic', 'recheck-model': 'claude-opus-5.5', 'recheck-account': 'team', 'recheck-processing': 'standard' };
+    const shown = () => [Object.fromEntries(Object.keys(typed).map((hook) => [hook, part(hook).value])), part('editor-result').textContent];
+    await show();
+    leave();
+    assert.equal(levels.handleFor(path), undefined, 'a page nobody typed in is drawn anew');
+    await show();
+    for (const [hook, value] of Object.entries(typed)) {
+        part(hook).value = value;
+        await part(hook).fire(part(hook).tagName === 'select' ? 'change' : 'input', { target: part(hook) });
+    }
+    leave();
+    assert.equal(part('recheck-model'), null);
+    await show();
+    assert.deepEqual([shown(), server.posts], [[typed, 'Not saved yet'], []]);
+    // Its Save goes on without the page.
+    server.refuse.set(save, [{ error: 'The file is locked.', saved: false }, 400]);
+    for (const line of ['Not saved. The file is locked.', 'Saved · applies from the next task']) {
+        const out = part('editor-save').fire('click');
+        leave();
+        await out;
+        await show();
+        assert.deepEqual(shown(), [typed, line]);
+    }
+    assert.equal(server.writes(save).length, 2);
+    leave();
+    assert.equal(levels.handleFor(path), undefined, 'nothing keeps a saved page');
+    // Typed and typed back by hand nothing is unsaved: the page opens with what was saved elsewhere meanwhile.
+    await show();
+    for (const value of ['claude-opus-6', 'claude-opus-5.5']) {
+        part('recheck-model').value = value;
+        await part('recheck-model').fire('input', { target: part('recheck-model') });
+    }
+    leave();
+    server.values.OUROBOROS_MODEL_SAFETY_RECHECK = 'openai::gpt-6';
+    await show();
+    assert.deepEqual([part('recheck-model').value, part('editor-result').textContent], ['gpt-6', '']);
+});
+
 test('Second check\'s More waits for a read: none after a failed one, shown in place by a later one, none under an organization\'s Supervisor', async (t) => {
     forgetSettingRows();
     forgetUnsavedRules();
@@ -743,6 +1022,77 @@ test('Your rules: its own Save, the server\'s refusal on the page with the text 
     assert.equal(rulesSaveWords({ state: 'saved_then_failed', message: 'The audit step failed afterwards.' }).text, 'Saved. The audit step failed afterwards.');
 });
 
+test('Your rules: the window asks before it reloads over a text not saved yet, also from another page, and at no other time', async (t) => {
+    const page = await open(t, 'rules');
+    const asks = () => {
+        let asked = false;
+        page.window.dispatchEvent({ type: 'beforeunload', preventDefault: () => { asked = true; } });
+        return asked;
+    };
+    const type = async (container, text) => {
+        const field = container.querySelector('#settings-rules');
+        field.value = text;
+        await field.fire('input', { target: field });
+    };
+    assert.equal(asks(), false);
+    await type(page.container, 'Ask before paying.\nNever email my clients.');
+    assert.equal(asks(), true);
+    page.handle.unmount();
+    assert.equal(asks(), true, 'the text outlives its page');
+    const again = new NodeStub(), handle = await settingsPageFor('rules').mount(again, { path: 'rules', row: '', ctx: { readSettings } });
+    t.after(() => handle.unmount());
+    await settle();
+    await type(again, 'Ask before paying.');
+    assert.equal(asks(), false, 'typed back to the saved text');
+    await type(again, 'Ask twice.');
+    await again.querySelector('[data-editor-save]').fire('click', {});
+    await settle();
+    assert.deepEqual([page.server.values.OUROBOROS_SAFETY_OWNER_RULES, asks()], ['Ask twice.', false]);
+});
+
+test('Your rules: a Save that answers late clears the text it sent, never what was typed since', async (t) => {
+    let answer;
+    const save = () => new Promise((resolve) => { answer = () => resolve({ state: 'saved', message: '' }); });
+    const page = await open(t, 'rules'), saved = 'Ask before paying.';
+    page.handle.unmount();
+    const mounted = () => {
+        const container = new NodeStub(), handle = mountRulesPage(container, { ctx: { readSettings }, save });
+        t.after(() => { handle.unmount(); forgetUnsavedRules(); });
+        const field = container.querySelector('#settings-rules');
+        return { handle, field, type: async (text) => { field.value = text; await field.fire('input', { target: field }); },
+            press: () => container.querySelector('[data-editor-save]').fire('click', {}) };
+    };
+    const asks = () => {
+        let asked = false;
+        page.window.dispatchEvent({ type: 'beforeunload', preventDefault: () => { asked = true; } });
+        return asked;
+    };
+    // The page is left while its Save is out, opened anew and typed in.
+    const first = mounted();
+    await settle();
+    await first.type('Save A.');
+    const out = first.press();
+    first.handle.unmount();
+    const second = mounted();
+    await settle();
+    await second.type('New draft B.');
+    answer();
+    await out;
+    assert.equal(asks(), true);
+    second.handle.unmount();
+    const third = mounted();
+    await settle();
+    assert.equal(third.field.value, 'New draft B.');
+    // Typed back to the text saved before while the Save is out: that is no longer what is saved.
+    const again = third.press();
+    await third.type(saved);
+    answer();
+    await again;
+    assert.equal(asks(), true);
+    await third.type('New draft B.');
+    assert.equal(asks(), false);
+});
+
 test('Notifications keeps the notifier\'s own switches, as switches that act at once, and its two status lines', async (t) => {
     const page = await open(t, 'notifications');
     const prefs = page.container.querySelectorAll('[data-notify-pref]');
@@ -788,6 +1138,10 @@ test('Voice and calls says the saved choices and opens the form of whoever regis
         store: talking, forms: [{ skill: 'some_call_skill' }, { skill: 'whisper-voice' }], title,
     });
     assert.deepEqual([facts.dictation, facts.readAloud], ['Whisper', 'Milena · This device']);
+    // A person names a voice of their own: the word beside it is translated, the name is never asked for.
+    const own = overlaid(() => `<p>${voiceFacts({ speech: hub({ voice: 'milena', reader: { key: 'device:tts', label: 'This device', available: true,
+        impl: { voices: () => voices } } }), store: store([]), forms: [], title }).readAloud}</p>`, { ...RUSSIAN, entries: { 'This device': { text: 'Это устройство' } } });
+    assert.deepEqual([own.page.textContent, own.asked], ['Milena · Это устройство', []]);
     assert.deepEqual(facts.calls, [{ skill: 'some_call_skill', name: 'Calls (beta)' }],
         'one door per skill that registered a live conversation and a form, named by the form\'s own title');
     assert.deepEqual(voiceFacts({ speech: hub({}), store: talking, forms: [], title }).calls, [], 'no form known, no door to open');
@@ -812,7 +1166,7 @@ test('Voice and calls says the saved choices and opens the form of whoever regis
     assert.doesNotMatch(settingsPageSource(), /live_conversation|skill\/[a-z]/, 'no skill id is written in the page');
 });
 
-test('Host computer: the host\'s two switches, who can reach it with the password in the opening write, and doors to its pages', async (t) => {
+test('Host computer: the host\'s two switches, who can reach it once its password is saved, and doors to its pages', async (t) => {
     const page = await open(t, 'computer');
     assert.deepEqual(page.container.querySelectorAll('[data-setting-row]').map((row) => row.dataset.settingRow), ['computer:autostart',
         'OUROBOROS_DESKTOP_KEEP_RUNNING', 'OUROBOROS_SERVER_HOST', 'OUROBOROS_NETWORK_PASSWORD', 'computer:address', 'computer:advanced', 'computer:about']);
@@ -829,8 +1183,9 @@ test('Host computer: the host\'s two switches, who can reach it with the passwor
     assert.equal(page.meta('OUROBOROS_SERVER_HOST'), 'Only this computer.');
     assert.equal(page.row('computer:address').hidden, true);
     assert.match(page.meta('OUROBOROS_NETWORK_PASSWORD'), /^Not set\./);
-    // The password typed here travels with the opening write, which asks first.
+    // The password typed here is saved as its field is left; the opening asks first and says nothing more of it.
     const password = page.row('OUROBOROS_NETWORK_PASSWORD').querySelector('[data-setting-control]');
+    await page.press(page.row('OUROBOROS_NETWORK_PASSWORD').querySelector('[data-secret-open]'));
     password.value = 'correct horse battery';
     await page.container.fire('input', { target: password });
     await page.container.events.get('change').reduce((done, fn) => done.then(() => fn({ target: password })), Promise.resolve());
@@ -838,7 +1193,8 @@ test('Host computer: the host\'s two switches, who can reach it with the passwor
     await page.press(page.option('OUROBOROS_SERVER_HOST', '0.0.0.0'));
     assert.equal(page.asked.at(-1).title, 'Open to the network');
     const hostWrites = page.server.writes('/api/settings').filter((body) => 'OUROBOROS_SERVER_HOST' in body);
-    assert.deepEqual(hostWrites, [{ OUROBOROS_SERVER_HOST: '0.0.0.0', OUROBOROS_NETWORK_PASSWORD: 'correct horse battery' }]);
+    assert.deepEqual(hostWrites, [{ OUROBOROS_SERVER_HOST: '0.0.0.0' }]);
+    assert.equal(page.server.values.OUROBOROS_NETWORK_PASSWORD, 'correct horse battery');
     assert.equal(page.meta('OUROBOROS_SERVER_HOST'), 'Running: Only here · after restart: My network');
     assert.equal(page.line('OUROBOROS_SERVER_HOST'), 'Saved · applies after restart');
     assert.equal(page.meta('OUROBOROS_NETWORK_PASSWORD'), 'Asked on every other device.');
@@ -852,6 +1208,353 @@ test('Host computer: the host\'s two switches, who can reach it with the passwor
         await page.press(page.row(id));
         assert.equal(page.opened.at(-1), to);
     }
+});
+
+// The opening of the network carries the text that stands unsaved in the password's open field, and nothing the page does
+// not show. How that request ended is the password row's outcome too, said with no request of its own.
+const HOST = 'OUROBOROS_SERVER_HOST', PASSWORD = 'OUROBOROS_NETWORK_PASSWORD';
+const LOCKED = [{ saved: false, error: 'The file is locked.' }, 400];
+async function passwordPage(t, stored = '', answer = true) {
+    const page = await open(t, 'computer', { values: { [PASSWORD]: stored }, answer });
+    const sent = [], { fetch } = globalThis;  // every write as it goes out, answered or not
+    globalThis.fetch = (url, init) => { if (init?.method === 'POST') sent.push(JSON.parse(init.body)); return fetch(url, init); };
+    const part = (hook) => page.row(PASSWORD).querySelector(hook);
+    const type = async (text, events = ['input']) => {
+        const field = part('[data-setting-control]');
+        field.value = text;
+        for (const each of events) await page.container.fire(each, { target: field });
+        await settle();
+    };
+    const leave = (text) => type(text, ['input', 'change']);
+    // The page left and opened again.
+    const back = async () => {
+        page.handle.unmount();
+        page.handle = await settingsPageFor('computer').mount(page.container, { path: 'computer', row: '', ctx: page.ctx });
+        t.after(() => page.handle.unmount());
+        await page.shown();
+    };
+    return { page, sent, part, type, leave, back, toNetwork: () => page.press(page.option(HOST, '0.0.0.0')),
+        hosts: () => page.server.writes('/api/settings').filter((body) => HOST in body),
+        says: () => [page.line(PASSWORD), part('[data-setting-control]').value, part('[data-secret-field]').hidden] };
+}
+/** Hold one kind of request of the settings route: `answer(real)` answers it instead, `real()` being the server's own. */
+function onRequest(page, method, answer) {
+    const server = page.routes.get('/api/settings');
+    page.routes.set('/api/settings', (url, init = {}) => ((init.method || 'GET') === method ? answer(() => server(url, init)) : server(url, init)));
+    return () => page.routes.set('/api/settings', server);
+}
+
+for (const [how, stored, act] of [
+    ['erased by hand after a refusal', '', async ({ page, leave }) => {
+        page.server.refuse.set('/api/settings', LOCKED);
+        await leave('left horse');
+        await leave('');
+    }],
+    ['refused and put away with its field', '', async ({ page, part, leave }) => {
+        page.server.refuse.set('/api/settings', LOCKED);
+        await leave('left horse');
+        await page.press(part('[data-secret-open]'));
+        assert.equal(part('[data-secret-field]').hidden, true);
+    }],
+    ['saved and then removed here', 'old horse', async ({ page, part, leave }) => {
+        await leave('left horse');
+        await page.press(part('[data-secret-open]'));
+        await page.press(part('[data-secret-remove]'));
+    }],
+    ['saved and then removed here, as only a later read says', 'old horse', async ({ page, part, leave }) => {
+        await leave('left horse');
+        await page.press(part('[data-secret-open]'));
+        // The server takes the Remove, its answer is lost, and the read that asks after it fails.
+        const answerAgain = onRequest(page, 'POST', async (real) => { await real(); throw new TypeError('Failed to fetch'); });
+        const readAgain = onRequest(page, 'GET', () => response({ error: 'settings unavailable' }, 500));
+        await page.press(part('[data-secret-remove]'));
+        assert.equal(page.line(PASSWORD), 'Not confirmed yet');
+        readAgain();
+        answerAgain();
+        await page.shown();
+        assert.equal(page.line(PASSWORD), 'Saved');
+    }],
+    ['saved here and then removed on another device', '', async ({ page, leave }) => {
+        await leave('left horse');
+        page.server.values[PASSWORD] = '';
+        await page.shown();
+    }],
+    ['saved here and then replaced on another device', '', async ({ page, leave }) => {
+        await leave('left horse');
+        page.server.values[PASSWORD] = 'their horse';
+        await page.shown();
+    }],
+    ['typed as the server\'s own mask', '', async ({ page, leave }) => {
+        page.server.refuse.set('/api/settings', LOCKED);
+        await leave(' ***set*** ');
+        page.server.refuse.delete('/api/settings');  // a page that refuses the mask itself has sent nothing
+    }],
+    ['left in a row that is hidden', '', async ({ page, leave }) => {
+        page.server.refuse.set('/api/settings', LOCKED);
+        await leave('left horse');
+        page.row(PASSWORD).hidden = true;
+    }],
+]) {
+    test(`a network password ${how} does not travel with the opening of the network`, async (t) => {
+        const at = await passwordPage(t, stored);
+        await at.page.press(at.part('[data-secret-open]'));
+        await act(at);
+        const standing = at.page.server.values[PASSWORD];
+        assert.equal(at.part('[data-secret-state]').textContent, standing ? 'Saved' : '');
+        await at.toNetwork();
+        assert.deepEqual(at.hosts(), [{ [HOST]: '0.0.0.0' }]);
+        assert.equal(at.page.server.values[PASSWORD], standing);
+    });
+}
+
+test('a network password not saved yet travels with the opening, again after a refused one, and is then a saved one', async (t) => {
+    const at = await passwordPage(t), { server } = at.page;
+    await at.page.press(at.part('[data-secret-open]'));
+    server.refuse.set('/api/settings', LOCKED);
+    await at.leave('new horse');
+    server.refuse.set('/api/settings', LOCKED);
+    await at.toNetwork();
+    assert.deepEqual([at.page.line(HOST), ...at.says()], ['Not saved. The file is locked.', 'Not saved. The file is locked.', 'new horse', false]);
+    assert.equal(server.values[HOST], '127.0.0.1');
+    await at.toNetwork();
+    const both = { [HOST]: '0.0.0.0', [PASSWORD]: 'new horse' };
+    assert.deepEqual(server.writes('/api/settings'), [{ [PASSWORD]: 'new horse' }, both, both], 'the outcome costs no write more');
+    assert.deepEqual([server.values[HOST], server.values[PASSWORD], ...at.says()], ['0.0.0.0', 'new horse', 'Saved', '', true]);
+    assert.equal(at.part('[data-setting-undo]'), null);
+    // Closed and removed on another device while the page is away: nothing of it is left to show or to send.
+    Object.assign(server.values, { [HOST]: '127.0.0.1', [PASSWORD]: '' });
+    await at.back();
+    await at.page.press(at.part('[data-secret-open]'));
+    assert.deepEqual(at.says(), ['', '', false]);
+    await at.toNetwork();
+    assert.deepEqual(at.hosts().slice(2), [{ [HOST]: '0.0.0.0' }]);
+});
+
+// One request at a time carries the password: the opening goes out once the password's own save is answered.
+const ANSWERS = { accepted: (real) => real(), refused: () => response(...LOCKED),
+    lost: async (real) => { await real(); throw new TypeError('Failed to fetch'); } };
+for (const [own, opening, says] of [
+    ['accepted', 'accepted', 'Saved'],
+    ['accepted', 'lost', 'Saved'],
+    ['refused', 'accepted', 'Saved'],
+    ['refused', 'lost', 'Not confirmed yet'],
+    ['refused', 'refused', 'Not saved. The file is locked.'],
+    ['lost', 'accepted', 'Saved'],
+    ['lost', 'refused', 'Not confirmed yet'],
+]) {
+    test(`the opening (${opening}) waits for the network password's own save (${own}), which then says "${says}"`, async (t) => {
+        const at = await passwordPage(t), answer = deferred(), typed = { [PASSWORD]: 'new horse' };
+        await at.page.press(at.part('[data-secret-open]'));
+        const free = onRequest(at.page, 'POST', async (real) => { await answer.promise; return ANSWERS[own](real); });
+        await at.leave('new horse');
+        free();
+        onRequest(at.page, 'POST', ANSWERS[opening]);
+        await at.toNetwork();
+        assert.deepEqual(at.sent, [typed], 'the opening waits');
+        answer.resolve();
+        await settle();
+        assert.deepEqual(at.sent, [typed, { [HOST]: '0.0.0.0', ...(own === 'accepted' ? {} : typed) }]);
+        assert.deepEqual(at.says(), says === 'Saved' ? [says, '', true] : [says, 'new horse', false]);
+    });
+}
+
+for (const [opening, says] of [['accepted', ['Saved', '', true]], ['refused', ['Not saved. The file is locked.', 'new horse', false]]]) {
+    test(`a network password typed and not left travels with the opening, ${opening}`, async (t) => {
+        const at = await passwordPage(t);
+        await at.page.press(at.part('[data-secret-open]'));
+        await at.type('new horse');
+        onRequest(at.page, 'POST', ANSWERS[opening]);
+        await at.toNetwork();
+        assert.deepEqual(at.sent, [{ [HOST]: '0.0.0.0', [PASSWORD]: 'new horse' }]);
+        assert.deepEqual(at.says(), says);
+    });
+}
+
+test('an accepted opening settles a network password whose own save was lost, while nothing can be read', async (t) => {
+    const at = await passwordPage(t);
+    await at.page.press(at.part('[data-secret-open]'));
+    onRequest(at.page, 'GET', () => response({ error: 'settings unavailable' }, 500));
+    const free = onRequest(at.page, 'POST', ANSWERS.lost);
+    await at.leave('new horse');
+    assert.equal(at.page.line(PASSWORD), 'Not confirmed yet');
+    free();
+    await at.toNetwork();
+    assert.deepEqual(at.says(), ['Saved', '', true]);
+});
+
+test('a refused opening does not call the typed network password saved after a Remove was', async (t) => {
+    const at = await passwordPage(t, 'old horse'), { server } = at.page;
+    await at.page.press(at.part('[data-secret-open]'));
+    server.refuse.set('/api/settings', LOCKED);
+    await at.leave('left horse');
+    await at.page.press(at.part('[data-secret-remove]'));
+    assert.deepEqual(at.says(), ['Saved', 'left horse', false]);
+    server.refuse.set('/api/settings', LOCKED);
+    await at.toNetwork();
+    assert.deepEqual(at.says(), ['Not saved. The file is locked.', 'left horse', false]);
+});
+
+test('a declined opening sends nothing and leaves the typed network password', async (t) => {
+    const at = await passwordPage(t, '', false);
+    await at.page.press(at.part('[data-secret-open]'));
+    await at.type('new horse');
+    await at.toNetwork();
+    assert.equal(at.page.asked.length, 1);
+    assert.deepEqual([at.sent, ...at.says()], [[], '', 'new horse', false]);
+});
+
+// What stood there as My network was pressed goes with the yes, never what came after the press.
+for (const [what, before, after] of [['typed', '', 'late horse'], ['edited', 'new horse', 'late horse'], ['erased', 'new horse', '']]) {
+    const stand = async (at) => {
+        await at.page.press(at.part('[data-secret-open]'));
+        if (!before) return;
+        at.page.server.refuse.set('/api/settings', LOCKED);
+        await at.leave(before);
+    };
+    const alone = (at) => {
+        assert.deepEqual(at.sent.at(-1), { [HOST]: '0.0.0.0' });
+        assert.deepEqual(at.says(), ['', after, false]);
+    };
+    test(`a network password ${what} while the opening is asked about does not travel with it`, async (t) => {
+        const yes = deferred(), at = await passwordPage(t, '', yes.promise);
+        await stand(at);
+        await at.toNetwork();
+        await at.type(after);
+        yes.resolve(true);
+        await settle();
+        alone(at);
+    });
+    test(`a network password ${what} while a lost opening is read again does not travel with the next one`, async (t) => {
+        const at = await passwordPage(t);
+        await stand(at);
+        const free = onRequest(at.page, 'POST', () => { throw new TypeError('Failed to fetch'); });
+        await at.toNetwork();
+        free();
+        const read = deferred();
+        onRequest(at.page, 'GET', async (real) => { await read.promise; return real(); });
+        await at.toNetwork();
+        await at.type(after);
+        read.resolve();
+        await settle();
+        alone(at);
+    });
+}
+
+test('a network password saved while a lost opening is read again is not written over by the next one being typed', async (t) => {
+    const at = await passwordPage(t);
+    await at.page.press(at.part('[data-secret-open]'));
+    await at.type('new horse');
+    const free = onRequest(at.page, 'POST', () => { throw new TypeError('Failed to fetch'); });
+    await at.toNetwork();
+    free();
+    // Pressed again, the opening waits for its own read; the reads after that one are answered.
+    const read = deferred(), answerReads = onRequest(at.page, 'GET', async (real) => { await read.promise; return real(); });
+    await at.toNetwork();
+    answerReads();
+    await at.leave('late horse');
+    assert.deepEqual(at.says(), ['Saved', '', true]);
+    await at.page.press(at.part('[data-secret-open]'));
+    await at.type('new horse');  // the next one so far: it reads as the text of that press did
+    read.resolve();
+    await settle();
+    assert.deepEqual(at.sent, [{ [HOST]: '0.0.0.0', [PASSWORD]: 'new horse' }, { [PASSWORD]: 'late horse' }, { [HOST]: '0.0.0.0' }]);
+    assert.deepEqual([at.page.server.values[PASSWORD], ...at.says()], ['late horse', '', 'new horse', false]);
+});
+
+test('an older network password that comes back with its page does not travel with the opening', async (t) => {
+    const yes = deferred(), at = await passwordPage(t, '', yes.promise);
+    await at.page.press(at.part('[data-secret-open]'));
+    at.page.server.refuse.set('/api/settings', LOCKED);
+    await at.leave('left horse');
+    await at.type('new horse');
+    await at.toNetwork();
+    await at.back();
+    await at.page.press(at.part('[data-secret-open]'));
+    assert.deepEqual(at.says(), ['', 'left horse', false]);
+    yes.resolve(true);
+    await settle();
+    assert.deepEqual(at.sent, [{ [PASSWORD]: 'left horse' }, { [HOST]: '0.0.0.0' }]);
+});
+
+/** The opening on its way with a password whose own save was refused; answers what lets it land. */
+async function openingOut(at) {
+    await at.page.press(at.part('[data-secret-open]'));
+    at.page.server.refuse.set('/api/settings', LOCKED);
+    await at.leave('new horse');
+    const answer = deferred(), free = onRequest(at.page, 'POST', async (real) => { await answer.promise; return real(); });
+    await at.toNetwork();
+    free();
+    return async () => { answer.resolve(); await settle(); };
+}
+
+for (const again of [false, true]) {
+    for (const [newer, ends] of [['accepted', ['newer horse', 'Saved', '', true]],
+        ['refused', ['new horse', 'Not saved. The file is locked.', 'newer horse', false]]]) {
+        test(`a newer network password goes out after the opening's answer, ${newer}${again ? ', on its page opened again too' : ''}`, async (t) => {
+            const at = await passwordPage(t), land = await openingOut(at), opening = { [HOST]: '0.0.0.0', [PASSWORD]: 'new horse' };
+            if (again) {
+                await at.back();
+                await at.page.press(at.part('[data-secret-open]'));
+            }
+            onRequest(at.page, 'POST', ANSWERS[newer]);
+            await at.leave('newer horse');
+            assert.deepEqual(at.sent.slice(1), [opening]);
+            await land();
+            assert.deepEqual(at.sent.slice(1), [opening, { [PASSWORD]: 'newer horse' }]);
+            assert.deepEqual([at.page.server.values[PASSWORD], ...at.says()], ends);
+        });
+    }
+}
+
+for (const [when, act] of [
+    ['while its page is away', async (at, land) => { at.page.handle.unmount(); await land(); await at.back(); }],
+    ['on its page opened again', async (at, land) => { await at.back(); await land(); }],
+    ['on an address opened elsewhere since', async (at, land) => { at.page.server.values[HOST] = '0.0.0.0'; await land(); }],
+]) {
+    test(`an opening that lands ${when} leaves no typed password there`, async (t) => {
+        const at = await passwordPage(t);
+        await act(at, await openingOut(at));
+        assert.deepEqual([at.page.server.values[PASSWORD], ...at.says()], ['new horse', 'Saved', '', true]);
+    });
+}
+
+for (const [from, to] of [['127.0.0.1', '0.0.0.0'], ['0.0.0.0', '127.0.0.1']]) {
+    test(`Undo of ${to} sends the address alone, past a refused network password`, async (t) => {
+        const at = await passwordPage(t, 'old horse'), { page } = at;
+        Object.assign(page.server.values, { [HOST]: from });
+        await page.shown();
+        // The server's token for each write of the address.
+        onRequest(page, 'POST', async (real) => {
+            const answer = await real(), receipt = await answer.json();
+            if (receipt.changes?.[HOST]) receipt.changes[HOST].token = `token of ${receipt.changes[HOST].new}`;
+            return answer.ok ? response(receipt) : answer;
+        });
+        await page.press(page.option(HOST, to));
+        await page.press(at.part('[data-secret-open]'));
+        page.server.refuse.set('/api/settings', LOCKED);
+        await at.leave('left horse');
+        await page.press(page.row(HOST).querySelector('[data-setting-undo]'));
+        assert.deepEqual(at.hosts(), [{ [HOST]: to }, { [HOST]: from, if_unchanged: { [HOST]: `token of ${to}` } }]);
+        assert.deepEqual([page.server.values[PASSWORD], ...at.says()], ['old horse', 'Not saved. The file is locked.', 'left horse', false]);
+    });
+}
+
+test('a refused network password outlives the Remove of the saved one, and is saved on leaving its field after an edit', async (t) => {
+    const page = await open(t, 'computer', { values: { OUROBOROS_NETWORK_PASSWORD: 'old horse' } });
+    const part = (hook) => page.row('OUROBOROS_NETWORK_PASSWORD').querySelector(hook), field = part('[data-setting-control]');
+    const leave = async (text) => {
+        field.value = text;
+        for (const type of ['input', 'change']) await page.container.fire(type, { target: field });
+        await settle();
+    };
+    await page.press(part('[data-secret-open]'));
+    page.server.refuse.set('/api/settings', [{ saved: false, error: 'The file is locked.' }, 400]);
+    await leave('left horse');
+    await page.press(part('[data-secret-remove]'));
+    assert.deepEqual([page.server.values.OUROBOROS_NETWORK_PASSWORD, field.value, part('[data-secret-field]').hidden, part('[data-secret-asks]').hidden],
+        ['', 'left horse', false, true], 'this page asks nothing');
+    await leave('left horses');
+    assert.deepEqual([page.server.values.OUROBOROS_NETWORK_PASSWORD, part('[data-secret-field]').hidden], ['left horses', true]);
 });
 
 test('a stored network password is a stored key\'s row: Replace, Show the stored value, Remove asked first; a refusal is said', async (t) => {
@@ -1333,6 +2036,28 @@ test('Your rules follows the reads made anywhere: its own fails while a newer on
     assert.deepEqual(facts(), ['Ask before paying.', false, ''], 'the read that lands is the page\'s too');
 });
 
+test('a refused or lost Reset shows the server\'s own words as written and never asks the translator for them', async (t) => {
+    const about = await open(t, 'computer/about', { routes: { '/api/reset': { status: 'none' } } });
+    speak(RUSSIAN);
+    t.after(() => speak(ENGLISH));
+    const press = async (answer) => {
+        about.routes.set('/api/reset/v1', answer);
+        about.container.querySelector('[data-reset-all]').fire('click');
+        await settle();
+        const confirm = globalThis.document.body.querySelector('[role="dialog"]');
+        await confirm.parentElement.fire('click', { target: confirm.querySelector('[data-confirm-ok]') });
+        await settle();
+    };
+    await press(async () => response({ error: 'Quill holds /Users/quill/data' }, 409));
+    const alert = globalThis.document.body.querySelector('[role="dialog"]'), body = alert.querySelector('[data-confirm-body]');
+    assert.deepEqual([body.textContent, body.dataset.i18nFmt], ['Quill holds /Users/quill/data', '{error}'], 'marked: the page never reads it');
+    await alert.parentElement.fire('click', { target: alert.querySelector('[data-confirm-ok]') });
+    await press(async () => { throw new Error('Quill hung up'); });
+    assert.match(globalThis.document.body.textContent, /Reset was not confirmed\. Check the app before trying again\. Quill hung up/);
+    assert.ok(pendingMisses().includes('Reset was not confirmed. Check the app before trying again. {error}'));
+    assert.deepEqual(pendingMisses().filter((key) => /quill/i.test(key)), []);
+});
+
 test('About takes up the Reset it accepted on the page-shown event, and holds every other answer off it', async (t) => {
     const about = await open(t, 'computer/about', { routes: { '/api/reset': { status: 'complete', deleted: ['memory'],
         retained_logs: [], projects_set_aside: null, projects_set_aside_path: null } } });
@@ -1432,4 +2157,352 @@ test('About takes a bare none for what an ordinary open may read, and names an u
     await about.shown();
     assert.equal(result().textContent, 'The last Reset could not be confirmed.',
         'an unreadable witness is a different answer, and it is shown as unknown rather than as that none');
+});
+test('Safety says its models, accounts and refusals inside its own sentences: the translator is asked for those, never for a name', async (t) => {
+    const { mountSecondCheckPage, safetyFacts, secondCheckWords } = await import('../modules/settings_safety.js');
+    const { Stub, world } = await import('./helpers/settings_dom.js');
+    const { env } = world(t);
+    speak(RUSSIAN);
+    t.after(() => speak(ENGLISH));
+    const roster = (row) => JSON.stringify({ enabled: true, items: [{ subagent_id: 'quill', enabled: true, rechecks_flags: true, delivery: 'packet',
+        route: { kind: 'api_model', target_id: 'quill/quill-large' }, ...row }] });
+    const lines = [safetyFacts({ OUROBOROS_MODEL_LIGHT: 'quill/quill-small' }).supervisor, safetyFacts({ OUROBOROS_MODEL: 'quill/quill-big', USE_LOCAL_MAIN: true }).supervisor,
+        safetyFacts({ OUROBOROS_SUBAGENTS: roster({}) }).secondCheck,
+        safetyFacts({ OUROBOROS_SUBAGENTS: roster({ processing_preference: 'fast' }), _meta: { available_subagents: { fast: { quill: 'active' } } } }).secondCheck,
+        safetyFacts({ OUROBOROS_SUBAGENTS: roster({ processing_preference: 'fast' }), _meta: { available_subagents: { fast: { quill: 'held' } } } }).secondCheck,
+        secondCheckWords(null, { OUROBOROS_MODEL_SAFETY_RECHECK: 'openai::quill-1', OUROBOROS_MODEL_SAFETY_RECHECK_ACCOUNT: 'quill-01', OUROBOROS_MODEL_SAFETY_RECHECK_PROCESSING: 'flex' }),
+        spareWords([{ answered: { model: 'quill/quill-spare' } }, { answered: null }], 4, 'in the last 24 h'),
+        rulesSaveWords({ state: 'saved', message: 'Quill could not write its audit.' }).text];
+    assert.deepEqual(lines.slice(0, 6), [
+        'Uses Light: quill/quill-small',
+        'Uses Main (via Light): quill/quill-big (local)',
+        'quill/quill-large (from Agents)',
+        'quill/quill-large · Fast (from Agents)',
+        'quill/quill-large · Fast · inactive (from Agents)',
+        'quill-1 · account quill-01 · flex',
+    ]);
+    const host = new Stub();
+    env.document.body.append(host);
+    const settings = { OUROBOROS_SUBAGENTS: roster({ effort: 'medium', processing_preference: 'fast' }),
+        _meta: { tokens: {}, available_subagents: { fast: { quill: 'active' } } } };
+    let answer = null;
+    const editor = mountSecondCheckPage(host, { ctx: { readSettings: async () => settings }, save: async () => { throw answer; },
+        catalog: { index: () => ({ tiers: () => null, omits: () => false }), subscribe: () => () => {}, readSources: async () => {} } });
+    t.after(() => editor.unmount());
+    await settle();
+    lines.push(host.querySelector('[data-recheck-legacy]').textContent);
+    assert.match(lines.at(-1), /^Currently using legacy Agents mark \(quill\/quill-large, Fast, medium effort\)/);
+    for (const [status, body] of [[400, { error: 'No key named quill' }], [409, { error: 'quill saved first', code: 'settings_changed_elsewhere' }], [500, { error: 'quill is read-only', saved: true }]]) {
+        answer = Object.assign(new Error(body.error), { status, body });
+        await host.querySelector('[data-editor-save]').fire('click');
+        await settle();
+        lines.push(host.querySelector('[data-editor-result]').textContent);
+    }
+    assert.deepEqual(lines.slice(-3), ['Not saved. No key named quill', 'Changed elsewhere. quill saved first', 'Saved, with a follow-up error: quill is read-only']);
+    const templates = pendingMisses();
+    assert.deepEqual(templates.filter((said) => /quill/i.test(said)), []);
+    for (const words of ['Uses Light: {model}', 'Uses Main (via Light): {model} (local)', '{agent} (from Agents)',
+        '{agent} · Fast (from Agents)', '{agent} · Fast · inactive (from Agents)',
+        '{model} · account {account} · flex', 'Not saved. {message}',
+        'Changed elsewhere. {message}', 'Saved, with a follow-up error: {message}']) assert.ok(templates.includes(words), words);
+    // What reaches the page is one finished phrase each: the overlay asks for its words alone, never for the line.
+    assert.deepEqual(overlaid(() => lines.map((words) => `<p>${words}</p>`).join('')).asked.filter((said) => !templates.includes(said)), []);
+});
+
+
+test('Second check can reconfirm the same Fast and keeps that draft after a conflict', async t => {
+    const key = { id: 'openai', kind: 'openai', configured: true, revision: 'openai#' + 'a'.repeat(24) };
+    const initial = secondCheckSettings('openai::a', '', 'fast');
+    const { editor, server, tier, save } = await openHeldSecondCheck(t, { initial, connections: [key], withheld: ['safety_recheck'] });
+    assert.equal(tier.value, 'withheld');
+    tier.value = 'fast';
+    await tier.fire('change', { target: tier });
+    const endpoint = '/api/owner/safety-model';
+    server.refuse.set(endpoint, [{ error: 'changed', code: 'settings_changed_elsewhere', saved: false }, 409]);
+    await save.fire('click');
+    const sent = server.writes(endpoint)[0];
+    assert.equal(sent.role_options, 'safety_recheck');
+    assert.deepEqual(sent.settings, initial);
+    assert.equal(sent.if_unchanged.connection, key.revision);
+    assert.deepEqual([editor.unsaved(), tier.value], [true, 'fast']);
+});
+
+for (const proven of [false, true]) test(`Second check reads back Fast after saved:true, confirmed: ${proven}`, async t => {
+    const key = { id: 'openai', kind: 'openai', configured: true, revision: 'openai#' + 'a'.repeat(24) };
+    const initial = secondCheckSettings('openai::a', '', 'fast'), withheld = ['safety_recheck'];
+    const { editor, host, server, tier, save } = await openHeldSecondCheck(t, { initial, connections: [key], withheld });
+    tier.value = 'fast';
+    await tier.fire('change', { target: tier });
+    const endpoint = '/api/owner/safety-model';
+    server.refuse.set(endpoint, [{ error: 'Follow-up failed', status: 'saved_with_post_commit_error', post_commit_failed: 'Fast confirmation', saved: true }, 500]);
+    if (proven) {
+        server.fastProof = 'confirmed';
+        withheld.length = 0;
+    }
+    await save.fire('click');
+    const sent = server.writes(endpoint)[0];
+    assert.deepEqual(sent.if_unchanged, { ...secondCheckSettings('read-openai::a', 'read-', 'read-fast'), connection: key.revision });
+    assert.equal(editor.unsaved(), !proven);
+    assert.match(host.querySelector('[data-editor-result]').textContent, proven
+        ? /Saved, with a follow-up error/ : /Settings saved.*Fast could not be confirmed/);
+    if (!proven) {
+        assert.equal(tier.value, 'fast');
+        withheld.length = 0;
+        await save.fire('click');
+        assert.deepEqual(server.writes(endpoint)[1], sent);
+        assert.equal(editor.unsaved(), false);
+        assert.match(host.querySelector('[data-editor-result]').textContent, /Saved · applies from the next task/);
+    }
+});
+
+test('Second check shows active confirmed Fast on a legacy Agents mark and requires reselecting Fast for dedicated', async (t) => {
+    const { recheckFromSettings } = await import('../modules/consciousness_api.js');
+    const { secondCheckWords } = await import('../modules/settings_safety.js');
+    const route = 'claudexor::codex=gpt-6.3-astra';
+    const legacyRoster = JSON.stringify({ enabled: true, items: [{
+        subagent_id: 'checker', enabled: true, rechecks_flags: true, delivery: 'packet', effort: 'high',
+        processing_preference: 'fast', route: { kind: 'api_model', target_id: route, credential_profile_id: 'work' },
+    }] });
+    const initial = { ...secondCheckSettings('', '', ''), OUROBOROS_SUBAGENTS: legacyRoster };
+    const { editor, host, server, tier, save, ceiling } = await openHeldSecondCheck(t, {
+        initial, subagentsFast: { checker: 'active' },
+    });
+    const doc = { ...server.document(), _meta: { available_subagents: { fast: { checker: 'active' } } } };
+    assert.equal(secondCheckWords(recheckFromSettings(doc), doc), 'gpt-6.3-astra · Fast (from Agents)');
+    const legacyNote = host.querySelector('[data-recheck-legacy]');
+    assert.match(legacyNote.textContent, /^Currently using legacy Agents mark \(gpt-6\.3-astra, Fast\)\./);
+    assert.doesNotMatch(legacyNote.textContent, /inactive/i);
+    assert.equal(tier.value, 'withheld');
+    assert.equal(tier.querySelector('option[value="withheld"]').textContent, 'Fast · saved');
+    const resetNote = host.querySelector('[data-fast-reset]');
+    assert.equal(resetNote.hidden, false);
+    assert.equal(resetNote.textContent, 'Choose Fast again to use it on a dedicated Second check.');
+
+    ceiling.resolve(response({ items: [], model_sources_complete: true, model_sources: [{ id: 'codex', processingPreferences: ['fast'] }] }));
+    await settle();
+    tier.value = 'fast';
+    await tier.fire('change', { target: tier });
+    assert.equal(resetNote.hidden, true);
+    assert.equal(editor.unsaved(), true);
+    await save.fire('click');
+    const sent = server.writes('/api/owner/safety-model')[0];
+    assert.deepEqual(sent, {
+        settings: secondCheckSettings(route, 'work', 'fast'),
+        role_options: 'safety_recheck',
+        if_unchanged: { ...secondCheckSettings('read-', 'read-', 'read-'), OUROBOROS_SUBAGENTS: `read-${legacyRoster}` },
+    });
+    assert.equal(editor.unsaved(), false);
+    assert.equal(tier.value, 'fast');
+    assert.equal(legacyNote.hidden, true);
+    assert.equal(host.querySelector('[data-editor-result]').textContent, 'Saved · applies from the next task');
+});
+
+for (const fastState of ['held', 'unbound']) {
+    test(`Second check marks withheld legacy Fast (${fastState}) as inactive`, async (t) => {
+        const { recheckFromSettings } = await import('../modules/consciousness_api.js');
+        const { secondCheckWords } = await import('../modules/settings_safety.js');
+        const legacyRoster = JSON.stringify({ enabled: true, items: [{
+            subagent_id: 'checker', enabled: true, rechecks_flags: true, delivery: 'packet',
+            processing_preference: 'fast', route: { kind: 'api_model', target_id: 'openai::gpt-5.6' },
+        }] });
+        const { host, server, tier } = await openHeldSecondCheck(t, {
+            initial: { ...secondCheckSettings('', '', ''), OUROBOROS_SUBAGENTS: legacyRoster },
+            subagentsFast: { checker: fastState },
+        });
+        const doc = { ...server.document(), _meta: { available_subagents: { fast: { checker: fastState } } } };
+        assert.equal(secondCheckWords(recheckFromSettings(doc), doc), 'gpt-5.6 · Fast · inactive (from Agents)');
+        assert.match(host.querySelector('[data-recheck-legacy]').textContent, /gpt-5\.6, Fast · inactive, low effort/);
+        assert.equal(tier.value, 'withheld');
+        assert.equal(tier.querySelector('option[value="withheld"]').textContent, 'Fast · inactive');
+        const resetNote = host.querySelector('[data-fast-reset]');
+        assert.equal(resetNote.hidden, false);
+        assert.equal(resetNote.textContent, 'Choose Fast again to use it on this connection.');
+    });
+}
+
+test('Second check retains a scoped Fast draft on 409 when a legacy mark is added after an initially empty roster', async (t) => {
+    const emptyRoster = JSON.stringify({ enabled: true, items: [] });
+    const { editor, host, server, source, model, tier, save, ceiling } = await openHeldSecondCheck(t, {
+        initial: { ...secondCheckSettings('', '', ''), OUROBOROS_SUBAGENTS: emptyRoster },
+    });
+    ceiling.resolve(response({ items: [], model_sources_complete: true, model_sources: [{ id: 'codex', processingPreferences: ['fast'] }] }));
+    await settle();
+    source.value = 'subscription:codex';
+    await source.fire('change', { target: source });
+    model.value = 'gpt-6.3-astra';
+    await model.fire('input', { target: model });
+    tier.value = 'fast';
+    await tier.fire('change', { target: tier });
+
+    const lateRoster = JSON.stringify({ enabled: true, items: [{
+        subagent_id: 'late', enabled: true, rechecks_flags: true, delivery: 'packet',
+        processing_preference: 'fast', route: { kind: 'api_model', target_id: 'openai::gpt-5.6' },
+    }] });
+    server.values.OUROBOROS_SUBAGENTS = lateRoster;
+    server.subagentsFast = { late: 'active' };
+    const endpoint = '/api/owner/safety-model';
+    server.refuse.set(endpoint, [{
+        error: 'Reload Settings before saving the second checker.',
+        code: 'settings_changed_elsewhere',
+        saved: false,
+    }, 409]);
+
+    await save.fire('click');
+    const sent = server.writes(endpoint)[0];
+    assert.equal(sent.role_options, 'safety_recheck');
+    assert.equal('OUROBOROS_SUBAGENTS' in sent.if_unchanged, false);
+    assert.deepEqual([editor.unsaved(), source.value, model.value, tier.value],
+        [true, 'subscription:codex', 'gpt-6.3-astra', 'fast']);
+    assert.equal(host.querySelector('[data-editor-result]').textContent,
+        'Changed elsewhere. Discard changes to see the saved settings.');
+    assert.match(host.querySelector('[data-recheck-legacy]').textContent,
+        /^Currently using legacy Agents mark \(gpt-5\.6, Fast, low effort\)/);
+
+    await host.querySelector('[data-editor-discard]').fire('click');
+    assert.deepEqual([editor.unsaved(), source.value, model.value, tier.value],
+        [false, 'openai', 'gpt-5.6', 'withheld']);
+    assert.equal(tier.querySelector('option[value="withheld"]').textContent, 'Fast · saved');
+});
+
+test('Second check guards non-Fast, Default and Turn off saves against a concurrent legacy mark while avoiding false conflicts', async (t) => {
+    const unmarkedRoster = (extra = []) => JSON.stringify({ enabled: true, items: [
+        { subagent_id: 'rev1', enabled: true, review_eligible: true, delivery: 'packet', route: { kind: 'api_model', target_id: 'openai::gpt-5.6' } },
+        ...extra,
+    ] });
+    const { editor, host, server, model, tier, save, off } = await openHeldSecondCheck(t, {
+        initial: { ...secondCheckSettings('openai::a', '', 'standard'), OUROBOROS_SUBAGENTS: unmarkedRoster() },
+    });
+    const endpoint = '/api/owner/safety-model';
+
+    // Unmarked roster changes elsewhere do not reject dedicated Default saves when originally unmarked.
+    tier.value = '';
+    await tier.fire('change', { target: tier });
+    server.values.OUROBOROS_SUBAGENTS = unmarkedRoster([
+        { subagent_id: 'rev2', enabled: true, review_eligible: true, delivery: 'packet', route: { kind: 'api_model', target_id: 'anthropic::claude-a' } },
+    ]);
+    await save.fire('click');
+    assert.equal('OUROBOROS_SUBAGENTS' in server.writes(endpoint)[0].if_unchanged, false);
+    assert.equal(editor.unsaved(), false);
+    assert.equal(host.querySelector('[data-editor-result]').textContent, 'Saved · applies from the next task');
+
+    // Clear dedicated to Off so a concurrent legacy mark becomes visible on 409 conflict while preserving draft.
+    await off.fire('click');
+    assert.equal(editor.unsaved(), false);
+
+    model.value = 'b';
+    await model.fire('input', { target: model });
+    tier.value = 'standard';
+    await tier.fire('change', { target: tier });
+    const markedRoster = JSON.stringify({ enabled: true, items: [{
+        subagent_id: 'late', enabled: true, rechecks_flags: true, delivery: 'packet',
+        route: { kind: 'api_model', target_id: 'anthropic::claude-checker' },
+    }] });
+    server.values.OUROBOROS_SUBAGENTS = markedRoster;
+    for (const control of [save, off]) {
+        server.refuse.set(endpoint, [{
+            error: 'Reload Settings before saving the second checker.',
+            code: 'settings_changed_elsewhere',
+            saved: false,
+        }, 409]);
+        await control.fire('click');
+        const sent = server.writes(endpoint).at(-1);
+        assert.equal('role_options' in sent, false);
+        assert.equal('OUROBOROS_SUBAGENTS' in sent.if_unchanged, false);
+        assert.deepEqual(Object.keys(sent.if_unchanged).sort(), Object.keys(secondCheckSettings()).sort());
+        assert.deepEqual([editor.unsaved(), model.value, tier.value], [true, 'b', 'standard']);
+        assert.equal(host.querySelector('[data-editor-result]').textContent,
+            'Changed elsewhere. Discard changes to see the saved settings.');
+        assert.match(host.querySelector('[data-recheck-legacy]').textContent,
+            /^Currently using legacy Agents mark \(claude-checker, low effort\)/);
+    }
+});
+
+test('Second check confirms Fast across a minted connection revision only from a verified writer receipt', async (t) => {
+    const revA = 'openai#' + 'a'.repeat(24);
+    const revB = 'openai#' + 'b'.repeat(24);
+    const revC = 'openai#' + 'c'.repeat(24);
+    const { mountSecondCheckPage } = await import('../modules/settings_safety.js');
+    const { createModelCatalogStore } = await import('../modules/model_catalog_store.js');
+    const { Stub, world } = await import('./helpers/settings_dom.js');
+
+    for (const mode of ['unknown', 'noop', 'concurrent_destination', 'mismatched_tier_token', 'verified']) {
+        const { env } = world(t);
+        const host = new Stub();
+        env.document.body.append(host);
+        let values = secondCheckSettings('openai::a', '', 'fast');
+        let currentRev = revA;
+        let withheld = ['safety_recheck'];
+        let tierStamp = '0';
+        const posted = [];
+        const editor = mountSecondCheckPage(host, {
+            catalog: createModelCatalogStore(),
+            ctx: {
+                readSettings: async () => ({
+                    ...structuredClone(values),
+                    _meta: {
+                        connections: [{ id: 'openai', kind: 'openai', configured: true, revision: currentRev }],
+                        role_fast_withheld: [...withheld],
+                        setup_contract: { scopedModelCatalogs: true },
+                        tokens: {
+                            OUROBOROS_MODEL_SAFETY_RECHECK: `m-${values.OUROBOROS_MODEL_SAFETY_RECHECK}`,
+                            OUROBOROS_MODEL_SAFETY_RECHECK_ACCOUNT: `a-${values.OUROBOROS_MODEL_SAFETY_RECHECK_ACCOUNT}`,
+                            OUROBOROS_MODEL_SAFETY_RECHECK_PROCESSING: `p-${tierStamp}`,
+                        },
+                    },
+                }),
+            },
+            save: async (payload, options) => {
+                posted.push({ payload, options });
+                if (mode === 'unknown') {
+                    currentRev = revB;
+                    withheld = [];
+                    tierStamp = '1';
+                    throw Object.assign(new Error('reply lost'), { status: 502, body: { saved: null, error: 'reply lost' } });
+                }
+                if (mode === 'noop') {
+                    currentRev = revB;
+                    withheld = [];
+                    tierStamp = '1';
+                    return {
+                        ok: true,
+                        no_changes: true,
+                        changes: {},
+                        connection_revisions: { openai: { old: revA, new: revB } },
+                    };
+                }
+                values = { ...payload };
+                tierStamp = mode === 'mismatched_tier_token' ? '2' : '1';
+                withheld = [];
+                currentRev = mode === 'concurrent_destination' ? revC : revB;
+                return {
+                    ok: true,
+                    changes: { OUROBOROS_MODEL_SAFETY_RECHECK_PROCESSING: { old: 'fast', new: 'fast', token: 'p-1' } },
+                    connection_revisions: { openai: { old: revA, new: revB } },
+                };
+            },
+        });
+        t.after(() => editor.unmount());
+        await settle();
+        const tier = host.querySelector('[data-recheck-processing]');
+        const model = host.querySelector('[data-recheck-model]');
+        const save = host.querySelector('[data-editor-save]');
+        tier.value = 'fast';
+        await tier.fire('change', { target: tier });
+        await save.fire('click');
+        await settle();
+        assert.equal(posted[0].options.ifUnchanged.connection, revA, mode);
+        if (mode === 'verified') {
+            assert.equal(editor.unsaved(), false, mode);
+            assert.equal(host.querySelector('[data-editor-result]').textContent, 'Saved · applies from the next task');
+            model.value = 'next';
+            await model.fire('input', { target: model });
+            await save.fire('click');
+            await settle();
+            assert.equal(posted[1].options.ifUnchanged.connection, revB, 'subsequent edits use the minted revision');
+        } else {
+            assert.equal(editor.unsaved(), true, mode);
+            assert.match(host.querySelector('[data-editor-result]').textContent,
+                mode === 'unknown' ? /Outcome unknown/ : /Fast could not be confirmed/, mode);
+        }
+    }
 });

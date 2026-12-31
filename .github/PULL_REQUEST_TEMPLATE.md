@@ -46,10 +46,10 @@ Evidence:
 
 ## Governance and documentation
 
-- [ ] I read `CONTRIBUTING.md` and `docs/CHECKLISTS.md` in full; for a
-      substantive change I mapped `BIBLE.md`, `docs/ARCHITECTURE.md`,
-      `docs/DEVELOPMENT.md`, and `docs/DESIGN.md` by their headings and read
-      every section relevant to this change in full.
+- [ ] I read in full `CONTRIBUTING.md` and the `docs/CHECKLISTS.md` sections its
+      section 1 names; for a substantive change I mapped `BIBLE.md`,
+      `docs/ARCHITECTURE.md`, `docs/DEVELOPMENT.md`, and `docs/DESIGN.md` by
+      their headings and read every section relevant to this change in full.
 - [ ] I updated tests and documentation where behavior or architecture changed.
 - [ ] I did not include secrets, local settings, runtime state, logs, caches, or
       generated build/review artifacts in the commit; tracked material follows

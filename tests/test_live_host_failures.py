@@ -82,14 +82,16 @@ def test_a_call_nobody_joined_is_cancelled_as_one_notice(host_world, monkeypatch
     monkeypatch.setattr(call_peers, 'get_hub', lambda _: host.hub)
     monkeypatch.setattr(call_peers, 'close_hub', lambda *a, **kw: endings.append((a, kw)))
     async def nobody(port):
-        raise RealtimeSetupError('not_connected', 'no one joined the call')
+        raise RealtimeSetupError.closed('not_connected', 'no one joined the call')
     monkeypatch.setitem(host.turn.feature, 'handler', nobody)
     sentence, metadata, trace = host.turn.run(host.ctx, host.messages, host.tools, task=host.task, initial_effort='')
     assert sentence == 'The call did not start: no one joined the call.'
     assert (metadata['reason_code'], metadata['execution_status']) == ('not_connected', 'cancelled')
     assert metadata['host_notice_row'] == {'text': sentence, 'record': sentence, 'notice': {
-        'code': 'call_not_connected', 'template': 'The call did not start: {detail}.',
-        'values': {'detail': 'no one joined the call'},
+        'code': 'call_not_connected', 'parts': [
+            {'template': 'The call did not start:', 'values': {}},
+            {'template': 'no one joined the call.', 'values': {}},
+        ],
     }}
     assert 'failure' not in metadata and endings[0][0][1] == 'not_connected'
 
@@ -117,3 +119,27 @@ def test_ordinary_call_ending_keeps_its_existing_words_and_status(opened, detail
                         'host_notice_row': {'text': words, 'record': words, 'notice': {
                             'code': code, 'template': template, 'values': values,
                         }}}
+
+
+def test_a_braced_model_uses_the_original_terminal_key_and_stays_literal():
+    from ouroboros.realtime_setup import call_ending
+
+    detail = "'odd{model}' is not in this engine's catalog"
+    refusal = RealtimeSetupError('model_unavailable', detail, model_id='odd{model}').notice
+    words, metadata = call_ending('model_unavailable', 'infra_failed', detail, refusal=refusal)
+    assert words == f'Call ended: {detail}. Its transcript is in this room.'
+    assert metadata['host_notice_row']['notice']['parts'][1] == {
+        'template': "{model} is not in this engine's catalog.", 'values': {'model': "'odd{model}'"}}
+
+
+@pytest.mark.parametrize('template', ['Unlisted {name}', 'Different {name}.', None])
+def test_call_ending_keeps_foreign_words_literal_without_a_matching_sentence(template):
+    from ouroboros.realtime_setup import call_ending
+
+    detail = 'Unlisted {sample}'
+    refusal = {'code': 'provider_refused', 'template': template, 'values': {'name': '{sample}'}}
+    words, metadata = call_ending('provider_refused', 'infra_failed', detail, refusal=refusal)
+    assert words == 'Call ended: Unlisted {sample}. Its transcript is in this room.'
+    assert metadata['host_notice_row']['notice'] == {
+        'code': 'call_ended_detail', 'template': 'Call ended: {detail}. Its transcript is in this room.',
+        'values': {'detail': detail}}

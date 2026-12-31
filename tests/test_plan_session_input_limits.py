@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import httpx
 import pytest
 
-from ouroboros import review_native_episode
+from ouroboros import dialogue_store, review_native_episode
 from ouroboros.artifacts import read_actor_source_bytes
 from ouroboros.gateways.claudexor import ClaudexorGateway, ClaudexorUnavailable, DaemonEndpoint, run_failure_error
 from ouroboros.review_execution import _REVIEW_SESSION_INSTRUCTIONS, ReviewRouteKind, SessionInvocation
@@ -16,7 +16,6 @@ from ouroboros.review_session_preparation import prepare_review_session_request,
 from ouroboros.review_substrate import ReviewSlot
 from ouroboros.tools import plan_dialogue, review_synthesis
 from ouroboros.tools.plan_packet import PLAN_REPLY_CONTRACT
-from ouroboros.utils import append_jsonl
 from tests import _dialogue
 from tests._plan_harness import CLEAN, _record, _slots
 from tests._plan_harness import harness as harness
@@ -73,9 +72,8 @@ def _seams(manifest, room=None, keep=None):
 def _delivery(harness, text, *, bound=None, asserted=0, monkeypatch):
     ctx = harness.make_ctx()
     ctx.current_chat_id = 1
-    chat = harness.drive / "logs" / "chat.jsonl"
     for direction, body in [("in", "Preserve original files."), ("out", text), ("in", "LATEST: choose A.")]:
-        append_jsonl(chat, {"direction": direction, "chat_id": 1, "text": body})
+        dialogue_store.append(harness.drive, "chat", {"direction": direction, "chat_id": 1, "text": body})
     manifest = plan_dialogue.attach_own_dialogue(ctx, harness.drive, {}, f"plan-ask-{ctx.task_id}-a1", persist=True)
     conversation, snapshot = plan_dialogue.render_dialogue(manifest)  # the plan sits between them in a packet
     packet = conversation + _PLAN + snapshot
@@ -485,7 +483,7 @@ def test_the_record_counts_what_the_final_plan_turn_kept_inline(harness, monkeyp
     harness.install({"s1": answer})
     ctx = harness.make_ctx()
     ctx.current_chat_id = 1
-    append_jsonl(harness.drive / "logs" / "chat.jsonl", {"direction": "in", "chat_id": 1, "text": "Newest decision"})
+    dialogue_store.append(harness.drive, "chat", {"direction": "in", "chat_id": 1, "text": "Newest decision"})
     _write(ctx, ask="council")
     [seat] = _record(harness)["asks"][0]["participants"]
     assert seat["status"] == "answered"

@@ -74,7 +74,8 @@ Boundaries (tags in the output):
   catalogue, the archive listing; tests/_turn_shapes.py).
 
 A spec's ``plan`` measures something else on the same booted process instead of these boundaries: ``live_set`` every recurring pass
-as the live set grows (tests/_live_set.py), ``stand`` the production shape and the owner's turns over it (tests/_stand.py).
+as the live set grows (tests/_live_set.py), ``stand`` the production shape and the owner's turns over it (tests/_stand.py),
+``registrations`` cold, warm and changed passes as quiet open or closed Project counts grow (tests/_registration_stand.py).
 """
 
 from __future__ import annotations
@@ -333,7 +334,6 @@ def _stub_external_effects(srv: Any, result: Dict[str, Any], meter: CostMeter) -
         raise RuntimeError("cost contract: no model call is expected on these boundaries")
 
     llm.LLMClient.chat = refuse_model
-    llm.LLMClient.chat_async = refuse_model
     socket.getaddrinfo = loopback_only(meter, socket.getaddrinfo)
 
 
@@ -354,8 +354,8 @@ class _Park:
     def __init__(self, tick: Callable[..., Any]) -> None:
         self.tick, self.release = tick, threading.Event()
 
-    def parked(self) -> Callable[[Any], None]:
-        return lambda _runtime: self.release.wait(HOLD_TIMEOUT_SEC)
+    def parked(self, hold_timeout: float) -> Callable[[Any], None]:
+        return lambda _runtime: self.release.wait(hold_timeout)
 
 
 class _Clock:
@@ -381,12 +381,13 @@ class _NoProcess:
         pass
 
 
-def _stub_duty_effects(result: Dict[str, Any]) -> Dict[str, Any]:
+def _stub_duty_effects(result: Dict[str, Any], root: pathlib.Path,
+                       *, hold_timeout: float = HOLD_TIMEOUT_SEC) -> Dict[str, Any]:
     """What the duty passes must not reach: the daemon (every gateway read refuses typed, as an
-    install without one answers), the maintenance child's process (its spawn is recorded), the body's
+    install without one answers), the computer's own sleep, the maintenance child's process (its spawn is recorded), the body's
     own driver clock and the lifespan's reconcile pickup (parked; a pass drives them and advances the
     clock itself) and a process behind the event bus."""
-    from ouroboros import claudexor_daemon, delegate_collection, extension_reconcile_queue, maintenance
+    from ouroboros import claudexor_daemon, delegate_collection, extension_reconcile_queue, maintenance, stay_awake
     from ouroboros.gateways.claudexor import ClaudexorUnavailable
     from supervisor import workers
     from supervisor.event_observation import ObservedEventQueue
@@ -411,10 +412,21 @@ def _stub_duty_effects(result: Dict[str, Any]) -> Dict[str, Any]:
         result.setdefault("child_lanes", []).append(args[args.index("--lane") + 1] if "--lane" in args else None)
         return _NoProcess()
 
+    def ask_the_computer() -> Callable[[], None]:
+        # The request not to fall asleep, without a computer to ask: noted in one replaced file, with no clock of its own.
+        from supervisor import queue
+
+        queue.RUNNING.pop("cur-acts", None)  # the companion's work, which asked
+        noted = root / "state" / "asked-to-stay-awake"
+        noted.with_suffix(".new").write_text("asked", encoding="utf-8")
+        os.replace(noted.with_suffix(".new"), noted)
+        return lambda: None
+
+    stay_awake.supported, stay_awake._ask, stay_awake._expiring = lambda: True, ask_the_computer, lambda release: release
     maintenance.spawn_maintenance_job = spawn_maintenance_job
     maintenance.finish_maintenance_job = lambda *_args, **_kwargs: None
     park, clock = _Park(delegate_collection.BodyRuntime.tick), _Clock()
-    delegate_collection.BodyRuntime.tick = park.parked()
+    delegate_collection.BodyRuntime.tick = park.parked(hold_timeout)
     delegate_collection.time = clock
     return {"park": park, "clock": clock}
 
@@ -423,7 +435,8 @@ def _mark(result: Dict[str, Any], name: str) -> None:
     result.setdefault("marks", {})[name] = round(time.monotonic() - result["_started"], 3)
 
 
-def _install_checkpoints(meter: CostMeter, srv: Any, result: Dict[str, Any], root: pathlib.Path) -> Dict[str, threading.Event]:
+def _install_checkpoints(meter: CostMeter, srv: Any, result: Dict[str, Any], root: pathlib.Path,
+                         *, live_workers: bool = True, hold_timeout: float = HOLD_TIMEOUT_SEC) -> Dict[str, threading.Event]:
     import functools
 
     from ouroboros import owned_shutdown, server_liveness, store_journal, store_switch, usage_store
@@ -491,7 +504,7 @@ def _install_checkpoints(meter: CostMeter, srv: Any, result: Dict[str, Any], roo
         result["B2_ready_tag"] = getattr(threading.current_thread(), "_cost_tag", None)
         result["B2_ready_flag"] = srv._supervisor_ready.is_set()
         events["ready"].set()
-        events["release"].wait(HOLD_TIMEOUT_SEC)  # held before the first tick while the boundaries are measured
+        events["release"].wait(hold_timeout)  # held before the first tick while the boundaries are measured
         return noted(*args, **kwargs)
 
     server_liveness.note_supervisor_ready = ready
@@ -505,7 +518,8 @@ def _install_checkpoints(meter: CostMeter, srv: Any, result: Dict[str, Any], roo
         tagged("heartbeats", lambda: heartbeats(root))
         return recover(*args, **kwargs)
 
-    srv._run_startup_task_recovery = recover_live
+    if live_workers:
+        srv._run_startup_task_recovery = recover_live
     return events
 
 
@@ -692,11 +706,15 @@ def _owner_turn(srv: Any, ctx: Any, chat_id: int, message_id: str) -> int:
     for it, not only the turn's; in the stand no other carrier is built then. Neither wait has a timeout: the handling
     must not wait on the body it starts, and the usage hold (``_install_checkpoints``) assumes no boot step before the
     usage import waits for the store's publication; both hold in the product today."""
-    from supervisor.inline_carrier import InlineCarrier
-
     update = {"update_id": next(_UPDATE_IDS), "message": {
         "chat": {"id": chat_id}, "from": {"id": 7}, "text": f"owner turn {message_id}", "source": "web",
         "client_message_id": message_id, "sender_session_id": "cost-contract"}}
+    return _dispatch_turn(srv, ctx, update)
+
+
+def _dispatch_turn(srv: Any, ctx: Any, update: dict) -> int:
+    from supervisor.inline_carrier import InlineCarrier
+
     handled, carrier = threading.Event(), InlineCarrier.__init__
 
     def after_handling(self: Any, target: Callable[[], None], *args: Any, **kwargs: Any) -> None:
@@ -744,6 +762,7 @@ def _view_receipt(root: pathlib.Path) -> Dict[str, Any]:
                         receipt = row if row.get("type") == "context_memory_view" else receipt
     floor = receipt.get("floor") or {}
     return {"work": receipt.get("work") or {}, "mode": floor.get("mode"), "mode_switch": floor.get("mode_switch"),
+            "tool_frame": receipt.get("tool_frame") or "",
             "steps": floor.get("steps") or {}, "window_tokens": floor.get("window_tokens"),
             "blocks": receipt.get("blocks") or {}, "max_room": receipt.get("max_room") or {}}
 
@@ -783,7 +802,7 @@ def _measure_turns(meter: CostMeter, srv: Any, result: Dict[str, Any], root: pat
 
     def rows() -> Dict[str, Any]:
         grown = shapes.grow_rows(root, shapes.MORE_ROWS)
-        NEEDLES["T:main:rows"] = [grown["main_newest"]]
+        NEEDLES["T:main:rows"] = grown["main_newest"]
         return grown
 
     shape_steps = {"history": lambda: shapes.turn_history(root, k),
@@ -983,6 +1002,19 @@ def _companions(srv: Any, root: pathlib.Path, facts: Dict[str, Any], ctx: Any = 
             txn.put_row(OWED_SET, "late-review-naming-nothing", {"after_end": True})
         return "an owed late-review row that names nothing it can owe"
 
+    def owned_registration() -> str:
+        """An ended task's settled run still owns the engine registration it made: the duty asks whether it may go."""
+        from ouroboros import delegate_custody as custody
+        from tests._bound_registration import owner_facts
+        from tests._scale_root import _settled_task
+
+        run = custody.RunCustody(run_id="cur-run-registered", task_id="cur-registration-done", route_id="route", model="model",
+                                 project_id="cur-project", project_owned=True, ledger_root=str(root), **owner_facts())
+        assert custody.record_started(root, run, shape={"access": "readonly", "mode": "ask"})
+        _settled_task(root, "cur-registration-done")
+        assert custody.emit(root, custody.SETTLED, {"run_id": run.run_id, "task_id": run.task_id, "state": "cancelled"})
+        return "an owned registration of an ended task"
+
     def wal_backlog() -> str:
         """One commit leaves more frames in the current store's log than SQLite's own threshold (the row then goes)."""
         from ouroboros.store_checkpoint import inline_frames
@@ -1060,12 +1092,21 @@ def _companions(srv: Any, root: pathlib.Path, facts: Dict[str, Any], ctx: Any = 
                            "usage": {"prompt_tokens": 1, "cost": 0.01}}, ctx)
         return "one llm_usage event handled: the compatibility budget projection is marked"
 
+    def work_begins() -> str:
+        """A work that acts, until the stand's computer is asked (``ask_the_computer``): no later duty runs beside it."""
+        from supervisor import queue
+
+        queue.RUNNING["cur-acts"] = {"task": {"id": "cur-acts", "root_task_id": "cur-acts"}, "attempt": 1}
+        return "a work began to act"
+
     from tests._live_set import companions as live_set_companions
 
     return {"delegated-body": body, "abandoned_usage_reconciliation": late_body, "custody-maintenance": owed_projection,
             "display-projections": usage_event, "copy-retirement": finished_copy, "review-copy-retirement": unowned_checkout,
+            "registration-retirement": owned_registration,
             "reconcile-maintenance": owed_mark, "maintenance-child": child_job, "question_delivery_replay": question,
             "terminal_delivery_replay": delivery, "cancel_intent_sweep": cancel, "subscription-census": census_file,
+            "stay_awake": work_begins,
             "wal_checkpoint_look": wal_backlog, **live_set_companions(root)}
 
 
@@ -1242,13 +1283,16 @@ def run(spec: Dict[str, Any]) -> Dict[str, Any]:
         _mark(result, "imported")
         READER.install(root, spec.get("facts", {}))
         _stub_external_effects(srv, result, meter)
-        stubs = _stub_duty_effects(result)
+        registrations = spec.get("plan") == "registrations"
+        # The parent kills a timed-out diagnostic before either parked thread can resume on its own.
+        hold_timeout = max(HOLD_TIMEOUT_SEC, spec["driver_timeout"]) if registrations else HOLD_TIMEOUT_SEC
+        stubs = _stub_duty_effects(result, root, hold_timeout=hold_timeout)
         # The install root is resolved once per process, in whichever boundary's thread asks first:
         # a race the history size tips, not history work. Resolve it before any boundary starts.
         from ouroboros import install_identity
 
         install_identity.canonical_root()
-        events = _install_checkpoints(meter, srv, result, root)
+        events = _install_checkpoints(meter, srv, result, root, live_workers=not registrations, hold_timeout=hold_timeout)
         from ouroboros import install_identity
 
         tagged("B0", install_identity.canonical_root)
@@ -1284,6 +1328,10 @@ def run(spec: Dict[str, Any]) -> Dict[str, Any]:
                     from tests import _live_set
 
                     _live_set.measure(meter, srv, client, result, root, spec, stubs)
+                elif spec.get("plan") == "registrations":
+                    from tests import _registration_stand
+
+                    _registration_stand.measure(meter, srv, client, result, root, spec, sys.modules[__name__])
                 elif spec.get("plan") == "stand":  # the production-shaped stand: that set, the rooms and the turns
                     from tests import _stand
 

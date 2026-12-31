@@ -262,7 +262,6 @@ def test_boot_custody_never_folds_chain(tmp_path, monkeypatch):
     from ouroboros import startup_migrations as m, delegate_custody as c, server_maintenance as sm
     m.prepare_startup_state(tmp_path)
     monkeypatch.setattr(sm, "DATA_DIR", tmp_path)
-    monkeypatch.setattr(sm, "_installed_skill_names", lambda: set())
     from ouroboros import process_custody
     monkeypatch.setattr(process_custody, "reap_orphaned_processes", lambda *a, **kw: [])
     monkeypatch.setattr(c, "custody_rows", lambda *a, **kw: pytest.fail("custody history fold"))

@@ -30,12 +30,13 @@ import uuid
 import zlib
 from typing import Any, Callable, Dict, Iterable, Iterator, List, NamedTuple, Optional, Tuple
 
-from ouroboros import room_messages, shared_values, store, store_empty, store_timing
+from ouroboros import installation_stop, room_messages, shared_values, store, store_empty, store_timing
 from ouroboros.dialogue_read_budget import ReadBudget, within_bytes
 from ouroboros.dialogue_retry import append_progress, append_quietly  # noqa: F401 -- progress/best-effort writer API
 from ouroboros.host_notice import project_notice_words
 from ouroboros.store import StoreBusy, StoreError, StoreLost, StoreMigrating, TIER_ENFORCED, TIER_NAME
-from ouroboros.store_capture import can_split_capture, capture
+from ouroboros.store_access import _PUBLISHED_DIALOGUE
+from ouroboros.store_capture import capture, in_halves
 from ouroboros.utils import json_dumps_utf8, utc_now_iso
 
 log = logging.getLogger(__name__)
@@ -47,6 +48,7 @@ SCHEMA_VERSION = 2  # meta.schema_version and the baseline user_version
 SHARED_VERSION = 3  # the same file while a row holds its provider thread by reference: a body that reads none refuses it
 PACKED_VERSION = 4  # the same file where a progress row may be one zlib stream (``body_text``); ``dialogue_unpack`` lowers it
 STREAMS = ("chat", "progress")
+STATE_REVISION = "dialogue_state_revision"  # changes outside append, chat text and message dating
 LIVE_REL = {"chat": pathlib.Path("logs/chat.jsonl"), "progress": pathlib.Path("logs/progress.jsonl")}  # the frozen chains
 WAIT_SEC = store.STORE_WAIT_SEC
 # The header's application id names the lock protocol before the file is opened ('OUDE'/'OUDN').
@@ -255,20 +257,16 @@ def hand_off(root: Any) -> bool:
 def holds_dialogue_files(root: Any, *, strict: bool = False) -> bool:
     """Whether cutover has input; strict absence proof distinguishes I/O failure from missing files."""
     root = pathlib.Path(root)
+    if strict:
+        from ouroboros.dialogue_history_evidence import _pending_dialogue_files
+        return _pending_dialogue_files(root)
     for stream in STREAMS:
-        try:
+        with contextlib.suppress(OSError):
             if (root / LIVE_REL[stream]).stat().st_size:
                 return True
-        except OSError as exc:
-            if strict and not isinstance(exc, FileNotFoundError):
-                raise
-    try:
-        with os.scandir(root / "archive") as entries:
-            return any(entry.name.startswith(("chat_", "progress_")) and entry.name.endswith(".jsonl") for entry in entries)
-    except OSError as exc:
-        if strict and not isinstance(exc, FileNotFoundError):
-            raise
-        return False
+    with contextlib.suppress(OSError), os.scandir(root / "archive") as entries:
+        return any(entry.name.startswith(("chat_", "progress_")) and entry.name.endswith(".jsonl") for entry in entries)
+    return False
 
 
 def create(root: Any, *, tier: Optional[str] = None) -> pathlib.Path:
@@ -332,30 +330,40 @@ def retier(root: Any) -> Optional[str]:
     return current
 
 
-def ensure(root: Any) -> pathlib.Path:
-    """The store ready for use: present, or created and cut over from this root's own chain
-    files (the first row or read of a child root pays for its own small files, never a boot;
-    the main root is cut over by the boot coordinator before the dialogue opens)."""
-    if not present(root):
-        from ouroboros.dialogue_import import cutover
+def _cutover(root: Any) -> None:
+    if _PUBLISHED_DIALOGUE.get():
+        raise StoreMigrating("Dialogue history awaits cutover")
+    from ouroboros.dialogue_import import cutover
+    cutover(root)
 
-        cutover(root)
+
+def ensure(root: Any) -> pathlib.Path:
+    """Use the existing store or cut over this root's files at boot for Main, at first ordinary use for a child."""
+    if not present(root):
+        _cutover(root)
     return path(root)
 
 
 @contextlib.contextmanager
 def transaction(root: Any, *, write: bool, wait_sec: float = WAIT_SEC,
                 existing_only: bool = False, strict_legacy: bool = False) -> Iterator[sqlite3.Connection]:
-    """Lease the store under its tier's lock. Ordinary access cuts over legacy files and an empty read uses memory.
-    Existing-only access requires the file. Contention raises ``StoreBusy``. A refusal before a lease proves no
-    effect from this transaction; after entry only the transaction's own rollback evidence speaks for it."""
+    """Lease under the tier's lock (``StoreBusy`` on contention). Ordinary access cuts over legacy files;
+    an empty read uses memory. Display reads never import or write. Existing-only access requires the file. A refusal
+    before a lease proves no effect. After entry only this transaction's rollback evidence speaks for it."""
     wait_sec = store.bounded_wait(wait_sec)
     root = pathlib.Path(root)
+    published = _PUBLISHED_DIALOGUE.get()
+    if published and write:
+        raise StoreError("A display read cannot write dialogue")
     identity = store.file_identity(path(root))  # one stat: the presence and the file its header's tier is kept for
-    if identity is None and not existing_only and not write and not holds_dialogue_files(root, strict=strict_legacy):
-        with store_empty.empty_store(_SCHEMA) as conn, store.transaction(conn, write=False):
-            yield conn
-        return
+    if identity is None and not existing_only and not write:
+        legacy = holds_dialogue_files(root, strict=strict_legacy or published)
+        if strict_legacy or published:
+            installation_stop.confirm_absent(path(root))  # a dangling link or a store published during the scan
+        if not legacy:
+            with store_empty.empty_store(_SCHEMA) as conn, store.transaction(conn, write=False):
+                yield conn
+            return
     with contextlib.ExitStack() as stack:
         try:  # a name-tier lease states its file again, behind the lock it may have waited for
             if identity is None:
@@ -375,6 +383,8 @@ def transaction(root: Any, *, write: bool, wait_sec: float = WAIT_SEC,
             raise error from exc.__cause__ if error is exc else exc
         try:
             with store.transaction(conn, write=write, commit_wait_sec=wait_sec if tier == TIER_ENFORCED else None):
+                if published and _meta(conn, "cutover") is None:  # ``_PLANNED`` outlives a file
+                    raise StoreMigrating("Dialogue history awaits cutover")
                 yield conn
         except sqlite3.Error as exc:
             raise _typed(exc) from exc
@@ -394,27 +404,25 @@ def _set_meta(conn: sqlite3.Connection, key: str, value: Any) -> None:
     conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", (key, json.dumps(value, ensure_ascii=False)))
 
 
+def advance_revision(conn: sqlite3.Connection, key: str = STATE_REVISION) -> None:
+    _set_meta(conn, key, int(_meta(conn, key) or 0) + 1)
+
+
 _PLANNED: set = set()  # stores (by path) whose cutover fact this process has seen: it is never removed
 
 
 def _plan_first(root: pathlib.Path, wait_sec: float = WAIT_SEC) -> None:
-    """Finish a cutover that failed after ``create`` published the store: before a row takes a
-    coordinate (the plan places the chain files first) and before an accepted id is looked up (the
-    live file it rotated holds recent ids, found only once the plan names it pending)."""
+    """Finish a stopped cutover before allocating coordinates or looking up ids the rotated tail might hold."""
     if str(path(root)) in _PLANNED or not present(root):
         return
     with transaction(root, write=False, wait_sec=wait_sec) as conn:
         planned = _planned(conn, root)
     if not planned:
-        from ouroboros.dialogue_import import cutover
-
-        cutover(root)
+        _cutover(root)
 
 
 def _planned(conn: sqlite3.Connection, root: Any) -> bool:
-    """Whether the store holds its cutover fact: the chain files were planned and the live tail
-    stored. ``create`` publishes the store before that, so a cutover that failed after it leaves a
-    store whose coordinates are not planned yet (``append`` finishes it, readers say importing)."""
+    """After ``create``, ``append`` finishes a stopped plan and live tail import. Readers report importing until then."""
     key = str(path(root))
     if key in _PLANNED or not present(root):  # absent: a root without chain files, read in memory
         return True
@@ -540,7 +548,7 @@ ROW_SHA_KEY = "$row_sha256"
 
 def _unstamped(row: Dict[str, Any], *also: str) -> Dict[str, Any]:
     """A row's content identity without its in-transaction revision stamp (``room_revisions``), a stored row's
-    own identity (``ROW_SHA_KEY``) and the keys ``also`` names (the idempotent append: ``reply_attempt``)."""
+    own identity (``ROW_SHA_KEY``) and the keys ``also`` names (those the idempotent append sets aside)."""
     return {key: value for key, value in row.items() if key not in ("room_revisions", ROW_SHA_KEY, *also)}
 
 
@@ -688,7 +696,8 @@ def append(root: Any, stream: str, row: Dict[str, Any], *, dispatch: Optional[Di
            appearances: Optional[Iterable[str]] = (), shown_in: Iterable[int] = (), _placed: Optional[list] = None) -> Receipt:
     """Atomically store dialogue and its room facts. Named inbound rows replay their unique receipt; dispatch JSON marks them pending.
     A named Project notice replays only identical text, else ``ProjectNoticeConflict``. Other idempotent writes compare content by
-    room/time without revision stamps and the reply's attempt; a delivery's row stored without its ``task_attempt`` answers as stored.
+    room/time without revision stamps and the reply's attempt; a delivery's row stored without its ``task_attempt``, or a child's
+    without its ``terminal_origin``, answers as stored, a named Stop or Wrap up receipt also across Restart's session change.
     Feed advances each shown unread revision (``also_feed``); ``room_revisions`` records those on the row.
     ``appearances`` are index keys (None delegates to maintenance); ``shown_in`` dates other rooms.
     Provider threads share storage; identity stays whole. ``append_quietly`` owns best-effort fallback.
@@ -719,12 +728,21 @@ def append(root: Any, stream: str, row: Dict[str, Any], *, dispatch: Optional[Di
         if idempotent:
             from ouroboros.chat_chain import source_row_id
 
-            digest = source_row_id(_unstamped(row, "reply_attempt"))  # one row, written with it or without it
-            same = {digest, source_row_id(_unstamped(row, "reply_attempt", "task_attempt"))} if row.get("delivery_id") else {digest}
+            aside = ("reply_attempt",)  # one row, written with it or without it
+            if row.get("delivery_id") and (
+                columns["kind"] == "cancel_receipt" or (
+                    columns["kind"] == "custody_notice" and columns["direction"] == "system"
+                    and str(row["delivery_id"]).endswith(":retained_work")
+                )
+            ):
+                aside += ("session_id",)
+            mark = ("terminal_origin",) if row.get("delegation_role") == "subagent" else ()
+            unsaid = {(), ("task_attempt",), mark, ("task_attempt", *mark)} if row.get("delivery_id") else {()}
+            same = {source_row_id(_unstamped(row, *aside, *keys)) for keys in unsaid}  # the stored row may lack them, not differ
             for existing in conn.execute(
                 f"{_SELECT} INDEXED BY dialogue_room_ts WHERE stream=? AND chat_id IS ? AND ts=?",
                 (stream, columns["chat_id"], columns["ts"])):
-                if source_row_id(_unstamped(whole_body(conn, body_text(existing)), "reply_attempt")) in same:
+                if source_row_id(_unstamped(whole_body(conn, body_text(existing)), *aside)) in same:
                     return _receipt(conn, existing)
         if named or notice:
             notice_scope = (columns["direction"], "project_notice") if notice else ()
@@ -786,7 +804,8 @@ def append(root: Any, stream: str, row: Dict[str, Any], *, dispatch: Optional[Di
 
 def revise_text(root: Any, stream: str, seq: int, text: str) -> Dict[str, Any]:
     """Revise a row's text atomically; keep its allocated span (mapped on export) and other facts, not the old words'
-    writer (``reply_attempt``). A thread held by reference stays so; the stored identity is the revised whole row's."""
+    writer: ``reply_attempt``, and on a child's delivered report ``terminal_origin`` (any other row's is its attempt's
+    ending). A thread held by reference stays so; the stored identity is the revised whole row's."""
     with transaction(root, write=True) as conn:
         existing = conn.execute(f"{_SELECT} WHERE stream=? AND seq=?", (stream, seq)).fetchone()
         if existing is None:
@@ -794,16 +813,18 @@ def revise_text(root: Any, stream: str, seq: int, text: str) -> Dict[str, Any]:
         row = decode(body_text(existing))
         resolve = _parts(conn, thread_references(_thread(row))) if ROW_SHA_KEY in row else None
         if row.get("text") != text:
-            row["text"] = text
-            row.pop("reply_attempt", None)  # no recorded attempt wrote the revised words
+            mark = ("terminal_origin",) if row.get("delivery_id") and row.get("delegation_role") == "subagent" else ()
+            row = {**{key: value for key, value in row.items() if key not in ("reply_attempt", *mark)}, "text": text}
             if resolve is not None:
                 from ouroboros.chat_chain import source_row_id
 
                 row[ROW_SHA_KEY] = source_row_id(_whole_row(row, resolve))
             conn.execute("UPDATE dialogue SET body=? WHERE stream=? AND seq=?", (encode(row), stream, seq))
-            if stream == "chat":
-                _set_meta(conn, "chat_text_revision", int(_meta(conn, "chat_text_revision") or 0) + 1)
             columns = facts(row)
+            if stream == "chat":
+                advance_revision(conn, "chat_text_revision")
+            elif columns["chat_id"] is not None:
+                advance_revision(conn)
             if columns["chat_id"] is not None:
                 touch_room(conn, columns["chat_id"], None, columns["ts"], 1)
         return row if resolve is None else _whole_row(row, resolve)
@@ -996,17 +1017,17 @@ def _records(pages: List[bytes]) -> Iterator[Dict[str, Any]]:
 
 
 def _pages_at(conn: sqlite3.Connection, stream: str, seqs: List[int], size: int = 500) -> List[bytes]:
-    """The rows of ``stream`` at ``seqs`` as ``_page`` captures: ONE step per ``size`` coordinates (+1 parameter).
-    A page past SQLite's length limit is taken again in halves in the same read; one row past it fails the read."""
-    pages: List[bytes] = []
-    for chunk in (seqs[start:start + size] for start in range(0, len(seqs), size)):
-        try:
-            pages.append(_page(conn, f"WHERE stream=? AND seq IN ({','.join('?' * len(chunk))})", (stream, *chunk)))
-        except sqlite3.DataError as exc:
-            if len(chunk) == 1 or not can_split_capture(conn, exc):
-                raise  # the store types it: never an answer without that row, nor from a second snapshot
-            pages += _pages_at(conn, stream, chunk, (len(chunk) + 1) // 2)
-    return pages
+    """The rows of ``stream`` at ``seqs`` as ``_page`` captures: ONE step per ``size`` coordinates (+1 parameter)."""
+    def take(chunk: List[int]) -> bytes:
+        return _page(conn, f"WHERE stream=? AND seq IN ({','.join('?' * len(chunk))})", (stream, *chunk))
+
+    return [page for start in range(0, len(seqs), size) for page in in_halves(conn, take, seqs[start:start + size])]
+
+
+def range_pages(conn: sqlite3.Connection, stream: str, lower: int, upper: int) -> List[bytes]:
+    """The rows with ``lower <= seq < upper`` as ``_page`` captures of ``conn``'s read, for ``_records`` after it."""
+    return in_halves(conn, lambda span: _page(conn, "WHERE seq>=? AND seq<? AND stream=?",
+                                              (span.start, span.stop, stream)), range(lower, upper))
 
 
 def rows_at(root: Any, stream: str, seqs: Iterable[int]) -> Dict[int, Row]:
@@ -1076,8 +1097,9 @@ def newest_owner_candidates(root: Any, *, before: int, limit: int) -> List[Row]:
 
 
 # The rooms my human reads: Main, Project rooms and owner transport chats; 0 is the hidden partition, negative ids
-# are A2A traffic and ``places.conversation_chat_id`` puts correspondents' place rooms at 2**40 and above.
+# are A2A traffic; a place room is in PLACE_ROOMS (``places.conversation_chat_id``), and that number alone tells it.
 OWNER_ROOMS = (1, (1 << 40) - 1)
+PLACE_ROOMS = (1 << 40, (1 << 41) - 1)
 # What I write to my human besides an untyped answer: send_user_message's rows, my questions, what the message bus
 # delivers for me (a photo, a video, a document with my caption, a links card), a living card I show (``show_card``)
 # and my retained words of a live call.
@@ -1168,13 +1190,13 @@ def _bound(before: Optional[int]) -> int:
 def probe_rows(root: Any, stream: str, keys: Iterable[Tuple[str, Any]], *, before: Optional[int] = None,
                lower: int = 0, limit: int = 200, newest_first: bool = True,
                max_bytes: int | ReadBudget | None = None, existing_only: bool = False,
-               seqs: Iterable[int] = (), kind: Optional[str] = None) -> List[Row]:
-    """Rows in ``[lower, before)`` matching a key or exact coordinate; ``kind`` filters before ``limit``.
+               seqs: Iterable[int] = (), kind: Optional[str] = None, direction: Optional[str] = None) -> List[Row]:
+    """Rows in ``[lower, before)`` matching a key or exact coordinate; ``kind`` and ``direction`` filter before ``limit``.
     ``("chat_id", None)`` probes NULL chats; ``existing_only`` requires an on-disk store. Decoding follows release.
     ``ReadBudget`` charges snapshot bodies, an integer bounds allocated spans; both include the crossing row."""
     with transaction(root, write=False, existing_only=existing_only) as conn:
         probed = _probe(conn, stream, keys, before=before, lower=lower, limit=limit, newest_first=newest_first,
-                        max_bytes=max_bytes, seqs=seqs, kind=kind)
+                        max_bytes=max_bytes, seqs=seqs, kind=kind, direction=direction)
     return _probed(*probed)
 
 
@@ -1196,11 +1218,11 @@ def _probed(chosen: List[int], pages: List[bytes]) -> List[Row]:
 
 def _probe(conn: sqlite3.Connection, stream: str, keys: Iterable[Tuple[str, Any]], *, before: Optional[int],
            lower: int, limit: int, newest_first: bool, max_bytes: int | ReadBudget | None = None,
-           seqs: Iterable[int] = (), kind: Optional[str] = None) -> Tuple[List[int], List[bytes]]:
+           seqs: Iterable[int] = (), kind: Optional[str] = None, direction: Optional[str] = None) -> Tuple[List[int], List[bytes]]:
     """Capture the winners, decoded after release. One indexed statement per column binds its keys as one JSON list.
     The union's first ``limit`` need only each arm's first ``limit``; adding keys does not enlarge an arm's return."""
     found = _probe_seqs(conn, stream, keys, before=before, lower=lower, limit=limit, newest_first=newest_first,
-                        seqs=seqs, kind=kind)
+                        seqs=seqs, kind=kind, direction=direction)
     chosen = heapq.nlargest(limit, found) if newest_first else heapq.nsmallest(limit, found)
     if isinstance(max_bytes, ReadBudget):
         chosen = max_bytes.take(conn, stream, chosen)
@@ -1212,8 +1234,8 @@ def _probe(conn: sqlite3.Connection, stream: str, keys: Iterable[Tuple[str, Any]
 
 
 def _probe_seqs(conn: sqlite3.Connection, stream: str, keys: Iterable[Tuple[str, Any]], *, before: Optional[int],
-                lower: int = 0, limit: Optional[int] = None, newest_first: bool = False,
-                only: Optional[Iterable[int]] = None, seqs: Iterable[int] = (), kind: Optional[str] = None) -> set:
+                lower: int = 0, limit: Optional[int] = None, newest_first: bool = False, only: Optional[Iterable[int]] = None,
+                seqs: Iterable[int] = (), kind: Optional[str] = None, direction: Optional[str] = None) -> set:
     """Indexed candidate coordinates, batched per column, optionally within ``only`` (a page of another index). No limit
     means the complete candidate union (message dating orders it by event time); else at most ``limit`` per column."""
     values: Dict[str, list] = {}
@@ -1224,9 +1246,8 @@ def _probe_seqs(conn: sqlite3.Connection, stream: str, keys: Iterable[Tuple[str,
             values.setdefault(column, []).append(value)
     found = set()
     tail, bounds = " AND seq<? AND seq>=?", (_bound(before), lower)
-    if kind is not None:
-        tail += " AND kind=?"
-        bounds += (kind,)
+    exact = {column: value for column, value in (("kind", kind), ("direction", direction)) if value is not None}
+    tail, bounds = tail + "".join(f" AND {column}=?" for column in exact), (*bounds, *exact.values())
     if only is not None:
         tail += " AND seq IN (SELECT value FROM json_each(?))"
         bounds += (json.dumps(list(only)),)
@@ -1243,7 +1264,7 @@ def _probe_seqs(conn: sqlite3.Connection, stream: str, keys: Iterable[Tuple[str,
     for column, listed in values.items():
         if column == "appearance":  # one seek per key of the derived index; absent before its first row
             if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='room_appearances'").fetchone():
-                source = "room_appearances" + (" JOIN dialogue USING (stream, seq)" if kind is not None else "")
+                source = "room_appearances" + (" JOIN dialogue USING (stream, seq)" if exact else "")
                 take(f"SELECT DISTINCT seq FROM {source} WHERE stream=? AND key IN (SELECT value FROM json_each(?))",
                      json.dumps(listed))
             continue
@@ -1470,8 +1491,10 @@ def rooms(root: Any) -> List[Dict[str, Any]]:
 def mark_room_read(root: Any, chat_id: int, revision: int) -> Dict[str, Any]:
     """The owner read the room through ``revision`` (never backwards); returns the room."""
     with transaction(root, write=True) as conn:
-        conn.execute("INSERT INTO rooms (chat_id, read_revision) VALUES (?, ?) ON CONFLICT(chat_id) DO UPDATE SET "
-                     "read_revision = max(rooms.read_revision, excluded.read_revision)", (int(chat_id), int(revision)))
+        if conn.execute("INSERT INTO rooms (chat_id, read_revision) VALUES (?, ?) ON CONFLICT(chat_id) DO UPDATE SET "
+                        "read_revision=excluded.read_revision WHERE excluded.read_revision>rooms.read_revision",
+                        (int(chat_id), int(revision))).rowcount:
+            advance_revision(conn)
         return dict(conn.execute("SELECT * FROM rooms WHERE chat_id=?", (int(chat_id),)).fetchone())
 
 
@@ -1506,14 +1529,9 @@ def iter_probes(root: Any, stream: str, keys: Iterable[Tuple[str, Any]], *, lowe
 
 def range_coverage(root: Any, stream: str, *, lower: int = 0,
                    upper: Optional[int] = None) -> Dict[str, Any]:
-    """Added by Q1b: import coverage of exactly ``[lower, upper)``.
-
-    Same answer as ``dialogue_import.coverage``, restricted to intersecting segments:
-    an older pending archive does not make a fully imported recent page incomplete.
-    Reading starts the root's normal cutover if needed, never the archive import job.
-    ``gaps`` (Q1c) counts the skipped lines starting in the range: imported, but holes a
-    reader names (``skipped_between``), never rows.
-    """
+    """``dialogue_import.coverage`` for segments intersecting ``[lower, upper)``. An older pending archive
+    leaves a fully imported recent page complete. This read may start normal cutover but never the archive job.
+    ``gaps`` counts imported lines skipped at offsets in the range (``skipped_between``), never rows."""
     if stream not in STREAMS:
         raise ValueError(f"not a dialogue stream: {stream!r}")
     with transaction(root, write=False) as conn:
@@ -1530,25 +1548,22 @@ def range_coverage(root: Any, stream: str, *, lower: int = 0,
             **({} if planned else {"unplanned": True})}
 
 
-def require_imported(root: Any, stream: str, *, lower: int = 0, upper: Optional[int] = None) -> None:
-    """Added by Q1b: an absence/complete-fold consumer cannot turn pending import into truth.
+class HistoryGap(StoreError):
+    """A recorded gap in the source, distinct from a failed read or work still pending."""
 
-    Readers with a coverage field use ``range_coverage`` directly; readers whose public
-    answer cannot express an unknown interval propagate the store's typed failure.
-    """
+
+def require_imported(root: Any, stream: str, *, lower: int = 0, upper: Optional[int] = None) -> None:
+    """Require coverage to prove absence or a complete fold. Partial readers use ``range_coverage``."""
     if stream not in STREAMS:
         raise ValueError(f"not a dialogue stream: {stream!r}")
-    bound = _bound(upper)
-    if lower >= bound:
-        return
-    with transaction(root, write=False) as conn:
-        missing = _unimported(conn, root, stream, lower, bound)
-    _raise_unimported(missing)
+    if lower < (bound := _bound(upper)):
+        with transaction(root, write=False) as conn:
+            missing = _unimported(conn, root, stream, lower, bound)
+        _raise_unimported(missing)
 
 
 def _unimported(conn: sqlite3.Connection, root: Any, stream: str, lower: int, bound: int) -> str:
-    """What the read ``conn`` holds still lacks of ``stream`` in ``[lower, bound)``: "mismatch", "pending" or ""
-    (existence, not counts: one indexed probe per state)."""
+    """In this snapshot of ``[lower, bound)``: "mismatch" before "pending", else "". One indexed probe per state."""
     def holds(state: str) -> bool:
         return conn.execute(
             "SELECT 1 FROM import_ledger INDEXED BY ledger_state WHERE stream=? AND state=? AND base<? "
@@ -1559,17 +1574,14 @@ def _unimported(conn: sqlite3.Connection, root: Any, stream: str, lower: int, bo
 
 def _raise_unimported(missing: str) -> None:
     if missing == "mismatch":
-        raise StoreError("Dialogue history: a segment could not be imported")
+        raise HistoryGap("Dialogue history: a segment could not be imported")
     if missing:
         raise StoreMigrating("Dialogue history is still importing")
 
 
 def generation_metadata(root: Any, stream: str) -> List[Dict[str, Any]]:
-    """Appended read function (Q1b2 M): the imported generations and live counting unit.
-
-    Only whole-stream recall and legacy cursor translation need this catalogue;
-    addressed room/row readers never enumerate it.
-    """
+    """Imported generations and the live counting unit for whole-stream recall and legacy cursor translation.
+    Addressed room and row readers never enumerate this catalogue."""
     with transaction(root, write=False) as conn:
         return [dict(record) for record in conn.execute(
             "SELECT * FROM import_ledger WHERE stream=? ORDER BY base, id", (stream,))]

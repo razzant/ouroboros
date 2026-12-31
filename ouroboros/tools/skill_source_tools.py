@@ -83,12 +83,13 @@ def _handle_skill_sources(ctx: ToolContext, action: str = "list", url: str = "",
     from ouroboros.skill_sources import (
         LOCAL_ID,
         SkillSourceError,
+        change_sources,
         load_sources,
-        save_sources,
         source_suggestions,
+        sources_problem,
+        unusable_sources,
         with_added_source,
         with_changed_source,
-        without_source,
     )
 
     drive = _drive(ctx)
@@ -101,33 +102,33 @@ def _handle_skill_sources(ctx: ToolContext, action: str = "list", url: str = "",
             return _publish_tool_result(ctx, ToolResult(status="error", code="TOOL_ERROR",
                 text=f"⚠️ SKILL_SOURCES_REFUSED: {problem}."))
         try:
-            rows = load_sources()
             if action == "add":
                 location = {"url": url, "path": path, "revision": revision, "subfolder": subfolder}
                 probe = probe_source(drive, **location)
                 if probe.get("error"):
                     return _publish_tool_result(ctx, ToolResult(status="error", code="TOOL_ERROR",
                         text=f"⚠️ SKILL_SOURCES_ERROR: {probe['error']}"))
-                rows, _row = with_added_source(rows, kind=str(probe["kind"]), **location,
-                                               name=name or str(probe.get("suggested_name") or "source"),
-                                               trust=trust or "review")
+                change_sources(lambda rows: with_added_source(
+                    rows, kind=str(probe["kind"]), **location, name=name or str(probe.get("suggested_name") or "source"),
+                    trust=trust or "review")[0])
             elif action == "trust":
-                rows = with_changed_source(rows, source_id, trust=trust, confirmed=True)
+                change_sources(lambda rows: with_changed_source(rows, source_id, trust=trust, confirmed=True),
+                               folder_edits=("trust", "confirmed") if source_id == LOCAL_ID else ())
             else:
-                rows = without_source(rows, source_id)
-            save_sources(rows, folder_edits=("trust", "confirmed") if action == "trust" and source_id == LOCAL_ID else (),
-                         remove_folder=action == "remove" and source_id == LOCAL_ID)
+                change_sources(remove=source_id)
         except SkillSourceError as exc:
             return _publish_tool_result(ctx, ToolResult(status="error", code="TOOL_ERROR",
                 text=f"⚠️ SKILL_SOURCES_ERROR: {exc}"))
     out: List[Dict[str, Any]] = []
-    rows = load_sources()
+    settings = load_settings()
+    rows = load_sources(settings)
     for row in rows:
         _snapshot, status = snapshot_for(drive, row)
         out.append({**row, **status})
-    suggested = [item for item in source_suggestions(load_settings(), rows) if not item["connected"]]
+    suggested = [item for item in source_suggestions(settings, rows) if not item["connected"]]
+    unusable = unusable_sources(settings)
     return _publish_tool_result(ctx, ToolResult(status="ok", code="OK", text=_dump({
-        "sources": out, **({"suggestions": suggested} if suggested else {}),
+        "sources": out, **({"problem": sources_problem(unusable), "unusable": unusable} if unusable else {}), **({"suggestions": suggested} if suggested else {}),
         "note": "trusted installs without review; review reviews each skill. A trust change never rewrites an "
                 "existing install. A suggestion is the build's offer, not a connected source."})))
 
@@ -137,7 +138,7 @@ def _compact(item: Dict[str, Any], drive: pathlib.Path) -> Dict[str, Any]:
     # take the id.
     keep = ("id", "name", "title", "widget_title", "search_names", "source_name", "source_key", "registry_slug",
             "trust", "official", "recommended", "category", "version", "withdrawn", "installed", "needs_keys",
-            "type", "pitch", "connects")
+            "type", "pitch", "connects", "registry_stats")
     out = {key: item.get(key) for key in keep if item.get(key) not in (None, "", [], False)}
     out["description"] = truncate_review_artifact(str(item.get("description") or ""), 240)
     when = str(item.get("when_to_use") or "").strip()
@@ -185,6 +186,7 @@ def _warm_cold_sources(drive: pathlib.Path, rows: List[Dict[str, Any]], source: 
 def _inspect_catalog_item(ctx: ToolContext, drive: pathlib.Path, rows: List[Dict[str, Any]],
                           item_id: str, *, network_ok: bool) -> str:
     """Preview one catalog entry (``SKILL.md``, permissions, keys, secret fields, sign-ins)."""
+    from ouroboros.marketplace.clawhub import ClawHubAuthorNeeded
     from ouroboros.skill_source_catalog import catalog_view, item_detail
     from ouroboros.skill_source_search import typed_zero_hit_recovery
 
@@ -213,6 +215,9 @@ def _inspect_catalog_item(ctx: ToolContext, drive: pathlib.Path, rows: List[Dict
     except PermissionError as exc:
         return _publish_tool_result(ctx, ToolResult(
             status="blocked", code="RESOURCE_CONSTRAINT_BLOCKED", text=f"⚠️ RESOURCE_CONSTRAINT_BLOCKED: {exc}"))
+    except ClawHubAuthorNeeded as exc:
+        return _publish_tool_result(ctx, ToolResult(status="ok", code="OK", text=_dump({
+            "found": False, "id": target_id, "message": str(exc), "choices": exc.choices})))
     except LookupError as exc:
         view = catalog_view(drive, rows=rows, refresh=False, network_allowed=network_ok)
         recovery = typed_zero_hit_recovery(target_id, view["sources"], network_allowed=network_ok)
@@ -309,7 +314,7 @@ def _handle_skill_search(ctx: ToolContext, query: str = "", source: str = "", ca
         "items": [_compact(item, drive) for item in page],
         "omitted": max(0, len(items) - (offset + len(page))),
         "notes": notes, "categories": view["categories"],
-        "hint": "Inspect a candidate with skill_search(id='<source>/<name>') before proposing or installing; "
+        "hint": "Inspect a candidate with skill_search(id=...), its id as listed, before proposing or installing; "
                 "install with skill_install(id, reason).",
     }
     if not items:
@@ -380,7 +385,7 @@ def _handle_skill_install(ctx: ToolContext, id: str = "", reason: str = "", repl
     item_id = str(id or "").strip()
     if "/" not in item_id or "://" in item_id or item_id.startswith(("git@", "/", "~")):
         return _publish_tool_result(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR",
-            text="⚠️ SKILL_INSTALL_ERROR: id is a catalog id <source>/<name> from skill_search, never a URL."))
+            text="⚠️ SKILL_INSTALL_ERROR: id is a catalog id as skill_search lists it, never a URL."))
     if not str(reason or "").strip():
         return _publish_tool_result(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR",
             text="⚠️ SKILL_INSTALL_ERROR: reason is required: say why this work needs the skill."))
@@ -428,7 +433,7 @@ def _handle_skill_install(ctx: ToolContext, id: str = "", reason: str = "", repl
 
 def _handle_skill_update(ctx: ToolContext, name: str = "", mode: str = "", digest: str = "", local_digest: str = "",
                          check: str = "", check_notes: str = "", reviewers: List[str] | None = None, reason: str = "",
-                         candidate: Any = None, review_reference: Any = None, **_kw: Any) -> str:
+                         candidate: Any = None, review_reference: Any = None, author: str = "", **_kw: Any) -> str:
     from ouroboros.skill_source_install import SkillInstallError, run_in_lane, start_review, update_installed
 
     skill = str(name or "").strip()
@@ -451,7 +456,8 @@ def _handle_skill_update(ctx: ToolContext, name: str = "", mode: str = "", diges
     cyber_cap = {"cyber": False} if _cyber() and not _is_cyber(ctx) else {}
     try:
         result = run_in_lane(drive, "update", skill, lambda: update_installed(
-            drive, skill, mode=mode, digest=str(digest or ""), local_digest=str(local_digest or ""), actor="ouroboros",
+            drive, skill, mode=mode, digest=str(digest or ""), local_digest=str(local_digest or ""),
+            author=str(author or ""), actor="ouroboros",
             check=check, check_notes=check_notes, **cyber_cap,
             task_id=str(getattr(ctx, "task_id", "") or "")), message=f"Ouroboros updates {skill} ({mode})",
             chat_id=int(getattr(ctx, "current_chat_id", 0) or 0))
@@ -529,7 +535,7 @@ _SCHEMAS = {
             "path": {"type": "string", "description": "add: a folder on this computer."},
             "name": {"type": "string", "description": "add: the source's name."},
             "trust": {"type": "string", "enum": ["trusted", "review"]},
-            "source_id": {"type": "string", "description": "trust/remove: the source id."},
+            "source_id": {"type": "string", "description": "trust/remove: the id as listed."},
             "owner_source": _OWNER_SOURCE,
         },
     },
@@ -537,12 +543,12 @@ _SCHEMAS = {
         "description": (
             "Check connected sources before authoring a tool, integration or skill. Ranked search across names, "
             "connects, when_to_use, pitch and descriptions (ClawHub joins text searches; source=clawhub lists "
-            "popular skills), or id='<source>/<name>' to preview SKILL.md, permissions, keys, secret_fields and "
+            "popular skills), or id=... to preview SKILL.md, permissions, keys, secret_fields and "
             "sign-ins. skill_install, skill_update and skill_sources are callable via call_tool."
         ),
         "properties": {
             "query": {"type": "string", "description": "Ranked words (partial fallback on multi-word misses); empty lists local catalogs."},
-            "id": {"type": "string", "description": "Preview one entry (<source>/<name> or unique local name)."},
+            "id": {"type": "string", "description": "Preview one entry: its listed id or unique local name."},
             "source": {"type": "string", "description": "Optional source id."},
             "category": {"type": "string", "description": "Optional category id."},
             "offset": {"type": "integer", "description": "Pagination offset (default 0)."},
@@ -557,7 +563,7 @@ _SCHEMAS = {
             "keyless trusted utility. Trusted activates under auto-grant; review runs async review (Cyber Pro: self-check)."
         ),
         "properties": {
-            "id": {"type": "string", "description": "Catalog id <source>/<name>."},
+            "id": {"type": "string", "description": "Catalog id as skill_search lists it."},
             "reason": {"type": "string", "description": "Why this work needs the skill."},
             "review_reason": {"type": "string", "description": "Why these reviewers when you name fewer than the whole pool; required then outside Cyber Pro."},
             "replace": {"type": "boolean", "description": "Replace another skill of the same name (owner's instruction)."},
@@ -582,6 +588,8 @@ _SCHEMAS = {
             "digest": {"type": "string", "description": "The candidate release digest from skill_search "
                                                          "(activate: the reviewed content_hash)."},
             "local_digest": {"type": "string", "description": "The installed copy's local_digest from skill_search."},
+            "author": {"type": "string", "description": "ClawHub only: whose skill to follow from now on, for a copy installed "
+                                                         "before authors were recorded (skill_search shows each author's)."},
             "candidate": CANDIDATE_SCHEMA,
             "review_reference": CANDIDATE_REVIEW_REFERENCE_SCHEMA,
             **_CHECK_PROPERTIES,

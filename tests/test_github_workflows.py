@@ -340,7 +340,8 @@ def test_run_log_of_an_unfinished_run_is_refused_without_a_download(fake, ctx):
     text = _read(ctx, "get", "run", run_id=11)
     assert gh.kinds() == ["run_rest"]
     assert text == ("⚠️ TOOL_ERROR: run 11 attempt 1 in owner/selected is in_progress; GitHub serves the log of a completed run "
-                    "only, so no log was requested.")
+                    "only, so no log was requested. A completed job's own log can be read now with job_id; detail='full' "
+                    "without include lists the jobs.")
 
 
 def test_run_log_attempt_is_read_and_passed_to_the_capture(fake, ctx):

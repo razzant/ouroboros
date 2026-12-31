@@ -9,7 +9,7 @@ positive evidence:
 
 - the supervisor's joined exit of a pool member: every exit door, replacement
   included, hands the exact process to ``retire_exited_process``, task or no
-  task (#1554's missed doors);
+  task (#1554's missed doors); that write comes later, so it needs the next too;
 - a platform-qualified ABSENCE of the recorded owner (``owner_ended``): its pid
   is positively gone (``platform_layer.pid_provably_gone``: POSIX ESRCH,
   Windows no such pid or a read exit code — never access denial, EPERM or an
@@ -59,26 +59,11 @@ import os
 import pathlib
 from typing import Any, Dict, Iterable, List, Optional
 
+from ouroboros.process_containment import pid_is_zombie
+
 log = logging.getLogger(__name__)
 
 WITNESS_SET = "local_custody_witnesses"  # legacy rows only: read and discharged, never written
-
-
-def _exited_unreaped(pid: int) -> bool:
-    """A zombie: exited, only its parent has not reaped it. macOS answers from the kernel
-    record the birth read already uses (``process_identity.process_zombie``), never a ``ps``
-    spawn; elsewhere ``process_containment``. An unreadable state proves nothing."""
-    from ouroboros.process_identity import process_zombie
-
-    known = process_zombie(pid)
-    if known is not None:
-        return known
-    try:
-        from ouroboros.process_containment import pid_is_zombie
-
-        return pid_is_zombie(pid)
-    except Exception:
-        return False
 
 
 def _this_session(proof: Dict[str, Any]) -> bool:
@@ -110,7 +95,7 @@ def owner_ended(pid: Any, birth: Any, proof: Any = None) -> bool:
         return False
     if pid == os.getpid() and custody:
         return not _this_session(proof)
-    if pid != os.getpid() and (pid_provably_gone(pid) or _exited_unreaped(pid)):
+    if pid != os.getpid() and (pid_provably_gone(pid) or pid_is_zombie(pid)):
         return True
     if kernel and different_birth(process_kernel_birth(pid) or "", kernel):
         return True
@@ -138,7 +123,7 @@ def owner_live(pid: Any, birth: Any, proof: Any = None) -> bool:
         return False
     if pid == os.getpid():
         return _this_session(proof)
-    if pid_provably_gone(pid) or _exited_unreaped(pid):
+    if pid_provably_gone(pid) or pid_is_zombie(pid):
         return False
     kernel = birth_identity(str(proof.get("kernel_birth") or ""))
     if kernel:
@@ -198,15 +183,17 @@ def unbound_owner_ended(pid: Any, proof: Any) -> bool:
     if pid == os.getpid():
         return bool(proof.get("session")) and not _this_session(proof)
     kernel = str(proof.get("kernel_birth") or "")
-    return (pid_provably_gone(pid) or _exited_unreaped(pid)
+    return (pid_provably_gone(pid) or pid_is_zombie(pid)
             or bool(kernel) and different_birth(process_kernel_birth(pid) or "", kernel))
 
 
-def retire_process_custody(root: Any, *, pid: int, process_birth: str, kernel_birth: str = "") -> Dict[str, Any]:
+def retire_process_custody(root: Any, *, pid: int, process_birth: str, kernel_birth: str = "",
+                           confirm: Any = None) -> Dict[str, Any]:
     """The one retirement: every open claim and receiver one ended process held, across tasks and
     attempts (kernel birth first, else the exact pid and birth spelling); raises when unwritten.
 
-    Rows this very image wrote are never selected (``tool_custody.written_by_this_image``).
+    Rows this very image wrote are never selected (``tool_custody.written_by_this_image``), and only
+    rows read here are written. ``confirm`` is called in between, if any is due, and raises to keep them.
     Returns what changed: the retired operation ids and the number of receivers.
     """
     from ouroboros.model_wait import retire_model_consumers
@@ -217,7 +204,8 @@ def retire_process_custody(root: Any, *, pid: int, process_birth: str, kernel_bi
 
     refused = None
     try:
-        claims = retire_process_invocations(root, pid=pid, process_birth=process_birth, kernel_birth=kernel_birth)
+        claims = retire_process_invocations(root, pid=pid, process_birth=process_birth, kernel_birth=kernel_birth,
+                                            confirm=confirm)
     except StoreBusy:
         raise  # the receivers would meet the same busy store
     except Exception as exc:  # the receivers below still retire; the fact stays owed for the refusing row
@@ -237,8 +225,10 @@ def retire_process_custody(root: Any, *, pid: int, process_birth: str, kernel_bi
         if (same and not written_by_this_image(proof) and isinstance(consumer, str) and consumer
                 and type(attempt) is int):
             by_task.setdefault(str(row.get("task_id") or ""), {})[consumer] = attempt
-    receivers = 0
-    for task_id, consumers in _unretired(root, by_task).items():
+    receivers, due = 0, _unretired(root, by_task)
+    if due and confirm:
+        confirm()
+    for task_id, consumers in due.items():
         try:
             retire_model_consumers(pathlib.Path(root), task_id, consumers)
             receivers += len(consumers)
@@ -253,6 +243,18 @@ def retire_process_custody(root: Any, *, pid: int, process_birth: str, kernel_bi
 
 def _exit_key(root: Any, pid: int, process_birth: str, kernel_birth: str) -> tuple:
     return ("exit", str(root), int(pid), str(process_birth), str(kernel_birth))
+
+
+def _retire_ended(root: Any, pid: int, process_birth: str, kernel_birth: str) -> Dict[str, Any]:
+    """Every door's retirement of an ended process, however its caller learnt of the end. By now the number can be a
+    live process's, and one born in the same clock tick shares the birth too: its rows look like the ended one's. So
+    the rows are read first, then ``owner_ended`` must hold for that number and birth, which covers whoever wrote what
+    was read. Without it they all stay, and the fact stays owed."""
+    def confirm():
+        if not owner_ended(pid, process_birth, {"kernel_birth": kernel_birth}):
+            raise RuntimeError(f"process {pid} runs and may itself have written these rows: they stay held")
+    return retire_process_custody(root, pid=pid, process_birth=process_birth, kernel_birth=kernel_birth,
+                                  confirm=confirm)
 
 
 def retire_exited_process(root: Any, *, pid: int, process_birth: str, kernel_birth: str = "") -> None:
@@ -274,15 +276,14 @@ def retire_exited_process(root: Any, *, pid: int, process_birth: str, kernel_bir
         # This exact worker may have exited after persisting a letter but before signalling the server.
         wake_for_task_control(root)
         with acquisition_budget(ACQUISITION_SLICE_SEC):  # a driver's attempt never waits a full store budget
-            retire_process_custody(root, pid=int(pid), process_birth=str(process_birth),
-                                   kernel_birth=str(kernel_birth))
+            _retire_ended(root, int(pid), str(process_birth), str(kernel_birth))
     custody_owed.owe(_exit_key(root, pid, process_birth, kernel_birth), write, label=f"exit:{pid}")
 
 
 def retire_ended_process(root: Any, *, pid: int, process_birth: str, kernel_birth: str = "") -> Dict[str, Any]:
     """A proven-ended owner found off the queue lock: retire now, or owe the same fact as its exit door."""
     try:
-        return retire_process_custody(root, pid=pid, process_birth=process_birth, kernel_birth=kernel_birth)
+        return _retire_ended(root, pid, process_birth, kernel_birth)
     except Exception:
         log.warning("Ended owner %s: retirement owed; retried by this process", pid, exc_info=True)
         retire_exited_process(root, pid=pid, process_birth=process_birth, kernel_birth=kernel_birth)
@@ -316,7 +317,8 @@ def _discharge(root: Any, witness_id: str, facts: Dict[str, Any]) -> bool:
     owner = facts.get("local_owner") if isinstance(facts.get("local_owner"), dict) else {}
     if isinstance(consumers, dict) and consumers:
         retire_model_consumers(pathlib.Path(root), task_id, {str(k): int(v) for k, v in consumers.items()})
-    elif owner.get("pid") and owner.get("process_birth"):  # positive proof its owner ended; kept until it lands
+    elif owner.get("pid") and owner.get("process_birth"):  # an older release's proof that its owner ended, kept until
+        # it lands; that owner ended before this server started, so nobody of this one shares its birth
         retire_process_custody(root, pid=int(owner["pid"]), process_birth=str(owner["process_birth"]))
     # A witness naming nothing retirable is discharged as it is: there is nothing to apply.
     obligations.remove(root, WITNESS_SET, witness_id)

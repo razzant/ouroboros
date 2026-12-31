@@ -291,50 +291,33 @@ def test_a_contrast_theme_or_another_os_leaves_the_host_palette_unknown(windows,
     assert la.host_palette() == "" and windows.read == []
 
 
-def _desktop_windows(monkeypatch, create=None):
-    """The main window as ``Background`` attaches it and the setup window as ``launcher_onboarding`` makes it."""
+def _main_window(monkeypatch):
+    """The main window as ``Background`` attaches it."""
     import threading
 
     from ouroboros import launcher_background as lb
-    from ouroboros import launcher_onboarding
 
     monkeypatch.setattr(lb, "indicator_class", lambda: None)
     background = lb.Background(lambda: None, lambda: 1, threading.Event())
     main = Window("#0f0f11")  # launcher.py's colour for the main window
     main.events.closing, main.events.shown = Hook(), Hook()
     background.attach(main)
-    created = {}
-    fake = types.ModuleType("webview")
-    fake.windows = []
-
-    def create_window(title, url=None, js_api=None, **kwargs):
-        # pywebview's own white unless the call names a colour
-        created.update(window=Window(kwargs.get("background_color", "#FFFFFF")))
-        return created["window"]
-
-    fake.create_window, fake.start = create_window, lambda *args, **kwargs: None
-    monkeypatch.setitem(sys.modules, "webview", fake)
-    monkeypatch.setattr(launcher_onboarding, "_setup_page_status", lambda _port: 405)  # no request to port 1
-    launcher_onboarding.present_first_run_onboarding({}, 1, open_external_url=lambda url: {"ok": False})
-    return main, created["window"]
+    return main
 
 
-def test_each_desktop_window_opens_in_the_room_of_the_app_mode_and_its_caption_starts_there(windows, monkeypatch):
-    """Both windows read the colour pywebview was given when their form exists, so the caption starts on
-    the app mode's room although the setup window attaches its caption before ``paint_room`` runs."""
+def test_the_main_window_opens_in_the_room_of_the_app_mode_and_its_caption_starts_there(windows, monkeypatch):
+    """The window reads the colour pywebview was given when its form exists, so the caption starts on the app
+    mode's room."""
     windows.app_mode = (0, REG_DWORD)
-    main, setup = _desktop_windows(monkeypatch)
-    assert (main.background_color, setup.background_color) == ("#0f0f11", "#0f0f11")
+    main = _main_window(monkeypatch)
+    assert main.background_color == "#0f0f11"
     main.events.before_show.fire()
-    setup.events.before_show.fire()
-    assert windows.writes == [(FULL_WIDTH_HWND, True)] * 2  # dark before either window is first shown
-    assert len(setup.events.before_show.handlers) == 1  # its bridge's appearance alone: no second owner
+    assert windows.writes == [(FULL_WIDTH_HWND, True)]  # dark before the window is first shown
     windows.writes.clear()
     windows.app_mode = (1, REG_DWORD)
-    main, setup = _desktop_windows(monkeypatch)
-    assert (main.background_color, setup.background_color) == ("#ffffff", "#ffffff")
+    main = _main_window(monkeypatch)
+    assert main.background_color == "#ffffff"
     main.events.before_show.fire()
-    setup.events.before_show.fire()
     assert windows.writes == []  # light is the untouched frame: the main window no longer starts dark
 
 
@@ -369,8 +352,8 @@ def test_a_window_shown_before_the_server_wears_its_hosts_caption_over_its_hosts
 
 def test_an_unknown_host_palette_keeps_each_windows_own_colour(windows, monkeypatch):
     windows.app_mode, windows.high_contrast = (1, REG_DWORD), True
-    main, setup = _desktop_windows(monkeypatch)
-    assert (main.background_color, setup.background_color) == ("#0f0f11", "#FFFFFF")
+    main = _main_window(monkeypatch)
+    assert main.background_color == "#0f0f11"
     main.events.before_show.fire()
     assert windows.writes == []  # High Contrast keeps the caption its own as well
 
@@ -415,14 +398,12 @@ def test_the_win32_calls_are_typed_at_full_width(monkeypatch):
     assert swp[1][0] is wintypes.HWND and swp[2] is wintypes.BOOL
 
 
-def test_each_desktop_window_owns_its_appearance_and_bridge(windows, monkeypatch):
-    """The main window registers its hooks whether or not a background indicator exists,
-    its bridge (``DesktopApi``, inherited by ``launcher.MainApi``) reaches ITS appearance,
-    and the first-run setup window carries a separate one through ``OnboardingHostApi``."""
+def test_the_main_window_owns_its_appearance_and_bridge(windows, monkeypatch):
+    """The main window registers its hooks whether or not a background indicator exists, and
+    its bridge (``DesktopApi``, inherited by ``launcher.MainApi``) reaches ITS appearance."""
     import threading
 
     from ouroboros import launcher_background as lb
-    from ouroboros import launcher_onboarding
 
     monkeypatch.setattr(lb, "indicator_class", lambda: None)
     background = lb.Background(lambda: None, lambda: 1, threading.Event())
@@ -438,20 +419,3 @@ def test_each_desktop_window_owns_its_appearance_and_bridge(windows, monkeypatch
     assert Api().set_native_appearance("light", PAGE_A, 1) == {"ok": True, "state": "pending"}
     main.events.before_show.fire()
     assert windows.writes == []  # the page's light arrived before the first paint: the default stays
-
-    created = {}
-    fake = types.ModuleType("webview")
-    fake.windows = []
-
-    def create_window(title, url=None, js_api=None, **kwargs):
-        created.update(js_api=js_api, window=Window())
-        return created["window"]
-
-    fake.create_window, fake.start = create_window, lambda *args, **kwargs: None
-    monkeypatch.setitem(sys.modules, "webview", fake)
-    monkeypatch.setattr(launcher_onboarding, "_setup_page_status", lambda _port: 405)  # no request to port 1
-    launcher_onboarding.present_first_run_onboarding({}, 1, open_external_url=lambda url: {"ok": False})
-    setup = created["window"]
-    assert created["js_api"].set_native_appearance("dark", PAGE_A, 1) == {"ok": True, "state": "pending"}
-    setup.events.before_show.fire()
-    assert windows.writes == [(FULL_WIDTH_HWND, True)]  # the setup window's own handle and request

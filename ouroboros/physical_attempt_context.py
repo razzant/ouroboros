@@ -80,6 +80,9 @@ class PhysicalAttemptContext:
     # a private witness like ``dispatch_account``, no key or URL in clear, never serialized.
     recipient: InitVar[str] = ""
     repeat_reply_cap: InitVar[int] = 0  # the timed-out send's physical cap, applied after composing on the logical ask
+    fit_scope: InitVar[str] = ""  # private text-retry route, including submitted routing but independent of reply cap
+    filtered_pool: InitVar[bool] = False  # the account window does not identify a restricted upstream pool
+    processing_account: InitVar[str] = ""  # who pays for an acceleration here: private, like ``dispatch_account``
 
     def __post_init__(self, base_prompt_source: Optional[Tuple[str, str, int, str]], first_contact_scope: str,
                       first_contact_dispatch: Optional[Tuple[int, str]],
@@ -87,7 +90,7 @@ class PhysicalAttemptContext:
                       window_record: Optional[WindowRecord], dispatch_account: str,
                       bible_source: Optional[Tuple[str, str, int, str]],
                       assembly_witnesses: tuple, contribution_input: Optional[tuple], planned_api_surface: str, recipient: str,
-                      repeat_reply_cap: int) -> None:
+                      repeat_reply_cap: int, fit_scope: str, filtered_pool: bool, processing_account: str) -> None:
         # Only a witness is kept on the instance: without one, ``vars`` holds just the record's fields, and ``replace``
         # reads the class's None back (it reads every InitVar with ``getattr``).
         if base_prompt_source is not None:
@@ -97,12 +100,18 @@ class PhysicalAttemptContext:
             object.__setattr__(self, "first_contact_dispatch", first_contact_dispatch)
         if first_contact_plan:
             object.__setattr__(self, "first_contact_plan", tuple(first_contact_plan))
+        if fit_scope:
+            object.__setattr__(self, "fit_scope", fit_scope)
+        if filtered_pool:
+            object.__setattr__(self, "filtered_pool", True)
         if window_boundary_tokens is not None:
             object.__setattr__(self, "window_boundary_tokens", window_boundary_tokens)
         if window_record is not None:
             object.__setattr__(self, "window_record", window_record)
         if dispatch_account:
             object.__setattr__(self, "dispatch_account", dispatch_account)
+        if processing_account:
+            object.__setattr__(self, "processing_account", processing_account)
         if bible_source is not None:
             object.__setattr__(self, "bible_source", tuple(bible_source))
         if assembly_witnesses:
@@ -118,9 +127,11 @@ class PhysicalAttemptContext:
 
 
 def with_dispatch_account(context: Optional[PhysicalAttemptContext], account: str,
-                          recipient: str = "") -> Optional[PhysicalAttemptContext]:
-    """``context`` naming the account its send names and, where given, the opaque binding of the target it resolved."""
-    named = {**({"dispatch_account": account} if account else {}), **({"recipient": recipient} if recipient else {})}
+                          recipient: str = "", processing: str = "") -> Optional[PhysicalAttemptContext]:
+    """``context`` naming the account its send names and, where given, the opaque binding of the target it resolved
+    and who pays for an acceleration there (``provider_connections.processing_account``)."""
+    named = {**({"dispatch_account": account} if account else {}), **({"recipient": recipient} if recipient else {}),
+             **({"processing_account": processing} if processing else {})}
     return replace(context, **named) if context is not None and named else context
 
 
@@ -222,15 +233,27 @@ class LinkedRowsWithheld(ProviderNotDispatched):
     code = "linked_rows_withheld"
 
 
+@dataclass
+class _BoundAdmission:
+    """One logical call's check, and whether that call has waited since it bound it. Its threads and tasks run in
+    copies of its context and share this object, so a wait one sender met still counts for the next one the call
+    prepares: another protocol, its request sealed or built again."""
+    check: Any
+    waited: bool = False
+
+
 _QUEUE_WAIT_ADMISSION = contextvars.ContextVar("physical_queue_wait_admission", default=None)
 
 
 @contextlib.contextmanager
 def with_queue_wait_admission(check):
-    """The same caller's admission of its prepared request once more after a queue wait that actually waited
-    (``model_concurrency``: the sender's slot, the built-in server's count before it); read-only, it raises a typed
-    not-dispatched error and the caller prepares its next attempt. A send that never queued never calls it."""
-    token = _QUEUE_WAIT_ADMISSION.set(check)
+    """The same caller's admission of its prepared request once more after a wait that actually waited: its accounting
+    (``_usage_wait``), the sender's slot or the built-in server's count before it (``model_concurrency``). It runs
+    before the first network read that preparation makes after the wait and before every send from then on
+    (``waited_admission``); read-only, it raises a typed not-dispatched error on refusal. Claudexor's plugin call also
+    reads it at the upload and first-create gates, which follow engine preparation rather than the install's model
+    slot."""
+    token = _QUEUE_WAIT_ADMISSION.set(_BoundAdmission(check))
     try:
         yield
     finally:
@@ -238,16 +261,29 @@ def with_queue_wait_admission(check):
 
 
 def queue_wait_admission():
-    """The check bound for this logical call, or ``None``: an async sender reads it before it leaves its loop."""
-    return _QUEUE_WAIT_ADMISSION.get()
+    """The check bound for this logical call, or ``None``: a sender keeps it across its execution handoff."""
+    bound = _QUEUE_WAIT_ADMISSION.get()
+    return bound.check if bound is not None else None
+
+
+def note_admission_wait() -> None:
+    """This logical call waited; only a new binding starts unwaited again."""
+    if (bound := _QUEUE_WAIT_ADMISSION.get()) is not None:
+        bound.waited = True
+
+
+def waited_admission():
+    """The check bound for this logical call once it has waited, else ``None``."""
+    bound = _QUEUE_WAIT_ADMISSION.get()
+    return bound.check if bound is not None and bound.waited else None
 
 
 def rebind_queue_wait_admission(sent) -> None:
     """A request prepared anew inside the same attempt (``loop_model_call._reprepare_waiting_main``) is admitted by
     what it holds; a sender already handed off keeps the check its context carried when it was handed off."""
-    current = _QUEUE_WAIT_ADMISSION.get()
-    if callable(getattr(current, "for_send", None)):
-        _QUEUE_WAIT_ADMISSION.set(current.for_send(sent))  # the enclosing scope's reset ends it with the attempt
+    current = queue_wait_admission()
+    if callable(getattr(current, "for_send", None)):  # the enclosing scope's reset ends it with the attempt
+        _QUEUE_WAIT_ADMISSION.set(_BoundAdmission(current.for_send(sent)))
 
 
 def with_dispatch_stamp(request: Any, stamp: Tuple[int, str]) -> Any:
@@ -262,8 +298,8 @@ OBSERVED = frozenset({"dispatched", "settled", "unresolved"})  # a send the ledg
 
 def shown_mode(rendered_mode: str) -> Tuple[str, str]:
     """``(mode, books)``: the mode a send is named in and what stands for the books in it, the one fact every surface
-    reads. A start the window took from my human's Max renders the ``low`` frame and is named Low: it runs in Low,
-    temporarily, for the window, while the owner's choice stays Max beside it (``preferred_at_send``, owner
+    reads. A start the window took from my human's Max renders the ``low`` frame and is named Low: it runs in Low
+    for this window, while the owner's choice stays Max beside it (``preferred_at_send``, owner
     21.11.2026). Every mode and focus carries the resident Body Map (owner 25.11.2026), so ``books`` is ``body_map``
     on every new send; whether the window took the Map to its parts is the view's own receipt
     (``host_sections_addressed``). Rows written before that say ``whole`` or ``maps`` and stay readable."""
@@ -334,6 +370,16 @@ def attempt_fact(capture: Any, round_id: str = "") -> Optional[ContextAttemptFac
 
 _PROGRESS = {"dispatched": 0, "unresolved": 1, "settled": 2}
 _CALL = ("task_attempt", "llm_call_id", "execution_id", "round_id", "call_attempt")
+
+
+def call_ledger_state(call: dict, sent: Any) -> str:
+    """The latest physical attempt of this active call only. An earlier call or absent frame proves nothing."""
+    if (isinstance(sent, dict) and sent.get("attempt_id")
+            and all(call.get(key) and call[key] == sent.get(key) for key in _CALL)):
+        state = sent.get("ledger_state")
+        if isinstance(state, str) and (state == "released" or state in OBSERVED):
+            return state
+    return "unobserved"
 
 
 def _advances(held: str, new: str) -> bool:

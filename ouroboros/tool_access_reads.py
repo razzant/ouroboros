@@ -67,6 +67,18 @@ def capture_parent_workspace(ctx: Any) -> dict[str, str]:
             "mode": str(getattr(ctx, "workspace_mode", "") or ""), "source": source}
 
 
+def folder_from_parent(parent: dict, named: str, field: str) -> pathlib.Path:
+    """A folder a call names for its child: a relative name is read from the folder ``capture_parent_workspace`` gave."""
+    from ouroboros import work_domain
+
+    path = pathlib.Path(named).expanduser()
+    if path.is_absolute():
+        return path
+    if not parent["root"] or parent.get("availability") == "unavailable":
+        raise ValueError(f"relative {field} needs an available parent folder; name an absolute folder")
+    return work_domain.settle(pathlib.Path(parent["root"]) / path)
+
+
 def _value(record: dict, key: str):
     meta = record.get("metadata")
     return record.get(key) or (meta.get(key) if isinstance(meta, dict) else None)
@@ -194,7 +206,7 @@ def host_reach_hint(ctx: Any, root: str, operation: str, target: pathlib.Path | 
 
 def _under_runtime_or_serving(ctx: Any, text: str) -> bool:
     from ouroboros.body_candidate import serving_alias_root
-    from ouroboros.tool_access_user_files import runtime_owned_roots
+    from ouroboros.tool_access_user_files import ouroboros_owns
     from ouroboros.tools.tool_resolution import active_repo_dir_for
 
     access = _access()
@@ -210,9 +222,7 @@ def _under_runtime_or_serving(ctx: Any, text: str) -> bool:
     except (AttributeError, OSError, RuntimeError, TypeError, ValueError):
         pass
     try:
-        rt_bases = [access.canonical_data_root(ctx), *runtime_owned_roots(ctx)]
-        return any(access.path_is_relative_to(target, base) or access._path_is_relative_to_casefold(target, base)
-                   for base in rt_bases)
+        return ouroboros_owns(ctx, target)
     except (AttributeError, OSError, RuntimeError, TypeError, ValueError):
         return False
 

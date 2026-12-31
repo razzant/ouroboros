@@ -3,7 +3,7 @@
 Divided by theme: the reconcile marker queue and companion pickup live in
 ``test_extension_reconcile_queue.py``, the PluginAPI contract and its settings
 access in ``test_extension_plugin_api.py``, ``reconcile_extension`` semantics in
-``test_extension_reconcile.py``, ``reload_all`` and the staged-import sweep in
+``test_extension_reconcile.py``, ``reload_all`` in
 ``test_extension_reload_all.py``; the shared skill builders and the autouse
 loader-state fixture live in ``tests/_extension_loader_shared.py`` and are
 re-exported here for their pre-existing importers.

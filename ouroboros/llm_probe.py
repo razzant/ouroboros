@@ -17,7 +17,14 @@ import re
 import time
 from typing import Any, Mapping, Optional
 
-from ouroboros._usage_response import _response_failed
+from ouroboros._usage_response import (
+    CONTENT_REFUSAL_FINISH_REASONS,
+    OUTPUT_LIMIT_FINISH_REASONS,
+    _first_chat_choice,
+    _response_failed,
+    failed_chat_completion,
+)
+from ouroboros.hopscotch import is_hopscotch_target, zai_dialect
 from ouroboros.llm_ollama import limit_compatible_send
 
 from ouroboros.usage_accounting import (
@@ -40,6 +47,58 @@ PROVIDER_TOOL_TEST_PROMPT = "Call the provider_test function with ok set to true
 _PROBE_FUNCTION = {"name": "provider_test", "description": "Confirms that this connection can call a function.",
                    "parameters": {"type": "object", "properties": {"ok": {"type": "boolean"}},
                                   "required": ["ok"], "additionalProperties": False}}
+
+
+def profile_test_model(settings: Mapping[str, Any], connection: str) -> str:
+    """First configured native ID on this key, without discovery: Main chat, Models, Agents, then Second check."""
+    from ouroboros.compatible_profiles import KIND
+    from ouroboros.composer_cognition import MAIN_CHAT_MODEL_KEY
+    from ouroboros.configured_subagents import SOURCE_UNDECIDED, resolve_configured_subagents
+    from ouroboros.model_slots import MODEL_ROLE_SETTINGS, model_role_local_key
+    from ouroboros.provider_models import ACTIVE_MODEL_SETTING_KEYS, parse_model_route
+    from ouroboros.route_choice import box_checked
+    from ouroboros.safety_config import SAFETY_RECHECK_MODEL_KEY
+
+    def on_key(text: Any, *, use_local: bool | None = None) -> str:
+        route = parse_model_route(text, use_local=use_local)
+        return route.model.strip() if route.valid and route.kind == KIND and route.connection == connection else ""
+
+    # Roles with a box keep their lane even if the ID ends in " (local)"; boxless choices read the suffix.
+    # Only the fallback chains separate IDs by commas. The legacy chain shares the modern chain's local box.
+    legacy_fallback = "OUROBOROS_MODEL_FALLBACK"
+    chains = {MODEL_ROLE_SETTINGS["fallback"], legacy_fallback}
+    boxes = {key: box for role, key in MODEL_ROLE_SETTINGS.items() if (box := model_role_local_key(role))}
+    boxes[legacy_fallback] = model_role_local_key("fallback")
+    for key in (MAIN_CHAT_MODEL_KEY, *ACTIVE_MODEL_SETTING_KEYS):
+        if key in {MODEL_ROLE_SETTINGS["websearch"], SAFETY_RECHECK_MODEL_KEY}:
+            continue
+        text = str(settings.get(key) or "")
+        local = box_checked(settings.get(box)) if (box := boxes.get(key)) else None
+        for choice in text.split(",") if key in chains else (text,):
+            if model := on_key(choice, use_local=local):
+                return model
+
+    resolution = resolve_configured_subagents(settings)
+    catalog = resolution.config if resolution.source != SOURCE_UNDECIDED else None
+    if catalog is not None:
+        for row in catalog.items:
+            # The roster switch withholds delegation, while review_pool_slots still uses marked, enabled rows.
+            if row.enabled and not row.route.is_session and (catalog.enabled or row.review_eligible):
+                if model := on_key(row.route.target_id):
+                    return model
+    return on_key(settings.get(SAFETY_RECHECK_MODEL_KEY))
+
+
+def profile_test_no_model(profile: str) -> str:
+    """The place to give a profiled key a model while keeping its own profile."""
+    from ouroboros import hopscotch, kimi_code, kimi_payg
+
+    key, model = {kimi_code.PROFILE: ("Kimi Code membership key", "k3.1-pro"),
+                  kimi_payg.PROFILE: ("Kimi Open Platform key", "kimi-k3.1-pro"),
+                  hopscotch.PROFILE: ("Hopscotch key", hopscotch.ZAI_MODELS[0])}[profile]
+    hint = "" if profile == hopscotch.PROFILE else " (in setup: after Start Ouroboros)"
+    return (f"No model chosen: in Models or Agents, choose this {key} with a model ID such as {model}, then Test "
+            f"again once that is saved{hint}")
 
 
 class ProbeEnvelopeError(RuntimeError):
@@ -138,8 +197,6 @@ def _tool_test_result(payload: dict, responses: bool) -> str:
     from a completed reply, each with its id, name and string arguments). An unfinished terminal leaves tool
     capability unestablished and names itself (incomplete and its reason, a failed or other status, no terminal
     fact); only a completed reply without such a call is "No function call returned"."""
-    from ouroboros._usage_response import CONTENT_REFUSAL_FINISH_REASONS, OUTPUT_LIMIT_FINISH_REASONS
-
     completion, status, withheld = payload, "", ()
     if responses:
         from ouroboros.openai_responses import completion_view
@@ -175,7 +232,19 @@ def _tool_test_result(payload: dict, responses: bool) -> str:
     return ""
 
 
-def _valid_completion_envelope(response: Any, provider: str, *, responses: bool = False, expected_model: str = "") -> bool:
+def _hopscotch_completion_failed(payload: Any) -> bool:
+    """An explicit failure takes precedence even if the gateway also returned text."""
+    if not isinstance(payload, dict):
+        return False
+    first = _first_chat_choice(payload)
+    message = first.get("message")
+    return (payload.get("error") is not None or failed_chat_completion(payload)
+            or str(first.get("finish_reason") or "").strip().lower() in CONTENT_REFUSAL_FINISH_REASONS
+            or (isinstance(message, dict) and bool(message.get("refusal"))))
+
+
+def _valid_completion_envelope(response: Any, provider: str, *, responses: bool = False,
+                               expected_model: str = "", require_generated_text: bool = False) -> bool:
     payload = _plain(response)
     if not isinstance(payload, dict):
         return False
@@ -190,10 +259,11 @@ def _valid_completion_envelope(response: Any, provider: str, *, responses: bool 
     if not isinstance(first, dict) or "message" not in first:
         return False
     message = _plain(first.get("message"))
-    if not isinstance(message, dict) or not expected_model:
+    if not isinstance(message, dict) or not (expected_model or require_generated_text):
         return isinstance(message, dict)
-    return payload.get("model") == expected_model and not _response_failed(payload) and any(
-        isinstance(value := message.get(field), str) and value.strip() for field in ("content", "reasoning_content"))
+    return ((not expected_model or (payload.get("model") == expected_model and not _response_failed(payload)))
+            and any(isinstance(value := message.get(field), str) and value.strip()
+                    for field in ("content", "reasoning_content")))
 
 
 def _error_facts(exc: BaseException) -> tuple[Optional[int], str, str]:
@@ -236,7 +306,7 @@ def controlled_probe_error(exc: BaseException, target: Optional[Mapping[str, Any
     """Map typed transport facts to one bounded, provider-neutral reason (a QwenCloud key's codes by its reference)."""
     from ouroboros.qwencloud import qwencloud_test_reason
     from ouroboros._usage_response import provider_answer
-    from ouroboros.kimi_code import auth_hint, is_kimi_code, refusal
+    from ouroboros.kimi_code import auth_hint, is_kimi_code, is_kimi_profile, refusal
     from ouroboros.model_concurrency import ModelSlotTimeout, ModelSlotUnavailable
 
     status, code, error_type = _error_facts(exc)
@@ -261,8 +331,8 @@ def controlled_probe_error(exc: BaseException, target: Optional[Mapping[str, Any
         reason = vendor
     elif kimi_refusal == "provider_transient":
         reason = "Kimi Code could not verify your membership. Check that it is active and retry shortly."
-    elif is_kimi_code(target) and status in {401, 403}:
-        reason = auth_hint(status)
+    elif (is_kimi_code(target) and status == 403) or (is_kimi_profile(target) and status == 401):
+        reason = auth_hint(status, target)  # an Open Platform 403 reads as any key's: a credit code there says so
     elif kimi_refusal == "subscription_window_exhausted":
         reason = "Kimi Code membership usage limit reached"
     elif kimi_refusal == "quota_exhausted" or status == 402 or code in credit_codes or error_type in credit_codes:
@@ -301,14 +371,15 @@ def controlled_probe_error(exc: BaseException, target: Optional[Mapping[str, Any
             connect_types += (openai.APIConnectionError,)
         except Exception:  # pragma: no cover - dependency is shipped
             pass
-        from ouroboros.net_transport import ExtraCaBundleError
+        from ouroboros.net_transport import ExtraCaBundleError, through_proxy
+        from ouroboros.transport_custody import is_pre_dispatch_transport_failure
 
         if isinstance(exc, ExtraCaBundleError):
             reason = str(exc)  # the owner's trust bundle, not the provider, is what failed
-        elif isinstance(exc, timeout_types):
-            reason = "Timed out"
+        elif isinstance(exc, timeout_types):  # one before any connection may be the proxy's own silence
+            reason = "Timed out" + (through_proxy(target or {}) if is_pre_dispatch_transport_failure(exc) else "")
         elif isinstance(exc, connect_types):
-            reason = "Could not reach provider"
+            reason = "Could not reach provider" + through_proxy(target or {})
         else:
             reason = "Model request failed"
     return {
@@ -352,6 +423,8 @@ def _send_probe(target: dict[str, Any], candidate: dict[str, Any], dispatch, mod
     connection ends the test as it is; the connection's chosen API never changes."""
     from ouroboros.model_concurrency import model_call_scope
     from ouroboros.openai_chat_dispatch import exact_tool_dialect_rejection
+    from ouroboros.request_wire_prework import raised_retry_conflicts
+    from ouroboros.request_wire_refusal import read_wire_rejection
 
     api = str(target.get("api_surface") or "")
 
@@ -379,7 +452,9 @@ def _send_probe(target: dict[str, Any], candidate: dict[str, Any], dispatch, mod
             return try_form(form, {"api": api, "tool_dialect": rung.tool_dialect,
                                    "effort": rung.effort, "rung": rung.reason_code}), form
         except Exception as refused:
-            if not exact_tool_dialect_rejection(refused, rung.tool_dialect):
+            refusal = read_wire_rejection(refused)
+            if (not exact_tool_dialect_rejection(refusal, rung.tool_dialect) or refusal.non_compatibility
+                    or raised_retry_conflicts(refused, refusal.status)):  # nor is recorded work asked for twice
                 raise
             if index + 1 == len(rungs):
                 raise ProbeToolTestFailed("Tool calls refused by this API",
@@ -427,11 +502,12 @@ def _probe_candidate(target: Mapping[str, Any]) -> dict[str, Any]:
         # tests/fixtures/llm_wire): the probe asks in that form first, never plain functions before it.
         return _chat_rung_form(model, _chat_rungs()[0])
     from ouroboros.qwencloud import qwencloud_completion_tokens
-    from ouroboros.kimi_code import is_kimi_code
+    from ouroboros.kimi_code import adjustable_effort, is_kimi_profile
+    from ouroboros.kimi_payg import payg_k3
 
     # QwenCloud's thinking models take the budget of reasoning and answer together in its documented field; an answer
     # that spends it all on reasoning is still the completion envelope the Test reads (``_valid_completion_envelope``).
-    carrier = "max_completion_tokens" if qwencloud_completion_tokens(target, model) else "max_tokens"
+    carrier = "max_completion_tokens" if payg_k3(target) or qwencloud_completion_tokens(target, model) else "max_tokens"
     candidate: dict[str, Any] = {
         "model": model,
         "messages": [{"role": "user", "content": PROVIDER_TEST_PROMPT}],
@@ -439,7 +515,12 @@ def _probe_candidate(target: Mapping[str, Any]) -> dict[str, Any]:
     }
     if provider == "openrouter":
         candidate["extra_body"] = {"provider": {"allow_fallbacks": False}}
-    elif is_kimi_code(target):
+    elif is_kimi_profile(target):
+        candidate[carrier] = 512
+        if adjustable_effort(target):
+            candidate["reasoning_effort"] = "low"
+    elif zai_dialect(target):
+        # Both GLM IDs refuse medium here. Low keeps Test cheap; allow reasoning before the short answer.
         candidate.update(max_tokens=512, reasoning_effort="low")
     from ouroboros.openrouter_attribution import disable_context_compression
 
@@ -502,16 +583,13 @@ def probe_provider_readiness(
 
         if provider == "openai-compatible":
             from ouroboros.llm_ollama import OllamaProgramChanged, chat_ollama, is_ollama
-            from ouroboros.utils import transport_no_proxy
             target["settings_test"] = True
-            no_proxy = transport_no_proxy()
-            if is_ollama(target, no_proxy=no_proxy, before_send=True):
+            if is_ollama(target, before_send=True):
                 try:
                     with (_probe_scope("provider_test"), owner_action_calls(),
                           model_call_scope(model, test_timeout=timeout)):
                         chat_ollama(target, candidate["messages"], None, "none", PROVIDER_TEST_MAX_TOKENS, "auto",
-                                    no_proxy=no_proxy, timeout=timeout,
-                                    window=client.configured_window(target, settings))
+                                    timeout=timeout, window=client.configured_window(target, settings))
                     return {"ok": True, "status_code": 200, "exception_type": ""}
                 except OllamaProgramChanged:
                     pass
@@ -523,7 +601,9 @@ def probe_provider_readiness(
             remote_client = client._new_remote_client(target)
 
             def send_openai(payload):
-                scoped = remote_client.with_options(timeout=timeout)
+                from ouroboros.net_transport import bind_openai_headers
+
+                scoped = bind_openai_headers(remote_client.with_options(timeout=timeout), target)
                 if "input" in payload:  # the connection's Responses API
                     return scoped.responses.create(**payload)
                 return scoped.chat.completions.create(**payload)
@@ -542,10 +622,10 @@ def probe_provider_readiness(
 
             def send_anthropic(payload):
                 from ouroboros.llm_attempt import processing_contract_headers
-                from ouroboros.net_transport import requests_verify_kwargs
+                from ouroboros.net_transport import answer_hook, requests_verify_kwargs
                 response = requests.post(
                     url, headers={**headers, **processing_contract_headers(target, payload)}, json=payload, timeout=float(timeout),
-                    **requests_verify_kwargs(),
+                    hooks=answer_hook(follows_redirects=True), **requests_verify_kwargs(),
                 )
                 response.raise_for_status()
                 return response
@@ -559,16 +639,18 @@ def probe_provider_readiness(
             remote_client = client._new_gigachat_client(target, timeout=timeout, max_retries=0)
 
             def send_gigachat(payload):
-                return remote_client.chat(payload)
+                from ouroboros.llm_gigachat import observe_model_posts
+
+                return observe_model_posts(remote_client).chat(payload)
 
             dispatch = send_gigachat
 
         else:
             raise ValueError("unsupported provider route")
 
-        from ouroboros.kimi_code import is_kimi_code
+        from ouroboros.kimi_code import is_kimi_code, is_kimi_profile
 
-        if is_kimi_code(target):  # the provider-native ID its short request names, shown to the owner after Test
+        if is_kimi_profile(target) or is_hopscotch_target(target):
             physical = dispatch
 
             def dispatch(payload):
@@ -578,18 +660,26 @@ def probe_provider_readiness(
         with owner_action_calls():
             response, candidate = _send_probe(target, candidate, dispatch, modes, timeout=timeout)
         responses = "input" in candidate
-        expected = target["resolved_model"] if is_kimi_code(target) else ""
-        if not _valid_completion_envelope(response, provider, responses=responses, expected_model=expected):
+        expected = target["resolved_model"] if is_kimi_profile(target) else ""
+        hopscotch_glm = zai_dialect(target)
+        # The ordinary envelope check accepts a message object even at the short probe's token cutoff.
+        if is_hopscotch_target(target) and _hopscotch_completion_failed(_plain(response)):
+            raise ProbeToolTestFailed("Hopscotch reported a failed completion")
+        if not _valid_completion_envelope(response, provider, responses=responses, expected_model=expected,
+                                          require_generated_text=hopscotch_glm):
             if expected:
+                service = "Kimi Code" if is_kimi_code(target) else "Kimi Open Platform"
                 payload = _plain(response)
                 if _response_failed(payload):
-                    raise ProbeToolTestFailed("Kimi Code reported a failed completion")
+                    raise ProbeToolTestFailed(f"{service} reported a failed completion")
                 reported = payload.get("model") if isinstance(payload, dict) else None
                 if reported != expected:
                     label = _model_label(reported, target)
-                    raise ProbeToolTestFailed(f"Kimi Code returned a different model: {label}" if label else
-                                              "Kimi Code did not confirm the chosen model")
-                raise ProbeToolTestFailed("The chosen Kimi Code model returned no completion text or reasoning")
+                    raise ProbeToolTestFailed(f"{service} returned a different model: {label}" if label else
+                                              f"{service} did not confirm the chosen model")
+                raise ProbeToolTestFailed(f"The chosen {service} model returned no completion text or reasoning")
+            if hopscotch_glm:
+                raise ProbeToolTestFailed("Hopscotch returned no usable completion text or reasoning")
             raise ProbeEnvelopeError("provider returned no completion envelope")
         if "tools" in candidate and (reason := _tool_test_result(_plain(response), responses)):
             raise ProbeToolTestFailed(reason)
@@ -631,7 +721,7 @@ def upstream_transport_reachable(llm: Any, model: str, *, timeout: float, use_lo
     from ouroboros.deadline_utils import parse_deadline_ts
     from ouroboros.utils import utc_now_iso
     from ouroboros.provider_models import claudexor_engine_kwargs, parse_claudexor_model, provider_for_model
-    from ouroboros.transport_custody import is_loopback_base_url
+    from ouroboros.loopback_http import is_loopback_base_url
     try:
         if use_local:
             from ouroboros.server_window import owned_local_server_ready
@@ -681,14 +771,11 @@ def upstream_transport_reachable(llm: Any, model: str, *, timeout: float, use_lo
         # Metadata carries no cognitive in-flight lease. Reuse the ordinary
         # connection allowance for every HEAD phase, not the LLM read window.
         timeout = min(float(timeout), float(llm._no_proxy_timeout(timeout).connect))
-        from ouroboros.net_transport import model_read_client_options, proxy_may_answer
+        from ouroboros.net_transport import model_read_client_options
         from ouroboros.opencode_go import go_client_headers
-        # The send's route and trust, a loopback alias absent from NO_PROXY included; without the flag the probe's
-        # former options, which mount no proxy. The client's own mount decides whether a plaintext proxy answers.
-        options = model_read_client_options(target)
-        with httpx.Client(timeout=timeout, follow_redirects=False, **options) as client:
-            if options["trust_env"] and proxy_may_answer(client, url):
-                return {}
+        # The send's way, but a plaintext question goes past the proxy, which could answer it for the server.
+        with httpx.Client(timeout=timeout, follow_redirects=False, mounts={"http://": None},
+                          **model_read_client_options(target)) as client:
             from ouroboros.llm_ollama import _gate
             known_ollama = _gate(target, before_send=False) is True
             if loopback or known_ollama:

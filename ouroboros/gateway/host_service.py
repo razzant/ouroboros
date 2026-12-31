@@ -14,6 +14,7 @@ import os
 import pathlib
 import threading
 import time
+import uuid
 from collections import defaultdict, deque
 from contextlib import ExitStack, suppress
 from typing import Any, Callable, Deque, Dict, Optional
@@ -29,7 +30,8 @@ from ouroboros.deployment_extensions import admission_refusal
 from ouroboros.event_bus import get_global_event_bus
 from ouroboros.config import WS_RELAY_BURST, WS_RELAY_REFILL_PER_SEC
 from ouroboros.gateway._helpers import run_sync_to_completion
-from ouroboros.server_control import dispatch_accepted_restart, pin_panic_root
+from ouroboros.owner_commands import read_command
+from ouroboros.server_control import dispatch_accepted_restart, loaded_bridge, pin_panic_root
 from ouroboros import chat_uploads, starlette_backport
 from ouroboros.chat_uploads import store_upload
 from ouroboros.presence_delivery import (
@@ -39,7 +41,8 @@ from ouroboros.skill_loader import (
     find_skill,
     grant_status_for_skill,
 )
-from ouroboros.utils import append_jsonl, atomic_write_json, read_json_dict, utc_now_iso
+from ouroboros.telegram_owner_bot import accepted_private_attachment_route
+from ouroboros.utils import append_jsonl, read_json_dict, update_json_locked, utc_now_iso
 
 log = logging.getLogger(__name__)
 _json_error = lambda message, status=500: JSONResponse({"ok": False, "error": message}, status_code=status)
@@ -220,11 +223,13 @@ class HostServiceContext:
         self.rate_limiter = _RateLimiter(on_burst_end=self._ws_relay_burst_ended)
         self._inflight: Dict[str, int] = defaultdict(int)
         self._inflight_lock = threading.Lock()
-        # Auth and pre-turn Presence reads may both precede turn reservation.
-        # Bound their combined occupancy of the shared default executor; queued
-        # requests hold no thread, and physical completion returns the permit.
+        # Short Host reads and incoming turns each bound their occupancy of the
+        # shared executor, four workers at most. Queued requests hold no thread.
         self._auth_capacity = threading.BoundedSemaphore(2)
-        self._counter_lock = threading.Lock()
+        self._intake_capacity = threading.BoundedSemaphore(2)
+        # A wake's money question, late holder and dispatch take their own permits
+        # and threads: a slow ledger holds neither hearing nor that executor (#5597).
+        self._wake_capacity = threading.BoundedSemaphore(2)
         self.presence_deliveries = PresenceDeliveryRecorder(self.data_dir)
         from ouroboros.presence_runner import PresenceTurnExecutions
 
@@ -267,9 +272,7 @@ class HostServiceContext:
             log.debug("Failed to record host_service_ws_relay_dropped event", exc_info=True)
 
     def _default_bridge(self) -> Any:
-        from supervisor.message_bus import try_get_bridge
-
-        bridge = try_get_bridge()
+        bridge = loaded_bridge()
         if bridge is None:
             raise RuntimeError("message bridge is not initialized")
         return bridge
@@ -330,11 +333,9 @@ class HostServiceContext:
     ) -> None:
         """``loaded``: the skill an admission check just read, so both answer for one content hash."""
         loaded = loaded if loaded is not None else find_skill(self.data_dir, skill_name)
-        if loaded is not None:
-            status = grant_status_for_skill(self.data_dir, loaded)
-            granted = set(status.get("granted_permissions") or [])
-        else:
+        if loaded is None:
             raise HostServiceAuthError(f"skill {skill_name!r} is not installed")
+        granted = set(grant_status_for_skill(self.data_dir, loaded).get("granted_permissions") or [])
         if permission.startswith("subscribe_event:"):
             topic = permission.split(":", 1)[1]
             declared = set(str(item or "").strip() for item in (loaded.manifest.subscribe_events or []))
@@ -359,49 +360,58 @@ class HostServiceContext:
     def allocate_internal_chat_id(self, skill_name: str, range_name: str) -> int:
         if range_name != "a2a":
             raise ValueError("unsupported internal chat id range")
-        counter_path = self.skills_state_dir / skill_name / "chat_id_counter.json"
-        with self._counter_lock:
-            data = read_json_dict(counter_path) or {}
-            next_id = int(data.get("next_chat_id") or A2A_CHAT_ID_MAX)
-            chat_id = next_id
+
+        def taken(data: Dict[str, Any]) -> Dict[str, Any]:
+            chat_id = int(data.get("next_chat_id") or A2A_CHAT_ID_MAX)
             if chat_id < A2A_CHAT_ID_MIN:
                 chat_id = A2A_CHAT_ID_MAX
-            atomic_write_json(
-                counter_path,
-                {
-                    "range_name": range_name,
-                    "last_chat_id": chat_id,
-                    "next_chat_id": chat_id - 1,
-                    "updated_at": utc_now_iso(),
-                },
-            )
-            return chat_id
+            return {"range_name": range_name, "last_chat_id": chat_id, "next_chat_id": chat_id - 1, "updated_at": utc_now_iso()}
+
+        # A count that was not read gives no number: the same one again would join two conversations.
+        return update_json_locked(self.skills_state_dir / skill_name / "chat_id_counter.json", taken,
+                                  strict_existing_dict=False)["last_chat_id"]
 
 
 async def _bounded_host_read(ctx: HostServiceContext, operation: Callable[[], Any]) -> Any:
-    """Keep pre-reservation disk work off-loop without filling the shared executor."""
-    while not ctx._auth_capacity.acquire(blocking=False):
+    """Keep authentication and current outbox policy off-loop, clear of turn intake."""
+    return await _bounded(ctx._auth_capacity, operation)
+
+
+async def _bounded_intake(ctx: HostServiceContext, operation: Callable[[], Any]) -> Any:
+    """Bound turn preparation, capture, hearing and response reads apart from other Host requests."""
+    return await _bounded(ctx._intake_capacity, operation)
+
+
+async def _bounded_wake(ctx: HostServiceContext, operation: Callable[[], Any]) -> Any:
+    """A waking arrival's money question and dispatch, or a call's opening: permits and threads of their own,
+    never a worker of the loop's shared executor (``on_own_thread``, #5597)."""
+    return await _bounded(ctx._wake_capacity, operation, own_thread=True)
+
+
+async def _bounded(permits: Any, operation: Callable[[], Any], *, own_thread: bool = False) -> Any:
+    while not permits.acquire(blocking=False):
         await asyncio.sleep(0.01)
     try:
-        work = asyncio.get_running_loop().run_in_executor(None, operation)
+        loop = asyncio.get_running_loop()
+        work = loop.create_task(on_own_thread(operation)) if own_thread else loop.run_in_executor(None, operation)
     except BaseException:
-        ctx._auth_capacity.release()
+        permits.release()
         raise
-    # A disconnected caller must not release a permit while its worker still runs.
-    work.add_done_callback(lambda _done: ctx._auth_capacity.release())
+    # A disconnected caller must not release a permit while its worker still runs, nor leave its failure unread.
+    work.add_done_callback(lambda done: (permits.release(), done.cancelled() or done.exception()))
     return await asyncio.shield(work)
 
 
 async def _authenticated(
     ctx: HostServiceContext, raw_token: str, permission: str = "", *, allow_watch_sign_in: bool = False,
+    intake: bool = False, urgent: bool = False,
 ) -> tuple[str, Dict[str, Any]]:
     """Resolve the request's skill (and one grant) off the event loop.
 
     Token discovery reads every registered skill's token, review, enablement and grants
     from disk; inline, one slow walk stalled every request on the loop the owner's API
     shares. It is short read-only work, so the default executor serves it: Presence turns
-    no longer wait there (``presence_runner.PresenceTurnExecutions``).
-    """
+    no longer wait there (``presence_runner.PresenceTurnExecutions``). ``urgent`` (Panic's door): on its own thread."""
 
     def resolve() -> tuple[str, Dict[str, Any]]:
         from ouroboros.skill_token import is_watch_token, watch_sign_in_scope
@@ -418,7 +428,9 @@ async def _authenticated(
             ctx.require_permission(skill_name, token_payload, permission)
         return skill_name, token_payload
 
-    return await _bounded_host_read(ctx, resolve)
+    if urgent:
+        return await on_own_thread(resolve)
+    return await (_bounded_intake if intake else _bounded_host_read)(ctx, resolve)
 
 
 def _token_from_websocket(websocket: WebSocket) -> str:
@@ -465,6 +477,7 @@ async def _api_identity(request: Request) -> JSONResponse:
     name, description = await asyncio.to_thread(_identity_facts, ctx)
     from ouroboros.places import WAKE_FACTS
     from ouroboros.presence_continuation import CONTINUATION_VERSION, CONTINUATION_VERSIONS
+    from ouroboros.presence_events import STOP_AFTER
     from ouroboros.presence_history import HISTORY_IMPORT_VERSION, SOURCE_ORDER_VERSION
     from ouroboros.presence_owner_contact import MAIN_CONTACT_VERSION
     from ouroboros.presence_recovery import WORK_OUTPUT_VERSION
@@ -478,6 +491,7 @@ async def _api_identity(request: Request) -> JSONResponse:
                          "presence_delivery_version": DELIVERY_VERSION, "places_version": 1,
                          "presence_continuation_version": CONTINUATION_VERSION,
                          "presence_continuation_versions": list(CONTINUATION_VERSIONS),
+                         "presence_stop_after": list(STOP_AFTER),
                          "presence_main_contact_version": MAIN_CONTACT_VERSION,
                          "presence_work_output_version": WORK_OUTPUT_VERSION,
                          "presence_history_import_version": HISTORY_IMPORT_VERSION,
@@ -487,6 +501,7 @@ async def _api_identity(request: Request) -> JSONResponse:
                          "presence_explicit_completion": 1,
                          "presence_reaction_context": 1,
                          "presence_change_context": 1,
+                         "presence_undelivered_return": 1,  # a tool's undelivered message goes back to who sent it
                          "presence_identity": 1,
                          "presence_attention_version": ATTENTION_VERSION,
                          "late_result_version": LATE_RESULT_VERSION,
@@ -526,6 +541,11 @@ async def _api_allocate_internal(request: Request) -> JSONResponse:
     return JSONResponse({"ok": True, "chat_id": chat_id})
 
 
+def _not_accepted(error: str, status: int = 503, **facts: Any) -> JSONResponse:
+    """A refusal made before this request wrote or started anything: the same request can be sent again."""
+    return JSONResponse({"ok": False, "error": error, "code": "not_accepted", **facts}, status_code=status)
+
+
 async def _api_chat_inject(request: Request) -> JSONResponse:
     """Inject one owner-channel message; correlate it when the caller names it.
 
@@ -535,45 +555,53 @@ async def _api_chat_inject(request: Request) -> JSONResponse:
     SAME message (same id, same text, same skill) REJOINS the accepted operation
     instead of enqueueing a second one; a different message under a reused id
     is refused (409), never mistaken for a replay. Without an id the historical
-    envelope is byte-identical.
+    envelope is byte-identical, except that a forward gets a name from the host.
     """
     ctx: HostServiceContext = request.app.state.host_service_context
     try:
-        skill_name, _token_payload = await _authenticated(ctx, request.headers.get("x-skill-token", ""), "inject_chat")
+        skill_name, token_payload = await _authenticated(ctx, request.headers.get("x-skill-token", ""), "inject_chat", urgent=True)
     except HostServiceAuthError as exc:
         return _json_error(str(exc), 403)
+    bridge = None  # this service serves before the chat opens
+    with suppress(RuntimeError):
+        bridge = ctx.bridge_getter()
     try:
         payload = await request.json()
         panic_text = str(payload.get("text") or payload.get("image_caption") or "")
-        is_panic = panic_text.strip().lower().startswith("/panic")
-        from ouroboros.panic_source import source_evidence
-        from ouroboros.server_control import PANIC_UNCONFIRMED, panic_input_confirmed, request_panic
-        if is_panic and request_panic(
-            ctx.bridge_getter(), panic_text, source=f"skill:{skill_name}", data_dir=ctx.data_dir,
-            user_id=int(payload.get("user_id") or 0), chat_id=int(payload.get("chat_id") or 0),
-            evidence=source_evidence(request, "telegram" if skill_name == "telegram" else "host_service", skill_name=skill_name),
-        ):
+        if read_command(panic_text).name == "/panic":  # nothing is loaded for it, as at every door
+            from ouroboros.server_control import PANIC_UNCONFIRMED, panic_input_confirmed, request_panic
+            ask = functools.partial(
+                request_panic, bridge, panic_text, source=f"skill:{skill_name}", data_dir=ctx.data_dir,
+                startup_owner_command=getattr(request.app.state, "startup_owner_command", None),
+                user_id=int(payload.get("user_id") or 0), chat_id=int(payload.get("chat_id") or 0),
+                evidence={"ingress": "telegram" if skill_name == "telegram" else "host_service", "skill_name": skill_name,
+                          "peer": {"address": request.client}})
+            stops = ask() if bridge is not None else await on_own_thread(ask)  # before the chat it reads the saved pair
+            if not stops:
+                return (_not_accepted("the owner is not known yet") if stops is None else
+                        _json_error("Panic emergency owner unavailable or sender not authorized.", 503))
             if await panic_input_confirmed(data_dir=ctx.data_dir):  # 202 only once its stop is saved (#5015)
                 return JSONResponse({"ok": True, "status": "accepted"}, status_code=202)
             # Its stop runs. Never code not_accepted: a skill resends only an attempt the host did not record.
             return JSONResponse({"ok": False, "error": PANIC_UNCONFIRMED, "code": "panic_unconfirmed"}, status_code=503)
-        if is_panic:
-            return _json_error("Panic emergency owner unavailable or sender not authorized.", 503)
     except json.JSONDecodeError:
         return _json_error("invalid json", 400)
     except Exception as exc:
         return _json_error(str(exc), 500)
+    if bridge is None:
+        return _not_accepted("the chat is not open yet")
     if not ctx.rate_limiter.allow(f"{skill_name}:inject"):
-        return _json_error("rate limit exceeded", 429)
+        return _not_accepted("rate limit exceeded", 429)
     if not ctx._enter_inflight(skill_name):
-        return _json_error("too many in-flight inject requests", 429)
+        return _not_accepted("too many in-flight inject requests", 429)
     subscription_id = ""
     pending_uploads = ExitStack()
     try:
-        from ouroboros.task_status import SETTLED_STATUSES
-
         from ouroboros.chat_references import (ReplyExcerptNotAuthored, ReplyExcerptUnavailable, ingress_reply,
                                                reply_identity, same_reply)
+        from ouroboros.places import forwarded_message
+        from ouroboros.task_status import SETTLED_STATUSES
+        from supervisor.message_ingress import NotAccepted, dispatch_facts, ui_control_fact
 
         try:
             requested_reply = reply_identity(payload)
@@ -582,6 +610,9 @@ async def _api_chat_inject(request: Request) -> JSONResponse:
         text = str(payload.get("text") or "")
         image_caption = str(payload.get("image_caption") or "")
         client_message_id = str(payload.get("client_message_id") or "").strip()[:128]
+        transport = payload["transport"] if isinstance(payload.get("transport"), dict) else {}
+        if not client_message_id and forwarded_message(transport.get("message")):
+            client_message_id = f"forward-{uuid.uuid4().hex}"  # named, its accepted row tells a running work whose words it holds
         chat_id = int(payload.get("chat_id") or 0)
         if _inline_image_too_large(payload):  # refused on its encoded length, before any decode or queue
             return _json_error(f"image_base64: at most {_INLINE_IMAGE_MAX // (1024 * 1024)} MiB per image", 413)
@@ -605,14 +636,7 @@ async def _api_chat_inject(request: Request) -> JSONResponse:
             try:
                 accepted = await asyncio.to_thread(_accepted_inbound, ctx, chat_id, client_message_id)
             except (StoreBusy, StoreMigrating):
-                from ouroboros.chat_references import exact_reply_ingress
-
-                if not (payload.get("reply_to") and exact_reply_ingress(
-                    ctx.data_dir, f"skill:{skill_name}", chat_id, client_message_id, payload.get("transport")
-                )):
-                    raise
-                return JSONResponse({"ok": False, "error": "the store was busy before this attempt was accepted",
-                                     "code": "not_accepted", **correlated}, status_code=503)
+                return _not_accepted("the store was busy before this attempt was accepted", **correlated)
             inbound = accepted.row if accepted is not None else None
             if inbound is not None:
                 if str(inbound.get("source") or "") != f"skill:{skill_name}":
@@ -635,8 +659,6 @@ async def _api_chat_inject(request: Request) -> JSONResponse:
                     })
                 # A dispatch still owed (the acceptor died before the handoff): the named ingress below
                 # hands it over, once; anything else rejoins.
-                from supervisor.message_ingress import dispatch_facts
-
                 facts = dispatch_facts(inbound, ctx.data_dir)
                 rejoined = facts is None or facts["state"] != "pending"
         metadata: dict[str, Any] = {}
@@ -662,8 +684,6 @@ async def _api_chat_inject(request: Request) -> JSONResponse:
                     metadata["reply_reference"] = await asyncio.to_thread(ingress_reply, ctx.data_dir, metadata)
                 except ValueError as exc:
                     return _json_error(str(exc), 400)
-        from supervisor.message_ingress import ui_control_fact
-
         try:  # a skill's control (an inline button) composed this text: the press is the owner's, not the words
             control = ui_control_fact(payload.get("ui_control"), pressed_at=utc_now_iso(), owner_text=False)
         except ValueError as exc:
@@ -672,7 +692,6 @@ async def _api_chat_inject(request: Request) -> JSONResponse:
             return _json_error("ui_control cannot name a client_message_id: a press is not an owner message", 400)
         if control:
             metadata["ui_control"] = control
-        bridge = ctx.bridge_getter()
         response_event: asyncio.Event = asyncio.Event()
         response_holder: dict[str, str] = {}
         if wait_for_response and not client_message_id:
@@ -692,27 +711,32 @@ async def _api_chat_inject(request: Request) -> JSONResponse:
                 image_base64=inline,
                 image_mime=image_mime,
                 image_caption=image_caption,
-                transport=payload.get("transport") if isinstance(payload.get("transport"), dict) else {},
+                transport=transport,
                 **({"task_metadata": metadata} if metadata else {}),
                 **({"client_message_id": client_message_id} if client_message_id else {}),
             )
             if client_message_id:
                 from supervisor.message_bus import accept_local_message
-                from supervisor.message_ingress import NotAccepted
+
+                def verify_skill():  # asked by the acceptance: a token refused by then confers no recipient
+                    with suppress(HostServiceAuthError):
+                        return ctx._assert_active_token(skill_name, token_payload)
 
                 try:
                     _, rejoined = await run_sync_to_completion(
                         accept_local_message, bridge, ctx.data_dir, text,
                         retain_inputs=pending_uploads.pop_all,
-                        dispatch=functools.partial(dispatch_accepted_restart, bridge), **message,
+                        dispatch=functools.partial(dispatch_accepted_restart, bridge),
+                        recipient=functools.partial(
+                            accepted_private_attachment_route, ctx.data_dir, skill_name, payload, refs, verify_skill),
+                        **message,
                     )
                 except (ReplyExcerptNotAuthored, ReplyExcerptUnavailable) as exc:
                     return _json_error(str(exc), 400)  # the unnamed path's answer; 409 stays an id conflict
                 except ValueError as exc:
                     return _json_error(str(exc), 409)
-                except NotAccepted as exc:  # this attempt wrote nothing: the caller may send it again
-                    return JSONResponse({"ok": False, "error": str(exc), "code": "not_accepted", **correlated},
-                                        status_code=503)
+                except NotAccepted as exc:
+                    return _not_accepted(str(exc), **correlated)
             else:
                 # Custody passes BEFORE the handoff: dispatch may enqueue and then raise, so from
                 # here a failure is unknown. The copies stay (an orphan at worst), never deleted
@@ -736,10 +760,7 @@ async def _api_chat_inject(request: Request) -> JSONResponse:
             if remaining <= 0:
                 # The work keeps running; the ref lets the caller recover its
                 # late answer through /chat/operations (#667).
-                return JSONResponse(
-                    {"ok": False, "error": "timed out waiting for response", **correlated},
-                    status_code=504,
-                )
+                return JSONResponse({"ok": False, "error": "timed out waiting for response", **correlated}, status_code=504)
             try:
                 if await request.is_disconnected():
                     return JSONResponse({"ok": False, "error": "client disconnected", **correlated}, status_code=499)
@@ -753,11 +774,11 @@ async def _api_chat_inject(request: Request) -> JSONResponse:
         log.debug("Host service chat inject failed", exc_info=True)
         return _json_error(str(exc), 500)
     finally:
-        if subscription_id:
-            try:
-                ctx.bridge_getter().unsubscribe_response(subscription_id)
-            except Exception:
-                log.debug("Failed to unsubscribe host-service response callback", exc_info=True)
+        try:
+            if subscription_id:
+                bridge.unsubscribe_response(subscription_id)
+        except Exception:
+            log.debug("Failed to unsubscribe host-service response callback", exc_info=True)
         try:
             pending_uploads.close()
         except OSError:
@@ -935,6 +956,7 @@ from ouroboros.gateway.host_service_places import (  # noqa: E402
     _api_presence_place as _api_presence_place,
     _presence_work_view as _presence_work_view,
     host_service_context,
+    on_own_thread,
 )
 
 
@@ -953,11 +975,11 @@ async def _api_chat_decision(request: Request) -> JSONResponse:
     """
     ctx: HostServiceContext = request.app.state.host_service_context
     try:
-        skill_name, _token_payload = await _authenticated(ctx, request.headers.get("x-skill-token", ""), "inject_chat")
+        skill_name, token_payload = await _authenticated(ctx, request.headers.get("x-skill-token", ""), "inject_chat")
     except HostServiceAuthError as exc:
         return _json_error(str(exc), 403)
     if not ctx.rate_limiter.allow(f"{skill_name}:decision"):
-        return _json_error("rate limit exceeded", 429)
+        return _not_accepted("rate limit exceeded", 429)
     try:
         body = await request.json()
     except Exception:
@@ -982,8 +1004,9 @@ async def _api_chat_decision(request: Request) -> JSONResponse:
                 except ValueError as exc:
                     return _json_error(str(exc), 400)
             try:  # an ordinary answer's call stays as it was
-                status, payload = await answer_decision(ctx.data_dir, body, source=source, request=request,
-                                                        **({"attachments": refs} if refs is not None else {}))
+                status, payload = await answer_decision(ctx.data_dir, body, source=source, request=request, **(
+                    {"attachments": refs, "verify_skill": functools.partial(ctx._assert_active_token, skill_name, token_payload)}
+                    if refs is not None else {}))
             finally:  # even after a raise or cancellation here, the record alone decides the copies' fate
                 if refs:
                     decided = True
@@ -1029,7 +1052,7 @@ async def _api_ui_language(request: Request) -> JSONResponse:
     except HostServiceAuthError as exc:
         return _json_error(str(exc), 403)
     if not ctx.rate_limiter.allow(f"{skill_name}:language"):
-        return _json_error("rate limit exceeded", 429)
+        return _not_accepted("rate limit exceeded", 429)
     try:
         body = await request.json()
     except Exception:

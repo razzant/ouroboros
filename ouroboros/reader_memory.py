@@ -3,7 +3,8 @@
 The gateway supplies the installation data root and admits access. The only
 addresses here are a fixed document name, a global knowledge topic, or a
 Chronicle record ID. The list searches navigation metadata; find within a
-selected document is a reader operation. No reader seeds or updates a store.
+selected document is a reader operation. No reader writes memory. On name-only
+storage ChronicleStore's standard locked read may maintain its derived index.
 """
 from __future__ import annotations
 
@@ -21,9 +22,10 @@ import unicodedata
 from ouroboros import chronicle_store, config, knowledge
 from ouroboros.chronicle_store import ChronicleStore, STORY_KINDS
 from ouroboros.contracts.plugin_api import MemoryReadError
-from ouroboros.memory_inventory import record_byline
+from ouroboros.memory import Memory, render_scratchpad_markdown
+from ouroboros.memory_inventory import period_text, quoted, record_byline, transfer_words
 from ouroboros.memory_reader import _file_path
-from ouroboros.redaction import redact_call_projection
+from ouroboros import redaction
 
 
 _CORE = {
@@ -36,6 +38,7 @@ _CHRONICLE_KINDS = (*STORY_KINDS, "telling")
 _CHRONICLE_EMPTY = "No Chronicle records have been saved yet."
 _CHRONICLE_UNAVAILABLE = "The Chronicle index is missing or out of date. Try again after a normal Chronicle read or publication."
 _NOTES_UNAVAILABLE = "The global knowledge shelf could not be read completely."
+_MASKED_ADDRESS = "Some document addresses were hidden because they contain sensitive values."
 _PAGE = 32  # examined records per collection; sparse search pages may contain a continuation but no matches
 _NOTE_MARK = re.compile(r"[a-f0-9]{64}")
 
@@ -58,18 +61,20 @@ def _note_mark(topic: str) -> str:
     return sha256(topic.encode("utf-8", errors="surrogatepass")).hexdigest()
 
 
-def _cursor_read(cursor: str, query: str) -> tuple[int | None, str | None]:
+def _cursor_read(cursor: str, bound: str, group: str) -> tuple[int | None, str | None]:
+    has_chronicle = group in ("", "Chronicle")
+    has_notes = group in ("", "Knowledge", "People")
     if cursor == "":
-        return 0, ""
+        return 0 if has_chronicle else None, "" if has_notes else None
     if not isinstance(cursor, str) or len(cursor) > 240:
         raise ValueError("Invalid memory cursor.")
     try:
-        version, bound, chronicle, notes = json.loads(cursor)
+        version, search, chronicle, notes = json.loads(cursor)
     except (TypeError, ValueError):
         raise ValueError("Invalid memory cursor.") from None
-    if (version != "m1" or bound != _note_mark(query)
-            or (chronicle is not None and (type(chronicle) is not int or not 0 <= chronicle < (1 << 63)))
-            or (notes is not None and not (isinstance(notes, str) and _NOTE_MARK.fullmatch(notes)))
+    if (version != "m2" or search != bound
+            or (chronicle is not None and not (has_chronicle and type(chronicle) is int and 0 < chronicle < (1 << 63)))
+            or (notes is not None and not (has_notes and isinstance(notes, str) and _NOTE_MARK.fullmatch(notes)))
             or (chronicle is None and notes is None)):
         raise ValueError("Invalid memory cursor for this search.")
     return chronicle, notes
@@ -123,15 +128,37 @@ def _chronicle_title(record: dict) -> str:
     metadata = record.get("metadata") or {}
     for value in (metadata.get("title"), metadata.get("label")):
         if isinstance(value, str) and value.strip():
-            return value
+            return quoted(value) if metadata.get("transfer") else value
     text = str(record.get("text") or "").lstrip()
     return text.split("\n", 1)[0].lstrip("# ").strip() or str(record["kind"]).capitalize()
 
 
+def _record_state(record: dict) -> str:
+    facts = []
+    metadata = record.get("metadata") or {}
+    if record.get("kind") == "gap" or metadata.get("legacy_type") in ("gap", "cursor_gap"):
+        facts.append("Source gap")
+    if status := record.get("status"):
+        facts.append(status.capitalize())
+    if record.get("kind") == "account":
+        facts.append("Selected" if (record.get("selection") or {}).get("shown") else "Not selected")
+    if record.get("held_by"):
+        facts.append("Retold")
+    if record.get("folded_into"):
+        facts.append("Folded into a part")
+    if record.get("corrections"):
+        facts.append("Corrected")
+    return " · ".join(facts)
+
+
 def _chronicle_item(record: dict) -> dict:
     kind = str(record["kind"]).capitalize()
+    if record["kind"] == "legacy":
+        origin = "Transferred" if (record.get("metadata") or {}).get("transfer") else "Legacy"
+        kind = f"{origin} · Entry {record['sequence']}"
+    room = f" · Room {record['room_id']}" if record.get("room_id") else ""
     row = _item("record:" + record["id"], _chronicle_title(record),
-                f"{kind} · {record_byline(record)}", "Chronicle")
+                f"{kind}{room} · {record_byline(record)}", "Chronicle", detail=_record_state(record))
     ts = record.get("ts")
     if isinstance(ts, str):
         try:
@@ -146,7 +173,7 @@ def _chronicle_item(record: dict) -> dict:
 def _chronicle_page(root: Path, after: int) -> tuple[list[dict], int | None, str]:
     try:
         store = _chronicle(root)
-        rows = store.records(kinds=_CHRONICLE_KINDS, after_seq=after, limit=_PAGE + 1) if store else []
+        rows = store.interpreted(kinds=_CHRONICLE_KINDS, after_seq=after, limit=_PAGE + 1, sources=False) if store else []
     except (OSError, sqlite3.Error, ValueError, RuntimeError):
         return ([_item("chronicle", "Chronicle", "Records unavailable", "Chronicle")] if not after else [],
                 None, _CHRONICLE_UNAVAILABLE)
@@ -166,7 +193,7 @@ def _shelf(root: Path) -> knowledge.KnowledgeAddress:
 
 def _topic(value: str) -> str:
     if (not value or any(ord(char) < 32 for char in value)
-            or (os.name == "nt" and ":" in value)  # drive paths and alternate streams are not topics
+            or (os.name == "nt" and (":" in value or value.lower() in ("index-full", "_index")))
             or knowledge.sanitize_topic(value) != value):
         raise ValueError("Invalid global knowledge topic.")
     return value
@@ -184,12 +211,13 @@ def _note_item(row: dict, topic: str) -> dict:
     status = ("Source unavailable" if row.get("read_error") else
               "Metadata unavailable" if row.get("parse_error") or row.get("archive_error") else
               "Archived" if row.get("state") == "archived" else "")
+    summary = row.get("summary") if isinstance(row.get("summary"), str) else ""
     return _item("note:" + topic, _note_title(row.get("title") or topic, topic), topic,
                  "People" if people else "Knowledge",
-                 detail=status or (row.get("summary") if isinstance(row.get("summary"), str) else "") or "")
+                 detail=" · ".join(filter(None, (status, summary))))
 
 
-def _note_page(root: Path, mark: str) -> tuple[list[dict], str | None, str]:
+def _note_page(root: Path, mark: str, group: str) -> tuple[list[dict], str | None, str]:
     try:
         shelf = _shelf(root)
         addrs = iter(knowledge._shelf_addresses(shelf, strict=True) or ())
@@ -212,18 +240,27 @@ def _note_page(root: Path, mark: str) -> tuple[list[dict], str | None, str]:
         except (OSError, UnicodeError, RuntimeError):
             row = {"read_error": True}
             gap = True
-        items.append(_note_item(row, topic))
+        item = _note_item(row, topic)
+        if not group or group == item["group"]:
+            items.append(item)
+        elif row.get("parse_error"):
+            gap = True  # a missing type could put this note on the other shelf
     return items, (_note_mark(page[_PAGE - 1][1]) if len(page) > _PAGE else None), _NOTES_UNAVAILABLE if gap else ""
 
 
-def list_items(drive: Path, *, query: str = "", cursor: str = "") -> dict:
+def list_items(drive: Path, *, query: str = "", cursor: str = "", group: str = "") -> dict:
     """One read-only page of available titles, matched against their navigation metadata."""
+    if group not in ("", "Core", "People", "Knowledge", "Chronicle"):
+        raise ValueError("Invalid memory group.")
     if not isinstance(query, str) or len(query) > 512 or "\x00" in query:
         raise ValueError("Invalid memory search.")
-    query = _fold(query.strip())
-    chronicle, notes = _cursor_read(cursor, query)
+    query = _fold(" ".join(query.split()))
+    bound = _note_mark(group + "\x00" + query)
+    chronicle, notes = _cursor_read(cursor, bound, group)
     root = Path(drive).resolve()
-    items = [_item(key, title, about, "Core") for key, (title, about) in _CORE.items()] if not cursor else []
+    items = []
+    if not cursor and group in ("", "Core"):
+        items.extend(_item(key, title, about, "Core") for key, (title, about) in _CORE.items())
     notices = []
     if chronicle is not None:
         shown, chronicle, notice = _chronicle_page(root, chronicle)
@@ -231,36 +268,61 @@ def list_items(drive: Path, *, query: str = "", cursor: str = "") -> dict:
         if notice:
             notices.append(notice)
     if notes is not None:
-        shown, notes, notice = _note_page(root, notes)
+        shown, notes, notice = _note_page(root, notes, group)
         items.extend(shown)
         if notice:
             notices.append(notice)
     result = []
-    for source, row in zip(items, redact_call_projection(items).value):
-        if row["id"] != source["id"] or not row["id"]:
+    # Mask the values, never the schema keys. Search before shortening display labels.
+    secrets = redaction.configured_secret_values(strict=True)
+    masked = redaction._call_projection([list(item.values()) for item in items], secrets)
+    for source, values in zip(items, masked.value):
+        row = dict(zip(source, values))
+        row["group"] = source["group"]  # a fixed navigation key, not authored text
+        if row["id"] != source["id"] or not _visible_address(source["id"], secrets):
             # Never return a sensitive address or a redacted ID that could open the wrong document.
-            if _NOTES_UNAVAILABLE not in notices:
-                notices.append(_NOTES_UNAVAILABLE)
+            if _MASKED_ADDRESS not in notices:
+                notices.append(_MASKED_ADDRESS)
             continue
-        for key in ("title", "subtitle", "detail"):
-            if key in row:
-                row[key] = _clean_label(row[key])
-        if not query or any(query in _fold(row.get(key, "")) for key in ("title", "subtitle", "detail", "group", "ts")):
+        if not query or any(query in _fold(" ".join(value.split())) for key, value in row.items() if key != "id"):
+            for key in ("title", "subtitle", "detail"):
+                if key in row:
+                    row[key] = _clean_label(row[key])
             result.append(row)
-    next_cursor = (json.dumps(["m1", _note_mark(query), chronicle, notes], separators=(",", ":"))
+    next_cursor = (json.dumps(["m2", bound, chronicle, notes], separators=(",", ":"))
                    if chronicle is not None or notes is not None else "")
     return {"items": result, "next_cursor": next_cursor, **({"notice": " ".join(notices)} if notices else {})}
 
 
-def _document(title: str, text: str, notice: str = "") -> dict:
-    masked = redact_call_projection({"title": title, "text": text})
+def _visible_address(item_id: str, secrets: tuple[str, ...]) -> bool:
+    # The prefix can change how a credential assignment is parsed. Check both spellings.
+    raw = item_id.partition(":")[2]
+    return not raw or redaction._call_projection(raw, secrets).value == raw
+
+
+def _document(secrets, title: str, text: str, notice: str = "") -> dict:
+    masked = redaction._call_projection([title, text, notice], secrets)
+    notice = masked.value[2]
     if masked.records:
         notice = (notice + " Sensitive values were masked.").strip()
-    masked.value["title"] = _clean_label(masked.value["title"])
-    return {**masked.value, **({"notice": notice} if notice else {})}
+    return {"title": _clean_label(masked.value[0]), "text": masked.value[1], **({"notice": notice} if notice else {})}
 
 
-def _core_document(root: Path, item_id: str) -> dict:
+def _scratchpad_blocks(parent: Path) -> str | None:
+    # Check the literal address before resolving it. Memory's normal accessors resolve
+    # symlinks, and load_scratchpad_blocks may create the writer's lock sidecar.
+    try:
+        path = _confined_file(parent / "scratchpad_blocks.json", parent)
+    except FileNotFoundError:
+        return None
+    blocks = Memory._read_scratchpad_blocks_unlocked(path, strict=True)
+    if not blocks:
+        return None
+    return render_scratchpad_markdown(blocks, journal_reader="memory/scratchpad_journal.jsonl",
+                                      journal_pointer=(parent / "scratchpad_journal.jsonl").is_file())
+
+
+def _core_document(root: Path, secrets, item_id: str) -> dict:
     title, _about = _CORE[item_id]
     try:
         if item_id == "constitution":
@@ -268,16 +330,18 @@ def _core_document(root: Path, item_id: str) -> dict:
             path = parent / "BIBLE.md"
         else:
             parent = root / "memory"
+            if item_id == "scratchpad" and (text := _scratchpad_blocks(parent)) is not None:
+                return _document(secrets, title, text)
             path, *_ = _file_path(root, item_id)
         text = _confined_file(path, parent).read_bytes().decode("utf-8")
     except FileNotFoundError:
         raise FileNotFoundError(f"{title} is unavailable.") from None
-    except (OSError, UnicodeError, MemoryReadError, RuntimeError):
+    except (OSError, ValueError, MemoryReadError, RuntimeError):
         raise RuntimeError(f"{title} cannot be read.") from None
-    return _document(title, text)
+    return _document(secrets, title, text)
 
 
-def _knowledge_document(root: Path, topic: str) -> dict:
+def _knowledge_document(root: Path, secrets, topic: str) -> dict:
     topic = _topic(topic)
     try:
         _shelf(root)
@@ -293,16 +357,24 @@ def _knowledge_document(root: Path, topic: str) -> dict:
         notices.append("This knowledge note is archived.")
     if note.parse_error or note.archive_error:
         notices.append("Some note metadata is unavailable; the retained text is shown.")
-    return _document(_note_title(note.title, topic), note.text, " ".join(notices))
+    document = _document(secrets, _note_title(note.title, topic), note.text, " ".join(notices))
+    if note.source and note.source.frontmatter_span:
+        # Use the parser's boundary only if still identifiable after masking.
+        # No independent rendering of the raw body: a mask may span the split.
+        header = note.source.text_at(note.source.frontmatter_span)
+        prefix = redaction._call_projection(header, secrets).value
+        if prefix and document["text"].startswith(prefix):
+            document["header_units"] = len(prefix.encode("utf-16-le")) // 2
+    return document
 
 
-def _chronicle_document(root: Path, ident: str) -> dict:
+def _chronicle_document(root: Path, secrets, ident: str) -> dict:
     try:
         store = _chronicle(root)
         if not ident:
             has_records = store and store.records(kinds=_CHRONICLE_KINDS, limit=1)
             text = "Choose a record from the Chronicle list." if has_records else _CHRONICLE_EMPTY
-            return _document("Chronicle", text)
+            return _document(secrets, "Chronicle", text)
         if store is None:
             raise FileNotFoundError
         row = store.document(ident)
@@ -310,13 +382,19 @@ def _chronicle_document(root: Path, ident: str) -> dict:
         raise
     except (OSError, sqlite3.Error, ValueError, RuntimeError):
         if not ident:
-            return _document("Chronicle", _CHRONICLE_UNAVAILABLE)
+            return _document(secrets, "Chronicle", _CHRONICLE_UNAVAILABLE)
         raise RuntimeError(_CHRONICLE_UNAVAILABLE) from None
-    status = row.get("status")
-    notice = f"Record status: {status}." if status in {"draft", "candidate", "rejected"} else ""
-    if row.get("kind") == "gap":
-        notice = "The Chronicle retained a source gap here."
-    return _document(_chronicle_title(row), row["current_text"], notice)
+    notices = []
+    if state := _record_state(row):
+        notices.append(state + ".")
+    metadata = row.get("metadata") or {}
+    if gap := metadata.get("source_gap"):
+        notices.append(quoted(gap))
+    if transfer := transfer_words(row):
+        notices.extend((record_byline(row), transfer, period_text(metadata.get("stated_period"), " (stated by its source)")))
+    if row.get("kind") in ("account", "telling", "part"):
+        notices.append("Publication history, not the current story. Changes to source records are not checked here.")
+    return _document(secrets, _chronicle_title(row), row["current_text"], " ".join(notices))
 
 
 def read_item(drive: Path, item_id: str) -> dict:
@@ -324,13 +402,16 @@ def read_item(drive: Path, item_id: str) -> dict:
     if not isinstance(item_id, str) or not item_id or len(item_id) > 4096:
         raise ValueError("Invalid memory document ID.")
     root = Path(drive).resolve()
+    secrets = redaction.configured_secret_values(strict=True)
+    if not _visible_address(item_id, secrets) or redaction._call_projection(item_id, secrets).value != item_id:
+        raise ValueError("Invalid memory document ID.")
     if item_id in _CORE:
-        return _core_document(root, item_id)
+        return _core_document(root, secrets, item_id)
     if item_id == "chronicle":
-        return _chronicle_document(root, "")
+        return _chronicle_document(root, secrets, "")
     kind, _, ident = item_id.partition(":")
     if kind == "note":
-        return _knowledge_document(root, ident)
+        return _knowledge_document(root, secrets, ident)
     if kind == "record" and ident and not any(ord(char) < 32 for char in ident):
-        return _chronicle_document(root, ident)
+        return _chronicle_document(root, secrets, ident)
     raise ValueError("Invalid memory document ID.")

@@ -33,7 +33,8 @@ from tests.test_helper_owner_words_flow import ASKED, LATER, _child, _root, _sch
 from tests.test_helper_owner_words_flow import _one_api_actor as _one_api_actor  # noqa: F401  (autouse fixture)
 
 SESSION_HEADING, CHILD_HEADING = ow._HEADINGS["session"], ow._HEADINGS["child"]
-LAUNCHED_HEADING = ow._LAUNCHED_SESSION[0]  # the heading a work order without its room rows keeps (its fingerprint)
+LAUNCHED_HEADING = ("OWNER WORDS THAT CAUSED THIS WORK (verbatim; your assignment is the task given to you, these words "
+                    "are why it exists)")  # the heading a work order without its room rows keeps (its fingerprint)
 WORDS_ITEM = "the owner's words that caused this work"  # the literal a work order without its room rows keeps
 WORDS_ITEM_NOW = "my human's words for this work"  # a native receipt's, and a work order scheduled with the rows
 MARKS_ITEM = "the memory marks in force (this room's and the global ones) and the knowledge outline"

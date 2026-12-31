@@ -6,7 +6,7 @@
 import { extensionRoutePath, extensionRoutePrefix, fetchJson, jsonPost, readStateJson, withinRequestLifetime } from './api_client.js';
 import { AGENT_COMPUTERS_KEY, LOCAL, isLocal } from './computers.js';
 import { apiRouteParts, routeEngine } from './harness_presentation.js';
-import { tr } from './i18n.js';
+import { isEnglish, tr } from './i18n.js';
 import { errorWords } from './ui_primitives.js';
 import { peerPlaceFacts } from './peer_links_api.js';
 
@@ -23,7 +23,9 @@ const text = (value) => (value === null || value === undefined ? '' : String(val
 const MODEL_LAYERS = ['place', 'circle', 'consciousness'];
 const list = (value) => (Array.isArray(value) ? value : []);
 const object = (value) => (value && typeof value === 'object' && !Array.isArray(value) ? value : null);
-const phraseNotice = (value) => typeof value?.template === 'string' && value.template && object(value.values) ? value : null;
+// A day in the host's sentence is a word of the page, as the date on the card beside it is; its other values are shown as they are.
+const phraseNotice = (value) => typeof value?.template === 'string' && value.template && object(value.values)
+    ? { ...value, values: { ...value.values, ...(value.values.day ? { day: { own: value.values.day } } : {}) } } : null;
 const count = (value) => (Number.isInteger(Number(value)) && value !== null && value !== '' ? Number(value) : null);
 const amount = (value) => {
     if (value === null || value === undefined || value === '') return null;
@@ -219,6 +221,7 @@ export function normalizeWake(raw) {
         startedAt: text(wake.started_at), endedAt: text(wake.ended_at), firstReplyAt: text(wake.first_reply_at),
         live: wake.live === true, phase: text(wake.phase), quiet: wake.quiet === true,
         saidOwner: typeof wake.said_owner === 'boolean' ? wake.said_owner : null,
+        spokeElsewhere: wake.spoke_elsewhere === true || Boolean(text(wake.first_reply_at)),
         toolCalls: count(wake.tool_calls), rounds: count(wake.rounds),
         checks: list(wake.checks).map((check) => ({ chip: text(check?.chip), tool: text(check?.tool) }))
             .filter((check) => check.chip),
@@ -267,6 +270,8 @@ export function normalizeConsciousness(raw, { enabled } = {}) {
         // its own start as its pause record keeps it (ISO; '' when none is recorded): its block names it in this clock.
         holdCause: text(object(bg.live_wake_hold)?.cause),
         liveWakeStartedAt: text(object(bg.live_wake_hold)?.started_at),
+        // When a wake the month's money stopped goes on by itself ('' while it waits for a person).
+        holdReturnsOn: text(object(bg.live_wake_hold)?.returns_on),
         holdCeilingUsd: amount(object(bg.live_wake_hold)?.ceiling_usd),
         // What an explicit Resume of a wake held at its daily share may add now (an estimate until the press): a number,
         // null when the host cannot tell, undefined when it does not say. The
@@ -277,8 +282,7 @@ export function normalizeConsciousness(raw, { enabled } = {}) {
         dailyUsd: amount(bg.daily_usd),
         unknownUnmetered: count(bg.unknown_unmetered) || 0,
         integrityDegraded: bg.integrity_degraded === true,
-        allowanceResetsAt: text(bg.allowance_resets_at),
-        // The current window's own verdict, its rows that can still settle, and when room returns if nothing more
+        // The 24 h window as last read: its verdict, its rows that can still settle, and when room returns if nothing more
         // is charged (a display forecast; '' when withheld).
         allowanceStatus: text(bg.allowance_status),
         allowanceOpenRows: count(bg.allowance_open_rows),
@@ -296,7 +300,7 @@ export function normalizeConsciousness(raw, { enabled } = {}) {
             taskId: text(row?.task_id), title: text(row?.title), cause: text(row?.cause), causeLabel: text(row?.cause_label),
         })).filter((row) => row.taskId),
         placesBrief: list(bg.places_brief).map((row) => ({
-            id: text(row?.place_id), label: text(row?.label), state: text(row?.state), unanswered: count(row?.unanswered),
+            id: text(row?.place_id), label: text(row?.label), state: text(row?.state),
         })).filter((row) => row.id),
         recentWakes: Array.isArray(bg.recent_wakes) ? bg.recent_wakes.map(normalizeWake).slice(0, 50) : null,
     };
@@ -316,10 +320,11 @@ export async function readConsciousness(init = {}) {
 export const SWITCH_PREVIEW_LIFETIME_MS = 15_000;
 
 /** What turning the switch `to` ('on' | 'off') would change, read at the press (`GET /api/consciousness?switch=`):
- *  `{lines, places: [{id, label, state, people, atLeast}]}` in the host's words; a failed, stalled or unreadable answer
- *  throws, so the switch asks without it (never as «no place»). */
+ *  `{lines, places: [{id, label, state, people, atLeast}]}` in the host's words, which name places and so are said by the
+ *  host in the interface's own language (`localized`); a failed, stalled or unreadable answer throws, so the switch asks
+ *  without it (never as «no place»). */
 export async function readSwitchPreview(to, { lifetimeMs = SWITCH_PREVIEW_LIFETIME_MS, ...init } = {}) {
-    const data = await withinRequestLifetime((transport) => fetchJson(`/api/consciousness?switch=${encodeURIComponent(to)}`,
+    const data = await withinRequestLifetime((transport) => fetchJson(`/api/consciousness?switch=${encodeURIComponent(to)}${isEnglish() ? '' : '&localized=1'}`,
         { cache: 'no-store', ...init, signal: transport }), { signal: init.signal, lifetimeMs });
     if (!object(data) || !Array.isArray(data.lines) || !(data.places === null || Array.isArray(data.places))) {
         throw new Error('The switch preview could not be read.');
@@ -530,9 +535,12 @@ export const SAFETY_MODEL_KEYS = Object.freeze([
  *  leaves no reviewer saves only with the owner's confirmation, sent beside the settings as the generic save does;
  *  `ifUnchanged` (`{ KEY: token }`) makes the write refuse when one of those keys changed since it was read. */
 export async function saveCheckerSettings(settings, { allowEmptyReviewPool = false, ifUnchanged = null, headers,
-    recipientConfirmation = null, roleOptions = '' } = {}) {
+    recipientConfirmation = null, roleOptions = '', roleFast = '', agentFast = '', agentProcessing = '' } = {}) {
     const body = { settings, ...(allowEmptyReviewPool ? { allow_empty_review_pool: true } : {}), ...(ifUnchanged ? { if_unchanged: ifUnchanged } : {}),
         ...(roleOptions ? { role_options: roleOptions } : {}),
+        ...(agentFast ? { agent_fast: agentFast } : {}),
+        ...(agentProcessing ? { agent_processing: agentProcessing } : {}),
+        ...(roleFast ? { role_fast: roleFast } : {}),
         // the owner's answer about what Main or a role following it sends to a server engine (recipient_disclosure.js)
         ...(recipientConfirmation ? { recipient_confirmation: recipientConfirmation } : {}) };
     return ownerAnswer(await jsonPost('/api/owner/safety-model', body, { headers }), 'The change');
@@ -546,9 +554,11 @@ export function parseRoster(raw) {
     } catch { return null; }
 }
 
-/** The roster with one row (or none, with '') marked as the row that re-checks flagged actions. */
+/** The roster with one row (or none, with '') marked as the row that re-checks flagged actions. A row is found by its id
+ *  as the server reads it, spaces around it trimmed, and keeps it as written. */
 export function markRecheckRow(roster, rowId) {
-    return { ...roster, items: roster.items.map((item) => ({ ...item, rechecks_flags: Boolean(rowId) && text(item?.subagent_id) === rowId })) };
+    const id = text(rowId).trim();
+    return { ...roster, items: roster.items.map((item) => ({ ...item, rechecks_flags: Boolean(id) && text(item?.subagent_id).trim() === id })) };
 }
 
 // A computer's name is an engine's, read by the one route grammar; `local` is this computer, `this_computer` a name.

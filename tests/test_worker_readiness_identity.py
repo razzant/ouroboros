@@ -12,8 +12,8 @@ child spawned here is the last test's real worker loop, on macOS):
 * a stale row of a reused pid never names a slot whose birth was measured; an equal kernel birth
   wins over an exact spelling; without a parent birth the newest row for the pid wins (an earlier
   holder wrote its row before it died);
-* the seam (the spawn's readiness thread) ledgers a birthless slot itself, never a measured one
-  (tests/test_worker_demand.py pins that the supervisor loop ledgers nothing);
+* the seam (the spawn's readiness thread) measures a birthless slot itself, never a measured one
+  (tests/test_worker_demand.py pins that the supervisor loop measures nobody);
 * the idle probe's answer follows the same rule.
 """
 
@@ -37,16 +37,16 @@ _FILETIME, _FILETIME_OTHER = "win-filetime:134058912345678901", "win-filetime:13
 
 @pytest.fixture
 def unmeasured_parent(monkeypatch):
-    """The parent's own birth read fails (its ledger write raises): the slot keeps no birth."""
-    from ouroboros import process_custody
+    """The parent's own birth read fails: the slot keeps no birth."""
+    from ouroboros import platform_layer
 
     attempted = []
 
-    def fail(_root, *, pid, **_kwargs):
+    def fail(pid):
         attempted.append(pid)
         raise OSError("ps unavailable")
 
-    monkeypatch.setattr(process_custody, "record_process", fail)
+    monkeypatch.setattr(platform_layer, "process_start_time", fail)
     return attempted
 
 
@@ -55,20 +55,21 @@ def unmeasured_parent(monkeypatch):
 ], ids=["absent_parent_birth", "absent_child_birth", "both_absent", "matching"])
 def test_readiness_compares_births_only_when_both_sides_measured_one(
         pool, seam, unmeasured_parent, parent, child):  # noqa: F811
-    slot = _booting_slot(pool, 0, 5001)
+    slot, kernel = _booting_slot(pool, 0, 5001), _KERNEL if child else ""
     slot.process_birth = parent
-    append_jsonl(seam.events, {**_READY_ROW, "process_birth": child})
+    append_jsonl(seam.events, {**_READY_ROW, "process_birth": child, "kernel_birth": kernel})
 
     seam.run({0: slot}, seam.cursor, 1)
 
     assert seam.killed == [] and seam.respawned == []
     assert pool.lifecycle.worker_ready(slot), "the child's own row opened the slot"
     assert slot.process_birth == (parent or child), "a parent without a birth adopts the child's own"
+    assert slot.kernel_birth == kernel, "and its kernel birth: the exit door retires the child's rows by both"
     assert slot.ready_identity == (5001, parent or child)
-    assert unmeasured_parent == ([] if parent else [5001]), "only a birthless slot is ledgered, by its seam"
+    assert unmeasured_parent == ([] if parent else [5001]), "only a birthless slot is measured, by its seam"
 
 
-def test_mismatching_births_never_open_the_slot(pool, seam, unmeasured_parent):  # noqa: F811
+def test_mismatching_births_never_open_the_slot(pool, seam):  # noqa: F811
     slot = _booting_slot(pool, 0, 5001)
     append_jsonl(seam.events, {**_READY_ROW, "process_birth": "another-process"})
 
@@ -196,14 +197,17 @@ def test_the_idle_probe_answer_lets_comparable_kernel_births_decide(pool, slot_b
 @pytest.mark.skipif(sys.platform != "darwin", reason="macOS ps spells lstart in the reader's zone")
 def test_a_real_worker_in_another_zone_opens_its_slot_and_answers_its_probe(pool, seam, tmp_path,  # noqa: F811
                                                                              monkeypatch):
-    """The real worker loop reports its births in its own zone; the real readiness thread ledgers its
-    slot in this process's zone (TZ of these two processes only; no OS setting changes)."""
+    """The real worker loop reports its births in its own zone; the real readiness thread measures its
+    slot in this process's zone (TZ of these two processes only; no OS setting changes). This release's worker
+    spells its birth alike everywhere; one of the release before reports a date of its zone, and the kernel's own
+    start beside it still decides."""
     from tests.test_worker_local_quiescence import _probe_worker_process
 
     monkeypatch.setenv("TZ", "Pacific/Chatham")  # inherited by the spawned worker
     with _probe_worker_process(tmp_path, monkeypatch, "clean") as worker:
         monkeypatch.setenv("TZ", "UTC")
-        row = _rows(tmp_path / "data" / "logs" / "events.jsonl", "worker_ready")[-1]
+        reported = _rows(tmp_path / "data" / "logs" / "events.jsonl", "worker_ready")[-1]
+        row = {**reported, "process_birth": "Fri Dec 25 05:26:59 2026"}
         append_jsonl(seam.events, row)
         slot = pool.workers.Worker(wid=0, proc=worker.proc, in_q=MagicMock(), busy_task_id=None,
                                    reaping=True, booting=True)
@@ -212,7 +216,7 @@ def test_a_real_worker_in_another_zone_opens_its_slot_and_answers_its_probe(pool
         seam.run({0: slot}, seam.cursor, 1)
 
         assert row["pid"] == worker.proc.pid and slot.process_birth and row["process_birth"]
-        assert slot.process_birth != row["process_birth"], "precondition: two zones spell one birth differently"
+        assert slot.process_birth == reported["process_birth"] != row["process_birth"]
         assert slot.kernel_birth == row["kernel_birth"] and slot.kernel_birth.startswith("darwin-start:")
         assert pool.lifecycle.worker_ready(slot) and seam.killed == [] and seam.respawned == []
         slot.quiescence_token = "probe-1"
@@ -224,4 +228,4 @@ def test_a_real_worker_in_another_zone_opens_its_slot_and_answers_its_probe(pool
         assert slot.quiescence_confirmed
         # Unfixed: the same births without the kernel field (an older writer) are judged by spelling.
         assert pool.lifecycle._own_ready_row(slot, [{**row, "kernel_birth": ""}]) is None
-        assert not pool.lifecycle._births_agree(slot, {**answer, "kernel_birth": ""})
+        assert not pool.lifecycle._births_agree(slot, {**answer, "kernel_birth": "", "process_birth": row["process_birth"]})

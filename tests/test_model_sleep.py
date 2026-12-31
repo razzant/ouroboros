@@ -379,6 +379,7 @@ def test_a_cold_wake_says_when_it_was_ready_granted_and_started_and_a_missing_ti
     readiness is said apart from the sleep. A time it does not know is not said, never invented; a warm wake passes
     none and reads as before."""
     from ouroboros import model_sleep
+    from ouroboros.pause_notices import FILES_MAY_DIFFER, TOOLS_ENDED
 
     at = 1_790_000_000.0
     iso = [datetime.datetime.fromtimestamp(at + delta, datetime.timezone.utc).isoformat(timespec="seconds")
@@ -394,6 +395,8 @@ def test_a_cold_wake_says_when_it_was_ready_granted_and_started_and_a_missing_ti
     assert "became ready" not in unready and "your turn" not in unready
     warm = model_sleep.wake_notice({"mode": "warm"}, "timeout", 5.0)["content"]
     assert warm.startswith("[SYSTEM NOTICE]\nYou slept 5s (warm) and were woken by the wake time you chose. Mail you did")
+    # Only a cold sleep ended the browser and the services; the process of a warm one is still here.
+    assert TOOLS_ENDED in whole and TOOLS_ENDED not in warm and FILES_MAY_DIFFER in whole
     assert model_sleep.wake_notice({"mode": "cold"}, "timeout", 5.0, ready_at=0, granted_at="soon")["content"] == (
         model_sleep.wake_notice({"mode": "cold"}, "timeout", 5.0)["content"]), "nothing known: nothing said"
 
@@ -476,6 +479,23 @@ def test_a_cold_sleep_is_refused_over_its_own_live_writers(tmp_path, monkeypatch
     services._SERVICES.pop("sleeper:dev-server", None)
     armed = model_sleep.request_sleep(ctx, model_sleep.selectors(ctx, wake_after_sec=60), model_sleep.MODE_COLD)
     assert armed["reason"] == "sleep_armed" and ctx._model_sleep["mode"] == "cold"
+
+
+def test_cold_refusal_and_default_sleep_distinguish_unbound_starts(tmp_path):
+    from ouroboros import delegate_custody as custody, model_sleep
+
+    ctx = _ctx(tmp_path)
+    _result(tmp_path, ctx.task_id)
+    for token in ("invoke-one", "invoke-two"):
+        assert custody.emit(tmp_path, custody.START_REQUESTED, {
+            "task_id": ctx.task_id, "root_task_id": ctx.task_id, "source": "delegate_start",
+            "invocation_id": token, "idempotency_key": token, "route": "route", "request": {"prompt": token}})
+    chosen = model_sleep.selectors(ctx, wake_after_sec=60)
+    with pytest.raises(model_sleep.ColdSleepBlocked) as refused:
+        model_sleep.request_sleep(ctx, chosen, model_sleep.MODE_COLD)
+    kept = model_sleep.request_default_sleep(ctx, chosen)["kept_process"]
+    assert all(label in str(refused.value) and label in kept
+               for label in ("delegated_run invoke-one", "delegated_run invoke-two"))
 
 
 def _cold_park(tmp_path, monkeypatch, workers, task_id="sleeper", arm=None, barrier=None, **selected):

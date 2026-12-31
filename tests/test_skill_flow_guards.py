@@ -149,7 +149,8 @@ def test_skill_finalization_rearms_after_tool_round(monkeypatch, tmp_path):
 
     assert result == "final"
     assert len(seen_messages) == 4
-    assert progress.count("SKILL_NOT_FINALIZED") == 2
+    # The reminder is the mind's: at each held answer below and in the trail, never a line of the person's chat.
+    assert not any("SKILL_NOT_FINALIZED" in line for line in progress)
     assert trace["reasoning_notes"].count("SKILL_NOT_FINALIZED") == 2
     assert trace["delivery_candidate"]["revision"] == 3
     assert trace["delivery_candidate"]["finalization_control"] == "candidate"
@@ -163,6 +164,7 @@ def test_skill_finalization_rearms_after_tool_round(monkeypatch, tmp_path):
         assert len(indices) == 1
         notices = held[indices[0] + 1:]
         assert notices and all(row.get("role") == "user" for row in notices)
+        assert any("[SYSTEM REMINDER]\nSKILL_NOT_FINALIZED" in str(row.get("content")) for row in notices)
         assert any("latest whole held response answer_sha256=" + hashlib.sha256(text.encode()).hexdigest()
                    in str(row.get("content")) for row in notices)
     assert all(tail[-2:] != ["assistant", "system"] for tail in seen_message_tails)
@@ -300,6 +302,11 @@ def test_skill_finalization_empty_text_preserves_canonical_response_and_user_tai
 
         def override_handler(self, _name, _handler):
             return None
+
+        def execute_result(self, name, args, *, check_types=False):
+            import pytest
+
+            pytest.fail(f"unexpected tool dispatch: {name}")  # bound by discovery, never called here
 
     class _LLM:
         def default_model(self):

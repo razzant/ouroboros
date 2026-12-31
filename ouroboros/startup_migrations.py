@@ -1,4 +1,6 @@
-"""Visible lifecycle import of current boot state, never a reader fallback.
+"""Brings what an earlier version saved up to date at a start (state/migrations.json).
+
+Visible lifecycle import of current boot state, never a reader fallback.
 
 Run before producers on every startup door: ``ensure_current_store`` opens or creates
 ``state/current.sqlite`` (the one importer; legacy reconcile is a named job in
@@ -7,7 +9,8 @@ boot admissions no document derives (drives present on disk, the one-time upgrad
 receipts) join the owner-held rows, and legacy questions bind their publication
 address once (a closed one whose card no room shows retires its closure note). ``state/migrations.json``
 keeps the watermarks: store, cancel-latch, question-publication, question-flag, closures-owed-nowhere,
-retired-set and prior-compatible-route generations. Every start also retires prior compatible routes
+retired-set and prior-compatible-route generations, and what the child drives were last walked for
+(``store_journal.prepare_children_once``). Every start also retires prior compatible routes
 it no longer serves (``retire_unserved_prior_routes``).
 ``python -m ouroboros.startup_migrations`` is the explicit rebuild job, including
 its historical seal audit (no audit watermark). An owner-held obligation set whose producer
@@ -27,6 +30,7 @@ import subprocess
 import time
 from pathlib import Path
 
+from ouroboros.launch_roots import packaged_body, packaged_commit
 from ouroboros.utils import append_jsonl, read_json_dict, update_json_locked, utc_now_iso
 
 log = logging.getLogger(__name__)
@@ -529,11 +533,11 @@ def record_prior_compatible_routes(root, *, earlier_body: bool):
     if not earlier_body:
         stamp(root, prior_compatible_routes_generation=PRIOR_COMPATIBLE_ROUTES_GENERATION)
         return 0
-    from ouroboros.llm_ollama_guard import EvidenceStoreUnavailable, answered_before, record_prior_routes, store_checked
+    from ouroboros.llm_ollama_guard import answered_before, record_prior_routes, store_checked
 
     try:
         store_checked(root)
-    except EvidenceStoreUnavailable:
+    except OSError:
         return None  # the one snapshot waits for a start that can read the store; the watermark stays unstamped
     stamp(root, prior_compatible_routes_generation=PRIOR_COMPATIBLE_ROUTES_GENERATION)
     from ouroboros.llm_routing import resolve_target
@@ -639,9 +643,10 @@ def _prepare_startup_state(root, *, rebuild, repo_dir=None, initialize_journal=F
         log.warning("Retired global processing migration for concrete Project rooms did not finish; "
                     "the next start repeats it", exc_info=True)
     started = time.monotonic()
+    body = Path(repo_dir or Path(__file__).resolve().parents[1])
     try:
-        head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo_dir or Path(__file__).resolve().parents[1],
-                              capture_output=True, text=True, check=True).stdout.strip()
+        head = packaged_commit(body) if packaged_body(body) else subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=body, capture_output=True, text=True, check=True).stdout.strip()
     except (OSError, subprocess.CalledProcessError):
         head = ""  # unknown current body is recorded; never substitute the previous body's SHA
     report = ensure_current_store(root, rederive=rebuild, body_sha=head, initialize_journal=initialize_journal)

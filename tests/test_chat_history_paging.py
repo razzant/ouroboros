@@ -418,9 +418,10 @@ def test_project_history_scopes_the_current_result_to_its_own_attempt(
                 ending["accounted_upper_bound_usd"]) == ("completed", "final_message", 17, "New closing sentence.", 2.0)
     else:
         assert ending.get("task_attempt") == published_attempt and "schedule_name" not in ending
-        for key in ("status", "task_terminal_status", "outcome_phase", "outcome_final", "reason_code", "terminal_origin",
+        for key in ("status", "task_terminal_status", "outcome_final", "reason_code", "terminal_origin",
                     "wake_summary", "wake_silent", "quiet_effective", "rounds", "tool_calls", "accounted_upper_bound_usd"):
             assert ending[key] == old[key], key
+        assert ending["outcome_phase"] == "cancelled", "saved as Failed: work cut off by a broken tool reads Stopped today"
         current = ending["current_outcome"]
         assert (current.get("task_attempt"), current["status"], current["reason_code"], current["terminal_origin"],
                 current["wake_summary"], current["schedule_name"], current["quiet_effective"]) == (
@@ -493,7 +494,7 @@ def test_progress_keeps_the_executor_attempt_recorded_at_the_event(tmp_path, obs
         assert frame["tool_calls"] == 9
     else:
         assert not {"task_terminal_status", "reason_code", "model_execution", "suggested_name", "tool_calls"} & frame.keys()
-        assert (frame["current_outcome"]["task_attempt"], frame["current_outcome"]["outcome_phase"]) == (2, "error")
+        assert (frame["current_outcome"]["task_attempt"], frame["current_outcome"]["outcome_phase"]) == (2, "cancelled")
 
 
 @pytest.mark.parametrize("field", ["task_outcome", "current_outcome"])
@@ -578,8 +579,8 @@ def test_a_stored_new_attempt_supersedes_a_nested_summary(tmp_path, field):
 @pytest.mark.parametrize(("field", "attempt", "status", "phase", "same_revision"), [
     pytest.param("current_outcome", 1, "completed", "warn", False, id="legacy-same-attempt-new-text"),
     pytest.param("current_outcome", 1, "completed", "warn", True, id="same-result-revision"),
-    ("task_outcome", 1, "failed", "error", False),
-    ("current_outcome", 2, "completed", "done", False), ("task_outcome", 2, "failed", "error", False),
+    ("task_outcome", 1, "failed", "cancelled", False),
+    ("current_outcome", 2, "completed", "done", False), ("task_outcome", 2, "failed", "cancelled", False),
 ])
 def test_saved_delivery_warning_follows_its_attempt_across_history_pages(
         tmp_path, monkeypatch, field, attempt, status, phase, same_revision):
@@ -702,7 +703,7 @@ def test_retry_on_an_older_page_shows_the_current_answers_outbox_disposition(tmp
             assert f"a copy of the answer is saved at {pointer}" in detail
         else:
             assert "saved copy for this answer could not be verified" in detail and current_path not in detail
-        assert outcome["outcome_phase"] == ("error" if debt == "adopted-answer" else "warn")
+        assert outcome["outcome_phase"] == ("cancelled" if debt == "adopted-answer" else "warn")
     elif debt.startswith("unidentified-"):
         assert outcome["terminal_delivery"] == {"state": "exhausted", "scope": "task"}
         assert outcome["outcome_phase"] == "warn" and "terminal_delivery_exhausted" in warnings
@@ -1031,7 +1032,7 @@ def test_a_childs_unknown_outcome_reads_the_same_on_the_newest_an_older_and_an_e
         assert "task_terminal_status" not in message and not message.get("outcome_final"), name
 
 
-@pytest.mark.parametrize("status, phase", [("completed", "done"), ("failed", "error")])
+@pytest.mark.parametrize("status, phase", [("completed", "done"), ("failed", "cancelled")])
 def test_a_childs_stored_ending_reads_the_same_on_the_newest_an_older_and_an_exact_page(tmp_path, status, phase):
     _child_on_every_read(tmp_path, floor=True)
     seed_result(tmp_path, "child", {"_schema_version": 1, "task_id": "child", "status": status})
@@ -1136,7 +1137,11 @@ def test_main_refuses_its_recent_read_while_no_row_of_the_project_registry_can_b
     reserved would reach Main, so Main refuses; a Project room still reads with the rooms the readable
     rows name. The refusal names its cause, in its body and once in the server log, since nothing else
     would say why Main stays empty."""
-    from ouroboros import projects_registry
+    from unittest.mock import patch
+
+    from ouroboros import project_admission, projects_registry
+    from ouroboros.gateway import history_reader
+    from ouroboros.gateway.history_paging import RegistryUnavailable
     from ouroboros.projects_registry import bind_task_to_project, create_project
 
     monkeypatch.setattr(projects_registry, "_UNREADABLE_SAID", set())  # this process has named no cause yet
@@ -1148,8 +1153,12 @@ def test_main_refuses_its_recent_read_while_no_row_of_the_project_registry_can_b
         row(0, text="main owner"),
         *(row(1, text=f"room owner {room['chat_id']}", chat_id=room["chat_id"]) for room in rooms),
         row(2, direction="out", text="bound reply", task_id="bound", chat_id=rooms[0]["chat_id"]),
+        row(3, direction="out", text="before the move", task_id="bound", chat_id=1),
     ])
-    room_rows = {f"room owner {room['chat_id']}" for room in rooms} | {"bound reply"}
+    write(tmp_path / "logs" / "progress.jsonl", [
+        row(4, "progress", content="bound progress", task_id="bound", chat_id=rooms[0]["chat_id"]),
+    ])
+    room_rows = {f"room owner {room['chat_id']}" for room in rooms} | {"bound reply", "bound progress", "before the move"}
     texts = lambda payload: {message.get("text") for message in payload["messages"]}  # noqa: E731
     status, healthy = request(tmp_path)
     assert status == 200 and "main owner" in texts(healthy) and not texts(healthy) & room_rows
@@ -1165,9 +1174,28 @@ def test_main_refuses_its_recent_read_while_no_row_of_the_project_registry_can_b
     assert refused["detail"] == "Project registry unavailable", "the refusal names its cause"
     assert refused["project_registry"] == "unavailable", "the refusal offers the read-only archive"
     assert said() == ["WARNING"] and request(tmp_path)[0] == 503 and said() == ["WARNING"], "once a cause"
+    assert projects_registry.readable_rooms(tmp_path) is None and said() == ["WARNING"]
+    warning, = [r for r in caplog.records if "vouches for no room" in r.getMessage()]
+    assert "vouches for no room" in history_reader._DIAGNOSTICS[warning.name, warning.funcName]
+
+    # A work's written rows survive the loss. Neither its old binding nor a previous read can bring in other rows.
+    status, direct = request(tmp_path, chat_id=rooms[0]["chat_id"])
+    assert status == 200 and texts(direct) == {f"room owner {rooms[0]['chat_id']}", "bound reply", "bound progress"}
+    assert not direct["window"]["complete"] and "after_cursor" not in direct
+    for stream in ("chat", "progress"):
+        assert "room_unclassified" in direct["coverage"]["spans"][stream]["gaps"]
+    with pytest.raises(StoreError):
+        history._project_history_context(tmp_path, rooms[0]["chat_id"], strict=True)
 
     data = json.loads(intact)
+    named = {room["chat_id"] for room in rooms}
     registry.write_text(json.dumps({**data, "projects": [*data["projects"], {"chat_id": 7}]}), encoding="utf-8")
+    with patch.object(project_admission, "_registry_snapshot", wraps=project_admission._registry_snapshot) as read:
+        with pytest.raises(RegistryUnavailable):
+            history._project_history_context(tmp_path, 1)
+        context = history._project_history_context(tmp_path, rooms[0]["chat_id"])
+        assert named and context[0] == named and context[-1] is False
+        assert read.call_count == 2, "each request uses its own single document, including the readable neighbours"
     status, beside = request(tmp_path)
     assert status == 503 and beside["project_registry"] == "unavailable" and not texts(beside) & room_rows
     status, room = request(tmp_path, chat_id=rooms[1]["chat_id"])
@@ -1186,23 +1214,15 @@ def test_main_refuses_its_recent_read_while_no_row_of_the_project_registry_can_b
     assert "main owner" in {text for page in restored for text in texts(page)}
     assert not {text for page in restored for text in texts(page)} & room_rows
 
-    # A strict read that fails (an open that fails on and off) refuses Main, whatever a lenient read would name;
-    # a Project room reads with the one lenient read of the request: the rooms it named stay Projects.
-    from ouroboros.gateway import history as history_module
-    from ouroboros.gateway.history_paging import RegistryUnavailable
-
-    named, lenient = projects_registry.readable_rooms(tmp_path), projects_registry.reserved_project_chat_ids
-    answers = iter([named, named])  # one lenient read per request: Main's (it names the cause) and the room's
-    monkeypatch.setattr(projects_registry, "reserved_project_chat_ids", lambda root, *, strict=False: (
-        (_ for _ in ()).throw(OSError("too many open files")) if strict else lenient(root)))
-    monkeypatch.setattr(projects_registry, "readable_rooms", lambda root: next(answers, None))
-    with pytest.raises(RegistryUnavailable):
-        history_module._project_history_context(tmp_path, 1)
-    context = history_module._project_history_context(tmp_path, rooms[0]["chat_id"])
-    assert named and context[0] == named and context[-1] is False
-
-    # An already-open address still reads its own words when the map cannot identify it.
-    status, partial = request(tmp_path, chat_id=rooms[1]["chat_id"])
+    # An open failure must not trigger a second read to explain the first.
+    assert projects_registry.readable_rooms(tmp_path) == named
+    with patch.object(project_admission, "_registry_snapshot", side_effect=OSError("too many open files")) as read:
+        with pytest.raises(RegistryUnavailable):
+            history._project_history_context(tmp_path, 1)
+        assert read.call_count == 1
+        status, partial = request(tmp_path, chat_id=rooms[1]["chat_id"])
+        assert read.call_count == 2
+    assert sum("too many open files" in r.getMessage() for r in caplog.records if "vouches for no room" in r.getMessage()) == 1
     assert status == 200 and texts(partial) == {f"room owner {rooms[1]['chat_id']}"}
     assert partial["window"]["complete"] is False
     assert "chat_room_unclassified" in partial["window"]["truncated_by"]

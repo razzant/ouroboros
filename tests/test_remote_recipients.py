@@ -13,7 +13,6 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
-import os
 import types
 
 import pytest
@@ -22,24 +21,16 @@ from ouroboros import config
 from ouroboros import projects_registry as projects
 from ouroboros import remote_recipients as recipients
 from ouroboros.gateways.claudexor import ClaudexorUnavailable
-from ouroboros.remote_engines import DEFAULT_ENGINE_HOME
 from ouroboros.route_choice import following_route
 from tests._bindings import break_bindings, heal_bindings
 from tests._safety_fixtures import supervisor as supervisor_fixture
 from tests._task_settings_helpers import isolated_runtime, save_owner  # noqa: F401 -- the shared isolated root
+from tests._remote_recipient_fixtures import (  # noqa: F401 -- also the names neighbouring suites import from here
+    CIRRUS, ENGINE, FIRST, FOLLOWERS, HERE, MEADOW, OTHER, PRINCIPAL, ROWS, STORE, STORE_AGAIN, THERE, THERE_TOO, _disk,
+    _grant, _Receiver, _record, _scopes, _settings, _target as _engine_target, _who, _write,
+)
 
 supervisor = supervisor_fixture
-ENGINE, OTHER, STORE, STORE_AGAIN = "orchard", "meadow", "store-orchard-1", "store-orchard-2"
-PRINCIPAL = "SHA256:test-host-key/1000"  # the SSH principal both engines are reached as (host key and login uid)
-HERE = "claudexor::nimbus=nimbus-small"  # This Mac's engine
-THERE = "claudexor@orchard::nimbus=nimbus-large"  # the server engine, one provider there
-THERE_TOO = "claudexor@orchard::nimbus=nimbus-medium"  # the same provider, another model
-CIRRUS = "claudexor@orchard::cirrus=cirrus-large"  # the same engine and store, another provider
-MEADOW = "claudexor@meadow::nimbus=nimbus-large"  # another engine
-FIRST = {"kind": "model", "model": HERE, "use_local": False}  # what a room made while Main is HERE starts with
-ROWS = [{"name": ENGINE, "label": "Orchard box", "ssh_host": "gardener@orchard.invalid", "trusted": True},
-        {"name": OTHER, "label": "Meadow box", "ssh_host": "keeper@meadow.invalid", "trusted": True}]
-FOLLOWERS = {"light", "safety", "consciousness"}  # the slots _settings leaves empty (Vision has its own model)
 
 
 def test_a_continuations_new_documents_wait_for_the_engines_admission(monkeypatch):
@@ -73,75 +64,20 @@ def test_a_continuations_new_documents_wait_for_the_engines_admission(monkeypatc
     assert reached == ["store", "import"]
 
 
-def _who(source="nimbus", *, engine=ENGINE, store=STORE, ssh_host=None):
-    row = next(item for item in ROWS if item["name"] == engine)
-    return {"engine": engine, "ssh_host": ssh_host or row["ssh_host"], "engine_home": DEFAULT_ENGINE_HOME,
-            "store": store, "principal": PRINCIPAL, "source": source}
-
-
-def _grant(scope, source="nimbus", **where):
-    return {**_who(source, **where), "scope": scope}
-
-
-def _settings(main=HERE, *, trust=STORE, enabled=True, grants=None, **slots):
-    """A settings document: Main, Light, Safety and Consciousness following it, Vision on its own model, both engines
-    trusted (``trust``: orchard's store, None: untrusted; meadow: its own) and ``grants``, the consents recorded."""
-    rows = [{**ROWS[0], "trusted": trust is not None, **({} if enabled else {"enabled": False})}, ROWS[1]]
-    doc = {"OUROBOROS_MODEL": main, "USE_LOCAL_MAIN": False, "OUROBOROS_MODEL_LIGHT": "", "USE_LOCAL_LIGHT": False,
-           "OUROBOROS_MODEL_SAFETY": "", "OUROBOROS_MODEL_VISION": "openai::eye-small",
-           "OUROBOROS_MODEL_CONSCIOUSNESS": "", "OUROBOROS_ENGINE_CONNECTIONS": rows,
-           "OUROBOROS_ENGINE_TRUST": json.dumps({**({ENGINE: {"store": trust, "principal": PRINCIPAL}} if trust else {}),
-                                                 OTHER: {"store": "store-meadow-1", "principal": PRINCIPAL}})}
-    if grants is not None:
-        doc[recipients.SCOPES_KEY] = json.dumps(grants)
-    return {**doc, **slots}
-
-
-def _scopes(view):
-    return {send["scope"] if send["scope"] != "room" else send["room_name"]
-            for found in view["recipients"] for send in found["sends"]}
-
-
-def _write(document):
-    """The saved document as another writer leaves it (a fresh file each time, so every reader sees this one)."""
-    temp = config.SETTINGS_PATH.with_suffix(".next")
-    temp.write_text(json.dumps(document), encoding="utf-8")
-    os.replace(temp, config.SETTINGS_PATH)
-
-
-def _disk() -> dict:
-    return json.loads(config.SETTINGS_PATH.read_text(encoding="utf-8"))
-
-
-def _record() -> list:
-    return json.loads(_disk().get(recipients.SCOPES_KEY) or "[]")
-
-
-class _Receiver:
-    """An invented engine as this Mac would reach it (its tunnel's address and home, the store its handshake proved):
-    what was uploaded to it, nothing more."""
-
-    def __init__(self, engine=ENGINE, *, store=STORE, ssh_host=None):
-        self.tunnel = {"connection": engine, "ssh_host": ssh_host or _who(engine=engine)["ssh_host"],
-                       "engine_home": DEFAULT_ENGINE_HOME, "store": store, "principal": PRINCIPAL}
-        self.store_identity, self.engine_ref, self.uploads = store, None, []
-
-    def operations(self, **_kwargs):
-        return []
-
-    def upload_model_request(self, data, **_kwargs):
-        self.uploads.append(data)
-        return {"id": f"upload-{len(self.uploads)}"}
-
-    def close(self):
-        pass
-
-
 def _target(model):
-    from ouroboros.provider_models import claudexor_engine, parse_claudexor_model
+    """The fixtures' target with the route it was resolved from (``usage_model``): a lead the rules chose is found by it."""
+    return {**_engine_target(model), "usage_model": model}
 
-    source, native = parse_claudexor_model(model)
-    return {"connection": claudexor_engine(model), "source": source, "resolved_model": native}
+
+def _ruled_settings(*, store=STORE):
+    from ouroboros.routing_policy import SETTINGS_KEY
+
+    lead = {"model": THERE, "use_local": False}
+    return _settings(trust=store, **{SETTINGS_KEY: {
+        "policy_version": "consented-rules", "policy": {"router": "test:choose", "rules": "Choose the test lead.",
+            "evaluator": {"model": HERE, "use_local": False},
+            "options": [{"id": "parent", "name": "Parent", **lead}], "default": "parent", "reads": []},
+        "approvals": {"lead:parent": {"binding": lead, "recipient": _who(store=store)}}}})
 
 
 # --- the recipient and what is shown before the write --------------------------------------------------------------
@@ -278,7 +214,14 @@ def composer(isolated_runtime, monkeypatch):  # noqa: F811 -- the imported fixtu
     monkeypatch.setattr(workers, "_WORKER_POOL_DISABLED_REASON", "")
     monkeypatch.setattr(workers, "_worker_pool_execution_state",
                         lambda *_a, **_kw: {"available": True, "disabled_reason": "", "worker_count": 1})
-    monkeypatch.setattr(config, "apply_settings_to_env", lambda *_a, **_kw: None)  # Safety's operation projects env
+    project = config.apply_settings_to_env
+
+    def project_for_readers(settings, *, environ=None, keys=None):
+        # Suppress the endpoint's process-wide write, but let route_choice build the send's private view.
+        if environ is not None:
+            project(settings, environ=environ, keys=keys)
+
+    monkeypatch.setattr(config, "apply_settings_to_env", project_for_readers)
     save_owner(_settings())  # Main on This Mac: nothing goes to a server, nothing is asked
     for pid, name in (("garden", "Garden Room"), ("atlas", "Atlas Room")):
         projects.create_project(isolated_runtime, pid, name=name, origin="owner_ui")
@@ -375,15 +318,15 @@ def test_main_chat_same_saved_route_previews_again_when_grant_is_missing(compose
     assert _record() == [_grant("main_chat")]
 
 
-def _admitted(model, role, *, in_check=False, waiter=None) -> bool:
+def _admitted(model, role, *, in_check=False, waiter=None, media=False, store=STORE) -> bool:
     engine = _target(model)["connection"]
-    receiver = _Receiver(engine, store=STORE if engine == ENGINE else "store-meadow-1")
+    receiver = _Receiver(engine, store=store if engine == ENGINE else "store-meadow-1")
     try:
         with recipients.checking() if in_check else _nothing():
-            recipients.admit_send(receiver, _target(model), role, waiter=waiter)
+            recipients.admit_send(receiver, _target(model), role, waiter=waiter, media=media)
         return True
     except ClaudexorUnavailable as refused:
-        assert refused.code == recipients.SEND_REFUSAL
+        assert refused.code == (recipients.MEDIA_REFUSAL if media else recipients.SEND_REFUSAL)
         return False
 
 
@@ -460,6 +403,47 @@ def test_a_wait_switch_for_a_catalog_role_confirms_its_new_recipient(composer):
     assert not _admitted(CIRRUS, role, waiter=waiter, in_check=True)
 
 
+@pytest.mark.parametrize("project_id", ["", "garden"], ids=["main", "project"])
+def test_a_ruled_lead_lends_only_its_frozen_recipient_to_an_inheriting_nanny(composer, project_id):
+    from ouroboros import route_choice, route_rules, routing_policy
+    from ouroboros.supervisor_route import capture_cognitive_route
+    from ouroboros.task_results import load_task_result, write_task_result
+    from ouroboros.usage_accounting import UsageScope, usage_scope
+
+    root, _client = composer
+    settings = _ruled_settings()
+    _write(settings)
+    lead = {"source": "rules", "model": THERE, "use_local": False}
+    approval = routing_policy.lead_approval(lead, settings=settings)
+    assert approval
+    parent = {"lead": lead, route_rules.APPROVAL_KEY: approval}
+    write_task_result(root, "parent", "running", project_id=project_id, metadata=parent)
+    if project_id:
+        _bind(root, {"parent": project_id})
+    actor = {"selected_subagent_id": "spruce", "route": {"kind": "agent_session", "engine": OTHER}}
+    ctx = types.SimpleNamespace(task_metadata=parent, active_model=MEADOW, active_use_local=False,
+        task_model_override=THERE, task_route_source="rules",
+        primary_route={"model": THERE, "use_local": False, "role": "lead"},
+        route_choice=route_choice.explicit("fallback"), context_fit_plan=types.SimpleNamespace(model_role="fallback:0"))
+    cognitive = capture_cognitive_route(ctx, actor, settings)
+    assert (cognitive["model"], cognitive["source_role"], cognitive[route_rules.APPROVAL_KEY]) == (THERE, "lead", approval)
+    write_task_result(root, "nanny", "running", root_task_id="parent", parent_task_id="parent",
+                      configured_subagent=actor, parent_cognitive_route=cognitive)
+    # Reopen from storage with no in-process rule dispatch or waiting consent.
+    waiter = types.SimpleNamespace(task=load_task_result(root, "nanny", strict=True))
+    role = "subagent:spruce"
+    with usage_scope(UsageScope(task_id="nanny", root_task_id="parent", drive_root=root)):
+        assert _admitted(THERE, role, waiter=waiter)
+        assert not _admitted(THERE, role, waiter=waiter, media=True)  # an inherited approval carries no original either
+        assert not _admitted(THERE_TOO, role, waiter=waiter)  # same source/store does not supply another model
+        assert not _admitted(MEADOW, role, waiter=waiter)  # the leaf's engine trust is not cognition consent
+        assert not _admitted(THERE, role, waiter=waiter, in_check=True)
+        _write(_ruled_settings(store=STORE_AGAIN))
+        with pytest.raises(ClaudexorUnavailable) as refused:
+            recipients.admit_send(_Receiver(store=STORE_AGAIN), _target(THERE), role, waiter=waiter)
+        assert refused.value.code == recipients.SEND_REFUSAL
+
+
 @pytest.mark.parametrize("launch", [False, True], ids=["whole-maps", "launch-maps"])
 def test_main_move_leaves_followers_old_account_and_window_on_the_old_engine(composer, monkeypatch, launch):
     from ouroboros.model_slots import MODEL_ACCOUNTS_KEY, MODEL_CONTEXT_WINDOWS_KEY, model_role_option
@@ -489,6 +473,82 @@ def test_main_move_leaves_followers_old_account_and_window_on_the_old_engine(com
         assert model_role_option(MODEL_CONTEXT_WINDOWS_KEY, "safety", settings=served) == 8192
         assert all(model_role_option(MODEL_CONTEXT_WINDOWS_KEY, role, settings=served) == 0
                    for role in ("light", "consciousness"))
+
+
+API_MAIN, API_SPARE = "openai::fixture-main", "openai::fixture-spare"
+CLAUDE, CODEX = "claudexor::claude=fixture-opus", "claudexor::codex=fixture-gpt"
+
+
+@pytest.mark.parametrize("managed", ["", "organization"])
+def test_main_move_clears_light_without_saving_the_managed_checkers_options(isolated_runtime, monkeypatch, managed):  # noqa: F811
+    from ouroboros import deployment_policy
+    from ouroboros.model_slots import MODEL_ACCOUNTS_KEY as accounts, MODEL_CONTEXT_WINDOWS_KEY as windows
+
+    _write(_settings(CODEX, **{accounts: {"light": "old", "safety": "personal"},
+                               windows: {"light": 8192, "safety": 32000}}))
+    policy = deployment_policy.parse_policy(json.dumps({
+        "version": 1, "safety": {"checker": {"model": CODEX, "account": managed}},
+    }).encode())
+    with monkeypatch.context() as scoped:
+        scoped.setattr(deployment_policy, "current", lambda: policy)
+        _change(authority=True, OUROBOROS_MODEL=CLAUDE)
+        assert json.loads(config.load_settings()[accounts]).get("safety", "") == managed
+    for view in (_disk(), config.load_settings()):
+        assert json.loads(view[accounts]) == {"safety": "personal"}
+        assert json.loads(view[windows]) == {"safety": 32000}
+
+
+@pytest.mark.parametrize("launch", [False, True], ids=["whole-maps", "launch-maps"])
+def test_a_dormant_api_account_never_becomes_a_claude_pin(isolated_runtime, monkeypatch, launch):  # noqa: F811
+    from ouroboros.model_slots import MODEL_ACCOUNTS_KEY, model_role_option, normalize_model_role_options
+    from ouroboros.llm_attempt import ConnectionUnavailable
+
+    following = ("main", "light", "safety", "consciousness")
+    accounts = json.dumps({**dict.fromkeys(following, "old-codex"), "vision": "own-route", "fallback": ["", "old-codex"]})
+    if launch:
+        monkeypatch.setenv(MODEL_ACCOUNTS_KEY, accounts)
+    _write(_settings(API_MAIN, OUROBOROS_MODEL_FALLBACKS=API_SPARE, **({} if launch else {MODEL_ACCOUNTS_KEY: accounts})))
+    with pytest.raises(ConnectionUnavailable) as refused:
+        model_role_option(MODEL_ACCOUNTS_KEY, "main", settings=config.load_settings(), model=CLAUDE)
+    assert refused.value.reason == "account_pinned_on_another_source"
+
+    _change(authority=True, OUROBOROS_MODEL=CLAUDE, OUROBOROS_MODEL_FALLBACKS=f"{API_SPARE},{CLAUDE}")
+
+    served = config.load_settings()
+    assert {role: model_role_option(MODEL_ACCOUNTS_KEY, role, settings=served, model=CLAUDE)
+            for role in following} == dict.fromkeys(following, "")
+    saved, _ = normalize_model_role_options(MODEL_ACCOUNTS_KEY, served[MODEL_ACCOUNTS_KEY])
+    assert saved["vision"] == "own-route"  # its own route never moved
+    assert not any(saved.get("fallback", []))  # the new Claude position takes no dormant account either
+
+
+@pytest.mark.parametrize("move", [CODEX, f"{CLAUDE}|chosen", f"{CLAUDE}|scoped"],
+                         ids=["legacy-codex-keeps", "same-write-choice", "scoped-choice"])
+def test_an_api_account_follows_only_to_codex_or_when_chosen_again(isolated_runtime, move):  # noqa: F811
+    from ouroboros.gateway.owner_settings import _owner_update_settings, fields_on_saved_document
+    from ouroboros.model_slots import MODEL_ACCOUNTS_KEY, model_role_option
+
+    _write(_settings(API_MAIN, **{MODEL_ACCOUNTS_KEY: json.dumps({"main": "kept", "light": "kept"})}))
+    target, _, chosen = move.partition("|")
+    again = {"main": "kept"} if chosen == "scoped" else {"main": "kept", "light": "kept"}  # a whole map is all of it
+    fields = {"OUROBOROS_MODEL": target, **({MODEL_ACCOUNTS_KEY: json.dumps(again)} if chosen else {})}
+    _owner_update_settings(fields_on_saved_document(fields), allow_safety_lowering=True,
+                           role_options="main" if chosen == "scoped" else "")
+
+    served = config.load_settings()
+    assert model_role_option(MODEL_ACCOUNTS_KEY, "main", settings=served, model=target) == "kept"
+    assert model_role_option(MODEL_ACCOUNTS_KEY, "light", settings=served, model=target) == (
+        "" if chosen == "scoped" else "kept")
+
+
+def test_a_dormant_account_never_becomes_a_server_engines_pin():
+    from ouroboros.model_slots import MODEL_ACCOUNTS_KEY, normalize_model_role_options
+
+    before = {"OUROBOROS_MODEL": API_MAIN, MODEL_ACCOUNTS_KEY: '{"main": "mac-account"}'}
+    prepared = {**before, "OUROBOROS_MODEL": "claudexor@orchard::codex=fixture-gpt"}
+    note = recipients._clear_rebound_options(prepared, before, prepared, set(), {})
+    assert "Main: account" in note
+    assert "main" not in normalize_model_role_options(MODEL_ACCOUNTS_KEY, prepared[MODEL_ACCOUNTS_KEY])[0]
 
 
 @pytest.mark.parametrize("configured", [False, True], ids=["legacy", "configured"])
@@ -525,6 +585,160 @@ def test_main_moves_only_with_the_answer_to_that_exact_preview_and_keeping_the_c
     assert not _admitted(MEADOW, "main"), "another engine received nothing"
 
 
+def _bind_main_fast(client):
+    from ouroboros import provider_connections as pc
+    from ouroboros.gateway.owner_settings import setting_tokens
+    from ouroboros.model_slots import FAST_BIND_PREFIX, MODEL_ROLE_OPTION_KEYS, MODEL_PROCESSING_PREFERENCES_KEY as tiers
+
+    guards = setting_tokens(_disk(), ["OUROBOROS_MODEL", "USE_LOCAL_MAIN", *MODEL_ROLE_OPTION_KEYS])
+    bound = client.post("/api/owner/safety-model", json={
+        "settings": {tiers: {"main": "fast"}}, "role_options": "main", "role_fast": "main",
+        "fast_bind_id": "c" * 32, "if_unchanged": guards})
+    assert bound.status_code == 200, bound.text
+    proof = pc.recorded_role_fast(pc.settings_snapshot())["main"]
+    assert proof[0] == FAST_BIND_PREFIX + "c" * 32
+    return proof
+
+
+@pytest.mark.parametrize("row,confirmed,expected", [
+    ("main", "main", "fast"), ("main", "", ""), ("light", "light", "fast"),
+    ("light", "main", ""), ("safety", "main", ""), ("safety", "safety", "fast"),
+])
+def test_keep_carries_only_the_fast_the_checker_was_using(composer, row, confirmed, expected):
+    from ouroboros import provider_connections as pc
+    from ouroboros.model_slots import FAST_BIND_PREFIX, MODEL_PROCESSING_PREFERENCES_KEY as tiers, send_processing_options
+    from tests._task_settings_helpers import save_role_choices
+
+    _, client = composer
+    _write(_settings(**{tiers: {"main": "fast", row: "fast"}}))
+    if row == confirmed == "main":
+        _bind_main_fast(client)
+    else:
+        save_role_choices({confirmed: (HERE, False)} if confirmed else {})
+    assert send_processing_options({}, HERE, False, "safety")["processing_preference"] == expected
+    view = _main(client, answer={"preview": True}).json()["recipients"]
+    kept = _main(client, answer={"fingerprint": view["fingerprint"], "checker": "keep"})
+    assert kept.status_code == 200, kept.text
+    assert _disk()["OUROBOROS_MODEL_SAFETY"] == HERE
+    assert json.loads(_disk()[tiers])["safety"] is None
+    assert json.loads(config.load_settings()[tiers])["safety"] == "fast"
+    proof = pc.recorded_role_fast(pc.settings_snapshot()).get("safety")
+    assert bool(proof) == bool(expected)
+    assert not proof or not proof[0].startswith(FAST_BIND_PREFIX)  # Main's undo cannot clear Safety's new row
+    assert send_processing_options({}, HERE, False, "safety")["processing_preference"] == expected
+    assert not send_processing_options({}, THERE, False, "main")["processing_preference"]
+    assert not _admitted(THERE, "safety", in_check=True)
+
+
+def test_keep_leaves_undo_at_main_when_only_light_moves(composer):
+    from ouroboros import provider_connections as pc
+    from ouroboros.gateway.owner_settings import setting_tokens
+    from ouroboros.model_slots import (
+        FAST_BIND_PREFIX, MODEL_PROCESSING_PREFERENCES_KEY as tiers, MODEL_ROLE_OPTION_KEYS, send_processing_options,
+    )
+
+    _, client = composer
+    url = "/api/owner/safety-model"
+    # Light can reach the server only by following Main. Only local subscriptions can carry Undo,
+    # so Vision holds the unchanged binding on the same payer as Light.
+    _write(_settings(THERE, grants=[_grant("main"), _grant("consciousness")],
+                     OUROBOROS_MODEL_LIGHT=HERE, OUROBOROS_MODEL_VISION=HERE,
+                     **{tiers: {"light": "fast", "vision": "fast"}}))
+    light_keys = ["OUROBOROS_MODEL_LIGHT", "USE_LOCAL_LIGHT"]
+    for role, ident, keys in (("light", "c" * 32, light_keys), ("vision", "d" * 32, ["OUROBOROS_MODEL_VISION"])):
+        guards = setting_tokens(_disk(), [*keys, *MODEL_ROLE_OPTION_KEYS])
+        bound = client.post(url, json={
+            "settings": {tiers: {role: "fast"}}, "role_options": role, "role_fast": role,
+            "fast_bind_id": ident, "if_unchanged": guards})
+        assert bound.status_code == 200, bound.text
+    original = pc.recorded_role_fast(pc.settings_snapshot())
+    assert original["light"][0] == FAST_BIND_PREFIX + "c" * 32
+    assert original["vision"][0] == FAST_BIND_PREFIX + "d" * 32
+    assert "safety" not in original
+    assert send_processing_options({}, HERE, False, "safety")["processing_preference"] == "fast"
+
+    guards = setting_tokens(_disk(), [*light_keys, "OUROBOROS_MODEL", "USE_LOCAL_MAIN", *MODEL_ROLE_OPTION_KEYS])
+    change = {"settings": {"OUROBOROS_MODEL_LIGHT": "", "USE_LOCAL_LIGHT": False}, "if_unchanged": guards}
+    shown = client.post(url, json={**change, recipients.CONFIRMATION_FIELD: {"preview": True}})
+    assert shown.status_code == 409, shown.text
+    preview = shown.json()
+    assert preview["code"] == "remote_recipient_preview" and preview["saved"] is False, preview
+    view = preview["recipients"]
+    assert _scopes(view) == {"light", "safety"}
+    assert view["checker"]["previous"]["follows"] == "light" and view["checker"]["keep"] is True
+    answer = {"fingerprint": view["fingerprint"], "checker": "keep"}
+    kept = client.post(url, json={**change, recipients.CONFIRMATION_FIELD: answer})
+    assert kept.status_code == 200, kept.text
+    assert kept.json()["ok"] is True
+    disk = _disk()
+    assert disk["OUROBOROS_MODEL"] == THERE and following_route("light", read=disk.get) == (THERE, False)
+    assert disk["OUROBOROS_MODEL_SAFETY"] == HERE
+    proofs = pc.recorded_role_fast(pc.settings_snapshot())
+    assert proofs["vision"] == original["vision"] and "light" not in proofs
+    assert proofs["safety"][1:] == original["light"][1:]
+    assert not proofs["safety"][0].startswith(FAST_BIND_PREFIX)
+    assert send_processing_options({}, HERE, False, "safety")["processing_preference"] == "fast"
+    assert not send_processing_options({}, THERE, False, "light")["processing_preference"]
+
+
+def test_keep_retains_the_checkers_api_revision_until_key_rotation(composer):
+    from ouroboros.model_slots import MODEL_PROCESSING_PREFERENCES_KEY as tiers, send_processing_options
+    from tests._task_settings_helpers import save_role_choices
+
+    _, client = composer
+    model = "openai::checker"
+    _write(_settings(model, OPENAI_API_KEY="fixture-old", **{tiers: {"main": "fast"}}))
+    save_role_choices({"main": (model, False)})
+    before = send_processing_options({}, model, False, "safety")
+    assert before["processing_preference"] == "fast" and before["processing_connection"][0].startswith("api:openai#")
+    view = _main(client, answer={"preview": True}).json()["recipients"]
+    kept = _main(client, answer={"fingerprint": view["fingerprint"], "checker": "keep"})
+    assert kept.status_code == 200, kept.text
+    assert send_processing_options({}, model, False, "safety") == before
+    _change(OPENAI_API_KEY="fixture-replaced")
+    assert not send_processing_options({}, model, False, "safety")["processing_preference"]
+
+
+@pytest.mark.parametrize("row", ["main", "light", "safety", "vision"])
+def test_keep_pins_the_inherited_choice_beside_a_retained_tier(composer, row):
+    from ouroboros.model_slots import MODEL_PROCESSING_PREFERENCES_KEY as tiers
+    from ouroboros.model_slots import PROCESSING_PREFERENCE_KEY as legacy, send_processing_options
+    from ouroboros.settings_launch_inputs import role_map_layer_key
+    from tests._task_settings_helpers import save_role_choices
+
+    _, client = composer
+    document = _settings(**{tiers: {row: "fast"}, role_map_layer_key(tiers): True, legacy: "fast"})
+    if row == "vision":
+        document["OUROBOROS_MODEL_VISION"] = HERE
+    _write(document)
+    save_role_choices({row: (HERE, False)})
+    # A confirmed sibling on the same payer cannot turn the common tier's fill into a choice.
+    expected = "" if row == "vision" else "fast"
+    assert send_processing_options({}, HERE, False, "safety")["processing_preference"] == expected
+    view = _main(client, answer={"preview": True}).json()["recipients"]
+    kept = _main(client, answer={"fingerprint": view["fingerprint"], "checker": "keep"})
+    assert kept.status_code == 200, kept.text
+    assert send_processing_options({}, HERE, False, "safety")["processing_preference"] == expected
+    saved = config.role_tier_document(_disk())
+    assert saved[legacy] == "fast" and saved[role_map_layer_key(tiers)] is True
+    assert json.loads(saved[tiers]).get("safety", "") == expected
+
+
+def test_keep_cannot_renew_a_launch_choice_from_another_role(composer, monkeypatch):
+    from ouroboros.model_slots import MODEL_PROCESSING_PREFERENCES_KEY as tiers
+    from ouroboros.model_slots import PROCESSING_PREFERENCE_KEY as legacy, send_processing_options
+
+    _, client = composer
+    monkeypatch.setenv(tiers, '{"light":"fast"}')
+    _write(_settings(**{legacy: "fast"}))
+    view = _main(client, answer={"preview": True}).json()["recipients"]
+    kept = _main(client, answer={"fingerprint": view["fingerprint"], "checker": "keep"})
+    assert kept.status_code == 200, kept.text
+    assert send_processing_options({}, HERE, False, "safety")["processing_preference"] == "fast"
+    monkeypatch.setenv(tiers, '{"main":"fast"}')
+    assert not send_processing_options({}, HERE, False, "safety")["processing_preference"]
+
+
 @pytest.mark.parametrize("keep", [False, True])
 def test_the_checker_preview_offers_keep_only_when_the_retained_tier_preserves_it(composer, monkeypatch, keep):
     from ouroboros.model_slots import MODEL_PROCESSING_PREFERENCES_KEY as tiers, PROCESSING_PREFERENCE_KEY as legacy
@@ -544,7 +758,7 @@ def test_the_checker_preview_offers_keep_only_when_the_retained_tier_preserves_i
     done = _main(client, answer={"fingerprint": view["fingerprint"], "checker": "keep" if keep else "send"})
     assert done.status_code == 200, done.text
     assert following_route("safety", read=_disk().get) == (HERE if keep else THERE, False)
-    assert _disk()[legacy] == "fast" and tiers not in _disk()
+    assert config.role_tier_document(_disk())[legacy] == "fast" and tiers not in _disk()
     assert _admitted(THERE, "safety", in_check=True) is not keep
 
 
@@ -588,7 +802,7 @@ def test_keep_preserves_a_local_checkers_own_options_not_an_unused_main_account(
     before = _settings(**{"OUROBOROS_MODEL_LIGHT": "", "USE_LOCAL_LIGHT": True, MODEL_ACCOUNTS_KEY: accounts})
     changed = {**before, MODEL_ACCOUNTS_KEY: {**accounts, "main": "fixture-b"}}
     assert not safety_configuration_requires_owner(before, changed), "the local checker uses neither Main account"
-    assert recipients._keep_checker(changed, before, set())
+    assert recipients._keep_checker(changed, before, set(), stored=before)
     saved, _ = normalize_model_role_options(MODEL_ACCOUNTS_KEY, changed[MODEL_ACCOUNTS_KEY])
     assert saved == {**accounts, "main": "fixture-b"}
     assert safety_configuration(changed)[:3] == safety_configuration(before)[:3]
@@ -665,6 +879,37 @@ def test_a_composition_changed_between_the_preview_and_the_save_is_shown_again_n
     assert again.status_code == 409 and again.json()["code"] == recipients.UNCONFIRMED and _disk() == before
     assert _scopes(again.json()["recipients"]) == {"main", "light", "safety"}
     assert again.json()["recipients"]["fingerprint"] != shown["fingerprint"]
+
+
+@pytest.mark.parametrize("scope", ["safety", "work_safety"])
+def test_a_choice_of_a_checker_names_the_words_from_elsewhere_and_refuses_an_answer_to_other_words(composer, monkeypatch, scope):
+    """The two ways Safety reaches a server engine: following Main there, and one waiting work's switch. The preview says
+    a check can be shown words from another conversation; a yes given to a text without that sentence saves nothing."""
+    root, client = composer
+
+    def ask(shown=None):
+        answer = shown and {"fingerprint": shown["fingerprint"], **({"checker": "send"} if "checker" in shown else {})}
+        if scope == "safety":
+            reply = _main(client, answer=answer)
+            return reply.status_code, reply.json().get("recipients")
+        try:
+            with recipients.owner_answer(recipients.normalize_answer(answer)):
+                recipients.judge_work_switch("safety", THERE, False, root=root, task_id="waiting-task")
+        except recipients.RecipientsUnconfirmed as asked:
+            return 409, asked.view
+        return 200, None
+
+    with monkeypatch.context() as earlier:
+        earlier.setitem(recipients.SCOPES, scope, recipients.SCOPES[scope].removesuffix(recipients._SHOWN_WORDS))
+        _status, short = ask()
+    before = _disk()
+    status, view = ask(short)
+    assert status == 409 and _disk() == before and view["fingerprint"] != short["fingerprint"]
+    [send] = [send for found in view["recipients"] for send in found["sends"] if send["scope"] == scope]
+    for named in ("the messages that led to it", "from another conversation", "a private one included",
+                  "with what you wrote in that chat after it and how it was changed"):
+        assert named in send["carries"], named
+    assert ask(view)[0] == 200
 
 
 def test_a_role_returning_to_follow_main_is_judged_as_the_write_lands(composer):
@@ -758,11 +1003,12 @@ def test_a_request_in_chat_writes_through_the_same_judgements_and_confirms_nothi
     assert recipients.work_choice_refusal(root, "chat-task", HERE, False) == ""
 
 
-def test_a_cited_switch_does_not_count_the_card_it_would_replace(composer, monkeypatch):
+def test_a_cited_switch_does_not_count_the_card_it_would_replace(composer):
     from ouroboros.task_results import write_task_result
     root, _client = composer
-    write_task_result(root, "chat-task", "running", metadata={"lead": {"source": "main"}})
-    monkeypatch.setattr(recipients, "_card_consent", lambda *_: _who())
+    lead = {"source": "owner", "model": THERE, "use_local": False, "recipient": {**_who(), "purpose": "work"}}
+    write_task_result(root, "chat-task", "running", metadata={"lead": lead})
+    assert recipients.work_choice_refusal(root, "chat-task", THERE, False, own=True) == ""
     assert "cannot confirm" in recipients.work_choice_refusal(root, "chat-task", THERE, False)
     _write(_settings(THERE, grants=[_grant("main")]))
     assert recipients.work_choice_refusal(root, "chat-task", THERE, False) == ""
@@ -899,6 +1145,152 @@ def test_one_rooms_server_model_moves_no_checker_and_lends_neither_its_checks_no
 
 # --- sending: who actually receives, and nothing at all when refused -------------------------------------------------
 
+@pytest.mark.parametrize("scope,role", [("main", "main"), ("vision", "vision")])
+def test_media_sharing_extends_and_withdraws_only_its_own_existing_grant(composer, scope, role):
+    from ouroboros.gateways.claudexor import ClaudexorUnavailable
+
+    target, receiver = _target(THERE), _Receiver()
+    _write(_settings(THERE, grants=[_grant("main"), _grant("vision")], OUROBOROS_MODEL_VISION=THERE))
+    recipients.admit_send(receiver, target, role)  # old text/image grant
+    assert recipients.media_refusal(target, role)
+    with pytest.raises(ClaudexorUnavailable) as refused:
+        recipients.admit_send(receiver, target, role, media=True)
+    assert refused.value.code == recipients.MEDIA_REFUSAL
+    intent = {"engine": ENGINE, "media_scope": scope}
+    for enabling in (True, False, True):
+        before = _disk()
+        with pytest.raises(recipients.RecipientPreview) as shown:
+            _change({"preview": True, **intent})
+        assert _disk() == before  # closing the preview leaves the bytes alone
+        view = shown.value.view
+        assert _scopes(view) == {scope}
+        assert view["recipients"][0]["sends"][0]["media"] is enabling
+        _change({"fingerprint": view["fingerprint"], **intent})
+        assert _admitted(THERE, role) and bool(recipients.media_refusal(target, role)) is not enabling
+        assert recipients.media_refusal(target, "vision" if role == "main" else "main")
+        if enabling:
+            recipients.admit_send(receiver, target, role, media=True)
+            with pytest.raises(ClaudexorUnavailable):
+                recipients.admit_send(_Receiver(store="different-store"), target, role, media=True)
+        _change(OUROBOROS_IMAGE_INPUT_MODE="auto")
+        assert bool(recipients.media_refusal(target, role)) is not enabling
+
+
+def test_a_vision_that_follows_main_has_no_media_permission_to_give(composer):
+    """An empty Vision reads images on Main's model and is sent no original (``vision_media.media_route``): a permission
+    recorded for it would first speak for a Vision chosen later. Neither the answer to a question asked while Vision had
+    its own model nor a new question gives one."""
+    intent = {"engine": ENGINE, "media_scope": "vision"}
+    own = _settings(THERE, grants=[_grant("main"), _grant("vision")], OUROBOROS_MODEL_VISION=THERE)
+    _write(own)
+    with pytest.raises(recipients.RecipientPreview) as shown:
+        _change({"preview": True, **intent})
+    [send] = shown.value.view["recipients"][0]["sends"]
+    assert (send["scope"], send["model"], send["media"]) == ("vision", THERE, True)
+    empty = {**own, "OUROBOROS_MODEL_VISION": ""}  # emptied in another window: images still go to that same recipient
+    _write(empty)
+    with pytest.raises(recipients.RecipientsUnconfirmed):
+        _change({"fingerprint": shown.value.view["fingerprint"], **intent})
+    with pytest.raises(recipients.RecipientPreview) as asked:
+        _change({"preview": True, **intent})
+    assert asked.value.view == {"needed": False, "recipients": [], "fingerprint": ""} and _disk() == empty
+
+
+@pytest.mark.parametrize("project_id,scope", [("garden", "room"), ("", "main_chat")])
+def test_media_sharing_reuses_the_chat_choice_confirmation(composer, project_id, scope):
+    root, client = composer
+    url = "/api/owner/chat-model"
+    choice = {"kind": "model", "model": THERE, "use_local": False,
+              **({"project_id": project_id} if project_id else {"scope": "main_chat"})}
+    field = recipients.CONFIRMATION_FIELD
+    base = client.post(url, json=choice).json()["recipients"]
+    preview = lambda: client.post(url, json={**choice, field: {"preview": True, "media_scope": scope}}).json()["recipients"]
+    apply = lambda fingerprint: client.post(url, json={**choice, field: {"fingerprint": fingerprint, "media_scope": scope}})
+    read = lambda: _room(root, project_id)[recipients.ROOM_KEY][0] if project_id else _record()[0]
+    assert client.post(url, json={**choice, field: {"fingerprint": base["fingerprint"]}}).status_code == 200
+    assert "media" not in read()
+    first = preview()
+    assert first["recipients"][0]["sends"][0]["media"] is True
+    assert "media" not in read()
+    assert apply(first["fingerprint"]).status_code == 200 and read()["media"] is True
+    assert apply(first["fingerprint"]).status_code == 409 and read()["media"] is True
+    assert client.post(url, json=choice).status_code == 200 and read()["media"] is True
+    undo = preview()
+    assert undo["recipients"][0]["sends"][0]["media"] is False
+    assert apply(undo["fingerprint"]).status_code == 200 and "media" not in read()
+
+
+@pytest.mark.parametrize("project_id,scope", [("garden", "room"), ("", "main_chat")])
+def test_a_late_media_answer_never_takes_a_chat_off_the_rules_chosen_since(composer, project_id, scope):
+    """The question named the chat's own model; another window then chose Rules, which keep that model as their fallback.
+    The answer is judged on the whole choice as the write's own lock reads it, so nothing lands."""
+    from ouroboros.composer_cognition import MAIN_CHAT_RULES_KEY, _update_room, saved_choice
+
+    root, client = composer
+    choice = {"kind": "model", "model": THERE, "use_local": False}
+    ruled = {"kind": "rules", "fallback": choice}
+    address = {"project_id": project_id} if project_id else {"scope": "main_chat"}
+    say = lambda **answer: client.post("/api/owner/chat-model", json={**choice, **address, recipients.CONFIRMATION_FIELD: answer})
+    picked = say(preview=True).json()["recipients"]
+    assert say(fingerprint=picked["fingerprint"]).status_code == 200
+    shown = say(preview=True, media_scope=scope).json()["recipients"]
+    assert shown["recipients"][0]["sends"][0]["media"] is True
+    if project_id:
+        _update_room(root, project_id, lambda room: room.update(model_choice=ruled))
+    else:
+        _write({**_disk(), MAIN_CHAT_RULES_KEY: True})
+    assert saved_choice(root, project_id)["model_choice"] == ruled
+    before = _disk(), _room(root, "garden")
+    late = say(fingerprint=shown["fingerprint"], media_scope=scope)
+    assert late.status_code == 409 and late.json()["code"] == recipients.UNCONFIRMED and late.json()["saved"] is False
+    assert (_disk(), _room(root, "garden")) == before
+
+
+@pytest.mark.parametrize("project_id,scope", [("garden", "room"), ("", "main_chat")])
+def test_changing_media_sharing_alone_makes_no_choice_of_the_chat(composer, project_id, scope):
+    """A model and tier the room only began with stay ones nobody chose there, the chat's word stands and the model is
+    not a recent pick. Picking that same model by name is the choice."""
+    from ouroboros.composer_cognition import _update_room, saved_choice
+
+    root, client = composer
+    choice = {"kind": "model", "model": THERE, "use_local": False}
+    body = {**choice, **({"project_id": project_id} if project_id else {"scope": "main_chat"})}
+    _write(_settings(OUROBOROS_MAIN_CHAT_MODEL=THERE, OUROBOROS_MAIN_CHAT_PROCESSING="fast", grants=[_grant("main_chat")]))
+    _update_room(root, "garden", lambda room: room.update({
+        "model_choice": choice, "model_choice_copied": True, "processing_choice": "fast", "processing_choice_copied": True,
+        recipients.ROOM_KEY: [_who()]}))
+    before, recents = saved_choice(root, project_id), root / "state/ui_preferences.json"
+    say = lambda **answer: client.post("/api/owner/chat-model", json={**body, recipients.CONFIRMATION_FIELD: {
+        **answer, "media_scope": scope}})
+    for shared in (True, False):
+        view = say(preview=True).json()["recipients"]
+        assert view["recipients"][0]["sends"][0]["media"] is shared
+        reply = say(fingerprint=view["fingerprint"])
+        assert reply.status_code == 200 and reply.json()["choice_token"] == before["choice_token"], reply.text
+        [consent] = _room(root, "garden")[recipients.ROOM_KEY] if project_id else _record()
+        assert consent.get("media", False) is shared
+        assert saved_choice(root, project_id) == before and not recents.exists()
+    assert client.post("/api/owner/chat-model", json=body).status_code == 200
+    assert saved_choice(root, project_id) == {key: value for key, value in before.items() if key != "model_choice_copied"}
+    assert json.loads(recents.read_text(encoding="utf-8"))["model_recents"] == [{"model": THERE, "use_local": False}]
+
+
+def test_a_rooms_rules_pick_is_judged_beside_a_recipient_answer_too(composer):
+    """Rules name no recipient, so there is nothing to show; asking still saves nothing, and an answer to another
+    question is refused."""
+    from ouroboros.composer_cognition import update_project_model_choice
+
+    root, _client = composer
+    before = _room(root, "garden")
+    for answer, outcome in (({"preview": True}, recipients.RecipientPreview),
+                            ({"fingerprint": "e" * 32}, recipients.RecipientsUnconfirmed)):
+        with recipients.owner_answer(recipients.normalize_answer(answer)), pytest.raises(outcome):
+            update_project_model_choice(root, "garden", {"kind": "rules"})
+        assert _room(root, "garden") == before
+    update_project_model_choice(root, "garden", {"kind": "rules"})
+    assert _room(root, "garden")["model_choice"] == {"kind": "rules", "fallback": FIRST, "fallback_copied": True}
+
+
 def test_who_receives_is_the_recipient_reached_and_a_refused_purpose_sends_nothing(isolated_runtime, monkeypatch):  # noqa: F811
     from ouroboros import llm_claudexor
     from ouroboros.llm_claudexor import ClaudexorModelNotDispatched, _ModelInvocation
@@ -928,6 +1320,192 @@ def test_who_receives_is_the_recipient_reached_and_a_refused_purpose_sends_nothi
     with pytest.raises(ClaudexorModelNotDispatched):
         send(THERE, "main", "a7")
     assert receivers[ENGINE].uploads == []
+
+
+@pytest.mark.parametrize("action", ["return", "wait"])
+def test_rules_confirmation_serves_a_primary_return_and_upload_without_granting_manual_choice(composer, monkeypatch, action):
+    """The rules' approval of the lead their plugin picked covers that lead's words alone: neither another model nor
+    this work's originals. Those go after the owner's own media answer on the work's card, on the same pick; nothing the
+    owner or the room confirmed revives a pick that lost its approval or whose recipient was replaced."""
+    from starlette.applications import Starlette
+    from starlette.routing import Route
+    from starlette.testclient import TestClient
+
+    from ouroboros import llm_claudexor, owner_model, route_rules, routing_policy
+    from ouroboros.composer_cognition import _update_room
+    from ouroboros.gateway.task_model import api_task_model
+    from ouroboros.llm_claudexor import ClaudexorModelNotDispatched, _ModelInvocation
+    from ouroboros.task_results import load_task_result, write_task_result
+    from ouroboros.task_store import patch_document
+    from ouroboros.tools.control_models import tactical_switch_refusal
+    from ouroboros.usage_accounting import UsageScope, usage_scope
+    from tests._budget_pause_exact_helpers import _install_queue
+
+    root, _client = composer
+    _q, _state, workers = _install_queue(root, monkeypatch)
+    task_id = "rule-work"
+    settings = _ruled_settings()
+    _write(settings)
+    lead = {"source": "rules", "model": THERE, "use_local": False}
+    approval = routing_policy.lead_approval(lead, settings=settings)
+    assert approval and _record() == []
+    metadata = {"lead": lead, route_rules.APPROVAL_KEY: approval}
+    task = {"id": task_id, "type": "task", "root_task_id": task_id, "chat_id": 1, "metadata": metadata}
+    workers.RUNNING[task_id] = {"task": task, "lead": {"model": HERE, "use_local": False, "basis": "fallback"}}
+    write_task_result(root, task_id, "running", **{key: value for key, value in task.items() if key != "id"})
+    assert load_task_result(root, task_id)["metadata"][route_rules.APPROVAL_KEY] == approval
+    ctx = types.SimpleNamespace(task_id=task_id, drive_root=root / "execution", budget_drive_root=root,
+                                root_task_id=task_id, task_metadata=metadata,
+                                primary_route={"model": THERE, "role": "lead", "use_local": False})
+    assert tactical_switch_refusal(ctx, THERE, False)  # an ordinary model choice cannot inherit the rules' consent
+    assert not tactical_switch_refusal(ctx, THERE, False, role="lead")
+    assert tactical_switch_refusal(ctx, THERE_TOO, False, role="lead")
+    result, _, _ = owner_model.admit(task_id, {"request_id": "confirmed", "action": action})
+    assert result["lead"]["pending"] == {"model": THERE, "use_local": False}
+    admitted = load_task_result(root, task_id)["metadata"]
+    assert admitted["lead"] == lead and admitted[route_rules.APPROVAL_KEY] == approval
+    assert recipients.STARTED_KEY not in admitted
+
+    receiver = _Receiver()
+    monkeypatch.setattr(llm_claudexor, "metadata_gateway", lambda *_a, **_kw: receiver)
+    data = b'{"synthetic": "ruled work"}'
+
+    def upload(attempt):
+        invocation = _ModelInvocation(_target(THERE), {}, {"model_role": "lead", "timeout": 30})
+        try:
+            invocation.prepare(types.SimpleNamespace(attempt_id=attempt, drive_root=root), canonical_bytes=data,
+                               sha256=hashlib.sha256(data).hexdigest(), size_bytes=len(data))
+        finally:
+            invocation.close()
+
+    app = Starlette(routes=[Route("/api/tasks/{task_id}/model", api_task_model, methods=["POST"])])
+    app.state.drive_root = root
+    card = TestClient(app)
+
+    def share(**answer):  # the card's media control: the owner's own answer about the model this work already has
+        return card.post(f"/api/tasks/{task_id}/model", json={
+            "request_id": "share", "action": "set", "model": THERE, "use_local": False,
+            recipients.CONFIRMATION_FIELD: {"media_scope": "work", **answer}})
+
+    def sends(store=STORE):  # this work's words, its originals
+        return _admitted(THERE, "lead", store=store), _admitted(THERE, "lead", media=True, store=store)
+
+    with usage_scope(UsageScope(drive_root=root, task_id=task_id, root_task_id=task_id)):
+        upload("chosen")
+        assert receiver.uploads == [data]
+        assert sends() == (True, False) and recipients.media_refusal(_target(THERE), "lead")
+        for role in ("model_router", "plugin_tool"):  # nor does a plugin's own confirmed call carry an original
+            with routing_policy._dispatch({"model": THERE, "use_local": False}, _who(), role=role):
+                assert _admitted(THERE, role) and not _admitted(THERE, role, media=True)
+        shown = share(preview=True).json()["recipients"]
+        assert [send["media"] for send in shown["recipients"][0]["sends"]] == [True] and sends() == (True, False)
+        assert share(fingerprint=shown["fingerprint"]).status_code == 200 and sends() == (True, True)
+        lead = {**lead, recipients.WORK_MEDIA_KEY: _who()}
+        metadata = {**admitted, "lead": lead}
+        assert load_task_result(root, task_id)["metadata"] == metadata, "the pick and its approval stay as they were"
+        # From here the work keeps that answer, and lives in a room that confirmed both engines' words and originals.
+        _bind(root, {task_id: "garden"})
+        _update_room(root, "garden", lambda room: room.update({recipients.ROOM_KEY: [
+            {**_who(store=store), "media": True} for store in (STORE, STORE_AGAIN)]}))
+        assert sends() == (True, True)
+        with routing_policy.lead_dispatch(THERE, False, approval):
+            # A physical pin is not authorization if the canonical work has lost its proof.
+            patch_document(root, task_id, lambda row: {**row, "metadata": {"lead": lead}})
+            write_task_result(root, task_id, "running", metadata=metadata)  # the worker still has the old pair
+            assert route_rules.APPROVAL_KEY not in load_task_result(root, task_id)["metadata"]
+            assert tactical_switch_refusal(ctx, THERE, False, role="lead")
+            with pytest.raises(recipients.RecipientsUnconfirmed):
+                owner_model.admit(task_id, {"request_id": "no-proof", "action": action})
+            with pytest.raises(ClaudexorModelNotDispatched) as missing:
+                upload("pin-only")
+            assert missing.value.code == recipients.SEND_REFUSAL and receiver.uploads == [data]
+            assert sends() == (False, False)
+        patch_document(root, task_id, lambda row: {**row, "metadata": metadata})
+        receiver = _Receiver(store=STORE_AGAIN)
+        replacement = _ruled_settings(store=STORE_AGAIN)
+        new_approval = routing_policy.lead_approval(lead, settings=replacement)
+        assert new_approval and new_approval != approval
+        _write(replacement)
+        assert tactical_switch_refusal(ctx, THERE, False, role="lead")
+        with pytest.raises(recipients.RecipientsUnconfirmed):
+            owner_model.admit(task_id, {"request_id": "now-stale", "action": action})
+        with pytest.raises(ClaudexorModelNotDispatched) as refused:
+            upload("withheld")
+        assert refused.value.code == recipients.SEND_REFUSAL and receiver.uploads == []
+        assert sends(STORE_AGAIN) == (False, False)
+    assert load_task_result(root, task_id)["owner_model"]["request_id"] == "confirmed"
+
+
+def test_an_answer_about_originals_confirms_no_routing_profile():
+    """A profile carries words alone: an answer to its own preview saves it, one that names a media choice does not."""
+    shown = "0" * 32
+    for said, saved in (({}, True), ({"media_scope": "main"}, False)):
+        answer = recipients.normalize_answer({"fingerprint": shown, **said})
+        with recipients.owner_answer(answer), _nothing() if saved else pytest.raises(recipients.RecipientsUnconfirmed):
+            recipients.confirm_routing_recipients([_who()], shown)
+
+
+def test_a_media_consent_changed_after_the_proof_uploads_no_original_and_the_text_grant_still_sends(
+        isolated_runtime, monkeypatch):  # noqa: F811
+    """The real consent reader right before the first byte (``llm_claudexor_inputs.admit_inline_originals`` in
+    ``_ModelInvocation.prepare``): orchard proves the WAV for Main, then another writer withdraws Main's media extension,
+    moves it to Vision or to another store while the request is being proven. Nothing of that request is uploaded;
+    Main's text grant still sends words alone, and the same request goes once Main's media grant stands again."""
+    import base64
+    import itertools
+
+    from ouroboros import llm_claudexor
+    from ouroboros.llm_claudexor import ClaudexorModelNotDispatched, _ModelInvocation
+    from tests._claudexor_input_fixtures import WIDE, serve
+    from tests._native_model_testing import Gateway
+    from tests._vision_media_fixtures import _wav
+
+    engine = Gateway()
+    vars(engine).update(vars(_Receiver()))  # orchard's store as this Mac's tunnel and handshake reached it
+    serve(engine, source="nimbus", admission={"requestedModel": "nimbus-large", "inventoryAbsence": "advisory"},
+          models=[{"id": "nimbus-large", "inputModalities": ["text", "image", "audio"]}])
+    engine.sources = [{"id": "nimbus", "inputClasses": WIDE}]
+    monkeypatch.setattr(llm_claudexor, "metadata_gateway", lambda name, timeout_sec=None: engine)
+    later, proven = [], engine._request  # ``later``: what another writer saves once the engine proved the original
+
+    def read(method, path, *, timeout_sec):
+        answer = proven(method, path, timeout_sec=timeout_sec)
+        if "/models?" in path and later:
+            _write(later.pop())
+        return answer
+
+    engine._request = read
+    voice = {"type": "input_audio", "input_audio": {"format": "wav", "data": base64.b64encode(_wav()).decode("ascii")}}
+    keys = itertools.count()
+
+    def send(*parts):
+        payload = {"source": "nimbus", "model": "nimbus-large", "account": {"mode": "auto"},
+                   "messages": [{"role": "user", "content": [{"type": "text", "text": "What do you hear?"}, *parts]}],
+                   **({"inputRequirements": {"modalities": ["audio"]}} if parts else {})}
+        data = json.dumps(payload).encode("utf-8")
+        invocation = _ModelInvocation(_target(THERE), payload, {"model_role": "main", "timeout": 30})
+        try:
+            invocation.prepare(types.SimpleNamespace(attempt_id=f"send-{next(keys)}", drive_root=isolated_runtime),
+                               canonical_bytes=data, sha256=hashlib.sha256(data).hexdigest(), size_bytes=len(data))
+        finally:
+            invocation.close()
+
+    granted = {**_grant("main"), "media": True}
+    for changed in ([_grant("main")], [_grant("main"), {**_grant("vision"), "media": True}],
+                    [_grant("main"), {**_grant("main", store=STORE_AGAIN), "media": True}]):
+        _write(_settings(THERE, grants=[granted]))
+        later.append(_settings(THERE, grants=changed))
+        with pytest.raises(ClaudexorModelNotDispatched) as refused:
+            send(voice)
+        assert refused.value.code == recipients.MEDIA_REFUSAL and engine.uploads == [], changed
+        send()  # the text grant stands: the words alone still go
+        [(words, _key)] = engine.uploads
+        assert "input_audio" not in json.dumps(words) and "inputRequirements" not in words
+        engine.uploads.clear()
+    _write(_settings(THERE, grants=[granted]))
+    send(voice)
+    [(sent, _key)] = engine.uploads
+    assert sent["messages"][0]["content"][1] == voice and sent["inputRequirements"] == {"modalities": ["audio"]}
 
 
 def test_a_room_made_while_main_runs_on_a_server_starts_there_unconsented_and_its_fallback_answers(
@@ -1085,7 +1663,7 @@ def test_a_work_moved_into_a_new_room_waits_saying_where_to_confirm_its_server_e
     assert loop_transport.consent_unconfirmed(usage) and not loop_transport.engine_unanswered(usage)
     monkeypatch.setattr(loop_transport, "interruptible_wait_sleep", lambda _sec, _wake: False)
     now = time.monotonic()
-    episode = loop_transport.TransportWaitEpisode(started_monotonic=now - 180, last_note_monotonic=now - 10_000.0,
+    episode = loop_transport.TransportWaitEpisode(started_monotonic=now - 180, note_due=True,
                                                   redials=4)
     episode.note_unsent(usage)
     assert loop_transport.transport_wait_step(
@@ -1097,7 +1675,7 @@ def test_a_work_moved_into_a_new_room_waits_saying_where_to_confirm_its_server_e
     words = dict(is_context_overflow=False, is_transport_wait=True, waited_sec=120.0, is_deadline_exhausted=False)
     assert loop_transport.provider_terminal_fallback_text(usage, **words).startswith(
         "⚠️ Sending to this work's server engine was not confirmed where the work runs now, or could not be checked: "
-        "the last request was not sent ($0 for it), and the task ended after 2.0 min of waiting without completing.")
+        "the last request was not sent ($0 for it), and the work ended after 2.0 min of waiting without completing.")
     assert loop_transport.provider_terminal_fallback_text(
         usage, control_reason=REASON_OWNER_STOPPED_DIRECT_TURN, wait_cause="transport_unavailable", **words
     ).startswith("⚠️ The owner requested Stop while sending to its server engine was not confirmed or could not be checked.")
@@ -1145,7 +1723,7 @@ def test_the_consent_wait_is_said_where_it_begins_and_claims_no_known_absence(
             episode, ctx, msg_present=False, error_kind="transport_unavailable", **say) is episode
     assert episode.consent_unconfirmed and notes[1:] == [loop_transport.CONSENT_WAIT_WORDS]
     monkeypatch.setattr(loop_transport, "interruptible_wait_sleep", lambda _sec, _wake: False)
-    episode.last_note_monotonic = time.monotonic() - 10_000.0  # its next note is due, whatever the host's uptime
+    episode.note_due = True  # its next note is due
     assert loop_transport.transport_wait_step(
         episode, tools=SimpleNamespace(_ctx=SimpleNamespace(task_metadata={}, _accumulated_usage=usage, task_attempt=1)),
         error_kind="transport_unavailable", drive_root=None, drive_logs=tmp_path, task_id="t-cw", model=THERE,
@@ -1233,6 +1811,61 @@ def _answer(view, checker=""):
     return {"preview": False, "fingerprint": view["fingerprint"], "checker": checker, "engine": ""}
 
 
+def _waiting_work(root, monkeypatch, role, **fields):
+    """One running work whose ``role`` waits for its model: the wait's owner, its row, the work's mailbox, a switch of
+    this work alone to the server model, and the wait card's door."""
+    from ouroboros import model_wait, owner_mailbox, post_task_checkpoint, review_operation
+    from ouroboros.gateway import task_model_wait as card
+    from ouroboros.task_results import write_task_result
+    from supervisor import queue
+
+    save_owner(_settings())
+    task = {"id": "task-a", "_attempt": 1, "drive_root": str(root), **fields}
+    monkeypatch.setattr(queue, "DRIVE_ROOT", root)
+    monkeypatch.setattr(queue, "RUNNING", {"task-a": {"task": task, "attempt": 1}})
+    monkeypatch.setattr(post_task_checkpoint, "post_task_model_wait", lambda *_a: None)
+    monkeypatch.setattr(review_operation, "names_review_operation", lambda *_a: False)
+    write_task_result(root, "task-a", "running")
+    owner = model_wait.TaskModelWait(task=task, drive_root=root, event_queue=None, worker_slot_held=True)
+    row = {"wait_id": "wait-1", "task_attempt": 1, "state": "waiting", "role": role, "reason": "auth"}
+    owner.waits["wait-1"] = row
+    owner._publish(row)
+    body = {"request_id": "r1", "decision_id": "model_wait:task-a:wait-1", "revision": 1, "action": "switch",
+            "model": THERE, "credential_profile_id": "", "use_local": False, "persist_role": False}
+
+    def post(action):
+        return asyncio.run(card.answer_model_wait_decision(root, action))
+
+    return owner, row, owner_mailbox._mailbox_path(root, "task-a"), body, post
+
+
+@pytest.mark.parametrize("role,scope,persist", [("lead", "work", False), ("main", "main", True)], ids=["this-work", "settings-too"])
+def test_a_wait_takes_no_answer_about_media(isolated_runtime, monkeypatch, role, scope, persist):  # noqa: F811
+    """The room already lets this work's words reach the model its lead runs on, so an answer about originals extends
+    them alone. Held by a wait's claim, it would speak for the words themselves once the work moved to another room.
+    Only the work's own card takes it: here nothing is claimed or saved, and the switch itself still works."""
+    from ouroboros.composer_cognition import _update_room
+
+    owner, _row, mail, body, post = _waiting_work(isolated_runtime, monkeypatch, role, metadata={
+        "lead": {"source": "room", "model": THERE, "use_local": False}})
+    projects.create_project(isolated_runtime, "garden", name="Garden Room", origin="owner_ui")
+    _update_room(isolated_runtime, "garden", lambda room: room.update({recipients.ROOM_KEY: [_who()]}))
+    _bind(isolated_runtime, {"task-a": "garden"})
+    with recipients.owner_answer(recipients.normalize_answer({"preview": True, "media_scope": "work"})), pytest.raises(
+            recipients.RecipientPreview) as shown:  # the work card's own question
+        recipients.judge_work_switch("lead", THERE, False, root=isolated_runtime, task_id="task-a", task=owner.task)
+    body, before = {**body, "persist_role": persist}, _disk()
+    for answer in ({"fingerprint": shown.value.view["fingerprint"]}, {"preview": True}):
+        status, refused = post({**body, recipients.CONFIRMATION_FIELD: {**answer, "media_scope": scope}})
+        assert status == 400 and refused["reason_code"] == "recipient_confirmation_invalid", refused
+        assert refused["applied"] is False and refused["saved"] is not True
+        assert "pending_action" not in owner.read_rows()["wait-1"] and not mail.exists() and _disk() == before
+    if not persist:
+        status, accepted = post(body)  # its words may go there already: the plain switch asks nothing
+        assert status == 202, accepted
+        assert "recipient" not in owner.read_rows()["wait-1"]["pending_action"]
+
+
 @pytest.mark.parametrize("role,change", [
     pytest.param("main", None, id="main-first-delivery"),
     pytest.param("safety", "new-standing-grant", id="new-standing-grant"),
@@ -1240,29 +1873,9 @@ def _answer(view, checker=""):
     pytest.param("safety", "withdrawn-standing-grant", id="withdrawn-standing-grant"),
 ])
 def test_the_wait_card_judges_a_switch_of_this_work_before_anything_is_claimed(isolated_runtime, monkeypatch, role, change):  # noqa: F811
-    from ouroboros import model_wait, owner_mailbox, post_task_checkpoint, review_operation
-    from ouroboros.gateway import task_model_wait as card
-    from ouroboros.task_results import write_task_result
-    from supervisor import queue
+    from ouroboros import owner_mailbox
 
-    save_owner(_settings())
-    task = {"id": "task-a", "_attempt": 1, "drive_root": str(isolated_runtime)}
-    monkeypatch.setattr(queue, "DRIVE_ROOT", isolated_runtime)
-    monkeypatch.setattr(queue, "RUNNING", {"task-a": {"task": task, "attempt": 1}})
-    monkeypatch.setattr(post_task_checkpoint, "post_task_model_wait", lambda *_a: None)
-    monkeypatch.setattr(review_operation, "names_review_operation", lambda *_a: False)
-    write_task_result(isolated_runtime, "task-a", "running")
-    owner = model_wait.TaskModelWait(task=task, drive_root=isolated_runtime, event_queue=None, worker_slot_held=True)
-    row = {"wait_id": "wait-1", "task_attempt": 1, "state": "waiting", "role": role, "reason": "auth"}
-    owner.waits["wait-1"] = row
-    owner._publish(row)
-    mail = owner_mailbox._mailbox_path(isolated_runtime, "task-a")
-    body = {"request_id": "r1", "decision_id": "model_wait:task-a:wait-1", "revision": 1, "action": "switch",
-            "model": THERE, "credential_profile_id": "", "use_local": False, "persist_role": False}
-
-    def post(action):
-        return asyncio.run(card.answer_model_wait_decision(isolated_runtime, action))
-
+    owner, row, mail, body, post = _waiting_work(isolated_runtime, monkeypatch, role)
     status, refused = post(body)
     assert status == 409 and refused["reason_code"] == recipients.UNCONFIRMED and refused["applied"] is False
     assert "pending_action" not in owner.read_rows()["wait-1"] and not mail.exists()
@@ -1329,8 +1942,14 @@ def work_card(isolated_runtime, monkeypatch):  # noqa: F811 -- the imported fixt
     from starlette.testclient import TestClient
 
     from ouroboros.gateway import task_model
+    from ouroboros.task_results import write_task_result
+    from supervisor import queue as q
 
     save_owner(_settings())
+    # Only a live root with a durable row can ask for consent. Observe the act after that check.
+    task = {"id": "work-a", "type": "task", "root_task_id": "work-a"}
+    monkeypatch.setitem(q.RUNNING, "work-a", {"task": task, "attempt": 1})
+    write_task_result(isolated_runtime, "work-a", "running", root_task_id="work-a")
     acts = []
     monkeypatch.setattr(task_model, "request_model", lambda task_id, body: acts.append((task_id, dict(body))) or {
         "ok": True, "task_id": task_id, "applied": "next_step"})
@@ -1341,6 +1960,7 @@ def work_card(isolated_runtime, monkeypatch):  # noqa: F811 -- the imported fixt
 
 def test_a_work_cards_server_model_is_confirmed_for_that_work_alone_before_its_act(work_card):
     from ouroboros.task_results import write_task_result
+    from ouroboros.task_store import patch_document
     from ouroboros.usage_accounting import UsageScope, usage_scope
 
     root, client, acts = work_card
@@ -1371,6 +1991,23 @@ def test_a_work_cards_server_model_is_confirmed_for_that_work_alone_before_its_a
 
     assert lead("work-a") and not lead("work-a", in_check=True) and not lead("work-a", CIRRUS)
     assert not lead("work-b"), "a programmatic author never confirms for the owner"
+    field = recipients.CONFIRMATION_FIELD
+    target = _target(THERE)
+    for enabled in (True, False):
+        media = {**body, "request_id": f"media-{enabled}"}
+        preview = client.post("/api/tasks/work-a/model", json={**media, field: {"preview": True, "media_scope": "work"}})
+        assert preview.status_code == 409, preview.text
+        view = preview.json()["recipients"]
+        assert view["recipients"][0]["sends"][0]["media"] is enabled
+        confirmed = client.post("/api/tasks/work-a/model", json={**media, field: {"fingerprint": view["fingerprint"], "media_scope": "work"}})
+        assert confirmed.status_code == 200, confirmed.text
+        verified = recipients.verify_work_recipient(acts[-1][1]["recipient"], THERE)
+        assert bool(verified.get("media")) is enabled
+        patch_document(root, "work-a", lambda row: {**row, "metadata": {
+            **row["metadata"], "lead": {**carrier, "recipient": verified}}})
+        with usage_scope(UsageScope(drive_root=root, task_id="work-a", root_task_id="work-a")):
+            assert bool(recipients.media_refusal(target, "lead")) is not enabled
+        assert lead("work-a") and not lead("work-b")
 
 
 def test_a_relayed_tap_never_carries_a_confirmation_into_the_wait_card(isolated_runtime, monkeypatch):  # noqa: F811

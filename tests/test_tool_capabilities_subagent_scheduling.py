@@ -6,6 +6,8 @@ core membership, registry and schema visibility, the required-capability
 fail-fast, the top-level control surface under workspace focus, executor-ref
 inheritance, and the capability omission manifest.
 """
+import re
+
 import pytest
 
 from tests._store_shared import read_result
@@ -139,8 +141,9 @@ def test_schedule_subagent_required_vcs_capability_is_satisfied_for_readonly(tmp
 def test_local_readonly_subagent_initial_schemas_are_allowlisted(tmp_path):
     from ouroboros.contracts.task_constraint import TaskConstraint
     from ouroboros.tool_capabilities import LOCAL_READONLY_SUBAGENT_TOOL_NAMES
-    from ouroboros.tool_policy import initial_tool_schemas, list_non_core_tools
+    from ouroboros.tool_policy import initial_tool_schemas
     from ouroboros.tools.registry import ToolContext, ToolRegistry
+    from ouroboros.tools.tool_discovery import list_available_tools
 
     registry = ToolRegistry(repo_dir=tmp_path, drive_root=tmp_path)
     registry.set_context(
@@ -180,7 +183,8 @@ def test_local_readonly_subagent_initial_schemas_are_allowlisted(tmp_path):
     assert "analyze_screenshot" in schemas["browse_page"]["description"]
     assert schemas["browse_page"]["parameters"]["properties"]["engine"]["enum"] == ["chromium", "webkit"]
     assert "device" in schemas["browse_page"]["parameters"]["properties"]
-    assert {row["name"] for row in list_non_core_tools(registry)} == all_names - names
+    listed = list_available_tools(registry, registry._ctx, initial_tool_schemas(registry), namespace="builtin")
+    assert set(re.findall(r"^- (\S+) \[not loaded\]", listed, re.MULTILINE)) == all_names - names
 
 
 def test_workspace_parent_keeps_the_ordinary_top_level_control_surface(tmp_path, monkeypatch):
@@ -500,8 +504,7 @@ def test_capability_omission_manifest_surfaces_extension_discovery_failure(tmp_p
         monkeypatch.setattr(extension_loader, "_lock", BoomLock())
 
     registry.schemas()
-    monkeypatch.setattr(tool_discovery, "_registry", registry)  # never leak an unrestricted fallback into later tests
-    text = tool_discovery._list_available_tools(registry._ctx)
+    text = tool_discovery.list_available_tools(registry, registry._ctx, None)
 
     assert "Current callable catalog" in text
     assert ("boom" in text) is broken

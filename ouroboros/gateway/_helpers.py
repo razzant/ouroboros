@@ -93,6 +93,20 @@ def request_drive_root(request: Request) -> pathlib.Path:
     return pathlib.Path(drive_root) if drive_root is not None else pathlib.Path(DATA_DIR)
 
 
+async def take_panic(request: Any, words: str, ingress: str, client_surface: Any = None) -> bool | None:
+    """A page's or a program's Panic: None where nobody here can stop, else whether the stop it started is saved.
+
+    Its door comes here before everything else it may load for a request: this needs only what came with the server."""
+    from ouroboros.server_control import loaded_bridge, panic_input_confirmed, request_panic
+
+    root = request_drive_root(request)  # the folder this door's publication is saved in
+    if not request_panic(loaded_bridge(), words, data_dir=root,
+                         startup_owner_command=getattr(request.app.state, "startup_owner_command", None),
+                         evidence={"ingress": ingress, "client_surface": client_surface, "peer": {"address": request.client}}):
+        return None
+    return await panic_input_confirmed(data_dir=root)
+
+
 def request_profile_scope(request: Request) -> str:
     """The serving generation's data-profile scope, frozen when it applied (``ServedUI.serving_profile_scope``, #3294);
     ``""`` on an app that applied none. Read from memory: no disk I/O on the request."""
@@ -180,6 +194,13 @@ def boot_precondition(body: dict) -> JSONResponse | None:
     return None
 
 
+def unopened_error(app_state: Any, setup: str) -> JSONResponse:
+    """The 409 of a door that found no open dialogue: a held start's own reason, else what ``setup`` still asks for."""
+    from ouroboros.server_liveness import held_reason
+
+    return json_error(held_reason(app_state) or setup, 409, accepted=False)
+
+
 def migrating_error(drive_root: Any) -> JSONResponse | None:
     """The write doors' 503 while the boot import owns the store (P1), else ``None``."""
     from ouroboros.store import migrating
@@ -199,14 +220,24 @@ def json_exception(exc: BaseException, status: int | None = None, *, context: st
     return json_error(str(exc), status, **extra)
 
 
+def public_attachments(task: dict) -> dict:
+    """The staged files as a creation answer (accepted or 422) names them, the same as the task's own record does."""
+    from ouroboros.artifacts import public_file_field
+
+    return {key: public_file_field(key, task[key])
+            for key in ("attachment_manifest", "attachment_manifest_ref") if key in task}
+
+
 def stage_initial_task_attachments(
     drive_root: pathlib.Path,
     task_id: str,
     attachments: list,
     *,
     allow_partial: bool,
+    room: tuple,
 ) -> tuple[list, JSONResponse | None]:
-    """Stage one API task's complete manifest or return its atomic refusal."""
+    """Stage one API task's complete manifest or return its atomic refusal. Its files keep the word of the recipient
+    its work starts on (``vision_media_recipient.admitted_to``): the saved choice of ``room``, ``(data root, chat)``."""
 
     from ouroboros.artifacts import (
         attachment_manifest_has_rejections,
@@ -215,6 +246,14 @@ def stage_initial_task_attachments(
     )
 
     try:
+        if attachments:
+            from ouroboros.composer_cognition import accepted_room_attachment_route
+            from ouroboros.route_choice import live_route_scope
+            from ouroboros.tools.vision_media_recipient import admitted_to
+
+            with live_route_scope() as read:
+                word = admitted_to(accepted_room_attachment_route(*room, read=read))
+            attachments = [{**item, **word} for item in attachments]
         manifest = stage_task_attachments(drive_root, task_id, attachments)
     except Exception as exc:
         return [], json_exception(exc, 503)
@@ -232,7 +271,7 @@ def stage_initial_task_attachments(
             "(allow_partial_attachments=false). Retry with corrected "
             "attachments, or omit the flag to stage the good ones partially."
         ),
-        "attachment_manifest": manifest,
+        **public_attachments({"attachment_manifest": manifest}),
     }, status_code=422)
 
 
@@ -279,5 +318,5 @@ def task_time_limits(body: dict, raw_metadata: dict) -> dict:
 __all__ = (
     "coerce_bool", "coerce_int", "iter_jsonl_objects", "json_error", "json_exception", "task_time_limits",
     "read_rotated_jsonl_entries", "request_json_or", "request_drive_root", "request_repo_dir",
-    "stage_initial_task_attachments", "run_sync_to_completion", "settle_to_completion",
+    "stage_initial_task_attachments", "public_attachments", "run_sync_to_completion", "settle_to_completion",
 )

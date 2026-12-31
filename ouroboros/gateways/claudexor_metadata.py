@@ -1,7 +1,8 @@
 """Immutable protocol metadata for each engine's currently selected descriptor generation.
 
 Liveness/admission probes remain fresh. Only model-call preparation reuses a
-successful normal handshake; the route catalog is immutable within a generation.
+successful normal handshake; the route catalog is immutable within a generation,
+which ends for it when a handshake there names another engine.
 Each descriptor path (the owned engine's, a managed deployment's work engine's)
 keeps only its current generation, so one engine's handshake never evicts the
 other's. No client, token or historical generation is retained here.
@@ -17,6 +18,8 @@ from typing import Any, Mapping
 
 STORE_IDENTITY = {"X-Claudexor-Store-Identity": "1"}  # opt-in ``storeId``: handshake, run start, thread turn
 ACCOUNT_CREDITS_DETAIL = {"X-Claudexor-Account-Credits": "1"}  # response fields only; never an approval
+RUN_DETAIL_HEADERS = {**ACCOUNT_CREDITS_DETAIL, "X-Claudexor-Failure-Codes": "4"}  # opt-in v4 failure vocabulary (incl. claude_stdout provider_refused)
+ATTACHMENT_INPUT_LIMITS = {"X-Claudexor-Attachment-Input-Limits": "1"}  # opt-in aggregate attachment bounds
 _lock = threading.Lock()
 _generations = {}  # descriptor path -> [generation key, handshake body, catalog future]
 
@@ -77,12 +80,32 @@ def _current(key):
     return entry if entry is not None and entry[0] == key else None
 
 
+def _engine_of(body):
+    """``(version, sha)`` of the engine a kept handshake names, empty where it names none."""
+    engine = (body or {}).get("engine")
+    engine = engine if isinstance(engine, dict) else {}
+    return str(engine.get("version") or ""), str(engine.get("sha") or "")
+
+
+def _still_its_engine(entry, gateway):
+    """Whether the newest handshake of a generation names no other engine than the one this gateway shook hands with
+    (either may be unnamed: a local read shakes none). An engine replaced behind one address and token (a tunnel's)
+    keeps both, and its operation catalog is its own."""
+    newest = _engine_of(entry[1])
+    own = str(getattr(gateway, "engine_version", "") or ""), str(getattr(gateway, "engine_build_sha", "") or "")
+    return own == newest or ("", "") in (own, newest)
+
+
 def remember_handshake(gateway, body):
     gateway._store_identity = body.get("storeId") if isinstance(body.get("storeId"), str) else ""
     key = endpoint_generation(gateway._endpoint)
     if key is not None:
+        kept = copy.deepcopy(body) if body.get("servingMode") != "recovery_only" else None
         with _lock:
-            _select(key)[1] = copy.deepcopy(body) if body.get("servingMode") != "recovery_only" else None
+            entry = _select(key)
+            if _engine_of(entry[1]) != _engine_of(kept):
+                entry[2] = None  # read from the engine that answered before this one
+            entry[1] = kept
 
 
 def remembered_engine(gateway):
@@ -109,6 +132,44 @@ def current_engine():
     except ClaudexorUnavailable:
         return None
     return engine if engine and all(engine) else None
+
+
+def _whole_build(engine, ref=None):
+    """An engine's version and build sha, a remote one's (``ref``) after where it runs and its store; ``None`` while any
+    part is unproven."""
+    at = ("remote", *(ref.get(key) for key in ("connection", "ssh_host", "engine_home", "store"))) if ref else ()
+    build = tuple(str(part or "") for part in (*at, *engine))
+    return build if all(build) else None
+
+
+def serving_build(connection: str = ""):
+    """The exact build of the engine a target's ``connection`` names: This Mac's (``current_engine``), or a remote
+    engine's (connection, address, home and store as its tunnel proved them; version and build sha as the newest
+    handshake through it did, since an engine replaced behind the same address leaves the tunnel's own facts as they
+    were); ``None`` while unproven. What an engine declares (a source's processing list, its cache options) is kept
+    under this key, so one engine's declaration never answers for another's. No request is made."""
+    if not connection:
+        return current_engine()
+    from types import SimpleNamespace
+    from ouroboros.gateways.claudexor import ClaudexorUnavailable
+    from ouroboros.remote_engines import bound_endpoint, published
+
+    facts = {**(published(connection) or {}), "connection": connection}
+    try:
+        newest = remembered_engine(SimpleNamespace(_endpoint=bound_endpoint(facts)))
+    except ClaudexorUnavailable:
+        newest = None
+    return _whole_build(newest or (facts.get("engine_version"), facts.get("engine_build_sha")), facts)
+
+
+def reached_build(gateway, *, now=False):
+    """``serving_build`` of the engine an opened ``gateway`` reached, by this gateway's own handshake: the one its reads
+    and its request were meant for, whatever a later handshake finds at the same address. ``now``: by that later one,
+    where one is remembered. No request is made."""
+    ref = getattr(gateway, "engine_ref", None)
+    engine = (remembered_engine(gateway) if now else None) or (
+        getattr(gateway, "engine_version", ""), getattr(gateway, "engine_build_sha", ""))
+    return _whole_build(engine, ref if isinstance(ref, dict) and ref.get("kind") == "remote" else None)
 
 
 def model_gateway(factory):
@@ -139,12 +200,12 @@ def model_gateway(factory):
 
 
 def known_operations(gateway):
-    """The catalog a read already fetched for THIS gateway's descriptor generation, else ``None`` (none read, one
-    still in flight, or one that failed or was unreadable): no request is made and none is awaited."""
+    """The catalog a read already fetched from THIS gateway's engine in its descriptor generation, else ``None`` (none
+    read, one still in flight, or one that failed or was unreadable): no request is made and none is awaited."""
     key = endpoint_generation(getattr(gateway, "_endpoint", None))
     with _lock:
         entry = _current(key)
-        pending = entry[2] if entry is not None else None
+        pending = entry[2] if entry is not None and _still_its_engine(entry, gateway) else None
     if pending is None or not pending.done() or pending.exception() is not None:
         return None
     body = pending.result()
@@ -175,16 +236,16 @@ def _forget(key, pending):
 def operations(gateway, fetch, *, timeout_sec=None):
     """Coalesce concurrent catalog reads; never hold the cache lock during I/O. Only a readable catalog
     (``catalog_readable``) is kept for the generation: a failed, empty or malformed answer is shared with the
-    reads waiting on it, and the next read asks the same healthy descriptor again."""
+    reads waiting on it, and the next read asks the same healthy descriptor again. A gateway whose engine was
+    replaced there reads for itself: it neither takes the new engine's catalog nor leaves its own in its place."""
     key = endpoint_generation(gateway._endpoint)
-    if key is None:
-        return fetch()
+    pending, owner = None, False
     with _lock:
-        entry = _select(key)
-        owner = entry[2] is None
-        if owner:
-            entry[2] = Future()
-        pending = entry[2]
+        if key is not None and _still_its_engine(entry := _select(key), gateway):
+            owner = entry[2] is None
+            pending = entry[2] = entry[2] or Future()
+    if pending is None:
+        return fetch()
     if owner:
         try:
             body = fetch()
@@ -231,6 +292,18 @@ def operation_query_supported(operations: list[dict], *, method: str, path: str,
 def account_catalog_supported(operations: list[dict], path: str) -> bool:
     """Opt in only when this exact operation declares the accounts query view."""
     return operation_query_supported(operations, method="GET", path=path, name="view", value="accounts")
+
+
+def input_classes_declared(operations: list[dict]) -> bool:
+    """Whether the one ``GET /v2/model-sources`` descriptor declares ``includeInputClasses=true`` beside
+    ``view=accounts``: the release that lists each source's inline input classes also checks a request's
+    ``inputRequirements`` before dispatch (``llm_claudexor_inputs``). Values split across duplicate descriptors declare
+    nothing. An older engine gets neither an inline original nor that field."""
+    path = "/v2/model-sources"
+    listed = [operation for operation in operations if isinstance(operation, dict)
+              and operation.get("method") == "GET" and operation.get("path") == path]
+    return len(listed) == 1 and all(operation_query_supported(listed, method="GET", path=path, name=name, value=value)
+                                    for name, value in (("view", "accounts"), ("includeInputClasses", "true")))
 
 
 def account_resource_capabilities(operations: list[dict]) -> dict[str, bool]:

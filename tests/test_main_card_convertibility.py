@@ -782,14 +782,13 @@ def test_followup_regressions_mirror_detail_only_backfill_media_and_project_room
     # 4. Owner 4C: LLM-first Main interruption guidance in FOCUS.md and control.py destination description.
     focus_text = (Path(__file__).resolve().parents[1] / "prompts" / "FOCUS.md").read_text(encoding="utf-8")
     assert "Weigh waiting vs main_room." in focus_text
-    assert "keep what you learn of the sender and place and seal closed matters. Wider reflection can wait. Acknowledging is not the result; queued is not delivered." in focus_text
     assert "routine work updates belong here" in _MESSAGE_DESTINATION_DESCRIPTION
     assert "live Main room facts" in _MESSAGE_DESTINATION_DESCRIPTION
 
 
 def test_round1_review_regressions_pagerooms_collision_cross_attempt_sparse_replay_and_live_tool_origin(tmp_path):
     """Covers Round 1 review findings:
-    - F3/R1-02/R1-09: PageRooms exposes .reserved/.placed/binding_chat/role_cache; unbound Project room task is NOT
+    - F3/R1-02/R1-09: PageRooms exposes .reserved/binding_chat/role_cache; unbound Project room task is NOT
       convertible while genuine colliding Telegram DM IS convertible (and Reply-to-Project is NOT) across PageRooms,
       works_snapshot, and live_terminal_event.
     - R1-03: cross-attempt main_message_sent does NOT bleed onto an unnumbered legacy receipt.

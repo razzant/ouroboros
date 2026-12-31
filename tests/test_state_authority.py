@@ -259,6 +259,8 @@ def test_a_completed_cleanup_repeat_finishes_only_publication(root, monkeypatch,
     _write(root / "memory/identity.md", b"invented previous memory")
     note = root / "projects/example/knowledge/note.md"
     _write(note, b"invented project note")
+    opened = root / "opened_files/report.docx-0123456789ab/report.docx"
+    _write(opened, b"edited after Open")
     identity = state_initialization.request_runtime_reset(root, launch_protection=lambda: "local")
     assert _hand_off(root) == "reset_requested"
 
@@ -277,6 +279,7 @@ def test_a_completed_cleanup_repeat_finishes_only_publication(root, monkeypatch,
     receipt_data = witness[state_initialization._CLEANUP_DONE_KEY]
     assert receipt_data["initialization_id"] == identity and "memory" in receipt_data["deleted"]
     assert not (root / "memory/identity.md").exists()
+    assert opened.read_bytes() == b"edited after Open", "the dialog says that files opened from chat are not touched"
     assert registry.registry_path(root).exists() == published
     if published:
         prior = registry.registry_path(root).stat()
@@ -613,6 +616,7 @@ def _set_aside(root, outcome):
 ])
 def test_only_an_unfinished_reset_restricts_a_version_switch(root, monkeypatch, phase, target, can_switch):
     from ouroboros import projects_registry as projects, store_switch
+    from tests._workspace_git import stub_switch_target
 
     assert state.init_state().quality == "current"
     projects.create_project(root, "previous")
@@ -624,9 +628,8 @@ def test_only_an_unfinished_reset_restricts_a_version_switch(root, monkeypatch, 
         assert [entry.name for entry in (root / "projects").iterdir()] == [container.name]
     else:
         state_initialization.request_runtime_reset(root, launch_protection=lambda: "local")
-    monkeypatch.setattr(store_switch, "target_file_bytes", lambda *_: target)
-    monkeypatch.setattr(store_switch, "switch_needs", lambda *_: {})
-    monkeypatch.setattr(store_switch, "lacks_wake_chain_reader", lambda *_: False)
+    initializer = "supervisor/state_initialization.py"
+    reads = stub_switch_target(monkeypatch, {initializer: target})
     monkeypatch.setattr(store_switch, "_hand_off_stores", lambda *_: "")
     owners = []
 
@@ -638,7 +641,10 @@ def test_only_an_unfinished_reset_restricts_a_version_switch(root, monkeypatch, 
         root, None, target_sha="synthetic", target_ref="test", door="ui_rollback", reason="test",
         reset=handoff_owner)
     assert (ok, deferred, owners) == (can_switch, False, ["called"] if can_switch else [])
-    assert can_switch or message == "The target version cannot preserve the unfinished Reset."
+    [required] = [paths for _, _, paths in reads if "ouroboros/store.py" in paths]
+    assert sum(initializer in paths for _, _, paths in reads) == (phase == "resetting")
+    assert (initializer in required) == (phase == "resetting")
+    assert can_switch or ("cannot finish" in message and "Reset" in message and "Choose" in message)
     if phase == "complete":
         # Neither this body nor the store readers of a rollback target see a room in the dot folder.
         assert projects.reconcile_projects(root) == 0 and projects.list_projects(root) == []
@@ -1116,7 +1122,7 @@ def test_reset_keeps_what_belongs_to_the_installation_and_to_processes_that_outl
                  "owned_processes.pending"):
         kept[f"{name}/invented.bin"] = _write(root / "state" / name / "invented.bin", f"invented {name}".encode())
     for name in ("installation_scope.json", "process_ledger.jsonl", "owned_processes.json",
-                 "extension_companions.json", "server_process.json", SERVER_LOCK_NAME):
+                 "server_process.json", SERVER_LOCK_NAME):
         kept[name] = _write(root / "state" / name, f"invented {name}".encode())
     cleared = ("queue_snapshot.json", "migrations.json", "auth_secret.key", "skills/demo/enabled.json",
                "headless_tasks/invented/data/note.txt", "delegate_recovery/invented.json")
@@ -1255,6 +1261,66 @@ def test_a_delegated_start_its_own_custody_has_not_settled_holds_the_reset(root,
     # replay admitted.
     assert sweeps == [(set(), attach_only, True, False,
                        ["attach_remote", "gateway_factory", "observe_pending"])]
+
+
+@pytest.mark.parametrize("meets", ["nothing", "a journal that cannot be read", "Panic", "Quit", "Quit in the last look"])
+def test_a_resets_long_read_of_the_history_holds_up_no_stop_and_an_exit_during_it_asks_no_engine(root, monkeypatch, meets):
+    from ouroboros import delegate_custody_reconcile as runs, delegate_pending, server_control, server_process
+
+    # Passive doubles: a start that may be decided only once the retained journal is read back to it, a run already
+    # open, whose engine is slow to end it, and a run that the look after that read binds. The review starts are read
+    # and the open run gets its one Stop before the long read, also when that read fails. A Panic or Quit that comes
+    # while it runs, or later, leaves the start to hold the Reset. No engine, journal or signal is real.
+    _write(root / "state/current.sqlite", b"")
+    known, bound = (SimpleNamespace(task_id=f"{name}-task", root_task_id=f"{name}-root", run_id=f"{name}-run")
+                    for name in ("known", "bound"))
+    pending, open_now, steps, exiting = [{"invocation_id": "invented-start"}], [known], [], threading.Event()
+
+    def look(_root, _live, *, gateway_factory, observe_pending, attach_remote, recoverable_handles=()):
+        steps.append(("look", observe_pending(), sorted(recoverable_handles)))
+        if "read" not in steps:
+            return [{"invocation_id": "invented-start", "action": "invocation_retained", "reason": "start_history_unread"}]
+        if meets == "Quit in the last look":
+            exiting.set()
+            steps.append(("before its decision", observe_pending()))
+        else:
+            pending.clear()
+            open_now.append(bound)
+        return []
+
+    def read(_root, should_stop):
+        steps.append("read")
+        assert should_stop() is False
+        if meets == "a journal that cannot be read":
+            raise OSError("the invented journal cannot be read")
+        if meets == "Panic":
+            monkeypatch.setattr(server_control, "_restart_stop_requested", True)
+        elif meets == "Quit":
+            exiting.set()
+        assert should_stop() is (meets in ("Panic", "Quit"))
+        return {"state": "done"}  # its last segment was read before it could ask again
+
+    def stop_tree(_root, tree, *, gateway_factory):
+        steps.append(("stop", tree))
+        if tree == "bound-root":
+            open_now.remove(bound)
+        return []
+
+    monkeypatch.setattr(server_process, "_exit_signalled", exiting)
+    monkeypatch.setattr(delegate_pending, "backfill", read)
+    monkeypatch.setattr(runs, "pending_invocations", lambda _root: list(pending))
+    monkeypatch.setattr(runs, "open_runs", lambda _root: list(open_now))
+    monkeypatch.setattr(runs, "reconcile_orphaned_runs", look)
+    monkeypatch.setattr(runs, "observe_review_pending_starts", lambda _root: steps.append("review starts"))
+    monkeypatch.setattr(runs, "stop_tree_runs", stop_tree)
+    blockers = state_initialization._delegated_run_blockers(root, cleared=False)
+    last_look = ("look", True, [("known-task", "known-run", "")])  # the run that has its Stop is not judged again
+    after = {"nothing": [last_look, ("stop", "bound-root")],
+             "Quit in the last look": [last_look, ("before its decision", False)]}.get(meets, [])
+    assert steps == [("look", True, []), "review starts", ("stop", "known-root"), "read", *after]
+    assert blockers == {"nothing": ["delegated_runs_unconfirmed:1"],
+                        "a journal that cannot be read": ["delegated_runs_unknown:OSError"]}.get(
+                            meets, ["delegated_runs_unconfirmed:1", "delegated_starts_unknown:1"])
 
 
 def test_a_review_start_the_reset_read_bound_gets_the_normal_owner_stop(root, monkeypatch):
@@ -1588,9 +1654,6 @@ def test_panic_requests_every_physical_stop_before_any_persistence_and_never_wai
         order.append("flag"), control_write(data_dir)))
     control_write = lambda data_dir: (data_dir / "state" / "panic_stop.flag").write_text("panic")  # noqa: E731
     monkeypatch.setattr(control.os, "_exit", lambda code: (_ for _ in ()).throw(SystemExit(code)))
-    import ouroboros.platform_layer as platform_layer
-
-    monkeypatch.setattr(platform_layer, "kill_process_on_port", lambda port: order.append(("port", port)))
     # The real panic kills every multiprocessing child of THIS process; in a test that
     # would include another test's process-global event bus manager, leaving a dead
     # proxy that breaks every later emission. Like the other in-process panic tests.
@@ -1599,12 +1662,10 @@ def test_panic_requests_every_physical_stop_before_any_persistence_and_never_wai
     with pytest.raises(SystemExit):
         control.execute_panic_stop(  # a stalled log handler and a held clock lock block nothing either
             SimpleNamespace(stop=lambda: release.wait(30)),
-            lambda **kw: order.append("workers"), data_dir=root, panic_exit_code=99,
+            data_dir=root, panic_exit_code=99,
             log=SimpleNamespace(critical=lambda *a, **k: release.wait(30)))
     release.set()
     assert time.monotonic() - started < 15  # every write bounded, never awaited
-    assert "workers" not in order  # lifelines own pooled child requests
-    assert not [step for step in order if isinstance(step, tuple) and step[0] == "port"]  # no port sweep
     assert order.index("flag") < order.index("state")
     assert (root / "state" / "panic_stop.flag").read_text() == "panic"
 
@@ -2031,7 +2092,7 @@ def test_raw_campaign_and_state_errors_do_not_skip_actual_stop_cancellation(root
     assert attempts[:3] == ["campaign", "state", "cancel"]
     assert evolution_lifecycle._STOP_LATCH["stopped"] is True
     # The owner command's reply: what did not persist stays in it, and it is settled (``completed``) as it always was.
-    assert status == "completed" and text.startswith("🧬 Evolution campaign: OFF — post-task auto-evolution also paused until /evolve start")
+    assert status == "completed" and text.startswith("🧬 Evolution campaign: stopped. Ouroboros starts no new one by itself until you start a campaign. The Stop holds")
     assert "campaign stop intent (OSError) and runtime state (OSError) did not persist" in text
     assert said["notice"]["code"] == "evolution_campaign_off" and said["notice"]["values"] == {
         "campaign_error": "OSError", "reason": "OSError"}

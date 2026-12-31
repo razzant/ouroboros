@@ -23,8 +23,8 @@ it is a RELEASE version carrier, pinned equal to the ``VERSION`` file by
 contract is defined by the TypedDicts in ``gateway/contracts.py`` and its
 sibling contract modules; published schemas are derived here. JSDoc does not
 mirror named wire shapes; consumers cite the Python contracts they
-read. ``web/modules/api_types.js`` also exports the three live UI limits:
-``MAX_LINK_ACTIONS``, ``MAX_QUIZ_OPTIONS`` and ``MAX_DECISION_COMMENT``.
+read. ``web/modules/api_types.js`` also exports the two live UI limits:
+``MAX_LINK_ACTIONS`` and ``MAX_QUIZ_OPTIONS``.
 
 ``contract_document`` derives the published ABI (``GET /api/contract``) from the
 same owners: the router-verified ``endpoint_index`` tuples and their shape

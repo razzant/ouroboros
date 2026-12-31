@@ -199,7 +199,8 @@ export function mountCostProjectDays(host, { load = readProjectDays, rooms: list
     let listed = projectDayRooms();
     let choicesHtml = roomOptions(listed);
     host.innerHTML = `<section class="ui-card costs-rooms" aria-labelledby="costs-rooms-title">
-        <h3 class="dashboard-card-title" id="costs-rooms-title">By project and day</h3>
+        <div class="costs-card-head"><h3 class="dashboard-card-title" id="costs-rooms-title">By project and day</h3>
+            <p class="ui-status costs-rooms-status" role="status" aria-live="polite"></p></div>
         <p class="costs-table-note">What one room’s records cost on each day: Main, a project, or the records outside both.</p>
         <div class="costs-rooms-controls">
             <label class="costs-rooms-pick"><span class="costs-rooms-pick-label">Room</span>
@@ -207,7 +208,6 @@ export function mountCostProjectDays(host, { load = readProjectDays, rooms: list
             <div class="costs-period-choice" role="group" aria-label="Days">${PROJECT_DAY_SPANS.map(([key, label]) =>
         `<button type="button" class="ui-segment" data-cost-room-span="${key}" aria-pressed="false">${label}</button>`).join('')}</div>
         </div>
-        <p class="ui-status costs-rooms-status" role="status" aria-live="polite"></p>
         <p class="costs-rooms-total" data-i18n-fmt="" hidden></p>
         <ol class="costs-rooms-days" aria-label="Days" data-i18n-fmt=""></ol>
         <p class="costs-copy costs-rooms-note" data-i18n-fmt=""></p>

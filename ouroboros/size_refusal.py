@@ -180,6 +180,7 @@ class SizeRefusal:
     # The direct error states this whole-request fact; looser evidence still sizes the round (``_read_numbers``).
     own: bool = False
 
+    launch_window: int = 0  # the window of the login that began this reply and lost it, as Claude Code stated it beside its count
     nominal_window: Optional[int] = None  # native runner: zero means its unpadded window is unknown
     ollama_scope: str = ""
     ollama_read_sequence: Optional[int] = None  # the load statement at dispatch, not at refusal publication
@@ -187,6 +188,11 @@ class SizeRefusal:
     @property
     def has_numbers(self) -> bool:
         return any((self.window, self.requested, self.reply, self.requested_total))
+
+    def overflow_input(self, reply_allowance: int) -> int:
+        """Input behind this send's own measured excess. An ambiguous limit sizes only this retry."""
+        limit, reply, size = refusal_measure(self, reply_allowance)
+        return size if self.own and limit and size + reply > limit else 0
 
     @property
     def token_window(self) -> int:
@@ -209,6 +215,8 @@ class SizeRefusal:
 
     def to_json(self) -> Dict[str, Any]:
         row = asdict(self)
+        if not self.launch_window:
+            row.pop("launch_window")
         if self.nominal_window is None:
             row.pop("nominal_window")
         if not self.ollama_scope:
@@ -442,6 +450,8 @@ def _exception_numbers(exc: Any):
     if fact and (nominal := getattr(exc, "nominal_context_window", None)) is not None:
         scope, sequence = getattr(exc, "ollama_load_statement", ("", None))
         fact = replace(fact, nominal_window=nominal, ollama_scope=scope, ollama_read_sequence=sequence)
+    if begun := getattr(exc, "begun_reply", None):  # ``claudexor_model_source.begun_reply``: that input fitted
+        fact = replace(fact or SizeRefusal(source="typed"), requested=begun.input, reply=begun.wrote, launch_window=begun.window)
     return excluded, fact
 
 
@@ -489,12 +499,14 @@ def for_usage(usage: Any) -> SizeRefusal:
     return found or _from_text(refusal_sentence(usage or {})) or SizeRefusal()
 
 
-def refusal_measure(usage: Dict[str, Any], reply_allowance: int, *, response_only: bool = False,
+def refusal_measure(usage: Dict[str, Any] | SizeRefusal, reply_allowance: int, *, response_only: bool = False,
                     load_statement: Optional[Tuple[str, Optional[int]]] = None) -> Tuple[Optional[int], int, int]:
     """Limit, reply and input for this recovery. Only the matching native load supplies its total;
     the response alone decides whether the first memory pass has a stated limit."""
-    fact = for_usage(usage)
-    cited = usage.get("_last_llm_provider_answer") or {}
+    if isinstance(usage, SizeRefusal):
+        fact, cited = usage, {}
+    else:
+        fact, cited = for_usage(usage), usage.get("_last_llm_provider_answer") or {}
     stated, kind = fact.token_window or None, fact.store_kind
     if response_only:
         stated, kind = (fact.window or None) if fact.units == "tokens" else None, fact.meaning
@@ -506,6 +518,15 @@ def refusal_measure(usage: Dict[str, Any], reply_allowance: int, *, response_onl
     requested, reply, total = (fact.requested, fact.reply, fact.requested_total) if stated else (0, 0, 0)
     reply = 0 if stated and kind == "input" else reply or reply_allowance
     return stated, reply, requested or max(0, total - reply)
+
+
+def chat_overflow(answer, status, sent, typed=()):
+    """The refused input and the actual reply cap another Chat endpoint would have to carry."""
+    if fact := from_answer(answer, status, typed=typed):
+        cap = sent.get("max_completion_tokens") or sent.get("max_tokens") or fact.reply
+        if size := fact.overflow_input(cap):
+            return size, cap
+    return None
 
 
 def refusal_sentence(usage: Dict[str, Any]) -> str:
@@ -677,13 +698,13 @@ def send_counts(capture: Any, error: Any) -> Optional[Dict[str, Any]]:
     return None if read is None else counts(capture, *read)
 
 
-def body_counts(capture: Any, body_error: Any) -> Optional[Dict[str, Any]]:
-    """Read a received body's error, whose own codes are never the HTTP status."""
+def body_counts(capture: Any, body_error: Any, *, body: Optional[dict] = None) -> Optional[Dict[str, Any]]:
+    """Read the received body when available; its error codes are never the HTTP status."""
     from ouroboros._usage_response import provider_answer
 
     if not _observed(capture):
         return None
-    answer = provider_answer({"error": body_error})
+    answer = provider_answer(body if body is not None else {"error": body_error})
     read = _answer_read(answer, answer.status)
     return None if read is None else counts(capture, *read)
 
@@ -710,13 +731,23 @@ def response_counts(capture: Any, payload: dict) -> Optional[Dict[str, Any]]:
         from ouroboros.llm_claudexor import ClaudexorModelError
         from ouroboros.loop_llm_call import classify_llm_exception
 
-        if payload.get("outcome") == "failed" and isinstance(problem := payload.get("problem"), dict):
-            error = ClaudexorModelError(problem)
-            if classify_llm_exception(error).basis == "typed":
-                return send_counts(capture, error)
-        return None
-    if body := provider_body_error(payload):
-        return body_counts(capture, body)
+        if (not isinstance(problem := payload.get("problem"), dict)
+                or getattr(payload, "model_observation", ("", {}))[1].get("outcome") == "unknown"):
+            return None  # its operation was cancelled: the body the engine still holds names no refusal
+        if payload.get("outcome") != "failed":
+            from ouroboros.claudexor_model_source import begun_reply, refused_by_size, reply_end
+            from ouroboros.llm_substitution import substitution_fact
+
+            if not refused_by_size(payload) or substitution_fact(payload):
+                return None
+            # This exact incomplete terminal names a size refusal and no limit; a begun reply adds its counts and its end.
+            begun = begun_reply(payload)
+            return counts(capture, SizeRefusal(source="typed", requested=begun.input, reply=begun.wrote) if begun else
+                          SizeRefusal(source="typed"), (end,) if (end := reply_end(begun)) else ())
+        error = ClaudexorModelError(problem)
+        return send_counts(capture, error) if classify_llm_exception(error).basis == "typed" else None
+    if error := provider_body_error(payload):
+        return body_counts(capture, error, body=payload)
     first = _first_chat_choice(payload)
     finish = response_finish_reason({}, first or payload)[1]
     if str(finish or "").strip().lower() not in CONTEXT_OVERFLOW_CODES:

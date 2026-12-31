@@ -45,6 +45,8 @@ from tests._launch_stop_shared import (
     _start,
     _stranger,
     _wait_exited,
+    linked_member,
+    marked_member,
     write_scripts,
 )
 
@@ -93,20 +95,21 @@ def _quiet_other_panic_owners(monkeypatch) -> None:
     monkeypatch.setattr(audit, "stop", lambda: None)
     monkeypatch.setattr(packer, "stop", lambda: None)
     monkeypatch.setattr(storage_free, "stop", lambda: None)
-    monkeypatch.setattr("ouroboros.tools.shell.kill_all_tracked_subprocesses", lambda **kw: [])
+    monkeypatch.setattr("ouroboros.tools.shell_process.kill_all_tracked_subprocesses", lambda **kw: [])
     monkeypatch.setattr("ouroboros.extension_companion.panic_kill_all", lambda **kw: [])
     monkeypatch.setattr("ouroboros.local_model.get_manager", lambda **kw: SimpleNamespace(
         panic_stop=lambda **kw: [], stop_server=lambda: None))
     monkeypatch.setattr("ouroboros.claudexor_daemon.get_owned_daemon", lambda **kw: SimpleNamespace(
         panic_stop=lambda *, request_only: [], stop_outcome=lambda: None))
     monkeypatch.setattr("multiprocessing.active_children", lambda: [])
-    monkeypatch.setattr("ouroboros.platform_layer.kill_process_on_port", lambda _port: None)
     monkeypatch.setattr("ouroboros.gateway.host_service.host_service_port", lambda: 8767)
     monkeypatch.setattr(server_control, "_persist_panic_controls", lambda _root: None)
     monkeypatch.setattr(server_control, "_restart_stop_requested", False)
 
 
 def test_stop_service_ends_a_server_its_runner_put_in_another_group_and_spares_the_sibling(tmp_path, monkeypatch, scripts):
+    from ouroboros import platform_layer
+
     registry = _registry(tmp_path, monkeypatch)
     started = _start(registry, scripts, tmp_path / "demo.port", "demo")
     _start(registry, scripts, tmp_path / "sibling.port", "sibling")
@@ -118,15 +121,20 @@ def test_stop_service_ends_a_server_its_runner_put_in_another_group_and_spares_t
 
         stopped = _payload(registry.execute("stop_service", {"name": "demo"}))
 
+        cleanup = stopped["process_cleanup"]
+        assert _answers(sibling_port) and _same_process_alive(sibling_pid, sibling_birth), "another service is never reached"
+        if platform_layer.IS_LINUX and not platform_layer.can_hold_children():
+            assert stopped["stop_failed"] and not cleanup["exit_confirmed"]
+            assert pid in [m["pid"] for m in cleanup["unverified"]]
+            assert _answers(port) and _same_process_alive(pid, birth)  # outside the retained runner's group
+            return
         assert not _answers(port), "the separately grouped server must not keep serving after stop_service"
         assert not _same_process_alive(pid, birth)
         assert stopped["state"] == "exited" and stopped["returncode"] == -15  # the runner died of our TERM
-        cleanup = stopped["process_cleanup"]
         assert cleanup["exit_confirmed"] is True and pid in cleanup["ended"] and started["pid"] in cleanup["ended"]
         assert not cleanup["survivors"] and not cleanup["unverified"] and "stop_failed" not in stopped
         assert stopped["log_finalization"]["deleted_live_log"] is True
         assert registry.execute("service_status", {"name": "demo"}).startswith("⚠️ SERVICE_NOT_FOUND")
-        assert _answers(sibling_port) and _same_process_alive(sibling_pid, sibling_birth), "another service is never reached"
     finally:
         registry.execute("stop_service", {"name": "sibling"})
         _end(pid, birth)
@@ -243,7 +251,7 @@ def test_a_leader_gone_before_the_stop_leaves_its_group_and_its_marked_orphan_to
 
 def _legacy(registry, name: str):
     """The in-memory record of a launch without its identity (an older record's shape): no launch marker
-    and no measured leader birth; once its runner is reaped, that birth can no longer be read either."""
+    and no measured leader birth; the handle that still holds its exited runner keeps that birth readable."""
     from ouroboros.tools import services
 
     record = services._SERVICES[services._service_key(registry._ctx, name)]
@@ -285,7 +293,7 @@ def test_a_legacy_record_whose_leader_exited_stops_by_its_group_and_discloses_wh
         cleanup = stopped["process_cleanup"]
         assert "stop_failed" not in stopped and cleanup["exit_confirmed"] is True
         assert "cannot be ruled out" in cleanup["residual"]
-        assert cleanup["reach"] == ["group", "descendants", *(["owed"] if group == "kept-member" else [])]  # no marker
+        assert cleanup["reach"] == ["group", "descendants", "owed"]  # no marker; the held leader's birth is owed too
         assert stopped["log_finalization"]["deleted_live_log"] is True
         if group == "kept-member":
             assert pid in cleanup["ended"] and not _answers(port) and not _same_process_alive(pid, birth)
@@ -367,7 +375,8 @@ def test_task_end_stops_the_tree_keeps_kept_services_and_reports_an_unconfirmed_
     assert not _answers(held_port) and not _answers(kept_port)
 
 
-@pytest.mark.parametrize("door", ["explicit_stop", "shutdown"])
+@pytest.mark.parametrize("door", ["explicit_stop", "shutdown", pytest.param(
+    "retained", marks=pytest.mark.skipif(not sys.platform.startswith("linux"), reason="pidfd is Linux only"))])
 def test_explicit_stop_offers_term_first_while_shutdown_kills_at_once(tmp_path, monkeypatch, scripts, door):
     """The causal difference between the doors: a TERM-ignoring member hears TERM only from a stop that
     can afford its grace; shutdown and update send KILL at once, inside their own allowance."""
@@ -379,19 +388,25 @@ def test_explicit_stop_offers_term_first_while_shutdown_kills_at_once(tmp_path, 
     runner.write_text(RUNNER.replace("[sys.executable, server, port_file]",
                                      f"[sys.executable, server, port_file, {str(heard)!r}]"), encoding="utf-8")
     registry = _registry(tmp_path, monkeypatch)
+    if door == "retained":
+        def unavailable(pid):
+            raise OSError("no pidfds")
+
+        monkeypatch.setattr("ouroboros.platform_linux_abi.open_pidfd", unavailable)
     json.loads(registry.execute("start_service", {
         "name": "deaf", "cmd": [sys.executable, str(runner), str(scripts / "recorder.py"), str(tmp_path / "deaf.port"),
-                                "separate"], "readiness": {"log_contains": "READY", "timeout_sec": 20}}))
+                                "same" if door == "retained" else "separate"],
+        "readiness": {"log_contains": "READY", "timeout_sec": 20}}))
     port, pid, birth = _server(tmp_path / "deaf.port")
     try:
-        if door == "explicit_stop":
+        if door != "shutdown":
             payload = _payload(registry.execute("stop_service", {"name": "deaf"}))
         else:
             payload = next(item for item in kill_all_services(tmp_path / "data", wait=True) if item["name"] == "deaf")
 
         assert not _answers(port) and not _same_process_alive(pid, birth)
         assert payload["process_cleanup"]["exit_confirmed"] is True and pid in payload["process_cleanup"]["ended"]
-        assert heard.exists() is (door == "explicit_stop")
+        assert heard.exists() is (door != "shutdown")
     finally:
         _end(pid, birth)
 
@@ -476,6 +491,7 @@ def test_an_unreadable_daemon_ledger_holds_chain_only_members_owed_until_it_read
     the ledger reads, an ordinary member ends, while a recorded daemon root and its own child stay and are no
     longer owed. A service whose daemon sits below it, with the ledger readable, is spared the same way."""
     from ouroboros.process_custody import ledger_path, record_process
+    from ouroboros.process_census import read_identities
     from ouroboros.tools import services
 
     registry = _registry(tmp_path, monkeypatch)
@@ -506,7 +522,7 @@ def test_an_unreadable_daemon_ledger_holds_chain_only_members_owed_until_it_read
             assert first["stop_failed"] is True and not _answers(port) and not _same_process_alive(pid, birth)
         for identity in (daemon, below, plain):
             assert _same_process_alive(*identity), "nothing tells it from a daemon root: never signalled"
-        owed = {"pid": plain[0], "birth": plain[1], "held": True}
+        owed = linked_member(*plain, read_identities([plain[0]])[plain[0]].linux_birth, held=True)
         assert owed in services._SERVICES[services._service_key(registry._ctx, "plain")].known_members
         rows = [json.loads(line) for line in ledger.read_text(encoding="utf-8").splitlines() if '"service:plain"' in line]
         assert owed in rows[-1]["known_members"], "the launch's ledger row carries it to any later custody"
@@ -557,7 +573,7 @@ def test_local_executor_stop_confirms_every_member_keeps_owed_identities_durably
         assert failed["stop_failed"] is True and _answers(port), "the root's exit does not settle its members"
         assert "custody" not in failed["process_cleanup"] or failed["process_cleanup"]["custody"] is None
         [row] = [row for row in process_custody._read_ledger(tmp_path / "data") if row["pid"] == record.local_proc.pid]
-        assert {"pid": pid, "birth": birth} in row["known_members"], "the launch's own custody carries it"
+        assert linked_member(pid, birth, table[pid].linux_birth) in row["known_members"]
         assert "known_members" not in json.loads(durable.read_text(encoding="utf-8")), "no debt only this record names"
         replaced = services._start_service(ctx, name="demo", cmd=_runner_cmd(scripts, tmp_path / "again.port"),
                                            cwd=str(workspace))
@@ -645,13 +661,13 @@ def test_an_owed_identity_already_gone_or_reused_frees_the_retry_and_touches_not
     try:
         assert _payload(registry.execute("stop_service", {"name": "demo"}))["stop_failed"] is True
         allow()
+        record = services._SERVICES[services._service_key(registry._ctx, "demo")]
+        assert marked_member(pid, birth, record.scope_marker, live=True) in record.known_members
         os.kill(pid, signal.SIGKILL)  # it ends by other means between the attempts
         deadline = time.monotonic() + _PATIENCE
         while _same_process_alive(pid, birth):
             assert time.monotonic() < deadline
             time.sleep(0.05)
-        record = services._SERVICES[services._service_key(registry._ctx, "demo")]
-        assert {"pid": pid, "birth": birth} in record.known_members
         record.known_members.append({"pid": stranger.pid, "birth": "Thu Jan  1 00:00:00 2015"})  # its pid was reused
 
         stopped = _payload(registry.execute("stop_service", {"name": "demo"}))
@@ -716,8 +732,7 @@ def test_emergency_stop_through_its_caller_signals_every_service_before_any_tabl
     try:
         with pytest.raises(_Exited):
             server_control.execute_panic_stop(
-                consciousness=SimpleNamespace(stop=lambda: None), kill_workers_fn=lambda **_k: None,
-                data_dir=tmp_path / "data", panic_exit_code=99, log=SimpleNamespace(critical=lambda *a, **k: None))
+                consciousness=SimpleNamespace(stop=lambda: None), data_dir=tmp_path / "data", panic_exit_code=99, log=SimpleNamespace(critical=lambda *a, **k: None))
         for thread in set(threading.enumerate()) - before:
             if thread.name.startswith("panic-"):
                 thread.join(timeout=30)
@@ -872,7 +887,7 @@ def test_a_child_held_on_one_failed_daemon_ledger_read_stays_owed_and_the_retry_
             first = _payload(services._stop_service(ctx, name="probe"))
         assert first["stop_failed"] and _same_process_alive(child, birth), first
         assert {"pid": child, "birth": birth, "reason": "spared_roots_unknown"} in first["process_cleanup"]["unverified"]
-        assert {"pid": child, "birth": birth, "held": True} in record.known_members
+        assert linked_member(child, birth, rows[child].linux_birth, held=True) in record.known_members
         assert proc.wait(timeout=_PATIENCE) is not None, "its leader ended in that first stop"
 
         second = _payload(services._stop_service(ctx, name="probe"))

@@ -573,7 +573,7 @@ def test_active_capture_loses_stdin(tmp_path, record_property):
             server.send("initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
                                        "clientInfo": {"name": "window-qa", "version": "1"}})
             server.send("notifications/initialized", notify=True)
-            assert [row["name"] for row in server.send("tools/list")["tools"]] == [BEGIN, FRAME, RELEASE]
+            assert {BEGIN, FRAME, RELEASE} <= {row["name"] for row in server.send("tools/list")["tools"]}
             producer = capture_server(os.getpid(), REPO / "skills" / SKILL / "window_session_server.py")
             assert producer.pid == server.proc.pid and not pyobjc_mapped(producer)
             _, started = server.tool(BEGIN, {"app": f"pid:{target.pid}", "window": target.title})

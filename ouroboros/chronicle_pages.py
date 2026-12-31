@@ -17,7 +17,7 @@ class ViewReadPlan(NamedTuple):
     """Which seals a memory view reads and the only tail metadata version that view can use."""
 
     tail_version: int
-    seal_room: str | None = None  # None holds every seal
+    seal_room: str | None = None  # None holds every seal; "", no room's id, none but the legacy rooms'
     legacy_seals: bool = False  # a room page or story may need another room's legacy section
     heads: bool = False  # the open-row grouping reads ordinary facts' heads, then its rows whole (``chronicle_heads``)
 
@@ -204,8 +204,10 @@ class FactPage:
         return page
 
     def terminals(self):
+        blob = self.terminal_blob
         if self._terminal is None:
-            self._terminal = sorted(_load(self.terminal_blob), key=_SEQ)
+            self._terminal = sorted(_load(blob), key=_SEQ)
+            self.terminal_blob = None  # the rows stay for the capture; the bytes they came from have no other reader
         return self._terminal
 
     def _ordinary(self):

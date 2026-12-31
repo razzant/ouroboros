@@ -5,9 +5,12 @@ from __future__ import annotations
 import copy
 import json
 
+import httpx
 import pytest
 
 import ouroboros.request_wire_contract as wire
+from ouroboros.hopscotch import BASE_URL as HOPSCOTCH_URL, PROFILE as HOPSCOTCH, ZAI_TEXT_MODEL
+from ouroboros.provider_connections import connections_meta
 from ouroboros.request_wire_contract import (
     canonical_sha256,
     infer_tool_dialect,
@@ -26,6 +29,8 @@ from ouroboros.request_wire_recovery import (
 from ouroboros.usage_accounting import (
     PhysicalAttemptCapture,
 )
+from tests._kimi_code_fixtures import chat, stub as stub
+from tests._openrouter_wire import chunk, sse
 
 
 class _Rejected(RuntimeError):
@@ -108,6 +113,56 @@ def evidence_root(tmp_path, monkeypatch):
 def _store(root):
     path = root / "state" / wire.REQUEST_WIRE_STATE_FILE
     return json.loads(path.read_text()) if path.exists() else None
+
+
+@pytest.mark.parametrize("first", ["manual", "hopscotch"])
+@pytest.mark.parametrize("field", ["stream_options", "cache_control"])
+def test_learned_repairs_stay_in_the_selected_hopscotch_profile(first, field, evidence_root, monkeypatch, stub):
+    manual = {"kind": "openai-compatible", "name": "manual", "base_url": HOPSCOTCH_URL, "api_key": "fixture-manual"}
+    hopscotch = {**manual, "name": HOPSCOTCH, "profile": HOPSCOTCH, "api_key": "fixture-profile"}
+    rows = {"manual": manual, "hopscotch": hopscotch}
+    other = "hopscotch" if first == "manual" else "manual"
+    monkeypatch.setenv("OUROBOROS_CONNECTIONS", json.dumps(list(rows.values())))
+    monkeypatch.delenv("OPENAI_CUSTOM_HEADERS")  # the shared SDK fixture also exercises ambient auth
+    monkeypatch.delenv("OPENAI_ORG_ID")
+    cache = field == "cache_control"
+    model = "vendor/future" if cache else ZAI_TEXT_MODEL  # Hopscotch GLM strips cache marks before the SDK
+    messages = [{"role": "user", "content": [{"type": "text", "text": "Hi", "cache_control": {"type": "ephemeral"}}]}]
+    seen = []
+
+    def serve(_self, request):
+        assert request.method == "POST" and str(request.url) == f"{HOPSCOTCH_URL}/chat/completions"
+        body = json.loads(request.content)
+        assert body["model"] == model and body["stream"] is True
+        key = request.headers["authorization"]
+        marked = ('"cache_control"' in json.dumps(body) if cache
+                  else body.get("stream_options", {}).get("include_usage") is True)
+        seen.append((key, marked))
+        if key == f"Bearer {rows[first]['api_key']}" and marked:
+            return httpx.Response(400, json={"error": {
+                "code": "unsupported_parameter", "param": field,
+                "message": f"Unsupported parameter: '{field}'."}})
+        return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, content=sse(
+            chunk({"role": "assistant", "content": "OK"}, "stop", model=model)))
+
+    monkeypatch.setattr(type(stub[0]), "__call__", serve)
+    for name in (first, other, first, other):
+        reply, _ = chat(f"openai-compatible@{name}::{model}", messages, reasoning_effort="high", stream=True)
+        assert reply["content"] == "OK"
+    source, neighbour = (f"Bearer {rows[name]['api_key']}" for name in (first, other))
+    assert seen == [(source, True), (source, False), (neighbour, True), (source, False), (neighbour, True)]
+    entries = _store(evidence_root)["profiles"]
+    [entry] = entries.values()
+    assert "fixture-" not in json.dumps(entry)
+    if first == HOPSCOTCH:
+        assert entry["profile"]["connection_profile"] == HOPSCOTCH
+    else:
+        assert "connection_profile" not in entry["profile"]
+    if cache:
+        settings = {"OUROBOROS_CONNECTIONS": list(rows.values())}
+        meta = {entry["id"]: entry for entry in connections_meta(settings, settings)}
+        assert meta[f"openai-compatible@{first}"]["cache_hints"]["refused"] is True
+        assert "cache_hints" not in meta[f"openai-compatible@{other}"]
 
 
 def test_unrepresentable_custom_catalog_falls_to_function_rung(evidence_root):

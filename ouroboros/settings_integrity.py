@@ -47,7 +47,7 @@ class TaskSettingsSnapshot:
     projected_environ: Mapping | None = None
     # Answers a work reads once from these settings and keeps for its whole life, in every thread and copied context;
     # the views ``replace`` derives from this one (its room, a restored cognition) share them
-    # (``tool_policy.agent_sessions_configured``).
+    # (``tool_policy.agent_sessions_configured``, ``safety_evidence.keep_recheck_fast``).
     answers: dict = field(default_factory=dict, compare=False)
     launch_shadows: Mapping = field(default_factory=dict)
 
@@ -193,7 +193,7 @@ def operator_variables(environ: Mapping, keys) -> dict:
             **{key: environ[key] for key in keys - text_keys() if environ.get(key) and environ[key] != echo.get(key)}}
 
 
-def note_proposal_projection(environ, before: Mapping, settings: Mapping, *, keys=None) -> None:
+def note_proposal_projection(environ, before: Mapping, settings: Mapping, *, document, keys=None) -> None:
     """Record the proposal-key values a projection of ``settings`` left in ``environ`` (``before``: their values
     before it), except where it kept or respelled an operator's own variable (``operator_variables`` of ``before``):
     our echo must never turn the operator's choice into a proposal the next read replaces.
@@ -231,7 +231,6 @@ def note_proposal_projection(environ, before: Mapping, settings: Mapping, *, key
             echo.pop(key, None)
         else:
             echo[key] = after
-    document = _read_document()
     private = process_shadows() if environ is os.environ else {}
     selected = exported if keys is None else keys
     record = {} if keys is None else {k: v for k, v in ours.items() if k not in selected and k != _SHADOWED_CAP_INPUTS}
@@ -315,7 +314,7 @@ def _emits_choice(key: str, value: str, choice, settings: Mapping) -> bool:
     return value in (config.setting_env_text(key, choice), config.setting_env_text(key, routed))
 
 
-def _read_document() -> tuple[dict | None, set[str]] | None:
+def projection_document() -> tuple[dict | None, set[str]] | None:
     """``(raw, keys)``: the settings document as read (``None`` when absent) and the keys its normalized form holds;
     ``None`` when a present document cannot be read."""
     from ouroboros import config
@@ -384,12 +383,11 @@ def runtime_environ() -> dict[str, str]:
     """Explicit child environment with this task's next-task settings overlaid."""
     with SETTINGS_ENV_LOCK:
         env = dict(os.environ)
-    # Launcher authority belongs only to the launcher-owned server process. A
-    # child shell/server (including an external-workspace test fixture) must not
-    # inherit it and gain permission to run destructive managed bootstrap
-    # against its own checkout.
-    env.pop("OUROBOROS_MANAGED_BY_LAUNCHER", None)
-    env.pop("OUROBOROS_MANAGED_REPO_DIR", None)
+    # Launcher authority and the command line a restart repeats belong only to this server process. A child
+    # shell/server (including an external-workspace test fixture) must not inherit them: it would gain permission
+    # to run destructive managed bootstrap against its own checkout, or restart into this server's command.
+    for own in ("OUROBOROS_MANAGED_BY_LAUNCHER", "OUROBOROS_MANAGED_REPO_DIR", "OUROBOROS_SERVER_REEXEC_ARGV_JSON"):
+        env.pop(own, None)
     from ouroboros.model_slots import MODEL_PROCESSING_PREFERENCES_KEY as tiers
 
     record = _projection_record(env)
@@ -419,8 +417,16 @@ def runtime_environ() -> dict[str, str]:
     from ouroboros.deployment_policy import effective_environ
     from ouroboros.route_choice import live_environ_overlay
 
-    found = env.get(tiers)
-    live_environ_overlay(env)  # a model call in a child (vision) uses the current model and key, never a cleared one
+    # Without a record the live tier map would pass for a launch choice. Leave the original for the child's loader.
+    credentials = live_environ_overlay(env, project_tiers=record is not None)
+    if record is not None and credentials:
+        # A task may still mirror the previous key. Only a genuine launch value may survive a later clear.
+        launch = skill_environ()
+        for key in credentials:
+            if key in env and env[key] != launch.get(key):
+                record[key] = env_digest(env[key])
+            else:
+                record.pop(key, None)
     # Keep the effective blank in Settings. The OpenAI SDK needs an absent variable to use its default.
     if env.get("OPENAI_BASE_URL") == "":
         del env["OPENAI_BASE_URL"]
@@ -431,13 +437,6 @@ def runtime_environ() -> dict[str, str]:
         # left it, beside the launch map this process started with.
         note_launch_input(record, tiers, env.get(tiers), launch_tiers)
         env[PROJECTED_SETTINGS_ENV] = json.dumps(record, sort_keys=True)
-    elif env.get(tiers) != found:
-        # Unrecorded, the live map would stand as the child's launch input. The map the task found, read with the
-        # same document, gives the child this map, and nothing of a retained tier the document retires later.
-        if found is None:
-            env.pop(tiers, None)
-        else:
-            env[tiers] = found
     effective_environ(env)
     return env
 
@@ -757,13 +756,11 @@ def runtime_settings(*, settings_reader=None) -> dict:
 
 
 def runtime_catalog_settings(*, settings_reader=None) -> dict:
-    """``runtime_settings`` for a reader of the subagent catalog, which rides no environment
-    (``SETTINGS_KEYS_NOT_EXPORTED_TO_ENV``): the task's catalog where its snapshot holds one, else the document read
-    strictly — a present document that cannot be read is ``SettingsDocumentUnknown``, for each reader to say in its
-    terms, never defaults that read as a factory, empty or Main-only pool. A snapshot holds none after a failed
-    task-start reload with no earlier catalog to keep (``subagent_runtime.apply_task_start_settings_or_disclose``)."""
+    """Use the task's document-only agent catalog. After a failed reload with no earlier catalog,
+    read strictly: an unreadable document raises ``SettingsDocumentUnknown``."""
     from ouroboros import config
     from ouroboros.configured_subagents import SUBAGENTS_SETTING
+    from ouroboros.remote_placement import AGENT_FAST
 
     snapshot = _TASK_SETTINGS.get()
     if snapshot is not None and SUBAGENTS_SETTING in snapshot.settings:
@@ -771,9 +768,11 @@ def runtime_catalog_settings(*, settings_reader=None) -> dict:
     reader = settings_reader or config.load_settings
     live = reader(strict=True) if _reads_strictly(reader) else reader()
     settings = runtime_settings(settings_reader=lambda: live)
-    # Recover only the missing catalog; the task's other next-task choices stay frozen.
-    if SUBAGENTS_SETTING in live:
-        settings[SUBAGENTS_SETTING] = copy.deepcopy(live[SUBAGENTS_SETTING])
+    # Recover the catalog and its choices from one read. Other next-task values stay frozen.
+    for key in (SUBAGENTS_SETTING, AGENT_FAST):
+        settings.pop(key, None)
+        if key in live:
+            settings[key] = copy.deepcopy(live[key])
     return settings
 
 
@@ -821,99 +820,104 @@ def expected_settings_sha256() -> str:
     return value
 
 
-def read_settings_bytes_verified(settings_path: Path) -> bytes | None:
-    """Read one stable file descriptor and verify its complete byte stream."""
-    expected = expected_settings_sha256()
+def settings_file_stamp(path: Path, handle=None) -> tuple | None:
+    """The identity used by connection_revisions, from an open file or the current path."""
+    try:
+        info = path.stat() if handle is None else os.fstat(handle.fileno())
+    except OSError:
+        return None
+    if not info.st_ino:
+        return None
+    return str(path), info.st_ino, info.st_mtime_ns, info.st_size
+
+
+def _settings_bytes(settings_path: Path, expected: str, *, capture=False) -> tuple[bytes, tuple | None]:
+    """Read and verify one stream. A replacement can change the path while this descriptor stays open."""
     try:
         with settings_path.open("rb") as handle:
+            stamp = settings_file_stamp(settings_path, handle) if capture else None
             raw = handle.read()
-    except FileNotFoundError:
-        if expected:
-            raise SettingsIntegrityError("settings snapshot is missing") from None
-        return None
+            if stamp and (len(raw) != stamp[-1] or settings_file_stamp(settings_path, handle) != stamp):
+                stamp = None  # Possible in-place write. The bytes alone cannot confirm a payer.
     except OSError as exc:
-        if expected:
-            raise SettingsIntegrityError("settings snapshot is unreadable") from exc
-        return None
+        if not expected:
+            raise
+        if isinstance(exc, FileNotFoundError):
+            raise SettingsIntegrityError("settings snapshot is missing") from None
+        raise SettingsIntegrityError("settings snapshot is unreadable") from exc
     if expected and hashlib.sha256(raw).hexdigest() != expected:
         raise SettingsIntegrityError("settings snapshot changed")
-    return raw
+    return raw, stamp
 
 
-def read_settings_json_verified(settings_path: Path, *, behind_writer: bool = False):
-    """Decode the verified snapshot; under a pin a decode failure is typed.
-
-    Returns the parsed JSON value (any type) or ``None`` for an absent or —
-    without a pin — unreadable/undecodable file. One helper so the two
-    config.py read paths cannot drift apart in their pin semantics. Every
-    writer replaces the document whole, except ``save_settings``' fallback for a
-    filesystem that cannot rename, which truncates and writes in place under the
-    settings lock: a prefix of one JSON object never decodes, so a lock-free read
-    (``behind_writer``) that cannot decode reads once more behind that lock. So does
-    one that cannot open a present file (Windows: an open meeting a writer's replace).
-    """
-    raw_bytes = read_settings_bytes_verified(settings_path)
-    if raw_bytes is None:
-        return _read_behind_the_writer(settings_path) if behind_writer and settings_path.exists() else None
+def read_settings_bytes_verified(settings_path: Path) -> bytes | None:
     try:
-        return json.loads(raw_bytes.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        if expected_settings_sha256():
-            raise SettingsIntegrityError("settings snapshot is unreadable") from exc
-        return _read_behind_the_writer(settings_path) if behind_writer else None
+        return _settings_bytes(settings_path, expected_settings_sha256())[0]
+    except OSError:
+        return None
+
+
+def read_settings_json_verified(settings_path: Path, *, behind_writer: bool = False, as_stored: bool = False):
+    """Decode the saved tiers unless checking for a storage upgrade. A pin makes failures typed.
+    Retry behind the writer for a Windows sharing failure or the in-place fallback of save_settings."""
+    from ouroboros.model_slots import role_tier_document
+    raw_bytes = read_settings_bytes_verified(settings_path)
+    if raw_bytes is not None:
+        try:
+            value = json.loads(raw_bytes.decode("utf-8"))
+            return value if as_stored else role_tier_document(value)
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            if expected_settings_sha256():
+                raise SettingsIntegrityError("settings snapshot is unreadable") from exc
+    if behind_writer and (raw_bytes is not None or settings_path.exists()):
+        return _read_behind_the_writer(settings_path, read_settings_json_verified, as_stored=as_stored)
+    return None
 
 
 class SettingsDocumentUnknown(RuntimeError):
     """A present settings document could not be read as one JSON object: its values are unknown, not absent."""
 
 
-def read_settings_json_strict(settings_path: Path, *, behind_writer: bool = False) -> dict | None:
-    """``read_settings_json_verified`` that tells absent from unknown: ``None`` only for a file that does not exist;
-    an unreadable, undecodable or non-object document (JSON ``null`` included) raises ``SettingsDocumentUnknown``
-    after the same single read behind the writer's lock. A pin keeps its typed ``SettingsIntegrityError``."""
-    pinned = bool(expected_settings_sha256())
-    if pinned:
-        value = read_settings_json_verified(settings_path)  # under a pin an absent file is already typed
-    else:
-        try:
-            with settings_path.open("rb") as handle:
-                raw = handle.read()
-        except FileNotFoundError:
-            return None
-        except OSError as exc:
-            if behind_writer:
-                return _strict_behind_the_writer(settings_path)
-            raise SettingsDocumentUnknown("settings document is unreadable") from exc
-        try:
-            value = json.loads(raw.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            if behind_writer:
-                return _strict_behind_the_writer(settings_path)
-            raise SettingsDocumentUnknown("settings document is not valid JSON") from exc
-    if not isinstance(value, dict):
-        if behind_writer and not pinned:
-            return _strict_behind_the_writer(settings_path)
-        raise SettingsDocumentUnknown("settings document is not an object")
-    return value
+def read_settings_json_strict(settings_path: Path, *, behind_writer: bool = False, snapshot_out: dict | None = None,
+                              as_stored: bool = False) -> dict | None:
+    """Only proven absence returns None. Unreadable files, broken links and non-objects (even null)
+    raise SettingsDocumentUnknown. A pin keeps its SettingsIntegrityError."""
+    from ouroboros.installation_stop import confirm_absent
+    from ouroboros.model_slots import role_tier_document
 
-
-def _strict_behind_the_writer(settings_path: Path) -> dict | None:
-    from ouroboros import config
-
-    fd = config._acquire_settings_lock()
+    if snapshot_out is not None:
+        snapshot_out["stamp"] = None
+    pinned = expected_settings_sha256()
     try:
-        return read_settings_json_strict(settings_path)
-    finally:
-        config._release_settings_lock(fd)
+        raw, stamp = _settings_bytes(settings_path, pinned, capture=snapshot_out is not None)
+        value = json.loads(raw.decode("utf-8"))
+        if not isinstance(value, dict):
+            raise ValueError("settings document is not an object")
+        if snapshot_out is not None:
+            snapshot_out["stamp"] = stamp
+        return value if as_stored else role_tier_document(value)
+    except FileNotFoundError as exc:
+        try:
+            confirm_absent(settings_path)
+            return None
+        except OSError:
+            raise SettingsDocumentUnknown("settings document is there and was not found") from exc
+    except (OSError, ValueError) as exc:
+        if pinned and isinstance(exc, (UnicodeDecodeError, json.JSONDecodeError)):
+            raise SettingsIntegrityError("settings snapshot is unreadable") from exc
+        if behind_writer and not pinned:
+            return _read_behind_the_writer(settings_path, read_settings_json_strict, snapshot_out=snapshot_out, as_stored=as_stored)
+        raise SettingsDocumentUnknown("settings document is unreadable" if isinstance(exc, OSError) else str(exc) if type(
+            exc) is ValueError else "settings document is not valid JSON") from exc
 
 
-def _read_behind_the_writer(settings_path: Path):
+def _read_behind_the_writer(settings_path: Path, reader, **kwargs):
     """The same read once more, behind the lock a writer holds until its bytes are complete."""
     from ouroboros import config
 
     fd = config._acquire_settings_lock()
     try:
-        return read_settings_json_verified(settings_path)
+        return reader(settings_path, **kwargs)
     finally:
         config._release_settings_lock(fd)
 
@@ -944,14 +948,10 @@ def settings_publication_boundary(drive_root):
     """The one physical publication boundary every settings writer enters around its
     byte commit, at the target profile ``drive_root``.
 
-    It is entered AFTER the caller already holds the settings lock
-    (``config._acquire_settings_lock``) and AFTER the persistence prologue and its
-    receipts, so the section holds ONLY a confirmed witness read plus the caller's own
-    commit; no lock here is held across the transform, the deployment policy, the
-    prologue, the receipts, the environment or a restart. It acquires the EXISTING
-    target-profile ``state.lock`` (``<drive_root>/locks/state.lock``) once the settings
-    lock is already held — settings lock first, profile state lock second — then reads
-    the profile witness (``launch_roots.read_witness``):
+    Hold the target profile's ``<drive_root>/locks/state.lock`` only for its witness
+    (``launch_roots.read_witness``) and the commit. Where the writer takes a settings
+    lock it takes that one first. Transforms, deployment policy, the prologue and its
+    receipts, environment updates and restart all stay outside the profile lock.
 
     - a proven unfinished owner Reset (witness status ``resetting``) refuses with
       ``cause="reset_interrupted"``, the same typed no-save the gateway already returns;

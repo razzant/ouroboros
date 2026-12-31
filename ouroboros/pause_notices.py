@@ -27,6 +27,14 @@ from ouroboros.utils import utc_now_iso
 log = logging.getLogger(__name__)
 _LOCK = threading.Lock()
 
+# What a return of saved or parked work says the same way at every door: a Pause, a restart, a crash, a saved wait, a cold
+# sleep. A door joins the ones true of it and adds what it alone knows; none of them tells the mind what to do about it.
+COUNTERS_STAND = "Cumulative spend, rounds and elapsed execution time were NOT reset."
+EFFECTS_STAND = "What the calls above returned stands as recorded; none was run again, and repeating one may repeat its effects."
+TOOLS_ENDED = ("The earlier browser, task-session connections and task-local services ended or are out of reach: what they "
+               "returned above tells what was, not what runs now.")
+FILES_MAY_DIFFER = "Files may have changed since: what was read above tells what they held then."
+
 
 @contextmanager
 def observe_pause_save(fault: dict, stage: str):
@@ -231,6 +239,12 @@ RESUME_REFUSAL_WORDS = {
     "work_cap_export_unverified": "this work's cap is used up, and a retained cap decision is unverified. Verify that record before trying Resume again.",
     "work_cap_reconcile_pending": "this work's cap is used up, and exported cap reconciliation is pending. Complete startup migration before amending it or trying Resume again.",
 }
+# The two that name the money all works share, while a monthly sum is its limit: raising it continues what it stopped by
+# itself, but not a work stopped before it was set, so the words promise neither.
+MONTH_REFUSAL_WORDS = {
+    "budget_still_exhausted": "the monthly limit is reached; raise it in Costs first.",
+    "tariff_reading": RESUME_REFUSAL_WORDS["tariff_reading"].replace("total budget has nothing left", "monthly limit is reached"),
+}
 
 
 def cap_exhausted_error(money: dict, axis: str | None = None) -> str:
@@ -285,6 +299,12 @@ def _pause_notice(notice: dict) -> tuple[str, dict]:
     if authority:
         return phrase("pause_authority", "The task could not read a saved decision about spending or permission to work. "
                       "Its work is saved. Use Resume to check again.")
+    from ouroboros.settings_setup_contract import budget_month
+
+    # The row stays in the chat while the card moves on: a work the month's money stopped goes on by itself, one at its own
+    # cap waits for Resume, and only the card knows which this is.
+    if budget_month():
+        return phrase("pause_budget", "The task paused at a spending limit. Its work is saved, and its card says how it goes on.")
     return phrase("pause_budget", "The task paused because of its budget limit. Its work is retained. "
                   "Use Resume on the task when available.")
 

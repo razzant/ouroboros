@@ -49,7 +49,9 @@ from devtools.benchmarks.common.manifests import (
     runtime_attestation,
     write_json,
 )
-from devtools.benchmarks.common.model_slots import runtime_actor_snapshot
+from devtools.benchmarks.common.model_slots import CLEANROOM_REVIEW_DELIVERY, runtime_actor_snapshot
+from devtools.benchmarks.common.run_profile import task_receipt
+from devtools.benchmarks.osworld.served_profile import declared_model, served_profile
 from devtools.benchmarks.common.result_index import (
     append_result_index,
     runtime_terminal_disclosure,
@@ -135,7 +137,8 @@ def _cu_actor_preflight(settings_path: Path, server: str) -> dict[str, Any]:
             raise ValueError("settings must declare measured OUROBOROS_MODEL")
         if loaded.get("OUROBOROS_TASK_REVIEW_MODE") != "required":
             failures.append("declared task review mode must be required")
-        declared = runtime_actor_snapshot(loaded, expected_model=measured_model)
+        declared = runtime_actor_snapshot(
+            loaded, expected_model=measured_model, review_delivery=CLEANROOM_REVIEW_DELIVERY)
         failures.extend(f"declared settings {item}" for item in declared["mismatches"])
     except Exception as exc:
         failures.append(f"declared actor unavailable: {type(exc).__name__}: {exc}")
@@ -145,7 +148,8 @@ def _cu_actor_preflight(settings_path: Path, server: str) -> dict[str, Any]:
         target_settings = _api(server, "GET", "/api/settings", timeout=10)
         if target_settings.get("OUROBOROS_TASK_REVIEW_MODE") != "required":
             failures.append("executing server task review mode must be required")
-        target = runtime_actor_snapshot(target_settings, expected_model=measured_model)
+        target = runtime_actor_snapshot(
+            target_settings, expected_model=measured_model, review_delivery=CLEANROOM_REVIEW_DELIVERY)
         failures.extend(f"target server {item}" for item in target["mismatches"])
     except Exception as exc:
         failures.append(f"target actor unavailable: {type(exc).__name__}: {exc}")
@@ -296,7 +300,7 @@ def main() -> int:
                         "Off by default. A run using it posts TWO tasks per example, so the manifest "
                         "reports one_run_per_task=false — see METHODOLOGY.md §7.")
     p.add_argument("--allow-live-server", action="store_true",
-                   help="permit pointing --ouroboros-url at the live desktop server port 8765 (debug only).")
+                   help="Allow port 8765 for an isolated debug server. It must still own the supplied bench data folder.")
     p.add_argument("--allow-dirty-seed", action="store_true",
                    help="run even when this Ouroboros checkout is dirty or its git identity is "
                         "unreadable (default: fail closed before the VM boots). Recorded in the "
@@ -335,8 +339,8 @@ def main() -> int:
     )
     if _is_default_desktop_server(args.ouroboros_url) and not args.allow_live_server:
         raise SystemExit(
-            f"refusing the live desktop server URL {args.ouroboros_url}; point at an isolated "
-            "bench server (fresh OUROBOROS_DATA_DIR, non-default port) or pass --allow-live-server"
+            f"refusing the live desktop server URL {args.ouroboros_url}; use a non-default port or "
+            "pass --allow-live-server only if the isolated bench server owns 8765"
         )
     _refuse_live_data_dir(Path(args.data_dir))
 
@@ -766,6 +770,19 @@ def _prepare_cu_bridge(
             "reason": "target_actor_mismatch",
             "error": "; ".join(actor_preflight["failures"]),
             "extra": {"actor_preflight": actor_preflight},
+        }
+    # The lane's own server, read through the profile seam before the claim or the VM: it must
+    # serve THIS data dir (a neighbour lane's port would not) and every value its settings file
+    # names. The round cap is the one setting this launcher rewrites per phase
+    # (`_publish_worker_round_cap`), so it is reported as served, not held to the file.
+    seen = served_profile(args.ouroboros_url, settings_path, data_root=paths.data_dir,
+                          launcher_owned=("OUROBOROS_MAX_ROUNDS",))
+    run.base_manifest["extra"] = {**(run.base_manifest.get("extra") or {}), "server_observation": seen}
+    if seen["refuse"]:
+        return example, instruction, {
+            "stage": "server_observation",
+            "reason": "served_settings_mismatch",
+            "error": ", ".join(seen["refuse"]),
         }
     return example, instruction, {}
 
@@ -1307,6 +1324,10 @@ def _run_cu_bridge(args: argparse.Namespace, final: dict[str, Any], run: CuBridg
             "proxy_exhausted_in_trace": (
                 bool(task_id) and _proxy_trace_shows_exhaustion(data_dir, task_id)),
             "budget_counters": budget_counters,
+            # The working task's own record: the model that answered and that the host tools were withheld.
+            "task_receipt": task_receipt(
+                latest if task_id and isinstance(latest, dict) else None,
+                model=declared_model(settings_path), withheld_tools=_effective_disabled_tools(args.allow_a11y)),
             "max_rounds_effective": _effective_max_rounds(settings_path),
             # Per-example comparability verdict: an aggregate claiming "Max steps: N"
             # must EXCLUDE examples whose audit says they overran it.

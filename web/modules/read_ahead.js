@@ -280,7 +280,7 @@ export function createSharedReadTracker({ chatId, feed, band, shown, moment = nu
         }
         return shared;
     }
-    const FOLDED = '.is-folded, [hidden], details:not([open])';  // a folded part is not shown
+    const UNSHOWN = '.is-folded, [hidden], details:not([open]), [data-growing]';  // a folded part, a row still growing out of the dots
     const within = (rows, box) => rows.map(([top, bottom]) => [Math.max(top, box.top), Math.min(bottom, box.bottom)])
         .filter(([lo, hi]) => hi > lo);
     // What of each shared message not read yet is in view now, by node (two may carry one address), as the page stands:
@@ -296,7 +296,7 @@ export function createSharedReadTracker({ chatId, feed, band, shown, moment = nu
         if (!rows.length) return view;
         const feedBox = feed.getBoundingClientRect();
         for (const node of shared) {
-            if (node.closest(FOLDED)) continue;
+            if (node.closest(UNSHOWN)) continue;
             const box = node.getBoundingClientRect(), inView = box.height > 0 ? within(rows, box) : [];
             if (!inView.length) continue;
             const content = node.querySelector(':scope > .message'), entry = seen.get(node.dataset.rowAddress);

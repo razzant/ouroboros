@@ -11,7 +11,7 @@ bounded adopt-first recovery of a finished child's drive.
 
 from __future__ import annotations
 
-import contextlib, errno, hashlib, json, logging, os, pathlib, re, sqlite3, stat, subprocess, tempfile, time, uuid
+import contextlib, errno, hashlib, json, logging, os, pathlib, re, sqlite3, stat, subprocess, tempfile, time, unicodedata, uuid
 from typing import Any, Callable, Dict, List, Mapping, NamedTuple, Optional, Tuple
 
 from ouroboros import utils
@@ -909,6 +909,69 @@ def _seat_commit_base(
     return "__root__" if source.get("kind") == "git_tree" else None
 
 
+_COMPARED: set = set()  # the copies this process compared with their frozen tree (``_frozen_work``)
+
+
+def _frozen_work(area: pathlib.Path, marker: Mapping[str, Any]) -> Dict[str, Any]:
+    """``safe_checkout_work`` of a seat's copy that Git lost (``still_registered``: its project was deleted, or cloned
+    again): no change, when the copy still is the tree its review froze, every file of it and none beside it but the two
+    evidence folders, which are saved whole; else ``{}``. Git names a tree by its content, so the copy's own files answer
+    without one object of that repository, if its marker says that Git wrote them ``unconverted``: an edit of a file in
+    other words than the tree's can have the tree's very bytes, and the rule behind those words may be gone with the
+    repository. A marker that does not say so, as none did before that fact, leaves the copy unread. The files are read by
+    the tree's own attributes, for a checkout may write other line endings than the tree holds, but none converts more:
+    where the tree asks for it, a rule beside it had lifted that. A lost rule can also have protected the line endings of
+    a file that the rules left call text, and to these an edit of them is no change. So Git is asked again for the line
+    ending rule of every path (``LINE_RULES``), and unless its answer is the checkout's, whose digest the marker keeps,
+    the copy stays, changed or not. What Git does not record is no change, as in ``git
+    diff``: an execute bit for the group alone, or the line endings of a ``text`` file, for ``core.eol`` went with the
+    repository and nothing else tells which its checkout wrote. Git only warns about what it leaves out (a folder it
+    cannot open, a repository inside, a name it refuses), so any word of its listing or its reading leaves the copy
+    unproven, and it leaves out a ``.git`` that is no repository without a word, so a walk must find the same names. That
+    reads the whole copy, so a process does it once, however it ends: neither the copy nor the tree moves any more, and a
+    save that fails after it waits for the next start."""
+    from ouroboros.delegate_named_evidence import EVIDENCE_DIRNAME, _evidence_entries
+    from ouroboros.review_checking import _IGNORED_EVIDENCE_DIRS
+    from ouroboros.review_copy_write import LINE_RULES
+    from ouroboros.subagent_worktrees import payload_capture_git_env
+
+    written = (marker.get("git") or {}).get("unconverted")
+    if not written or str(area) in _COMPARED:
+        return {}
+    _COMPARED.add(str(area))
+    folders = (EVIDENCE_DIRNAME, *_IGNORED_EVIDENCE_DIRS)
+
+    def respelled(name):  # a disk that ignores case opens one folder by either name; inode 0 tells no two entries apart
+        seen, exact = os.lstat(area / name), area / name.lower()
+        return bool(seen.st_ino) and os.path.lexists(exact) and os.path.samestat(seen, os.lstat(exact))
+
+    apart = tuple(f"{name}/" for name in os.listdir(area) if name in folders or name.lower() in folders and respelled(name))
+    with payload_capture_git_env(area, borrow=False) as env:
+        env.update({key: "0" for key in os.environ if key.startswith("GIT_TRACE")})  # its words are no warning
+        rules = pathlib.Path(env["GIT_DIR"], "info", "attributes")  # it outranks the tree's own
+        rules.parent.mkdir(exist_ok=True)
+        rules.write_bytes(b"* !filter !ident !working-tree-encoding\n")
+        _git(area, "read-tree", "--empty", env=env)
+        read = listed = _git(area, "ls-files", "--others", "-z", *(f"--exclude=/{folder}" for folder in apart), env=env)
+        if listed.stdout:  # with no name to send it would wait on the server's own input
+            read = _git(area, "update-index", "--add", "--info-only", "-z", "--stdin", env=env, input_bytes=listed.stdout)
+        ruled = _git(area, *LINE_RULES, env=env)
+        tree = _git(area, "write-tree", "--missing-ok", env=env).stdout.decode("ascii", "replace").strip()
+    if (listed.stderr or read.stderr or ruled.stderr or tree != (marker.get("source") or {}).get("tree")
+            or hashlib.sha256(ruled.stdout).hexdigest() != written
+            or not stat.S_ISREG(os.lstat(area / ".git").st_mode)):  # a reviewer made the copy a repository of its own
+        return {}
+
+    def spelled(names):  # one way: on macOS Git lists composed what the disk may keep decomposed
+        return sorted(unicodedata.normalize("NFC", name) for name in names)
+
+    there = (name for name, kind in _evidence_entries(area, area, work=False)  # it opens no file and enters no link
+             if kind in ("file", "link") and name != ".git" and not name.startswith(apart))
+    if spelled(there) != spelled(set(os.fsdecode(listed.stdout).split("\0")[:-1])):  # a name Git lists twice is two files
+        return {}
+    return {"tracked": [], "untracked": [], "ignored": [], "tip": tree}
+
+
 def prepare_review_seat_release(
     data_root: pathlib.Path, task_id: str, area: pathlib.Path, home: pathlib.Path, *, marker: Optional[Dict[str, Any]] = None,
     receipt: Optional[Dict[str, Any]] = None,
@@ -924,12 +987,16 @@ def prepare_review_seat_release(
     the reviewer's evidence folder, as the seat's own capture does (``retain_named_evidence``: what it cannot take and
     installation settings are gaps the receipt names). The whole container save is read back (``saved_capture``) before
     its receipt is written in HOME: a generation of its own beside whatever an earlier attempt left there, which the
-    marker names last. An attempt that ends without a receipt leaves none, only rows its next try reuses: this save has
-    one address per copy made, never that of a second capture (an older body, after a Restore, would capture a remnant
-    there). A copy its removal left half way goes on that receipt. Run by terminal release and pruning, never by a live
-    thread's next turn, which replaces its predecessor's copy directly."""
+    marker names last. Where Git lost the copy (``still_registered``), only one nobody changed passes (``_frozen_work``):
+    its folder of frozen inputs is kept beside the evidence, its commits are a named gap. An attempt that ends without a
+    receipt leaves none, only rows its next try reuses: this save has one address per copy made, never that of a second
+    capture (an older body, after a Restore, would capture a remnant there). A copy its removal left half way goes on that
+    receipt. Run by terminal release and pruning, never by a live thread's next turn, which replaces its predecessor's
+    copy directly."""
     from ouroboros.delegate_named_evidence import EVIDENCE_DIRNAME, INSTALLATION_SETTINGS_GAP, retain_named_evidence
-    from ouroboros.review_checking import CheckingAreaUnavailable, _capture_directory
+    from ouroboros.review_checking import (
+        _IGNORED_EVIDENCE_DIRS, CheckingAreaUnavailable, _capture_directory, still_registered,
+    )
     from ouroboros.subagent_worktrees import _force_rmtree
     from ouroboros.utils import atomic_write_json
 
@@ -949,16 +1016,19 @@ def prepare_review_seat_release(
         git_meta = marker.get("git") if isinstance(marker.get("git"), dict) else None
         if (area / ".git").is_symlink() and not (git_meta and git_meta.get("objects")):
             return {"ok": False, "reason": CAPTURE_UNPROVEN}
-        work = safe_checkout_work(area, git_meta)
+        gone = bool(git_meta) and not still_registered(area, marker)
+        work = safe_checkout_work(area, git_meta) if not gone else _frozen_work(area, marker) if receipt is None else {}
         if not work.get("tip"):
             return {"ok": False, "reason": CAPTURE_UNPROVEN}
-        commit_base = _seat_commit_base(area, work, marker)
+        commit_base = "" if gone else _seat_commit_base(area, work, marker)
         if commit_base is None:
             return {"ok": False, "reason": "commits_unprotected"}
         if any(is_nested_repository_entry(area, rel) for rel in work["ignored"]):
             return {"ok": False, "reason": "nested_repository"}
         ignored = list(work["ignored"])
         gaps = [] if receipt is None else receipt.get("gaps") or ()
+        if gone:  # what a reviewer committed was there, not in the copy
+            gaps.append({"path": ".git", "reason": "repository_gone"})
         if receipt is None:
             evidence = _capture_directory(home, marker)
             if evidence.exists():  # an earlier attempt's files and summary stay as they are
@@ -966,7 +1036,10 @@ def prepare_review_seat_release(
                 evidence = _capture_directory(home, marker)
             evidence.mkdir(parents=True)
             generation = evidence
-            named = retain_named_evidence(area, evidence / "files", gaps)
+            named = [row for folder in (EVIDENCE_DIRNAME, *(_IGNORED_EVIDENCE_DIRS if gone else ()))
+                     for row in retain_named_evidence(area, evidence / "files", gaps, folder=folder)]
+            if gone and any(row["path"].split("/", 1)[0] in _IGNORED_EVIDENCE_DIRS for row in gaps):
+                return {"ok": False, "reason": CAPTURE_UNPROVEN}  # beside the frozen inputs lies what this cannot save
             ignored = [rel for rel in ignored if rel.split("/", 1)[0] != EVIDENCE_DIRNAME]
             prefix, slot = "sole-", f"{home.name}:{area}:{marker.get('created_at')}"
         else:

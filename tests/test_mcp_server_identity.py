@@ -220,10 +220,11 @@ def test_endpoint(monkeypatch):
 
     saved = [_server(name="My Company Internal Tools", auth_token="Bearer saved-secret")]
     seen: list = []
-    monkeypatch.setattr(mcp, "_ensure_configured", lambda: None)
+    manager = mcp_client.MCPManager()
     monkeypatch.setattr(mcp, "load_settings", lambda: {"MCP_SERVERS": copy.deepcopy(saved)})
-    monkeypatch.setattr(mcp, "get_manager", lambda: SimpleNamespace(
-        test_server=lambda candidate, *, settings: seen.append(candidate) or {"ok": True, "tool_count": 0}))
+    monkeypatch.setattr(mcp, "get_manager", lambda: manager)
+    monkeypatch.setattr(manager, "test_server", lambda candidate, *, settings, saved:
+                        seen.append(candidate) or {"ok": True, "tool_count": 0})
     with TestClient(Starlette(routes=[Route("/test", mcp.api_mcp_test, methods=["POST"])])) as client:
         yield client, saved, seen
 

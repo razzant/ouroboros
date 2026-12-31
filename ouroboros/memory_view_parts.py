@@ -22,6 +22,22 @@ def rendered(lines, kind="framing", sources=(), form="whole", room_id=None):
     return lines
 
 
+def standing_story(snapshot):
+    """``(told records by their teller, retold sections, accounts, the other records, these three in story order)`` of a
+    view's story: the same at every level, so sorted once a snapshot."""
+    groups = vars(snapshot).get("_standing_story")
+    if groups is None:
+        groups = told, retold, accounts, pages, standing = {}, [], [], [], []
+        for entry in snapshot.story:
+            if teller := entry.get("told_by"):
+                told.setdefault(teller, []).append(entry)
+            else:
+                (retold if entry["kind"] == "legacy" else accounts if entry["kind"] == "account" else pages).append(entry)
+                standing.append(entry)
+        vars(snapshot)["_standing_story"] = groups  # whole or not at all: a story that cannot be sorted fails each reader
+    return groups
+
+
 def story_record_form(entry, addressed, leads):
     """One record's visible form: an address takes precedence over its lead or uncertified opening."""
     if entry["id"] in addressed:
@@ -34,6 +50,17 @@ def story_record_form(entry, addressed, leads):
 def story_record_lines(entry, form, gone, whole, shorter, *, quote_sink=None):
     """The fixed record framing and its selected lines, used in delivery and in the holding receipt."""
     return whole(entry, gone, quote_sink=quote_sink) if form == "whole" else ["", shorter(entry, gone, lead=form != "address")]
+
+
+def beside_text(snapshot, told, whole, part):
+    """Records of my story whole beside the talk, where a tight window holds them shorter in the story itself: that reads the
+    same at the head of every room's request. My human's words on them stand in the story."""
+    lines = [*part(["## My tellings that stand whole here", "", "My story above holds each of these shorter."])]
+    for entry in standing_story(snapshot)[4]:
+        if entry["id"] in told:
+            quotes = tuple(f"quote:{entry['id']}:{n}" for n, q in enumerate(entry.get("quotes") or ()) if q.get("speaker") == "human")
+            lines.extend(part(whole(entry, quotes), "account" if entry["kind"] == "account" else "story_record", [entry]))
+    return "\n".join(lines)
 
 
 class StoryPrices:

@@ -9,18 +9,20 @@ import os
 import pathlib
 import re
 import subprocess
-from typing import Any, Dict, Tuple
+from typing import Any, Dict, Optional, Tuple
 
 from ouroboros.evolution_checkpoints import (
     append_cycle_outcome_tag,
     backfill_missing_cycle_outcomes,
 )
+from ouroboros.launch_roots import packaged_body
 from ouroboros.task_finalization import TERMINAL_ORIGIN_HOST_SALVAGE
 from ouroboros.tool_capabilities import DEFAULT_TOOL_RESULT_LIMIT
 from ouroboros.utils import (
     append_jsonl,
     atomic_write_json,
     read_json_dict,
+    read_json_strict,
     read_text,
     update_json_locked,
     utc_now_iso,
@@ -177,6 +179,9 @@ def _automatic_predecessor_authority_projection(
     from ouroboros.contracts.task_contract import bounded_continuation_envelope
 
     authority = task_result_authority_projection(row, drive_root=drive_root)
+    opening = ((row.get("metadata") or {}).get("origin_message_snapshot") or {}).get("input") or {}
+    if opening.get("source") == "owner_forward" and authority.get("origin_message_text"):
+        authority["origin_message_text"] = opening["content"]  # the brief says whose words opened that work
     if isinstance(authority.get("plan_review_state"), dict):
         from ouroboros.task_results import plan_review_authority_core
 
@@ -359,6 +364,20 @@ def _is_release_tag(tag: str) -> bool:
     return bool(normalize_release_tag(tag))
 
 
+# A check that could not look (Git did not answer, a version file is unreadable): it counts no issue, and its readers
+# (the Logs row, ``context_first_hour``) say that it was not checked instead of taking the zero for a clean start.
+UNCHECKED = "unchecked"
+
+
+def _git_unanswered(env: Any, error: Exception) -> Dict[str, Any]:
+    """What a check records when Git gave no answer: Git's own reason (say, a folder of another user), else the error's.
+    A body copied without its history (a source archive) has nothing to ask at any start: that is a skip."""
+    if not (pathlib.Path(env.repo_dir) / ".git").exists():
+        return {"status": "skipped", "reason": "no Git checkout"}
+    refused = (error.stderr or b"") if isinstance(error, subprocess.CalledProcessError) else b""
+    return {"status": UNCHECKED, "error": refused.decode("utf-8", "backslashreplace").strip() or str(error)}
+
+
 def check_uncommitted_changes(env: Any) -> Tuple[dict, int]:
     """Warn on dirty worker boot; rescue/reset is supervisor-owned, never worker-owned.
 
@@ -368,6 +387,8 @@ def check_uncommitted_changes(env: Any) -> Tuple[dict, int]:
     """
     from ouroboros.git_observation import git_scan_env, git_scan_output, git_status_args
 
+    if packaged_body(env.repo_dir):
+        return {"status": "ok", "checkout": "installed_package"}, 0
     try:
         result = subprocess.run(
             ["git", "--no-optional-locks", *git_status_args()], cwd=str(env.repo_dir),
@@ -375,7 +396,7 @@ def check_uncommitted_changes(env: Any) -> Tuple[dict, int]:
         )
         stdout, _, warning = git_scan_output(result.stdout, result.stderr)
         if warning:
-            return {"status": "error", "error": warning}, 0
+            return {"status": UNCHECKED, "error": warning}, 0
         dirty_files = [l.strip() for l in stdout.strip().split('\n') if l.strip()]
         if dirty_files:
             log.warning(
@@ -390,11 +411,12 @@ def check_uncommitted_changes(env: Any) -> Tuple[dict, int]:
             }, 1
         return {"status": "ok"}, 0
     except Exception as e:
-        return {"status": "error", "error": str(e)}, 0
+        return _git_unanswered(env, e), 0
 
 
 def check_version_sync(env: Any) -> Tuple[dict, int]:
-    """Check VERSION file sync with git tags and pyproject.toml."""
+    """Check VERSION file sync with git tags and pyproject.toml. A mismatch found before the check stopped stays one."""
+    issue_count, result_data = 0, {}
     try:
         from ouroboros.tools.release_sync import (
             _normalize_pep440,
@@ -406,8 +428,7 @@ def check_version_sync(env: Any) -> Tuple[dict, int]:
             next_cycle_problem,
         )
         version_file = read_text(env.repo_path("VERSION")).strip()
-        issue_count = 0
-        result_data: Dict[str, Any] = {"version_file": version_file}
+        result_data["version_file"] = version_file
 
         pyproject_path = env.repo_path("pyproject.toml")
         pyproject_content = read_text(pyproject_path)
@@ -450,11 +471,18 @@ def check_version_sync(env: Any) -> Tuple[dict, int]:
         except Exception:
             log.debug("Failed to check ARCHITECTURE.md version", exc_info=True)
 
-        result = subprocess.run(
-            ["git", "describe", "--tags", "--abbrev=0"],
-            cwd=str(env.repo_dir),
-            capture_output=True, text=True, timeout=10
-        )
+        if packaged_body(env.repo_dir):  # no tags to compare with
+            result_data["tag_sync"] = "installed_package"
+            result_data["status"] = "ok" if issue_count == 0 else result_data["status"]
+            return result_data, issue_count
+        try:
+            result = subprocess.run(
+                ["git", "describe", "--tags", "--abbrev=0"],
+                cwd=str(env.repo_dir),
+                capture_output=True, text=True, timeout=10
+            )
+        except (OSError, subprocess.SubprocessError) as e:
+            return {**_git_unanswered(env, e), **result_data}, issue_count
         if result.returncode != 0:
             result_data["status"] = "warning"
             result_data["message"] = "no_tags"
@@ -479,7 +507,7 @@ def check_version_sync(env: Any) -> Tuple[dict, int]:
 
         return result_data, issue_count
     except Exception as e:
-        return {"status": "error", "error": str(e)}, 0
+        return {"status": UNCHECKED, "error": str(e), **result_data}, issue_count
 
 
 def check_budget(env: Any) -> Tuple[dict, int]:
@@ -641,6 +669,22 @@ def _commands_of(pids: list[int]) -> dict[int, str]:
     return {pid: commands[pid] if pid in commands else process_command(pid) for pid in pids}
 
 
+def _ledgered_pids(drive_root: pathlib.Path) -> set[int]:
+    """Every pid the custody ledger names, as far as it reads."""
+    pids: set[int] = set()
+    try:
+        for line in (drive_root / "state" / "process_ledger.jsonl").read_text(encoding="utf-8").splitlines():
+            try:
+                row = json.loads(line)
+            except Exception:
+                continue
+            if isinstance(row.get("pid"), int):
+                pids.add(int(row["pid"]))
+    except Exception:
+        pass
+    return pids
+
+
 def check_stray_server_processes(env: Any) -> Tuple[Dict[str, Any], int]:
     """Report ouroboros-server processes that belong to NO current install (v6.70.0).
 
@@ -688,16 +732,7 @@ def check_stray_server_processes(env: Any) -> Tuple[Dict[str, Any], int]:
                     known.add(int(record[key]))
         except Exception:
             pass
-        try:
-            for line in (drive_root / "state" / "process_ledger.jsonl").read_text(encoding="utf-8").splitlines():
-                try:
-                    row = _json.loads(line)
-                except Exception:
-                    continue
-                if isinstance(row.get("pid"), int):
-                    known.add(int(row["pid"]))
-        except Exception:
-            pass
+        known |= _ledgered_pids(drive_root)
         server_shape = _re.compile(
             r"(ouroboros(\.cli)?\s+server|ouroboros/(repo/)?server\.py|-m\s+ouroboros\.cli\s+server)",
             _re.IGNORECASE,
@@ -760,12 +795,17 @@ def check_stray_server_processes(env: Any) -> Tuple[Dict[str, Any], int]:
                          if _names_our_server(command or "", same_install_paths)
                          else "foreign")
             stray.append({"pid": pid, "command": command[:160], "scope": scope})
+        if stray:  # a worker of ours enters the ledger and then leaves this group: one that did both meanwhile is no stray
+            entered = _ledgered_pids(drive_root)
+            stray = [row for row in stray if row["pid"] not in entered]
         if stray:
             log.warning("Stray ouroboros server process(es) outside this install: %s", stray)
             return {"status": "stray_processes", "processes": stray}, 1
         return {"status": "ok"}, 0
-    except Exception:
-        return {"status": "skipped"}, 0
+    except FileNotFoundError:
+        return {"status": "skipped", "reason": "no pgrep"}, 0
+    except Exception as e:
+        return {"status": UNCHECKED, "error": str(e)}, 0
 
 
 def check_extension_health(env: Any) -> Tuple[Dict[str, Any], int]:
@@ -776,8 +816,8 @@ def check_extension_health(env: Any) -> Tuple[Dict[str, Any], int]:
 
         drive_root = pathlib.Path(getattr(env, "drive_root", None) or env.drive_path("state").parent)
         regressed = regressed_extensions(drive_root)
-    except Exception:
-        return {"status": "skipped"}, 0
+    except Exception as e:
+        return {"status": UNCHECKED, "error": str(e)}, 0
     if regressed:
         names = [str(r.get("skill") or "?") for r in regressed]
         log.warning("Extension regression(s) detected since last healthy version: %s", names)
@@ -894,14 +934,12 @@ def _reconcile_review_attempts_on_startup(env: Any) -> Dict[str, Any]:
 
 
 def _record_pending_owner_report(campaign: Dict[str, Any], tx: Dict[str, Any]) -> None:
-    """Stage the WS-13.5 owner absorb/abandon report ON THE CAMPAIGN for the
-    server to deliver.
+    """Stage the WS-13.5 owner absorb/abandon report ON THE CAMPAIGN for the server to deliver.
 
-    verify_restart runs in the WORKER process, where the message bus is not
-    init()'d (init happens only in server.py), so send_with_budget cannot reach
-    the owner from here. Instead we persist a ``pending_owner_report`` into the
-    campaign; the supervisor (server process, bus live) drains and delivers it
-    via enqueue_evolution_task_if_needed. Caller must persist the campaign.
+    verify_restart runs in the WORKER process, where the message bus is not init()'d (init happens only in
+    server.py), so send_with_budget cannot reach the owner from here. The supervisor (server process, bus live)
+    drains and delivers ``pending_owner_report`` via enqueue_evolution_task_if_needed. Caller must persist the
+    campaign.
     """
     outcome = str(tx.get("cycle_outcome") or "")
     if outcome not in ("absorbed", "abandoned"):
@@ -911,6 +949,7 @@ def _record_pending_owner_report(campaign: Dict[str, Any], tx: Dict[str, Any]) -
         "cycle_outcome": outcome,
         "commit_sha": str(tx.get("commit_sha") or "").strip(),
         "abandoned_reason": str(tx.get("abandoned_reason") or ""),
+        **{key: tx[key] for key in ("objective", "objective_fp") if tx.get(key)},  # the cycle's own, not a later one
     }
 
 
@@ -932,7 +971,9 @@ def _native_restart_error(git_sha: str) -> str:
 
 
 def verify_restart(env: Any, git_sha: str) -> None:
-    """Best-effort restart verification."""
+    """Verify a checkout's change only from a checkout, even if a package reports the same commit."""
+    if packaged_body():
+        return
     from supervisor import state as supervisor_state
 
     campaign_path = env.drive_path("state") / "evolution_campaign.json"
@@ -972,22 +1013,19 @@ def verify_restart(env: Any, git_sha: str) -> None:
         tx_history.append(dict(tx))
         campaign["transaction_history"] = tx_history[-50:]
 
-    def _commit_reachable(commit_sha: str, observed_sha: str) -> bool:
+    def _commit_reachable(commit_sha: str, observed_sha: str) -> Optional[bool]:
+        """None where Git gave no answer (a timeout, a refusal): that is no proof that the commit is lost."""
         if commit_sha and observed_sha and commit_sha == observed_sha:
             return True
         try:
             repo_dir = getattr(env, "repo_dir", None) or env.repo_path(".").parent
-            result = subprocess.run(
-                ["git", "merge-base", "--is-ancestor", commit_sha, observed_sha or "HEAD"],
-                cwd=repo_dir,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                timeout=10,
-            )
-            return result.returncode == 0
+            for args in (("rev-parse", "--verify", "--quiet", f"{commit_sha}^{{commit}}"),
+                         ("merge-base", "--is-ancestor", commit_sha, observed_sha or "HEAD")):
+                if code := subprocess.run(["git", *args], cwd=repo_dir, capture_output=True, timeout=10).returncode:
+                    return False if code == 1 else None
+            return True
         except Exception:
-            return False
+            return None
 
     def _restart_authority_error(
         campaign: Dict[str, Any], tx: Dict[str, Any], *,
@@ -1030,15 +1068,15 @@ def verify_restart(env: Any, git_sha: str) -> None:
 
     def _reconcile_dangling_campaign_transaction(observed_sha: str) -> None:
         try:
-            snapshot = read_json_dict(campaign_path) or {}
+            snapshot = read_json_strict(campaign_path) or {}
             snapshot_tx = (
                 snapshot.get("active_transaction")
                 if isinstance(snapshot.get("active_transaction"), dict) else {}
             )
             snapshot_sha = str(snapshot_tx.get("commit_sha") or "").strip()
-            snapshot_reachable = bool(
-                snapshot_sha and _commit_reachable(snapshot_sha, observed_sha)
-            )
+            snapshot_reachable = _commit_reachable(snapshot_sha, observed_sha) if snapshot_sha else False
+            if snapshot_reachable is None:
+                return  # the cycle waits, open, for a start that can tell
             # #1539: a commit its task's body candidate still holds awaits adoption; read like
             # reachability, outside the lock (None: unreadable, which never proves it lost).
             snapshot_task, snapshot_held = str(snapshot_tx.get("task_id") or ""), None
@@ -1258,9 +1296,7 @@ def verify_restart(env: Any, git_sha: str) -> None:
             if lock_fd is None:
                 mark_error["reason"] = "state_lock_unavailable"
                 return False
-            campaign = read_json_dict(campaign_path) or {}
-            if not isinstance(campaign, dict):
-                return bool(ok)
+            campaign = read_json_strict(campaign_path, anew=True) or {}  # not read: the claim waits for a start that can
             tx = campaign.get("active_transaction") if isinstance(campaign.get("active_transaction"), dict) else {}
             if not tx:
                 if claim is not None:
@@ -1272,7 +1308,10 @@ def verify_restart(env: Any, git_sha: str) -> None:
             from supervisor.state import control_in_copy
 
             stop_known, stopped = control_in_copy(env.drive_path("state") / "state.json", "evolution_owner_stopped")
-            if not stop_known or bool(stopped) or isinstance(campaign.get("stop_intent"), dict):
+            if not stop_known:  # no Stop and no go-ahead: the claim waits here too
+                mark_error["reason"] = "owner_stop_unknown"
+                return False
+            if bool(stopped) or isinstance(campaign.get("stop_intent"), dict):
                 mark_error["reason"] = "owner_stopped"
                 mark_error["durable"] = "1"
                 return False
@@ -1412,12 +1451,13 @@ def verify_restart(env: Any, git_sha: str) -> None:
         claim_path = pending_path.with_name(f"pending_restart_verify.claimed.{os.getpid()}.json")
         try:
             os.rename(str(pending_path), str(claim_path))
-        except (FileNotFoundError, Exception):
+        except Exception:
             claimed_paths = list(pending_path.parent.glob(
                 f"{pending_path.stem}.claimed.*{pending_path.suffix}"
             ))
             if not claimed_paths:
-                _reconcile_dangling_campaign_transaction(git_sha)
+                if not pending_path.exists():  # one that is there and could not be taken waits for the next start
+                    _reconcile_dangling_campaign_transaction(git_sha)
                 return
             from ouroboros.platform_layer import pid_is_alive
 
@@ -1436,7 +1476,7 @@ def verify_restart(env: Any, git_sha: str) -> None:
             if not reclaimed:
                 return
         try:
-            claim_data = read_json_dict(claim_path)
+            claim_data = read_json_strict(claim_path, anew=True)  # not read: it goes back below and waits
             if claim_data is None:
                 _mark_campaign_restart_verified("", git_sha, False, None)
                 append_jsonl(env.drive_path('logs') / 'events.jsonl', {

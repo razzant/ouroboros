@@ -1,7 +1,7 @@
 """Tests for process memory infrastructure.
 
 Covers:
-- A preserved commit's failed post-commit tests stay a typed trace fact
+- A preserved commit's test warning stays a typed trace fact
 - Post-task work stays off the reply critical path
 """
 
@@ -14,13 +14,13 @@ sys.path.insert(0, REPO)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# A preserved commit's failed post-commit tests: a typed fact in the trace
+# A preserved commit's test warning in the trace
 # ─────────────────────────────────────────────────────────────────────────────
 
 class TestPostCommitTestFact:
     """The producer-to-trace half of the retired reflection trigger test survives on its own."""
 
-    def test_a_preserved_commit_with_failing_post_commit_tests_keeps_a_typed_fact(self):
+    def test_a_preserved_commit_with_failing_post_commit_tests_keeps_a_typed_fact(self, monkeypatch):
         """The ordinary self-modification commit reports failing post-commit tests
         as a WARNING appended to a success: the commit is preserved and the call is
         ok on every axis, while the producer states the failure as a typed fact the
@@ -31,13 +31,16 @@ class TestPostCommitTestFact:
 
         from ouroboros._outcome_tool_errors import _classify_tool_errors
         from ouroboros.loop_tool_execution import _typed_execution_failure, _typed_result_metadata
+        from ouroboros.preflight_inventory import record_failed_attempt
         from ouroboros.tools import git as git_tools
         from ouroboros.tools.tool_result import (
             _install_tool_result_sidecar, _published_tool_result, _restore_tool_result_sidecar,
         )
 
+        ctx = types.SimpleNamespace()
+
         def _row(test_warning: str) -> dict:
-            ctx, sentinel = types.SimpleNamespace(), object()
+            sentinel = object()
             token = _install_tool_result_sidecar(ctx, sentinel)
             expected = "OK: committed to dev: fix parser[pushed: abc1234]" + test_warning
             try:
@@ -55,6 +58,36 @@ class TestPostCommitTestFact:
         assert not any(_classify_tool_errors({"tool_calls": [failed]}).values())  # no outcome reader counts it
         assert failed["post_commit_tests"] == "failed"
         assert "post_commit_tests" not in _row("")
+
+        # Identical text in every case. Only this attempt's recorded stop, without an earlier red, qualifies.
+        failures = []
+        monkeypatch.setattr(git_tools, "_consecutive_test_failures", 0)
+        monkeypatch.setattr(git_tools, "_log_test_failure", lambda _ctx, _msg, error: failures.append(error))
+
+        def check(path=None, **facts):
+            def run(ctx, **kwargs):
+                if path:
+                    ctx._preflight_test_evidence = path
+                    record_failed_attempt(ctx, None, None, None, dict(path=path, execution="executed", **facts))
+                return "⚠️ PRE_PUSH_TEST_ERROR: PREFLIGHT_MEMORY_STOP"
+
+            monkeypatch.setattr(git_tools, "_run_pre_push_tests", run)
+            warning = [""]
+            assert git_tools._post_commit_result(ctx, "fix parser", False, warning)  # still blocks a managed merge
+            row = _row(warning[0])
+            assert row["status"] == "ok" and not row["is_error"]
+            assert row["post_commit_tests"] == row["tool_result_meta"]["post_commit_tests"]
+            assert ("TESTS_FAILED" in warning[0]) == (row["post_commit_tests"] == "failed")
+            return row["post_commit_tests"]
+
+        stopped = {"lane": "pytest", "returncode": -9, "overload_stop": "memory"}
+        assert check("stopped", lanes=[stopped]) == "memory_stop"
+        assert check("raised", overload_stop="memory") == "memory_stop"  # stopped lane raised before its exit row
+        assert not failures and git_tools._consecutive_test_failures == 0
+        assert check() == "failed"  # the runner returned no fresh evidence
+        assert check("red", lanes=[{"lane": "node", "returncode": 1}, stopped]) == "failed"
+        assert len(failures) == git_tools._consecutive_test_failures == 2
+        assert check("timeout", lanes=[{"lane": "pytest", "returncode": None}]) != "memory_stop"
 
 
 class TestEmitTaskResultsPostTaskWorkNotOnCriticalPath:

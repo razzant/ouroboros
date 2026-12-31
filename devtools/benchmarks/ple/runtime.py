@@ -4,17 +4,18 @@ from __future__ import annotations
 
 import hashlib
 import http.client
+import json
 import os
 import re
 import secrets
 import subprocess
+import sys
 import time
 import urllib.parse
 from pathlib import Path
 
-from devtools.benchmarks.common import model_slots, server_runner
+from devtools.benchmarks.common import model_slots, run_profile, server_runner
 from ouroboros.deployment_policy import POLICY_ENV
-from ouroboros.net_transport import MODEL_PROXY_REQUIRED_ENV
 from ouroboros.node_runtime import CARRIED_NODE_ENV
 from ouroboros.process_containment import process_group_has_live_members
 from ouroboros.settings_defaults import FINALIZATION_GRACE_DEFAULT_SEC
@@ -48,45 +49,75 @@ def git_environment(repo: Path) -> dict[str, str]:
     }
 
 
-def settings_for(model: policy.Model, servers: list[dict], *, time_left: float | None = None) -> dict:
-    """Compile the fixed-model benchmark actor without any installation settings."""
-    overrides = {
-        "OPENAI_COMPATIBLE_BASE_URL": model.base_url,
-        "OPENAI_COMPATIBLE_API_KEY": model.key,
-        "OPENAI_COMPATIBLE_CONTINUE_UNCONFIRMED": model.base_url,
-        "OUROBOROS_EFFORT_MIN": model.effort,
-        "OUROBOROS_EFFORT_TASK": model.effort,
-        "OUROBOROS_EFFORT_MAX": model.effort,
-        "OUROBOROS_TASK_REVIEW_MODE": "required",
-        "OUROBOROS_RUNTIME_MODE": "advanced",
-        "OUROBOROS_MAX_WORKERS": 2,
-        "OUROBOROS_POST_TASK_EVOLUTION": "false",
-        "OUROBOROS_MAIN_WEB_SEARCH": "off",
-        "OUROBOROS_STARTER_SKILLS": "[]",
-        # The organizer controls spending on the one permitted endpoint.
-        "TOTAL_BUDGET": 0.0,
-        "OUROBOROS_PER_TASK_COST_USD": 0.0,
-        "MCP_ENABLED": True,
-        "MCP_SERVERS": servers,
-        "MCP_TOOL_TIMEOUT_SEC": 620,
+_ENDPOINT = "the organizer's one sponsored endpoint and key serve every call of the trial"
+_EFFORT = "the kit declares one reasoning effort for the entry's model; no call may use another"
+_NO_WEB = "the task is reached only through its own MCP servers; nothing first-party may bring the web in"
+_TASK_MCP = "the kit's task servers are the task's files, commands and applications (the standard task MCP)"
+_ONE_ACTOR = "one organizer model in every role; its one reviewer gets a packet, since no local tool may read the trial"
+# Doors ``observe_server`` reports for a no-web profile that this method opens on purpose.
+DECLARED_DOORS = frozenset({"web:mcp_servers"})
+
+
+def trial_profile(model: policy.Model, servers: list[dict], *, time_left: float | None = None) -> tuple[dict, dict]:
+    """The settings document of one trial and its ``settings_source`` record.
+
+    A fresh install plus the trial's deviations, each with its reason; no installation is read."""
+    choices: dict = {
+        "OPENAI_COMPATIBLE_BASE_URL": (model.base_url, _ENDPOINT),
+        "OPENAI_COMPATIBLE_API_KEY": (model.key, _ENDPOINT),
+        "OPENAI_COMPATIBLE_CONTINUE_UNCONFIRMED": (
+            model.base_url, "consent to the organizer's unnamed compatible server, by its exact base URL"),
+        "OUROBOROS_EFFORT_MIN": (model.effort, _EFFORT),
+        "OUROBOROS_EFFORT_TASK": (model.effort, _EFFORT),
+        "OUROBOROS_EFFORT_MAX": (model.effort, _EFFORT),
+        "OUROBOROS_TASK_REVIEW_MODE": ("required", "every trial answer passes the required result review"),
+        "OUROBOROS_MAX_WORKERS": (2, "one trial in a shared evaluation container: the task and one helper at a time"),
+        "OUROBOROS_POST_TASK_EVOLUTION": (
+            "false", "the trial's usage is this server's whole ledger; nothing may run after the answer"),
+        **{key: value for key, value in run_profile.no_web_deviations(_NO_WEB).items() if key != "MCP_ENABLED"},
+        "TOTAL_BUDGET": (0.0, "no local dollar limit: the organizer controls spending on its endpoint"),
+        "OUROBOROS_PER_TASK_COST_USD": (0.0, "no local dollar limit: the organizer controls spending on its endpoint"),
+        "MCP_ENABLED": (True, _TASK_MCP),
+        "MCP_SERVERS": (servers, _TASK_MCP),
+        "MCP_TOOL_TIMEOUT_SEC": (620, "above the kit's 600-second command limit, so the task server times out first"),
     }
     if time_left is not None:
         # On short tasks the native 120-second grace would trigger finalization
         # at the first round, before the agent can use the task's tools.
         left = max(0.0, time_left)
-        overrides[GRACE_KEY] = int(left - time_share(left, FINALIZATION_GRACE_DEFAULT_SEC))
+        choices[GRACE_KEY] = (
+            int(left - time_share(left, FINALIZATION_GRACE_DEFAULT_SEC)),
+            "a short trial keeps a tool window before the finalization grace")
+    pinned: dict = {}
     model_slots.fixed_model_actor_snapshot(
-        model.route, review_slots=1, review_effort=model.effort, target=overrides,
+        model.route, review_slots=1, review_effort=model.effort,
+        review_delivery=model_slots.CLEANROOM_REVIEW_DELIVERY, target=pinned,
     )
-    settings = server_runner.build_isolated_settings({}, include_claude_sdk_defaults=False, **overrides)
-    actor = model_slots.runtime_actor_snapshot(settings, expected_model=model.route)
-    grants = server_runner.isolated_credential_grants(settings, include_claude_sdk_defaults=False)
+    choices.update({key: (value, _ONE_ACTOR) for key, value in pinned.items()})
+    document, record = run_profile.fresh_settings(choices)
+    actor = model_slots.runtime_actor_snapshot(
+        document, expected_model=model.route, review_delivery=model_slots.CLEANROOM_REVIEW_DELIVERY,
+    )
+    grants = server_runner.isolated_credential_grants(document, include_claude_sdk_defaults=False)
     compatible = {
         "OPENAI_COMPATIBLE_BASE_URL", "OPENAI_COMPATIBLE_API_KEY", "OPENAI_COMPATIBLE_CONTINUE_UNCONFIRMED",
     }
     if actor["mismatches"] or set(grants["granted"]) - compatible:
         raise RuntimeError("PLE model pin or credential boundary failed")
-    return settings
+    return document, record
+
+
+def settings_for(model: policy.Model, servers: list[dict], *, time_left: float | None = None) -> dict:
+    """The trial's settings document alone (``trial_profile`` also returns its record)."""
+    return trial_profile(model, servers, time_left=time_left)[0]
+
+
+def report(kind: str, record: dict) -> None:
+    """One line of the trial's record on the entry's stderr, the only place that outlives a trial.
+
+    ``record`` is a ``run_profile`` record: typed public values and fixed words, never a served
+    response, a path, a key or task material."""
+    print(f"PLE {kind} {json.dumps(record, sort_keys=True, separators=(',', ':'))}", file=sys.stderr, flush=True)
 
 
 def task_budget(settings: dict, left: float | None) -> int | None:
@@ -113,11 +144,13 @@ class TrialServer(server_runner.IsolatedServer):
     """A read-only source snapshot with all mutable state in a trial directory."""
 
     _cancelled = None  # the trial's cancel event while it prepares; None outside that
+    observation = None  # what the started server said it serves, once ``prepare`` has read it back
     released = False  # a stop that began with a live server tree confirmed its exit
 
     def __init__(self, repo: Path, root: Path, node: Path, settings: dict):
         self.trial_root = root
         self.node = node
+        self.document = settings
         data = root / "data"
         data.mkdir()
         server_runner.seed_owner_state(data)
@@ -155,7 +188,6 @@ class TrialServer(server_runner.IsolatedServer):
             **git_environment(self.clone),
             "OUROBOROS_SUBAGENT_WORKTREE_ROOT": str(self.trial_root / "worktrees"),
             "OUROBOROS_SUBAGENT_PROJECTS_ROOT": str(self.trial_root / "projects"),
-            MODEL_PROXY_REQUIRED_ENV: "1",
             POLICY_ENV: str(self.clone.parent / "deployment.json"),
             CARRIED_NODE_ENV: str(self.node),
         })
@@ -241,10 +273,34 @@ class TrialServer(server_runner.IsolatedServer):
             ready = {row["id"] for row in status.get("servers", [])
                      if row.get("complete") and not row.get("publication_error")}
             if not skills and expected <= ready:
-                return
+                break
             if time.monotonic() >= deadline:
                 raise RuntimeError("PLE task tools did not settle")
             time.sleep(0.5)
+        else:
+            return
+        self._hold_to_profile(cancelled, deadline)
+
+    def _hold_to_profile(self, cancelled, deadline: float) -> None:
+        """Read back what the settled server serves, directly at its own address, before the task is sent.
+
+        A trial is not spent on a server that serves other settings than its document, another data
+        root, or a web route the method did not open (``DECLARED_DOORS``). A read that does not
+        answer is asked again until the settle deadline, then counts as not observed."""
+        chosen = [key for key in self.document if not key.startswith("_")]
+        while True:
+            seen = run_profile.observe_server(
+                self.base_url, expected=run_profile.expected_values(self.document), chosen=chosen,
+                data_root=self.data_root, no_web=policy.withheld_tools(), timeout=10)
+            if seen["available"] or cancelled.is_set() or time.monotonic() >= deadline:
+                break
+            time.sleep(0.5)
+        seen["declared_web_routes"] = sorted(set(seen["refuse"]) & DECLARED_DOORS)
+        seen["refuse"] = sorted(set(seen["refuse"]) - DECLARED_DOORS)
+        self.observation = seen
+        report("server_observation", seen)
+        if seen["refuse"] and not cancelled.is_set():
+            raise RuntimeError("the trial server does not serve the trial's settings")
 
     def _skill_off(self, name: str) -> bool:
         """True once the skill is off or absent; False when the request did not answer."""
@@ -270,6 +326,7 @@ class TrialServer(server_runner.IsolatedServer):
             "reasoning_effort": effort,
             "actor_id": "ple",
             "source": "ple",
+            "allowed_resources": {"web": False},
             "disabled_tools": list(policy.withheld_tools()),
             # The graded work is written through the task's MCP servers, so the host observes no local file or
             # effect: without this the required result review would find nothing to review on every trial.

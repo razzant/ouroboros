@@ -1,7 +1,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { apiClient } from '../modules/api_client.js';
-import { bindSecretReveal, resetSecretReveals } from '../modules/settings_secrets.js';
+import { applyPayload, flushMisses, setMissTransport, translateNow } from '../modules/i18n.js';
+import { forgetSettingRows, readSettings } from '../modules/settings_controls.js';
+import { bindSecretReveal, bindSecretRows, mountCustomKeyPage, resetSecretReveals, secretRowHtml, storedKeyRow } from '../modules/settings_secrets.js';
+import { setup } from './dashboard_dom_fixture.js';
+import { overlayPage } from './helpers/overlay_page.js';
+import { Stub } from './helpers/settings_dom.js';
 
 class Node {
     constructor(doc) {
@@ -207,4 +212,121 @@ test('gateway client sends only the selected identifier to the read endpoint', a
         assert.deepEqual(await apiClient.revealSettingsSecret(selector), { value: longValue });
         assert.deepEqual(requests.at(-1), { url: '/api/settings/secret', method: 'POST', body: selector });
     }
+});
+
+test('a question over typed text stands before its words, describes its field and offers its two answers after them', async (t) => {
+    const { document } = setup(t), host = new Stub('div'), said = [], row = storedKeyRow('TEAM_HOOK', '');
+    let stored = 'syn…mask';
+    document.createElement = (tag) => new Stub(tag);
+    document.body.replaceChildren(host);
+    forgetSettingRows();
+    t.after(forgetSettingRows);
+    t.mock.method(apiClient, 'settings', async () => ({ TEAM_HOOK: stored, _meta: {} }));
+    await readSettings();
+    host.innerHTML = secretRowHtml(row);
+    const rows = bindSecretRows(host, { rowOf: () => row, dropped() {} });
+    const [input, asks, question, keep, discard] = ['input', '[data-secret-asks]', '[data-secret-question]', '[data-secret-keep]', '[data-secret-discard]']
+        .map((hook) => host.querySelector(hook));
+    await host.fire('click', { target: host.querySelector('[data-secret-open]') });
+    input.value = 'typed';
+    Object.defineProperty(question, 'textContent', { set(words) { said.push([words, asks.hidden]); } });
+    stored = '';
+    await readSettings();
+    assert.deepEqual(said.map(([words, hidden]) => [Boolean(words), hidden]), [[true, false]], 'a screen reader says what changes in a line that stands');
+    assert.ok(question.id && input.getAttribute('aria-describedby').split(' ').includes(question.id), 'the field is read with the question');
+    const read = asks.querySelectorAll('[data-secret-question], button');  // in the order they are read
+    assert.deepEqual([question, keep, discard].map((part) => read.indexOf(part)), [0, 1, 2]);
+    assert.deepEqual([keep.disabled, discard.disabled, host.querySelector('[data-secret-open]').hidden], [false, false, true], 'only the two answers are offered');
+    await host.fire('click', { target: discard });
+    assert.deepEqual([input.value, asks.hidden, host.querySelector('[data-secret-open]').hidden], ['', true, false]);
+    rows.dispose();
+});
+
+// The real overlay runs here, over a small text layer (this DOM keeps an element's own words in one field). A miss is
+// posted to /api/ui/i18n/missing for the generator, so a shown secret must never be one.
+test('a shown value stays out of the page translation in every form that reveals one, while Show and Hide are translated', async (t) => {
+    const { document } = setup(t), texts = new WeakMap(), reported = [];
+    const textOf = (el) => texts.get(el) ?? texts.set(el, { nodeType: 3, parentElement: el,
+        get nodeValue() { return el._text; }, set nodeValue(words) { el._text = words; } }).get(el);
+    const textsIn = (el) => [...(el._text ? [textOf(el)] : []), ...el.children.flatMap(textsIn)];
+    document.documentElement = new Stub('html');
+    document.createElement = (tag) => new Stub(tag);
+    document.createTreeWalker = (root) => { const nodes = textsIn(root); return { nextNode: () => nodes.shift() || null }; };
+    setMissTransport(async ({ items }) => { reported.push(...items.map(({ key }) => key)); });
+    t.after(() => applyPayload({ language: 'en', entries: {} }));
+    let stored = '';
+    forgetSettingRows();
+    t.after(forgetSettingRows);
+    t.mock.method(apiClient, 'settings', async () => ({ TEAM_HOOK: 'syn…mask', _meta: {} }));
+    const read = t.mock.method(apiClient, 'revealSettingsSecret', async () => ({ value: stored }));
+    await readSettings();
+    const forms = {
+        'a new key': (host) => { mountCustomKeyPage(host); },
+        // A saved value is read on the press of Show; its field stays empty.
+        'a stored key': async (host) => {
+            host.innerHTML = secretRowHtml(storedKeyRow('TEAM_HOOK', ''));
+            const rows = bindSecretRows(host);
+            rows.paint();
+            await host.fire('click', { target: host.querySelector('[data-secret-open]') });
+            return rows;
+        },
+        'any other field': (host) => {
+            host.innerHTML = '<div class="secret-input-row"><input id="header" type="password"><button>Show</button></div>';
+            bindSecretReveal(host.querySelector('input'), host.querySelector('button'));
+        },
+    };
+    // One value is a word the memory knows, so it would be rewritten; the other it does not know, so it would be reported.
+    for (const [form, mount] of Object.entries(forms)) for (const value of ['Settings', 'synthetic unsaved value']) {
+        const host = new Stub('div');
+        document.body.replaceChildren(host);
+        stored = value;
+        const rows = await mount(host);
+        applyPayload({ language: 'fr', english: false, entries: { Show: { text: 'Afficher' }, Hide: { text: 'Masquer' }, Settings: { text: 'Réglages' } } });
+        const preview = host.querySelector('.settings-secret-value'), row = preview.closest('.secret-input-row');
+        const button = row.querySelector('button'), input = row.querySelectorAll('input').at(-1), typed = rows ? '' : value;
+        input.value = typed;
+        await button.fire('click');
+        translateNow(document.body);
+        translateNow(textOf(preview));  // as the observer hands over the text Show wrote
+        assert.deepEqual([preview.textContent, preview.hidden, button.textContent, input.value], [value, false, 'Masquer', typed], form);
+        host.appendChild(Object.assign(new Stub('p'), { textContent: 'An unknown word' }));
+        await button.fire('click');
+        translateNow(document.body);
+        assert.deepEqual([preview.textContent, preview.hidden, button.textContent], ['', true, 'Afficher'], form);
+        await flushMisses();
+        assert.ok(reported.includes('An unknown word'), 'the overlay did read the page');
+        assert.deepEqual(reported.splice(0).filter((key) => key.includes(value)), [], form);
+        rows?.dispose();
+    }
+    assert.deepEqual(read.mock.calls.map(({ arguments: [selector] }) => selector), [{ key: 'TEAM_HOOK' }, { key: 'TEAM_HOOK' }], 'the stored key alone is read, once for each value');
+});
+
+test('a stored key\'s name, an organization\'s program and a refusal are never asked of the translator; the sentences that hold them are', async (t) => {
+    const { document } = setup(t);
+    const page = overlayPage(t, { doc: document });
+    t.mock.method(apiClient, 'revealSettingsSecret', async () => { throw new Error('quill@private.test refused'); });
+    const stored = new Stub('div'), fresh = new Stub('div');
+    stored.innerHTML = secretRowHtml(storedKeyRow('QUILL_TOKEN', ''));
+    const rows = bindSecretRows(stored);
+    rows.paint({ QUILL_TOKEN: '***', _meta: { policy_state: { deployment: { extensions: { required: [{ name: 'Quill guard', settings: ['QUILL_TOKEN'] }] } } } } });
+    assert.equal(stored.querySelector('[data-secret-state]').textContent, 'Set by your organization for Quill guard');
+    await stored.querySelector('[data-secret-show]').fire('click');
+    const left = [];
+    const form = mountCustomKeyPage(fresh, { ctx: { readSettings: async () => ({ _meta: { custom_secret_keys: ['QUILL_HOOK'] } }) }, left: (note) => left.push(note) });
+    const said = async (name) => {
+        fresh.querySelector('[data-custom-secret-key]').value = name;
+        fresh.querySelector('[data-custom-secret-value]').value = 'x';
+        await fresh.querySelector('[data-editor-save]').fire('click');
+        page.read(fresh);
+        return fresh.querySelector('[data-editor-result]').textContent;
+    };
+    page.read(stored);
+    assert.equal(await said('quill_hook'), 'Not saved. Duplicate key QUILL_HOOK. Keep one row for this key.');
+    assert.equal(await said('q'), 'Not saved. Use at least three letters, numbers or underscores, starting with a letter.');
+    const asked = page.asked();
+    assert.deepEqual(asked.filter((key) => /quill/i.test(key)), []);
+    for (const key of ['Set by your organization for {name}', 'Could not show this value: {error}', 'Not saved. Duplicate key {name}. Keep one row for this key.',
+        'Not saved. Use at least three letters, numbers or underscores, starting with a letter.']) assert.ok(asked.includes(key), `${key} is asked for`);
+    form.unmount();
+    rows.dispose();
 });

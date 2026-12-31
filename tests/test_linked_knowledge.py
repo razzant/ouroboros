@@ -2073,7 +2073,7 @@ def test_backlink_fan_in_reuses_the_exact_join_but_resolves_each_link(tmp_path, 
             {"scope": project.scope, "topic": project.topic, "state": "active"},
         ]
         assert alias_resolutions == [hub.path, elsewhere]
-        assert spellings == [hub.path, hub.path]  # opened note and first successful join
+        assert spellings == [hub.path] * 3  # opened note, first successful join, its head review's record
 
 
 def test_backlink_fan_in_does_not_reuse_a_failed_join(tmp_path, monkeypatch):

@@ -60,6 +60,7 @@ def catalog(tmp_path, monkeypatch):
 
 def configure(monkeypatch, settings):
     monkeypatch.setattr(models, "load_settings", lambda: dict(settings))
+    monkeypatch.setattr(vision, "_caption_for_block", lambda *_a, **_k: ("a described picture", ""))
     for key, value in settings.items():
         monkeypatch.setenv(key, value)
 
@@ -76,14 +77,14 @@ def message():
     return [{"role": "user", "content": [{"type": "image_url",
              "image_url": {"url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1Pe"
                                   "AAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC"},
-             "_caption": "Existing caption"}]}]
+             "_caption": "[image: pixel.png]"}]}]
 
 
 def assert_auto(model, verdict):
     original = message()
     projected = vision.prepare_messages_for_send(original, routing=vision.VisionRoutingContext(model, object(), {}))
     if verdict is False:
-        assert projected[0]["content"][0] == {"type": "text", "text": "[image caption: Existing caption]"}
+        assert projected[0]["content"][0] == {"type": "text", "text": "[image caption: a described picture]"}
         assert original[0]["content"][0]["type"] == "image_url"
     else:
         assert projected[0]["content"][0]["type"] == "image_url"

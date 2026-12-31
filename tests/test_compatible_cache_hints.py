@@ -48,6 +48,10 @@ TTL_FORBIDDEN = {"object": "error", "type": "BadRequestError", "param": None, "c
     "'msg': 'Extra inputs are not permitted', 'input': '1h'}]")}
 TOOL_MARKER = {"error": {"message": "tools.1.cache_control: Extra inputs are not permitted",
                          "type": "invalid_request_error"}}
+PREFIXED_TOOL_MARKER = {"message": "Previous diagnostic: tools.34.cache_control: Extra inputs are not permitted",
+                        "code": 400}
+PREFIXED_TOOL_TTL = {**PREFIXED_TOOL_MARKER,
+                     "message": PREFIXED_TOOL_MARKER["message"].replace("cache_control:", "cache_control.ttl:")}
 KEY_UNRECOGNIZED = {"error": {"message": "Unrecognized request argument supplied: prompt_cache_key",
                               "type": "invalid_request_error", "param": None, "code": None}}
 # A strict validator refusing the one-part text list a marked tool row became, naming no field of ours.
@@ -319,14 +323,14 @@ PYDANTIC_TTL_ECHO = {"object": "error", "type": "BadRequestError", "param": None
                 "type": "None", "param": None, "code": "400"}}, "tools.cache_control"),
     ({"error": {"message": f"litellm.BadRequestError: Unknown parameter: '{TOOL_PATH}'.",
                 "type": "bad_request", "param": None, "code": "400"}}, "tools.cache_control"),
-    ({"message": "Previous diagnostic: tools.34.cache_control: Extra inputs are not permitted", "code": 400},
-     "tools.cache_control"),
+    (PREFIXED_TOOL_MARKER, "tools.cache_control"),
+    (PREFIXED_TOOL_TTL, "cache_control.ttl"),
     ({"error": {"param": TOOL_PATH, "message": ""}}, None),
     ({"error": {"param": TOOL_PATH, "message": "Bad request", "code": "invalid_request_error"}}, None),
     ({"error": {"message": "litellm.BadRequestError: VertexAIException - " + json.dumps(GOOGLE_ERROR),
                 "type": None, "param": None, "code": "400"}}, None),
 ], ids=["pydantic-ttl-echo", "json-ttl-echo", "ttl-only", "litellm-none", "litellm-bad-request", "flat-citation",
-        "param-empty-message", "param-generic-message", "litellm-quoting-google"])
+        "flat-citation-ttl", "param-empty-message", "param-generic-message", "litellm-quoting-google"])
 def test_other_gateway_dialects_keep_the_base_posts(gateway, isolated, reply, learned):
     chat, seen = gateway(refusal=reply)
     if learned is None:
@@ -626,6 +630,18 @@ def test_a_refused_tool_marker_drops_only_the_tool_marker(evidence_root, tmp_pat
     assert _learned(evidence_root) == ["tools.cache_control"]
 
 
+@pytest.mark.parametrize("refusal", [TOOL_MARKER, PREFIXED_TOOL_MARKER, PREFIXED_TOOL_TTL],
+                         ids=["leading", "prefixed-marker", "prefixed-ttl"])
+def test_a_tool_marker_refusal_with_only_message_markers_does_not_retry(evidence_root, refusal):
+    kwargs, _ttl = _payload()
+    for tool in kwargs["tools"]:
+        tool.pop("cache_control", None)
+    assert not _tool_marks(kwargs) and len(_markers(kwargs)) == 3
+    with request_wire_call_scope():
+        prepare_wire_payload_for_send(_target(), kwargs, api_surface="chat.completions")
+        assert plan_wire_retry_from_exception(_Refusal(refusal)) is None
+
+
 def test_an_unrecognized_prompt_cache_key_drops_only_the_key(evidence_root, tmp_path):
     sent, _usage = _send(tmp_path, "key", lambda c: "prompt_cache_key" in c, _Refusal(KEY_UNRECOGNIZED))
     assert len(sent) == 2 and "prompt_cache_key" not in sent[1] and len(_markers(sent[1])) == 4
@@ -782,11 +798,8 @@ def _has_reasoning_content(candidate):
     (REASONING_EXTRA, 400),
     (PYDANTIC_REASONING_422, 422),
 ], ids=["openai-400", "pydantic-422-echoed-prose"])
-@pytest.mark.parametrize("asynchronous", [False, True])
 def test_named_reasoning_content_refusal_drops_only_reasoning_content_learns_and_never_notes_omission(
-    evidence_root, tmp_path, body, status, asynchronous,
-):
-    import asyncio
+        evidence_root, tmp_path, body, status):
     from ouroboros.reasoning_artifacts import note_replay_omission, pop_replay_omission
 
     target = _target()
@@ -801,26 +814,12 @@ def test_named_reasoning_content_refusal_drops_only_reasoning_content_learns_and
             raise _Refusal(body, status=status)
         return _Response()
 
-    async def create_async(**candidate):
-        return create(**candidate)
-
     client = LLMClient(api_key="unused")
-
-    async def run_async():
-        note_replay_omission(True)
-        with request_wire_call_scope(), usage_scope(UsageScope(drive_root=tmp_path / "async", task_id="rc-async")):
-            resp = await client._create_chat_completion_with_retries_async(create_async, copy.deepcopy(kwargs), target)
-            _m, usage = client._normalize_remote_response(resp.model_dump(), target, skip_cost_fetch=True)
-        return usage, pop_replay_omission()
-
-    def run_sync():
-        note_replay_omission(True)
-        with request_wire_call_scope(), usage_scope(UsageScope(drive_root=tmp_path / "sync", task_id="rc-sync")):
-            resp = client._create_chat_completion_with_retries(create, copy.deepcopy(kwargs), target)
-            _m, usage = client._normalize_remote_response(resp.model_dump(), target, skip_cost_fetch=True)
-        return usage, pop_replay_omission()
-
-    usage, omitted = asyncio.run(run_async()) if asynchronous else run_sync()
+    note_replay_omission(True)
+    with request_wire_call_scope(), usage_scope(UsageScope(drive_root=tmp_path / "first", task_id="rc-1")):
+        resp = client._create_chat_completion_with_retries(create, copy.deepcopy(kwargs), target)
+        _m, usage = client._normalize_remote_response(resp.model_dump(), target, skip_cost_fetch=True)
+    omitted = pop_replay_omission()
     assert len(sent) == 2
     assert _has_reasoning_content(sent[0]) and not _has_reasoning_content(sent[1])
     # Echoed "reasoning high effort cache" in Pydantic input must NOT drop effort or cache markers.

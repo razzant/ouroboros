@@ -1,8 +1,11 @@
 """The voice contract (PluginAPI 2.3): provider catalogs, route facts, call configuration, registration."""
 from __future__ import annotations
 
+import asyncio
 import importlib.util
 import pathlib
+import threading
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
@@ -114,12 +117,34 @@ def test_feature_registration_takes_async_call_tools_with_unique_names(tmp_path,
     assert api._staged.conversation_features["sk:call"]["call_tools"] == (tool,)
 
 
-def _plugin_catalog(skill):
+def test_two_conversations_of_one_skill_run_beside_each_other(tmp_path, monkeypatch):
+    """A session is not one of the skill's one-at-a-time handlers: the second is served while the first still talks."""
+    both = threading.Barrier(2, timeout=10)  # broken when the second waits for the first to end
+
+    async def run(room):
+        await asyncio.to_thread(both.wait)
+        return room
+
+    monkeypatch.delenv("OUROBOROS_EXTENSION_PROCESS_CHILD", raising=False)
+    api = plugin_api_impl.PluginAPIImpl(plugin_api_impl._PluginAPIConfig(
+        skill_name="sk", permissions=("live_conversation",), env_allowlist=(), state_dir=tmp_path,
+        settings_reader=lambda: {}, skill_dir=tmp_path))
+    api.register_live_conversation("call", run, configure=LiveConfig)
+    handler = api._staged.conversation_features["sk:call"]["handler"]
+    with ThreadPoolExecutor(2) as calls:
+        assert list(calls.map(lambda room: asyncio.run(handler(room)), ("kitchen", "office"))) == ["kitchen", "office"]
+
+
+def _plugin(skill):
     spec = importlib.util.spec_from_file_location(f"_catalog_{skill}", REPO / "skills" / skill / "plugin.py",
                                                   submodule_search_locations=[str(REPO / "skills" / skill)])
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    return module.CATALOG
+    return module
+
+
+def _plugin_catalog(skill):
+    return _plugin(skill).CATALOG
 
 
 def test_openai_states_its_measured_accepted_input_reserve_and_raise():
@@ -150,6 +175,34 @@ def test_built_in_engines_declare_labelled_dated_windows(skill, window, credenti
     assert catalog.privacy
 
 
+@pytest.mark.parametrize("saved", ["made-up-key", " made-up-key\n"])
+@pytest.mark.parametrize("skill,setting,session_class,sent", [
+    ("gemini_live", "GEMINI_API_KEY", "GeminiSession", {"x-goog-api-key": "made-up-key"}),
+    ("grok_realtime", "XAI_API_KEY", "GrokSession", {"Authorization": "Bearer made-up-key"}),
+])
+def test_a_voice_sends_its_own_key_without_outer_whitespace(skill, setting, session_class, sent, saved, monkeypatch):
+    """To the host these two keys are custom secrets, so it hands them over exactly as saved."""
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    from ouroboros import realtime_session
+
+    module, sessions, opened = _plugin(skill), [], []
+    monkeypatch.setattr(module, session_class, lambda *args, connect, **kwargs: connect)  # the voice's own connect
+    monkeypatch.setattr(realtime_session, "connect_provider",
+                        lambda uri, *, headers: opened.append(headers) or nullcontext())
+    module.register(SimpleNamespace(
+        get_settings=lambda keys: {setting: saved},
+        register_realtime_provider=lambda name, *, session, **kwargs: sessions.append(session)))
+
+    async def call():
+        async with sessions[0](None, None, observe=None)("model"):
+            pass
+
+    asyncio.run(call())
+    assert opened == [sent]
+
+
 def test_plugin_api_keeps_memory_voice_and_every_prior_minimum(monkeypatch):
     from ouroboros.contracts import plugin_api as papi
     from ouroboros.contracts.plugin_api import (PLUGIN_API_SURFACE_FINGERPRINTS, PLUGIN_API_VERSION,
@@ -157,8 +210,10 @@ def test_plugin_api_keeps_memory_voice_and_every_prior_minimum(monkeypatch):
 
     # 2.3 united the memory reader and voice; 2.4 added settings state and a companion refresh beside them; 2.5 added
     # no method (the minimum a connector's target groups, ``touches``, declare); 2.6 added the running call's Stop; 2.7
-    # adds no method (the minimum a connector that stops following work for finals declares, owner 21.11 1A).
-    assert PLUGIN_API_VERSION == "2.7"
+    # added no method (the minimum a connector that stops following work for finals declares, owner 21.11 1A); 2.8
+    # adds plugin-first routing: a model router and a bound call's model and source calls; 2.9 added no method (the host
+    # reads a ``web_search_provider`` block; a payload checks the reported version before registering its adapter).
+    assert PLUGIN_API_VERSION == "2.9"
     assert PLUGIN_API_SURFACE_FINGERPRINTS == {
         "2.0": "03fabdf4334e6b2bde217b4cb83a80faaebc773ddce870546dd2108b75de17ca",
         "2.1": "7e288212fd5bcaaa5de961bde9180ca8669e45c00bbfa8d59ffbccccf9442cdb",
@@ -167,9 +222,22 @@ def test_plugin_api_keeps_memory_voice_and_every_prior_minimum(monkeypatch):
         "2.4": "c472950639f4467a21f4407d9416871e8f744f27392f1a8d5f711ade39579d7c",
         "2.5": "b1539cbdb03a6b4d05111f645c94f9de32c3113b36be68d21fd6cc8d809a5a52",
         "2.6": "0f47e50817ed993991d5cf163af8bbc4de737d454fdb8f09eb962ed6bf2cf8fa",
-        "2.7": plugin_api_surface_fingerprint(),
+        "2.7": "6c8caf340396e1e1f091a54a401c846c19635cc45156c8d20a91712f667996cc",
+        "2.8": "84fb3f85982f4a166880bafd485ae6ecb29d2072374b0e58939376746bf2bcde",
+        "2.9": plugin_api_surface_fingerprint(),
     }
-    monkeypatch.setattr(papi, "PLUGIN_API_VERSION", "2.6")  # the same surface under 2.6's name: no method was added
+    monkeypatch.setattr(papi, "PLUGIN_API_VERSION", "2.8")  # the same surface under 2.8's name: 2.9 added no method
+    assert plugin_api_surface_fingerprint() == PLUGIN_API_SURFACE_FINGERPRINTS["2.8"]
+    # 2.8's three methods and their capabilities are the whole difference from 2.7: without them, under 2.7's name,
+    # the live surface is 2.7's.
+    monkeypatch.setattr(papi, "PLUGIN_API_VERSION", "2.7")
+    monkeypatch.setattr(papi, "MATRIX_CAPABILITIES", papi.MATRIX_CAPABILITIES - {"register_model_router"})
+    monkeypatch.setattr(papi, "ALWAYS_AVAILABLE_CAPABILITIES",
+                        papi.ALWAYS_AVAILABLE_CAPABILITIES - {"ask_model", "read_source"})
+    for method in ("register_model_router", "ask_model", "read_source"):
+        monkeypatch.delattr(papi.PluginAPI, method)
+    assert plugin_api_surface_fingerprint() == PLUGIN_API_SURFACE_FINGERPRINTS["2.7"]
+    monkeypatch.setattr(papi, "PLUGIN_API_VERSION", "2.6")  # the same surface under 2.6's name: 2.7 added no method
     assert plugin_api_surface_fingerprint() == PLUGIN_API_SURFACE_FINGERPRINTS["2.6"]
     # 2.6's one new method is the whole difference from 2.5: without it, under 2.5's name, the live surface is 2.5's.
     monkeypatch.setattr(papi, "PLUGIN_API_VERSION", "2.5")
@@ -180,11 +248,11 @@ def test_plugin_api_keeps_memory_voice_and_every_prior_minimum(monkeypatch):
     assert {"realtime_provider", "live_conversation", "call_peer"} <= VALID_EXTENSION_PERMISSIONS
 
     from types import SimpleNamespace
-    for minimum in ("2.0", "2.1", "2.2", "2.3", "2.4", "2.5", "2.6", "2.7"):
+    for minimum in ("2.0", "2.1", "2.2", "2.3", "2.4", "2.5", "2.6", "2.7", "2.8", "2.9"):
         for capabilities in (["read_memory"], ["register_realtime_provider", "register_live_conversation"],
-                             ["get_stop_state"]):
+                             ["get_stop_state"], ["register_model_router", "ask_model", "read_source"]):
             result = negotiate_plugin_api(SimpleNamespace(plugin_api={"version": minimum, "capabilities": capabilities}))
-            assert result.ok and result.generation == "2.7", result
+            assert result.ok and result.generation == "2.9", result
 
 
 def test_new_fit_ports_keep_old_host_defaults():

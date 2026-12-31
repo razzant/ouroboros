@@ -423,14 +423,18 @@ def governed_text(path: str) -> bool:
 
 def _naming_invariants(invariants: str, path: str) -> list[str]:
     """The numbers of the key invariants whose text literally names ``path``: its repository path or its path
-    below ``ouroboros/``, standing alone (``tools/review.py`` does not name ``review.py``). A mention, never a
-    judgment of which invariants apply."""
+    below ``ouroboros/``, standing alone (``tools/review.py`` does not name ``review.py``). A rule that opens in bold
+    (``**10. ``) runs to the next rule or heading; one that opens as a list item (``10. ``) is its one line. A mention,
+    never a judgment of which invariants apply."""
     names = {path, path.removeprefix("ouroboros/")}
     spelled = re.compile("|".join(rf"(?<![\w./-]){re.escape(name)}(?![\w/-])" for name in sorted(names)))
-    found = []
+    found, number, bold = [], "", ""
     for line in invariants.splitlines():
-        number, dot, text = line.partition(". ")
-        if dot and number.isdigit() and spelled.search(text):
+        if opens := re.match(r"(\*\*)?(\d+)\. ", line):
+            bold, number = opens.groups()
+        elif line.startswith("#") or (line and not bold):
+            number = ""
+        if number and number not in found and spelled.search(line):
             found.append(number)
     return found
 
@@ -470,8 +474,13 @@ def ownership_note(shown: Iterable[str], changed: Iterable[str], manifest: Optio
     return "\n".join([*head, *rows])
 
 
-MODULE_DIRECTORY = "docs/architecture/01-module-directory.md"
+MODULE_DIRECTORY = "docs/architecture/01-module-directory.md"  # the first of its files; every file's name ends as this one's
 RUNTIME_PACKAGES = ("ouroboros/", "supervisor/")
+
+
+def directory_parts(paths: Iterable[str]) -> list[str]:
+    """The files of the hand-kept module directory among ``paths``: it is told in several, one a group of domains."""
+    return sorted(path for path in set(paths) if path.startswith("docs/architecture/") and path.endswith("-module-directory.md"))
 
 
 def runtime_module(path: str) -> bool:
@@ -490,8 +499,9 @@ def directory_note(added: Iterable[str], changed: Iterable[str], moved: Optional
         return ""
     named = "; ".join(part for part in (f"New runtime modules: {', '.join(new)}" if new else "",
                                         f"{'m' if new else 'M'}oved runtime modules: {', '.join(renamed)}" if renamed else "") if part)
-    state = "in this change" if MODULE_DIRECTORY in set(changed) else "not in this change"
-    return f"{named}; the hand-kept module directory `{MODULE_DIRECTORY}` is {state}."
+    parts = directory_parts(changed)
+    listed = ", ".join(f"`{path}`" for path in parts) or f"`{MODULE_DIRECTORY}`"
+    return f"{named}; the hand-kept module directory {listed} is {'in' if parts else 'not in'} this change."
 
 
 def contact_notes(shown: Iterable[str], changed: Iterable[str], created: Iterable[str], gone: Iterable[str],

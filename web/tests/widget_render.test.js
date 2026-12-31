@@ -4,7 +4,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { extensionRoutePath, extensionRoutePrefix } from '../modules/api_client.js';
-import { componentIdentity, filenameFromWidgetUrl, indexComponentTree, renderComponent } from '../modules/widget_render.js';
+import { overlayPage } from './helpers/overlay_page.js';
+import { actionFeedbackOf, componentIdentity, filenameFromWidgetUrl, indexComponentTree, renderComponent } from '../modules/widget_render.js';
 
 const DATA_PNG = 'data:image/png;base64,iVBORw0KGgo=';
 const view = (state = {}) => ({ state, status: {}, componentState: {}, formValues: {}, pendingActions: new Set(),
@@ -74,3 +75,23 @@ test('every rendered root carries its identity and the view learns which compone
     assert.throws(() => indexComponentTree([{ id: 'x' }, { id: 'x' }]), /duplicate declarative widget component identity/);
     assert.equal(filenameFromWidgetUrl('/api/extensions/weather/download?filename=report.pdf'), 'report.pdf');
 }));
+
+test('a widget’s route data stands as written and is never asked for; its declared labels and the page’s own words are', (t) => {
+    const page = overlayPage(t);
+    const shown = view({ result: { who: 'Quill', rows: [{ n: 'Quill', v: 'Settings' }], items: [{ key: 'Quill', value: 'x' }], cards: [{ id: 'c', label: 'Quill card', column: 'todo' }],
+        cal: [{ label: 'Quill meets', start: 'Monday' }], pct: 30, stage: 'Quill stage', labels: ['Quill'], datasets: [{ label: 'Quill series', data: [1] }] } });
+    shown.componentState = { 'feedback:path:c.9': actionFeedbackOf('success', { message: 'Quill was told' }), 'feedback:path:c.10': actionFeedbackOf('success'), 'feedback:path:c.13': actionFeedbackOf('success', { message: 'Shared' }),
+        'feedback:path:c.11': actionFeedbackOf('warning', { message: 'Download unavailable. Link copied.' }, true) };
+    const root = page.draw([{ type: 'metric', label: 'Owner', path: 'who' }, { type: 'callout', path: 'who' }, { type: 'kv', fields: [{ label: 'Person', path: 'who' }] },
+        { type: 'key_value', path: 'items' }, { type: 'table', path: 'rows', columns: [{ label: 'Name', path: 'n' }, { label: 'Role', path: 'v' }] },
+        { type: 'progress', path: 'pct', label_key: 'stage' }, { type: 'calendar', path: 'cal' }, { type: 'kanban', path: 'cards', columns: [{ id: 'todo', label: 'To do' }], on_move: { route: 'move' } },
+        { type: 'chart', label: 'Spend', labels_path: 'labels', datasets_path: 'datasets' }, { type: 'action', label: 'Tell them' }, { type: 'action', label: 'Finish' }, { type: 'action', label: 'Fetch' },
+        { type: 'metric', label: 'Plan', value: 'Settings' }, { type: 'action', label: 'Shared' }].map((component, at) => renderComponent(noSkillRoute, component, shown, `c.${at}`)).join(''));
+    assert.deepEqual(root.querySelectorAll('td').map((node) => node.textContent).slice(0, 2), ['Quill', 'Settings'], 'a value may be Settings');
+    assert.equal(root.querySelectorAll('.widget-metric').at(-1).querySelector('strong').textContent, 'Настройки', 'a declared constant is the skill’s own label');
+    assert.equal(root.querySelector('[data-widget-kanban-move]').getAttribute('aria-label'), 'Move to column for Quill card');
+    const asked = page.asked();
+    assert.deepEqual(asked.filter((key) => /quill/i.test(key)), []);
+    assert.deepEqual(root.querySelectorAll('.widget-status').map((node) => node.hasAttribute('data-i18n-authored')), [true, false, false, true], 'an answer of one word hides no label');
+    for (const key of ['Owner', 'Person', 'Role', 'To do', 'Move to column for {card}', 'Tell them', 'Completed.', 'Download unavailable. Link copied.', 'Label', 'Shared']) assert.ok(asked.includes(key), `${key} is asked for`);
+});

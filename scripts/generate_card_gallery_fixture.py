@@ -294,38 +294,6 @@ def _connection_cases():
     return cases
 
 
-def _provider_card_cases():
-    """The setup wizard's provider card in its providers panel: the bootstrap the host serves for a settings document
-    (the parts that panel reads), without a compatible server and with one whose key the bootstrap only marks as set."""
-    from ouroboros import config, store
-    from ouroboros.gateway import onboarding_host
-    from ouroboros.provider_models import PROVIDER_KINDS
-
-    compatible = PROVIDER_KINDS["openai-compatible"]
-    documents = {
-        "closed": {},
-        "saved": {
-            compatible.flat_key("base_url"): "https://llm.example.test/v1",
-            compatible.flat_key("api_key"): "sk-gallery-not-a-key",
-        },
-    }
-    cases = {}
-    with TemporaryDirectory(prefix="card-gallery-providers-") as temporary, ExitStack() as restore:
-        root = Path(temporary)
-        restore.callback(store.close_connections_under, root)
-        path = root / "settings.json"
-        request = SimpleNamespace(query_params={}, headers={}, app=SimpleNamespace(state=SimpleNamespace(drive_root=root)))
-        for name, document in documents.items():
-            path.write_text(json.dumps(document), encoding="utf-8")
-            with patch.object(config, "SETTINGS_PATH", path):
-                bootstrap = _json_body(asyncio.run(onboarding_host.api_onboarding_bootstrap(request)))["bootstrap"]
-            contract = bootstrap["contract"]
-            cases[name] = {"responses": [{
-                "initialState": bootstrap["initialState"], "deployment": bootstrap["deployment"],
-                "contract": {part: contract[part] for part in ("providerFields", "budgetFields", "modelSlots")}}]}
-    return cases
-
-
 def _clock():
     """A producer's clock that moves one second each time it is read, from STAMP."""
     ticks = itertools.count()
@@ -541,7 +509,6 @@ def corpus_bytes():
             "skills": _skill_cases(root),
             "agents": _agents_cases(),
             "connection": _connection_cases(),
-            "provider_card": _provider_card_cases(),
         }
     # Outside the patches above: each task card's world pins its own clock in every module that reads one.
     data["task_card"] = _task_card_cases()

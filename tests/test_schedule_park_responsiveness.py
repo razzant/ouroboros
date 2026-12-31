@@ -15,7 +15,7 @@ from ouroboros.queue_observation import load_queue_document
 from ouroboros.server_liveness import drain_worker_events
 from ouroboros.task_results import load_task_result
 from ouroboros.utils import utc_now_iso
-from supervisor import park_confirmation, queue_publication, queue_schedules, schedule_lifecycle
+from supervisor import park_confirmation, queue, queue_publication, queue_schedules, schedule_lifecycle
 from tests._budget_pause_exact_helpers import _install_queue, _pause, _supervisor_ctx
 
 _PEER = "3779000000000002"
@@ -44,8 +44,14 @@ class _WriteGate:
 
 
 def _peer_in_history_inputs(root):
-    """Read the in-memory census for the isolated history reader, not a saved snapshot."""
-    activity = copy_activity_inputs(root, direct_turns=[], owners_only=True, queue_deadline=0.0)
+    """Read the in-memory census for the isolated history reader, not a saved snapshot. It waits for Q as long as Q is
+    held, so whether Q is free is asked first."""
+    if not queue._queue_lock.acquire(blocking=False):
+        return False
+    try:
+        activity = copy_activity_inputs(root, direct_turns=[], owners_only=True)
+    finally:
+        queue._queue_lock.release()
     return _PEER in {tid for tid, *_ in activity[3]}
 
 
@@ -63,11 +69,7 @@ def test_schedule_store_write_does_not_hold_up_history_inputs(tmp_path, monkeypa
         try:
             assert gate.entered.wait(5), "scheduled_tasks.json write was not reached"
             if held:
-                try:
-                    progress = _peer_in_history_inputs(tmp_path)
-                except RuntimeError as exc:
-                    assert str(exc) == "live activity inputs unavailable for the history reader"
-                    progress = False
+                progress = _peer_in_history_inputs(tmp_path)
         finally:
             gate.release.set()
         outcome = future.result(timeout=5)

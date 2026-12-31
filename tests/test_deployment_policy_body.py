@@ -666,7 +666,7 @@ def test_the_update_channel_stays_as_deployed(tmp_path, monkeypatch, policy, man
 def test_settings_and_the_wizard_offer_only_what_the_policy_allows(tmp_path, monkeypatch, managed):
     from ouroboros import deployment_policy
     from ouroboros.gateway import control
-    from ouroboros.settings_setup_contract import build_setup_bootstrap
+    from ouroboros.setup_bootstrap import build_setup_bootstrap
 
     path = tmp_path / "admin" / "deployment-policy.json"
     path.parent.mkdir()

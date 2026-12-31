@@ -116,7 +116,6 @@ def test_tool_access_decision_surface_stays_with_the_matrix_owner():
         "shell_cwd_block_message",
         "resolve_shell_cwd",
         "build_resolved_resource_binding",
-        "resolve_resource_path",
     ):
         assert getattr(tool_access, name).__module__ == "ouroboros.tool_access", name
 

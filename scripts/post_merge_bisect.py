@@ -42,16 +42,24 @@ def grep_names(tree: str, output: str) -> list[str] | None:
     return names
 
 
-def bisect(chain: list[str], ids, probe, *, max_probes: int = MAX_PROBES) -> list[dict]:
+def bisect(chain: list[str], ids, probe, *, max_probes: int = MAX_PROBES, checkpoint=lambda rows: None) -> list[dict]:
     """The first commit of `chain` at which each id fails; chain[0] is the base, chain[-1] the head.
 
     Every id fails at the head. The base is probed first: an id failing there is pre-existing.
     The others share bisection intervals, and a probe at a midpoint runs every unresolved id whose
     interval contains it, so ids broken by one merge cost one bisection. `probe(sha, ids)` answers
     {id: "fail" | "pass" | "error"}, or {id: ("error", why)} where the probe knows why that id could
-    not be answered there. Past `max_probes` probes the rest stays unattributed.
+    not be answered there. Past `max_probes` probes the rest stays unattributed. `checkpoint(rows)` receives
+    what is known before each further probe: a step cut there leaves it.
     """
     ids, verdicts, pending, used = sorted(set(ids)), {}, {}, 0
+
+    def rows(why=""):
+        """Each id's verdict, or the commits its first failure is narrowed to and `why` no further."""
+        found = {nodeid: {"verdict": "unattributed", "why": f"{why}; first bad after {chain[good][:12]}, at or before {chain[bad][:12]}"}
+                 for nodeid, (good, bad) in pending.items()} | verdicts
+        return [{"id": nodeid, **found[nodeid]} for nodeid in ids]
+
     if len(chain) < 2:
         return [{"id": nodeid, "verdict": "pre-existing", "why": "no commit since the base"} for nodeid in ids]
     if ids:
@@ -72,13 +80,9 @@ def bisect(chain: list[str], ids, probe, *, max_probes: int = MAX_PROBES) -> lis
             if bad - good == 1:
                 verdicts[nodeid] = {"verdict": "culprit", "culprit": chain[bad], "last_good": chain[good]}
                 del pending[nodeid]
-        if pending and used >= max_probes:
-            for nodeid, (good, bad) in pending.items():
-                verdicts[nodeid] = {"verdict": "unattributed", "why": f"the probe budget ({max_probes}) ran out; "
-                                    f"first bad after {chain[good][:12]}, at or before {chain[bad][:12]}"}
-            pending = {}
-        if not pending:
+        if not pending or used >= max_probes:
             break
+        checkpoint(rows("the attribution did not finish"))
         good, bad = min(pending.values(), key=lambda interval: (interval[0] - interval[1], interval))
         middle = (good + bad) // 2
         targets = sorted(nodeid for nodeid, (low, high) in pending.items() if low < middle < high)
@@ -94,7 +98,7 @@ def bisect(chain: list[str], ids, probe, *, max_probes: int = MAX_PROBES) -> lis
                                     "why": f"the probe at {chain[middle][:12]} could not answer {nodeid}"
                                           + (f": {why}" if why else "")}
                 del pending[nodeid]
-    return [{"id": nodeid, **verdicts[nodeid]} for nodeid in ids]
+    return rows(f"the probe budget ({max_probes}) ran out")
 
 
 def probe_files(ids, size_prefix: str) -> list[tuple[str, str]]:

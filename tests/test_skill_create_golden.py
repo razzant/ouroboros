@@ -2,6 +2,8 @@
 regression turns a test red. Flagship: light can CREATE a new external skill from scratch (no
 pre-mkdir payload), the exact behavior the f705b37 blanket is_dir gate regressed."""
 
+import pytest
+
 from ouroboros.contracts.skill_payload_policy import decide_payload_short_form
 from tests._safety_fixtures import offline_safety_model_reply  # noqa: F401 - pytest fixture
 
@@ -120,7 +122,7 @@ def test_runtime_data_explicit_path_applies_manifest_first_typo_guard(tmp_path, 
 
     # 1. TYPO: a non-manifest into a MISSING external payload is blocked; nothing is mkdir'd.
     typo = _write("skills/external/newskill/plugin.py", "code")
-    assert "DATA_WRITE_ERROR" in typo and "skill payload not found" in typo, typo
+    assert "DATA_WRITE_BLOCKED" in typo and "skill payload not found" in typo, typo
     assert not (drive_root / "skills" / "external" / "newskill").exists(), "a typo must not mkdir a payload"
 
     # 2. CREATE: the root manifest of a NEW external skill is the authoring signal -> allowed.
@@ -135,12 +137,62 @@ def test_runtime_data_explicit_path_applies_manifest_first_typo_guard(tmp_path, 
 
     # 4. MARKETPLACE: a missing clawhub/ouroboroshub payload is installed, never authored -> error.
     market = _write("skills/clawhub/fromhub/SKILL.md", "# hub")
-    assert "DATA_WRITE_ERROR" in market and "skill payload not found" in market, market
+    assert "DATA_WRITE_BLOCKED" in market and "skill payload not found" in market, market
 
     # 5. NORMALIZED-PREFIX BYPASS: a redundant drive-root prefix must NOT smuggle past the guard —
-    #    _normalize_data_read_path strips it to skills/..., and the guard now runs on that normalized
-    #    write_path (not the raw path), so the typo is still caught and nothing is mkdir'd.
+    #    the binder resolves it to skills/..., and the guard reads the resolved target (not the raw
+    #    path), so the typo is still caught and nothing is mkdir'd.
     drive_prefix = str(drive_root).lstrip("/")
     sneaky = _write(f"{drive_prefix}/skills/external/sneaky/plugin.py", "code")
-    assert "DATA_WRITE_ERROR" in sneaky and "skill payload not found" in sneaky, sneaky
+    assert "DATA_WRITE_BLOCKED" in sneaky and "skill payload not found" in sneaky, sneaky
     assert not (drive_root / "skills" / "external" / "sneaky").exists(), "normalized-prefix typo must not mkdir a payload"
+
+
+@pytest.mark.parametrize("mode", ["advanced", "cyber_pro"])
+@pytest.mark.parametrize("tool", ["write_file", "apply_patch"])
+def test_one_call_begins_a_skill_and_a_misspelled_name_begins_none(tmp_path, monkeypatch, tool, mode):
+    """A patch judges every target before its first write, so the file beside a new manifest looked like a typo into a
+    missing payload and the whole patch was refused. The question belongs to the call: does it begin this skill? On
+    Cyber Pro it is no refusal: the call runs and says that what it began is no skill yet."""
+    from ouroboros.skill_loader import is_self_authored_skill_dir
+    from ouroboros.tools.registry import ToolContext, ToolRegistry
+
+    drive = tmp_path / "drive"
+    drive.mkdir()
+    (tmp_path / "repo").mkdir()
+    monkeypatch.setattr("ouroboros.config.DATA_DIR", drive)
+    monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", mode)
+    monkeypatch.setattr("ouroboros.safety.check_safety", lambda *a, **k: (True, ""))
+    registry = ToolRegistry(repo_dir=tmp_path / "repo", drive_root=drive)
+    registry.set_context(ToolContext(repo_dir=tmp_path / "repo", drive_root=drive, task_id="t1"))
+
+    def write(skill, bodies):
+        files = [{"path": f"skills/external/{skill}/{name}", "content": body} for name, body in bodies.items()]
+        if tool == "write_file":
+            return registry.execute(tool, {"root": "runtime_data", "files": files})
+        return registry.execute(tool, {"root": "runtime_data", "patch": "".join(
+            f"*** Add File: {file['path']}\n" + "".join(f"+{line}\n" for line in file["content"].splitlines()) for file in files)})
+
+    manifest = "---\nname: brandnew\ndescription: d\n---\nNew.\n"
+    created = write("brandnew", {"main.py": "print(1)\n", "SKILL.md": manifest})  # in any order
+    payload = drive / "skills" / "external" / "brandnew"
+    assert (payload / "main.py").read_text(encoding="utf-8") == "print(1)\n", created
+    assert (payload / "SKILL.md").read_text(encoding="utf-8") == manifest
+    assert is_self_authored_skill_dir(payload, drive_root=drive)
+
+    def refuses(*args, **kwargs):
+        raise OSError(28, "No space left on device")
+
+    with monkeypatch.context() as full:  # the record failed, the manifest stands: a retry must not be told otherwise
+        full.setattr("ouroboros.tools.core.record_self_authored_skill", refuses)
+        full.setattr("ouroboros.tools.edit_ops.record_self_authored_skill", refuses)
+        said = write("unrecorded", {"SKILL.md": manifest})
+    assert "SKILL.md WAS written but its authorship record failed" in said, said
+    assert (drive / "skills" / "external" / "unrecorded" / "SKILL.md").read_text(encoding="utf-8") == manifest
+
+    missed = write("brandnwe", {"main.py": "print(2)\n"})
+    begun = (drive / "skills" / "external" / "brandnwe" / "main.py").exists()
+    if mode == "cyber_pro":
+        assert begun and "skills/external/brandnwe did not exist: this call began a folder there" in missed, missed
+    else:
+        assert not begun and "skill payload not found" in missed and "Nothing was written" in missed, missed

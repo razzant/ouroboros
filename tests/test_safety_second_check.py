@@ -25,6 +25,29 @@ def test_mark_validation_and_default_off():
     assert not normalize_configured_subagents(unmarked)[0].items[0].rechecks_flags
 
 
+@pytest.mark.parametrize("proof", ["bare", "bound", "replaced"])
+def test_legacy_checker_resolves_fast_for_the_key_that_reads_the_flag(supervisor, monkeypatch, proof):
+    from ouroboros.provider_connections import processing_revision
+    from ouroboros.remote_placement import bind_agent_fast
+
+    h = supervisor
+    row = catalog(route={"kind": "api_model", "target_id": "openai::check"}, processing_preference="fast")
+    h.values["OUROBOROS_SUBAGENTS"] = json.dumps(row)
+    revision = "a" * 32
+    if proof != "bare":
+        bind_agent_fast(h.values, "second", {"before": {}, "after": {"openai": revision}},
+                        confirmed_connection="openai", owner_write=True)
+    account = "api:openai#" + (revision if proof != "replaced" else "b" * 32)
+    monkeypatch.setattr("ouroboros.route_health.live_connection_revision_key", lambda model, **_kwargs: account)
+    h.replies.extend([{"status": "DANGEROUS", "reason": "first"}, {"status": "SAFE", "reason": "second"}])
+    assert h.module.check_safety("write_remote", {"x": 1}, ctx=h.ctx)[0]
+    first, second = h.calls
+    assert second["user_prompt"] == first["user_prompt"] and second["model_role"] == "safety_recheck"
+    # A held tier is explicitly empty. None would ask the caller to resolve a fresh preference.
+    assert second["processing"] == ("fast" if proof == "bound" else "")
+    assert second.get("processing_connection") == ((processing_revision(account), "") if proof == "bound" else None)
+
+
 @pytest.mark.parametrize("second,allowed", [("SAFE", True), ("SUSPICIOUS", False), ("DANGEROUS", False)])
 def test_second_verdict_final_for_write(supervisor, second, allowed):
     h = supervisor
@@ -84,6 +107,17 @@ def test_second_check_reads_an_answer_envelope(supervisor, second, allowed):
     assert msg == "" if allowed else "second: DANGEROUS — second reason" in msg
 
 
+@pytest.mark.parametrize("tier,asked", [("fast", ""), ("economy", "economy")])
+def test_a_marked_rows_unproven_fast_goes_out_as_an_explicit_ordinary_request(supervisor, tier, asked):
+    """The word alone names no payer: "" is sent, never None, which would resolve a tier anew. A portable tier needs none."""
+    h = supervisor
+    h.values["OUROBOROS_SUBAGENTS"] = catalog(processing_preference=tier)
+    h.replies.extend([{"status": "DANGEROUS", "reason": "first"}, {"status": "SAFE", "reason": "second"}])
+    assert h.module.check_safety("write_remote", {"x": 1}, ctx=h.ctx)[0]
+    assert (h.calls[1]["processing"], h.calls[1]["account"]) == (asked, "account")
+    assert "processing_connection" not in h.calls[1]
+
+
 def _quota():
     from ouroboros.llm_claudexor import ClaudexorModelError
     return ClaudexorModelError({"code": "subscription_window_exhausted", "message": "Quota exhausted"},
@@ -126,12 +160,13 @@ OFFLINE = "RuntimeError: the community hall's printer is offline"
 
 
 @pytest.mark.parametrize("second,error", [
-    ("raised_413", "its route's provider refused the second check's request as too large (HTTP 413 alone); nothing "
-                   "was truncated"),
+    ("raised_413", "its route's provider refused the second check's request as too large (HTTP 413 alone); the "
+                   "fitted request kept the call's arguments whole"),
     ("body_error", "its route's provider refused the second check's request as too large (its answer states a size "
-                   "refusal, not quoted here, provider body code 400); nothing was truncated"),
+                   "refusal, not quoted here, provider body code 400); the fitted request kept the call's arguments "
+                   "whole"),
     ("body_413", "its route's provider refused the second check's request as too large (provider body code 413 "
-                 "alone); nothing was truncated"),
+                 "alone); the fitted request kept the call's arguments whole"),
     ("raised_other", OFFLINE), ("unparseable", "it returned no verdict")])
 def test_a_second_checks_own_failure_is_named_as_its_own_and_the_first_verdict_stands(supervisor, monkeypatch, second,
                                                                                       error):

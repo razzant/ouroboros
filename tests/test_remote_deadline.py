@@ -192,9 +192,13 @@ def test_a_revision_conflict_rereads_and_recomputes(host, tmp_path, monkeypatch)
     assert len(calls) == 2 and host.state["deadline_sets"][-1]["revision"] == 2
 
 
-def test_finish_until_sets_that_time_and_stop_after_a_period_takes_it_back(host, tmp_path):
+def test_finish_until_sets_that_time_and_stop_after_a_period_takes_it_back(host, tmp_path, monkeypatch):
+    # One clock for every answer: with a live one, an answer slower than the set's own asks for a slightly earlier end
+    # (``test_remote_silent_deadline.py`` holds that case). Whole seconds: the wire's milliseconds round nothing off.
+    monkeypatch.setattr(deadline, "measure", lambda *_answer, grace=0.0, **_date: deadline.ServerClock(
+        offset=0.0, margin=deadline.SAFETY_SEC, grace=grace))
     _gateway, handle = _start(tmp_path, key="inv-f", maxSeconds=7200)
-    until = time.time() + 3000
+    until = int(time.time()) + 3000
     outcome = deadline.change_policy("inv-f", deadline.POLICY_FINISH, finish_until=until, gateway_for=_gateway_for)
     assert outcome["outcome"] == "set" and outcome["view"]["policy"] == deadline.POLICY_FINISH
     assert abs(outcome["view"]["ends_at"] - until) < 30

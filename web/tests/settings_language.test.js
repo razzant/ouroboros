@@ -5,7 +5,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { bindLanguageSettings, describeStatus, languageBlockHtml, languageOptions, ENGLISH_VALUE, OTHER_VALUE } from '../modules/settings_language.js';
+import { initSettings } from '../modules/settings.js';
+import { registerSettingsPage } from '../modules/settings_pages.js';
+import { settle as homeSettle, world } from './helpers/settings_dom.js';
+import { bindLanguageSettings, describeStatus, earlierExportNote, languageBlockHtml, languageOptions, ENGLISH_VALUE, OTHER_VALUE } from '../modules/settings_language.js';
 
 const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
 
@@ -32,6 +35,9 @@ test('the status line states the source, or the language with its counts and a d
     assert.equal(describeStatus(null), '');
     assert.equal(describeStatus({ english: true, chosen: false }), 'English, the source text; no language chosen yet.');
     assert.equal(describeStatus({ english: true, chosen: true }), 'English, the source text.');
+    assert.equal(describeStatus({ english: true, chosen: true, entries: { Send: { text: 'Go' } } }), 'English, the source text. Your own words: 1.');
+    assert.equal(describeStatus({ english: true, chosen: true, entries: {}, memory_error: 'bad json' }),
+        'English, the source text. The file of your own words cannot be read.');
     assert.equal(describeStatus({ english: false, language: 'ru', profile: { label: 'Русский' }, stats: { entries: 1200, pending: 3, stale: 2 } }),
         'Русский: 1200 translated · 3 pending · 2 stale');
     assert.equal(describeStatus({ english: false, language: 'qya', stats: { entries: 0 }, memory_error: 'bad json' }),
@@ -104,10 +110,11 @@ function page() {
         importFile: new Stub('input', { 'data-i18n-import-file': '' }),
         exportButton: new Stub('button', { 'data-i18n-export': '' }),
         regenerateButton: new Stub('button', { 'data-i18n-regenerate': '' }),
+        cleaned: new Stub('span', { 'data-i18n-cleaned': '' }),
     };
     parts.other.hidden = true;
     parts.other.children = [parts.otherInput, parts.otherApply, parts.note];
-    root.children = [parts.select, parts.other, parts.status, parts.importButton, parts.importFile, parts.exportButton, parts.regenerateButton];
+    root.children = [parts.select, parts.other, parts.status, parts.importButton, parts.importFile, parts.exportButton, parts.regenerateButton, parts.cleaned];
     const doc = new Stub('div');
     doc.children = [root];
     return { doc, ...parts };
@@ -261,7 +268,7 @@ test('import reads the chosen file into the import endpoint and reloads; export 
     const client = fakeClient({ ...ENGLISH, language: 'ru', english: false, chosen: true, profile: { label: 'Русский' }, stats: { entries: 10, pending: 0 } });
     const toasts = [];
     const opened = [];
-    bindLanguageSettings(p.doc, { client, toast: (m, k) => toasts.push([m, k]), navigatorLanguages: [], openUrl: (url) => opened.push(url) });
+    bindLanguageSettings(p.doc, { client, toast: (...said) => toasts.push(said), navigatorLanguages: [], openUrl: (url) => opened.push(url) });
     await settle();
     assert.equal(p.status.textContent, 'Русский: 10 translated');
 
@@ -282,6 +289,8 @@ test('import reads the chosen file into the import endpoint and reloads; export 
     p.importFile.fire('change');
     await settle();
     assert.equal(toasts.at(-1)[1], 'error');
+    assert.match(toasts.at(-1)[0], /not json/);
+    assert.deepEqual(toasts.at(-1)[2], { translate: 'server' }, 'a refusal may quote the file: only a sentence the program spells is bought');
 
     p.exportButton.fire('click');
     assert.deepEqual(opened, ['/api/ui/i18n/export?language=ru']);
@@ -293,6 +302,13 @@ test('import reads the chosen file into the import endpoint and reloads; export 
     assert.deepEqual(regen[1], { language: 'ru' });
     assert.equal(client.calls.filter(([name]) => name === 'uiI18n').length, readsBeforeRegen + 1, 'regenerate re-reads the memory once');
     assert.equal(toasts.at(-1)[1], 'success');
+
+    const { currentPayload } = await import('../modules/i18n.js');
+    const held = currentPayload();
+    client.set({ language: '', chosen: false, english: true, entries: {}, revision: 0, memory_error: 'busy', languages: [] });
+    p.regenerateButton.fire('click');
+    await settle();
+    assert.equal(currentPayload(), held, 'a read that brings no dictionary takes none away');
 }));
 
 for (const oldEntry of [true, false]) {
@@ -340,6 +356,26 @@ for (const oldEntry of [true, false]) {
     }));
 }
 
+test('a dictionary that lost names and amounts asks for a new export once, in this browser, and only then', () => withDocument(async () => {
+    const at = new Date(Date.now() - 864e5).toISOString(), day = new Date(at).toLocaleDateString('en-GB', { day: 'numeric', month: 'short' });
+    const note = new RegExp(`^A file exported before this update \\(${day}\\) may hold names, addresses and amounts from your screens\\. Export again`);
+    const cleaned = { cleaned: { at, removed: 7 } }, days = (n) => Date.parse(at) + n * 864e5;
+    assert.match(earlierExportNote(cleaned, '', days(29)), note);
+    assert.equal(earlierExportNote(cleaned, '', days(31)), '', 'the line goes by itself after a month');
+    assert.equal(earlierExportNote(cleaned, at, days(1)), '');
+    for (const payload of [null, {}, { cleaned: null }, { cleaned: { at, removed: 0 } }, { cleaned: { at: '', removed: 7 } }]) assert.equal(earlierExportNote(payload), '');
+    const rows = new Map(), opened = [];
+    globalThis.localStorage = { getItem: (key) => rows.get(key) ?? null, setItem: (key, value) => rows.set(key, value) };
+    const p = page(), ru = { ...ENGLISH, language: 'ru', english: false, chosen: true, stats: { entries: 10, pending: 0 }, cleaned: { at, removed: 7 } };
+    const dispose = bindLanguageSettings(p.doc, { client: fakeClient(ru), navigatorLanguages: [], openUrl: (url) => opened.push(url) });
+    await settle();
+    assert.match(p.cleaned.textContent, note);
+    assert.equal(p.cleaned.hidden, false);
+    p.exportButton.fire('click');
+    assert.deepEqual([opened.length, p.cleaned.hidden, [...rows.keys()].filter((key) => key.includes('exported'))], [1, true, ['ouro.i18n.exported.ru']]);
+    dispose();
+}));
+
 test('with a real document and window the binder reads once and re-renders on the event without a fetch', () => {
     const win = syncWindow();
     const body = new Stub('body');
@@ -366,6 +402,81 @@ test('with a real document and window the binder reads once and re-renders on th
         applyPayload(ENGLISH);
     }, { body, window: win });
 });
+
+// "Other…" and what it holds: the choice, its field, the words in it, how often the field took the focus.
+const field = (p) => [p.select.value, p.other.hidden, p.otherInput.value, p.otherInput.focused];
+const RUSSIAN = { ...ENGLISH, language: 'ru', english: false, chosen: true, profile: { label: 'Русский' }, stats: { entries: 7, pending: 1 } };
+
+test('a language being described stays through dictionary updates, a request that failed and a refusal, until another choice', () => withDocument(async () => {
+    const { applyPayload } = await import('../modules/i18n.js');
+    const p = page(), client = fakeClient(ENGLISH), toasts = [];
+    const { saveUiLanguage } = client;
+    const dispose = bindLanguageSettings(p.doc, { client, toast: (...said) => toasts.push(said), navigatorLanguages: [] });
+    await settle();
+    p.select.value = OTHER_VALUE;
+    p.select.fire('change');
+    p.otherInput.value = 'the speech of a calm se';
+    const typing = field(p);
+    applyPayload({ ...RUSSIAN, revision: 2 });
+    assert.deepEqual([field(p), p.status.textContent], [typing, 'Русский: 7 translated · 1 pending'], 'an update that arrives while it is typed');
+    client.set({ ...RUSSIAN, revision: 3 });
+    p.regenerateButton.fire('click');
+    await settle();
+    assert.deepEqual([field(p), toasts.splice(0).length], [typing, 1], 'Regenerate reads the memory again');
+    client.saveUiLanguage = async () => { throw new TypeError('Failed to fetch'); };
+    p.otherApply.fire('click');
+    await settle();
+    assert.deepEqual([field(p), toasts], [typing, [['Language choice could not be saved.', 'error']]], 'a request that failed');
+    client.saveUiLanguage = saveUiLanguage;
+    p.otherInput.value = 'Quenya';
+    p.otherApply.fire('click');
+    await settle();
+    assert.ok(p.note.textContent.startsWith('A language name needs a model'), p.note.textContent);
+    applyPayload({ ...RUSSIAN, revision: 4, entries: { 'code:language.note.needs_model': { text: 'Чтобы понять название, нужна модель.' } } });
+    assert.deepEqual([field(p), p.note.textContent], [[OTHER_VALUE, false, 'Quenya', 1], 'Чтобы понять название, нужна модель.'], 'a refusal, said again in the language chosen');
+    p.select.value = 'ru';
+    p.select.fire('change');
+    await settle();
+    assert.deepEqual([p.select.value, p.other.hidden, p.note.textContent], ['ru', true, ''], 'another choice');
+    dispose();
+    applyPayload({ ...RUSSIAN, revision: 5, stats: { entries: 9 } });
+    assert.equal(p.status.textContent.includes('9 translated'), false, 'a block put away hears no dictionary');
+}, { body: new Stub('body'), window: syncWindow() }));
+
+test('a late answer leaves the field opened or retyped since; the described language applied closes it', () => withDocument(async () => {
+    const p = page(), client = fakeClient(ENGLISH);
+    const { saveUiLanguage } = client;
+    let answer;
+    client.saveUiLanguage = (body) => new Promise((resolve) => { answer = () => resolve(saveUiLanguage(body)); });
+    bindLanguageSettings(p.doc, { client, toast: () => {}, navigatorLanguages: [] });
+    await settle();
+    p.select.value = 'ru';
+    p.select.fire('change');
+    p.select.value = OTHER_VALUE;
+    p.select.fire('change');
+    p.otherInput.value = 'invent a language';
+    answer();
+    await settle();
+    assert.deepEqual([field(p), p.status.textContent.includes('0 translated')], [[OTHER_VALUE, false, 'invent a language', 1], true]);
+    p.otherApply.fire('click');
+    p.otherInput.value = 'pt-BR';
+    answer();
+    await settle();
+    assert.deepEqual([field(p), p.status.textContent], [[OTHER_VALUE, false, 'pt-BR', 1], 'Vaelic: 0 translated'], 'another one typed while the first is applied');
+    client.saveUiLanguage = saveUiLanguage;
+    p.otherApply.fire('click');
+    await settle();
+    assert.deepEqual(field(p), ['pt-BR', true, '', 1]);
+    // A list choice that failed goes back to the language in use; a refused one opens the field, where its reason is said.
+    for (const [error, shown] of [[new TypeError('Failed to fetch'), ['pt-BR', true, '']],
+        [Object.assign(new Error('bad'), { body: { code: 'language_not_a_tag' } }), [OTHER_VALUE, false, 'Not recognized as a language.']]]) {
+        client.saveUiLanguage = async () => { throw error; };
+        p.select.value = 'ru';
+        p.select.fire('change');
+        await settle();
+        assert.deepEqual([p.select.value, p.other.hidden, p.note.textContent.slice(0, 29)], shown);
+    }
+}));
 
 test('choosing a tag the engine knows the direction of saves it with the profile', () => withDocument(async () => {
     const { localeDirection } = await import('../modules/i18n.js');
@@ -410,6 +521,164 @@ test('a described language the gateway resolved to a known tag gets its plural m
     assert.ok(p.status.textContent.startsWith('Русский: 0 translated'), p.status.textContent);
 }));
 
+const RULES_MISSING = 'The language is saved, but its rules for phrases with numbers may be missing. To add them, choose Other… and enter ru.';
+
+test('a described language stays in force when the request that adds its plural rules fails: that gap is said, and its code closes it', () => withDocument(async () => {
+    const { currentLanguage } = await import('../modules/i18n.js');
+    const p = page(), client = fakeClient(ENGLISH), toasts = [];
+    const { saveUiLanguage } = client;
+    const saves = () => client.calls.filter(([name]) => name === 'saveUiLanguage').map(([, body]) => body);
+    client.saveUiLanguage = async (body) => {
+        if (saves().length) throw new TypeError('Failed to fetch');
+        return saveUiLanguage(body);
+    };
+    const dispose = bindLanguageSettings(p.doc, { client, toast: (...said) => toasts.push(said), navigatorLanguages: [] });
+    await settle();
+    p.select.value = OTHER_VALUE;
+    p.select.fire('change');
+    p.otherInput.value = 'Russian please';
+    p.otherApply.fire('click');
+    await settle();
+    assert.deepEqual([currentLanguage(), field(p), p.status.textContent], ['ru', ['ru', true, '', 1], 'Русский: 0 translated']);
+    assert.deepEqual(toasts, [[RULES_MISSING, 'warning', { ttl: 0 }]]);
+    client.saveUiLanguage = saveUiLanguage;
+    p.select.value = OTHER_VALUE;
+    p.select.fire('change');
+    p.otherInput.value = 'ru';
+    p.otherApply.fire('click');
+    await settle();
+    assert.deepEqual([saves().length, saves()[1].plural_select.map['1'], field(p), toasts.length], [2, 'one', ['ru', true, '', 2], 1]);
+    dispose();
+}, { body: new Stub('body'), window: syncWindow() }));
+
+// What the page read around a described language's answer whose second request then failed: [when, what, the choice and status shown, whether the gap is said].
+for (const [name, when, read, shown, said] of [
+    ['a newer dictionary of it, before the answer', 'before', { ...RUSSIAN, revision: 5 }, ['ru', 'Русский: 7 translated · 1 pending'], true],
+    ['a newer dictionary of it, after the answer', 'after', { ...RUSSIAN, revision: 5 }, ['ru', 'Русский: 7 translated · 1 pending'], true],
+    ['its rules after all', 'after', { ...RUSSIAN, revision: 5, plural_select: { map: { 1: 'one' }, period: 100 } }, ['ru', 'Русский: 7 translated · 1 pending'], false],
+    ['another choice, made elsewhere', 'after', { ...RUSSIAN, language: 'qya', profile: { label: 'Quenya' }, revision: 1 }, ['qya', 'Quenya: 7 translated · 1 pending'], false],
+]) {
+    test(`plural rules that failed to save put nothing older over ${name}`, () => withDocument(async () => {
+        const { applyPayload } = await import('../modules/i18n.js');
+        const p = page(), client = fakeClient(ENGLISH), toasts = [];
+        const { saveUiLanguage } = client;
+        client.saveUiLanguage = async (body) => {
+            if (body.language !== 'Russian please') {
+                if (when === 'after') applyPayload(read);
+                throw new TypeError('Failed to fetch');
+            }
+            const answer = await saveUiLanguage(body);
+            if (when === 'before') applyPayload(read);
+            return answer;
+        };
+        const dispose = bindLanguageSettings(p.doc, { client, toast: (...words) => toasts.push(words[0]), navigatorLanguages: [] });
+        await settle();
+        p.select.value = OTHER_VALUE;
+        p.select.fire('change');
+        p.otherInput.value = 'Russian please';
+        p.otherApply.fire('click');
+        await settle();
+        assert.deepEqual([p.select.value, p.status.textContent, p.other.hidden, toasts], [...shown, true, said ? [RULES_MISSING] : []]);
+        dispose();
+    }, { body: new Stub('body'), window: syncWindow() }));
+}
+
+test('plural rules saved put nothing older over a newer dictionary the page read before their answer came', () => withDocument(async () => {
+    const { applyPayload, currentPayload } = await import('../modules/i18n.js');
+    const p = page(), client = fakeClient(ENGLISH);
+    const { saveUiLanguage } = client;
+    let newer = null;
+    client.saveUiLanguage = async (body) => {
+        const answer = await saveUiLanguage(body);
+        // The gateway announces the save before it answers: the page has read a later revision by then.
+        if (body.plural_select) applyPayload(newer = { ...RUSSIAN, revision: 5, plural_select: body.plural_select });
+        return answer;
+    };
+    const dispose = bindLanguageSettings(p.doc, { client, toast: () => {}, navigatorLanguages: [] });
+    await settle();
+    p.select.value = OTHER_VALUE;
+    p.select.fire('change');
+    p.otherInput.value = 'Russian please';
+    p.otherApply.fire('click');
+    await settle();
+    assert.ok(newer);
+    assert.equal(currentPayload(), newer);
+    assert.deepEqual([p.status.textContent, field(p)], ['Русский: 7 translated · 1 pending', ['ru', true, '', 1]]);
+    dispose();
+}, { body: new Stub('body'), window: syncWindow() }));
+
+test('words in the open Other… field are unsaved, also once refused, until they are applied, erased or left for another choice', () => withDocument(async () => {
+    const p = page(), client = fakeClient(ENGLISH);
+    const language = bindLanguageSettings(p.doc, { client, toast: () => {}, navigatorLanguages: [] });
+    await settle();
+    const describe = (words) => { p.select.value = OTHER_VALUE; p.select.fire('change'); p.otherInput.value = words; return language.unsaved(); };
+    assert.deepEqual([language.unsaved(), describe('  '), describe('Quenya')], [false, false, true]);
+    p.otherApply.fire('click');
+    await settle();
+    assert.deepEqual([p.note.textContent !== '', language.unsaved()], [true, true], 'refused: a model is needed first');
+    p.select.value = 'ru';
+    p.select.fire('change');
+    await settle();
+    assert.equal(language.unsaved(), false, 'another choice');
+    describe('invent a language');
+    p.otherApply.fire('click');
+    await settle();
+    assert.deepEqual([p.select.value, language.unsaved()], ['art-x-vael', false], 'applied');
+    language();
+}));
+
+test('a language refused for want of a model is still being described after a visit to Models', async (t) => {
+    const { env, content, state, showPage } = world(t);
+    env.routes.set('/api/ui/i18n', async () => ({ ok: true, status: 200, json: async () => ENGLISH }));
+    env.routes.set('/api/ui/i18n/language', async () => ({ ok: false, status: 400, json: async () => ({ code: 'language_needs_model', error: 'no model' }) }));
+    const { applyPayload, markBootRead } = await import('../modules/i18n.js');
+    const quietly = (payload) => { const kept = globalThis.document; globalThis.document = undefined; try { applyPayload(payload); } finally { globalThis.document = kept; } };
+    quietly(ENGLISH);
+    markBootRead(null);
+    t.after(() => quietly(null));
+    env.document.createTreeWalker = () => ({ nextNode: () => null });  // the overlay's own walk over a page that returns is not the subject
+    let painted = 0;
+    env.window.ouroTheme = globalThis.ouroTheme = { choice: 'system', mount: () => { painted += 1; } };
+    t.after(() => { delete globalThis.ouroTheme; });
+    registerSettingsPage('test-models', { title: 'Models', mount() {} });
+    const controls = initSettings({ state, ws: env.ws, showPage, openDashboardTab() {}, setBeforePageLeave() {} });
+    const show = async (path) => { await controls.open(path); await homeSettle(); };
+    const at = (selector) => content.querySelectorAll('.settings-page').find((page) => page.dataset.settingsPage === 'appearance')?.querySelector(selector);
+    await show('appearance');
+    at('[data-i18n-select]').value = OTHER_VALUE;
+    await at('[data-i18n-select]').fire('change');
+    at('[data-i18n-other-input]').value = 'the speech of a calm sea';
+    await at('[data-i18n-other-apply]').fire('click');
+    await homeSettle();
+    const refused = at('[data-i18n-note]').textContent;
+    assert.match(refused, /needs a model/);
+    await show('test-models');
+    assert.equal(at('[data-i18n-other-input]'), undefined, 'Appearance left the page');
+    const before = painted;
+    await show('appearance');
+    assert.deepEqual([at('[data-i18n-select]').value, at('[data-i18n-other]').hidden, at('[data-i18n-other-input]').value, at('[data-i18n-note]').textContent],
+        [OTHER_VALUE, false, 'the speech of a calm sea', refused]);
+    assert.ok(painted > before, 'the theme strip, out of the document meanwhile, is painted again');
+});
+
+test('a memory that cannot be read again says so in the interface\'s language, until the next dictionary', () => withDocument(async () => {
+    const { applyPayload } = await import('../modules/i18n.js');
+    const p = page(), client = fakeClient({ ...RUSSIAN, revision: 2, entries: { 'code:language.status.load_failed': { text: 'Настройки языка не загрузились.' } } });
+    const dispose = bindLanguageSettings(p.doc, { client, toast: () => {}, navigatorLanguages: [] });
+    await settle();
+    p.select.value = OTHER_VALUE;
+    p.select.fire('change');
+    p.otherInput.value = 'the speech of a calm se';
+    const typing = field(p);
+    client.uiI18n = async () => { throw new TypeError('Failed to fetch'); };
+    p.regenerateButton.fire('click');
+    await settle();
+    assert.deepEqual([p.status.textContent, field(p)], ['Настройки языка не загрузились.', typing]);
+    applyPayload({ ...RUSSIAN, revision: 3 });
+    assert.deepEqual([p.status.textContent, field(p)], ['Русский: 7 translated · 1 pending', typing]);
+    dispose();
+}, { body: new Stub('body'), window: syncWindow() }));
+
 test('an invented language gets no plural map: the engine does not know it, so the memory keeps `other`', () => withDocument(async () => {
     const p = page();
     const client = fakeClient(ENGLISH);
@@ -453,30 +722,6 @@ test('a control mounted while the SPA boot read is in flight waits for it instea
     assert.equal(p.select.value, 'ru');
 }));
 
-test('with a stage callback the control hands the choice over instead of writing it', () => withDocument(async () => {
-    const p = page();
-    const client = fakeClient(ENGLISH);
-    const staged = [];
-    bindLanguageSettings(p.doc, { client, toast: () => {}, navigatorLanguages: [], stage: (value) => staged.push(value) });
-    await settle();
-    p.select.value = 'ru';
-    p.select.fire('change');
-    await settle();
-    assert.deepEqual(staged, ['ru']);
-    assert.equal(client.calls.filter(([name]) => name === 'saveUiLanguage').length, 0, 'nothing is written before setup completes');
-    assert.equal(p.status.textContent, 'Will be applied when setup finishes: ru');
-    assert.equal(p.select.value, 'ru');
-    p.select.value = OTHER_VALUE;
-    p.select.fire('change');
-    p.otherInput.value = 'Quenya';
-    p.otherApply.fire('click');
-    await settle();
-    assert.deepEqual(staged, ['ru', 'Quenya']);
-    assert.equal(p.status.textContent, 'Will be applied when setup finishes: Quenya');
-    assert.equal(p.select.value, OTHER_VALUE);
-    assert.equal(p.otherInput.value, 'Quenya');
-}));
-
 test('the status line names refused strings, and an invented tag sends no engine direction', () => withDocument(async () => {
     const p = page();
     const client = fakeClient({ ...ENGLISH, language: 'ru', english: false, chosen: true, profile: { label: 'Русский' }, stats: { entries: 10, pending: 0, refused: 2 } });
@@ -491,17 +736,6 @@ test('the status line names refused strings, and an invented tag sends no engine
     assert.equal(body.plural_select, undefined);
 }));
 
-
-test('a re-mounted staging control shows the draft its caller still holds', () => withDocument(async () => {
-    const p = page();
-    const client = fakeClient(ENGLISH);
-    bindLanguageSettings(p.doc, { client, toast: () => {}, navigatorLanguages: [], stage: () => {}, staged: 'de' });
-    await settle();
-    assert.equal(p.status.textContent, 'Will be applied when setup finishes: de');
-    assert.equal(p.select.value, OTHER_VALUE);
-    assert.equal(p.otherInput.value, 'de');
-    assert.equal(client.calls.filter(([name]) => name === 'saveUiLanguage').length, 0);
-}));
 
 test('a tag whose script the engine knows carries its direction even when the engine has no plural data for it', () => withDocument(async () => {
     const { localeDirection } = await import('../modules/i18n.js');
@@ -526,38 +760,17 @@ test('saving a choice paints the page from the answer; a refused save leaves the
     assert.equal(currentLanguage(), 'de');
     await assert.rejects(saveLanguageChoice('Quenya', client));
     assert.equal(currentLanguage(), 'de', 'a refused save applies nothing');
-    // The wizard re-renders after a save that landed with a failed later step: the control it
-    // mounts again paints the language the page now has, without another read.
-    const p = page();
-    bindLanguageSettings(p.doc, { client, toast: () => {}, navigatorLanguages: [], stage: () => {}, staged: '' });
-    await settle();
-    assert.equal(p.select.value, 'de');
-    assert.notEqual(p.status.textContent, 'English, the source text; no language chosen yet.');
-    assert.equal(client.calls.filter(([name]) => name === 'uiI18n').length, 0);
 }));
 
-test('the block mounted in the wizard offers Import only and hides what is hidden; Settings keeps Export and Regenerate', () => {
+test('the language stands in rows of a card, Import, Export and Regenerate in the fold', () => {
     const settings = languageBlockHtml();
-    const wizard = languageBlockHtml({ onboarding: true });
-    for (const marker of ['data-i18n-select', 'data-i18n-other hidden', 'data-i18n-other-input', 'data-i18n-status', 'data-i18n-import', 'data-i18n-import-file hidden']) {
-        assert.ok(settings.includes(marker) && wizard.includes(marker), marker);
+    for (const marker of ['data-i18n-select', 'data-i18n-other hidden', 'data-i18n-other-input', 'data-i18n-status', 'data-i18n-import', 'data-i18n-import-file hidden', 'data-i18n-export', 'data-i18n-regenerate']) {
+        assert.ok(settings.includes(marker), marker);
     }
-    for (const marker of ['data-i18n-export', 'data-i18n-regenerate']) {
-        assert.ok(settings.includes(marker), `${marker} in Settings`);
-        assert.ok(!wizard.includes(marker), `${marker} acts on a language a first run does not have yet`);
-    }
-    // Setup's step is the card: the block in it is no second card (DESIGN principle 2). Settings draws rows in a card,
-    // the status in the language row's own line, and the rare actions in the page's fold, named by what it holds.
     assert.match(settings, /<section class="ui-card settings-card"[^>]*>\s*<h3 class="settings-card-title"[^>]*>Everywhere<\/h3>/);
     assert.match(settings, /data-setting-row="OUROBOROS_UI_LANGUAGE"[\s\S]*?<label class="ui-row-title" for="ui-language-select">Language<\/label>/);
     assert.match(settings, /<details class="ui-disclosure" data-settings-fold>\s*<summary>More: translations<\/summary>/);
     assert.ok(settings.indexOf('data-settings-fold') < settings.indexOf('data-i18n-import'), 'Import, Export and Regenerate sit in the fold');
     // The select is the language block's own control: the row helper never takes its change as a second writer.
     assert.doesNotMatch(settings, /data-setting-control/);
-    assert.doesNotMatch(wizard, /ui-card|settings-row/);
-    // The wizard loads neither style.css (the global [hidden] rule) nor settings.css (the toolbar row):
-    // its own stylesheet states both for this block, or "Other language" shows before "Other…" is chosen.
-    const css = readFileSync(new URL('../onboarding.css', import.meta.url), 'utf8');
-    assert.match(css, /\.wizard-content \[data-i18n-settings\] \[hidden\] \{ display: none; \}/);
-    assert.match(css, /\.wizard-content \[data-i18n-settings\] \.settings-toolbar \{ display: flex;/);
 });

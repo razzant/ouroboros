@@ -1,0 +1,134 @@
+{
+  "id": "places",
+  "name": ["Подключить группу в Telegram", "Connect a Telegram group"],
+  "sub": [
+    "Добавление личного или отдельного бота Telegram в групповой чат как места.",
+    "Connecting a Telegram group as a place with your personal or a dedicated bot."
+  ],
+  "min": 5,
+  "what": [
+    "Подключение группы в Telegram создаёт место (`Place`), привязанное к этому групповому чату. Вы можете пригласить туда личного бота или завести отдельного. Личная переписка в Main (главном чате) остаётся скрытой.",
+    "Connecting a Telegram group creates a place (`Place`) linked to that group chat. You can invite your paired personal bot or use a separate bot with its own username. Your private Main chat stays hidden."
+  ],
+  "need": [
+    [
+      "Навык `Telegram for others` (`telegram-bot`) из каталога, установленный и включённый.",
+      "The `Telegram for others` skill (`telegram-bot`) from the catalog, installed and turned on."
+    ],
+    [
+      "Подключённый [[phone|личный бот]] или токен отдельного бота, который выдаёт `@BotFather`.",
+      "A paired [[phone|personal bot]] or a separate bot token from `@BotFather`."
+    ]
+  ],
+  "when": [
+    [
+      "Нужно, чтобы Ouroboros отвечал по упоминанию или тихо читал рабочий чат.",
+      "You want Ouroboros to reply on mentions or silently follow a team group."
+    ],
+    [
+      "Нужно использовать уже настроенного личного бота без создания нового токена.",
+      "You want to reuse your personal bot in a group without creating a new token."
+    ],
+    [
+      "Нужен отдельный бот со своим `@username` для публичной или клиентской группы.",
+      "You want a dedicated bot with its own `@username` for a public or client group."
+    ]
+  ],
+  "steps": [
+    {
+      "t": ["Подготовьте бота и навык telegram-bot", "Prepare the bot and skill"],
+      "p": [
+        "Откройте `Settings` → `Extensions` → `Browse`, установите навык `Telegram for others` (`telegram-bot`) и включите его. Если нужен личный бот, заранее подключите его по [[phone|уроку о Telegram]].",
+        "Open `Settings` → `Extensions` → `Browse`, install the `Telegram for others` skill (`telegram-bot`) and turn it on. If you want to use your personal bot, connect it first with the [[phone|Telegram lesson]]."
+      ]
+    },
+    {
+      "t": ["Откройте Telegram Groups в списке", "Open Telegram Groups in the list"],
+      "p": [
+        "Откройте `Circles` → `Add a place`, напишите, для чего этот чат, и нажмите `Next: where it is`. В строке `Telegram Groups` нажмите `Choose bot`.",
+        "Open `Circles` → `Add a place`, describe the chat and click `Next: where it is`. Next to `Telegram Groups`, click `Choose bot`."
+      ]
+    },
+    {
+      "t": ["Разрешите группы и добавьте бота", "Allow groups and add the bot"],
+      "p": [
+        "Нажмите `My Telegram bot` и затем `Allow ... in groups` (для отдельного бота выберите `Another bot with its own @name`). Добавьте бота в группу Telegram и отправьте там `/start@bot_name` с именем своего бота.",
+        "Click `My Telegram bot`, then `Allow ... in groups` (or `Another bot with its own @name` for a separate bot). Add the bot to your Telegram group and send `/start@bot_name`."
+      ]
+    },
+    {
+      "t": ["Нажмите Check again, затем Connect", "Click Check again, then Connect"],
+      "p": [
+        "Вернитесь в Ouroboros, нажмите `Check again` и затем `Connect` рядом с вашей группой. Откроются настройки места для этой группы.",
+        "Return to Ouroboros, click `Check again` and then `Connect` next to your group. The place settings open for that group."
+      ]
+    },
+    {
+      "t": ["Переведите место в режим Active", "Switch the place to Active"],
+      "p": [
+        "Новое место открывается в `Silent` и пока только слушает. В блоке `Your accounts here` нажмите `This is me` у своего имени, а если его нет, `Add mine`. Затем выберите `Active`.",
+        "A new place opens in `Silent` and only listens. Under `Your accounts here`, click `This is me` next to your name, or `Add mine` if it is not listed. Then choose `Active`."
+      ]
+    },
+    {
+      "t": ["Проверьте работу упоминанием в группе", "Test by mentioning the bot"],
+      "p": [
+        "Упомяните бота в группе через `@bot_name` или ответьте на его сообщение. При включённой `Consciousness` (фоновая работа) Ouroboros проснётся и ответит в групповом чате.",
+        "Mention `@bot_name` in the group or reply to the bot. With `Consciousness` on, Ouroboros wakes and replies in the group chat."
+      ]
+    }
+  ],
+  "know": [
+    [
+      "Для групп нужен навык `Telegram for others` (`telegram-bot`) из каталога. Встроенный навык `Telegram` отвечает только за вашу личную переписку с ботом.",
+      "Groups need the `Telegram for others` skill (`telegram-bot`) from the catalog. The built-in `Telegram` skill covers only your private chat with the bot."
+    ],
+    [
+      "Личный бот в группе не открывает другим участникам ваш Main (главный чат).",
+      "Using your personal bot in a group never exposes your private Main chat."
+    ],
+    [
+      "По правилам Telegram боты в группах видят только упоминания `@bot_name` и ответы на свои сообщения, пока не выключен режим приватности в `@BotFather`.",
+      "By default, Telegram bots only see `@bot_name` mentions and replies to themselves until privacy mode is turned off in `@BotFather`."
+    ],
+    [
+      "Бот не читает переписку, которая была в группе до его добавления.",
+      "Telegram bots cannot read messages sent before the bot joined the group."
+    ],
+    [
+      "Если обычную группу превратили в супергруппу, её ID меняется и место нужно подключить заново.",
+      "Upgrading a group to a supergroup changes its ID, so you need to reconnect it."
+    ]
+  ],
+  "fix": [
+    {
+      "q": ["Группа не появляется в списке", "The group does not appear in the list"],
+      "a": [
+        "Для личного бота не разрешены группы или выключен навык `telegram-bot`. Включите его в `Settings` → `Extensions`, отправьте `/start@bot_name` в группе и нажмите `Check again`.",
+        "Groups are not allowed for your bot or `telegram-bot` is off. Enable it in `Settings` → `Extensions`, send `/start@bot_name` in the group and click `Check again`."
+      ]
+    },
+    {
+      "q": [
+        "Бот видит только упоминания и не видит обычные сообщения",
+        "The bot sees mentions but misses normal messages"
+      ],
+      "a": [
+        "В Telegram включён режим приватности бота. В `@BotFather` выполните `/setprivacy`, выберите бота и нажмите `Disable`, затем удалите бота из группы и добавьте снова (или сделайте его администратором).",
+        "Telegram’s bot privacy mode is on. In `@BotFather`, run `/setprivacy`, pick your bot, choose `Disable`, then remove the bot from the group and add it again (or make it an admin)."
+      ]
+    },
+    {
+      "q": ["Отдельный бот для групп не подключается", "Separate group bot fails to connect"],
+      "a": [
+        "Личный и групповой боты не могут делить один токен. Создайте нового бота командой `/newbot` в `@BotFather` и сохраните его токен в строке `TELEGRAM_PUBLIC_BOT_TOKEN` на странице `Settings` → `Accounts and keys`.",
+        "Personal and group bots cannot share a token. Create a new bot with `/newbot` in `@BotFather` and save its token as `TELEGRAM_PUBLIC_BOT_TOKEN` in `Settings` → `Accounts and keys`."
+      ]
+    }
+  ],
+  "rel": ["circles", "phone", "ex-team", "connectors"],
+  "keys": [
+    "добавить бота, командный чат, чат айди, канал, пригласить бота",
+    "team chat, add bot, moderator, community, bot invite, channel"
+  ]
+}

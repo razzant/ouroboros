@@ -244,6 +244,7 @@ def test_a_crash_terminal_closes_the_dead_attempt(pool):
     # The retried attempt is the one that died: its own start record (task_attempt 2) and RUNNING row.
     OuroborosAgent._persist_running_record(SimpleNamespace(env=SimpleNamespace(drive_root=pool.root)), dict(_sent, _attempt=2))
     meta["attempt"] = meta["task"]["_attempt"] = 2
+    meta["task"]["_worker_crashes"] = 1
     recover_confirmed_dead_worker({"kind": "confirmed_dead_worker", "worker_id": 7, "worker": worker,
                                    "task_id": "budget-1", "meta": meta, "task": dict(meta["task"]), "attempt": 2,
                                    "exitcode": -9, "drive_root": str(pool.root), "skip_respawn": True})

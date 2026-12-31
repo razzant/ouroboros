@@ -30,9 +30,9 @@ import re
 import secrets
 import threading
 import time
-import urllib.request
 from typing import Callable
 
+from ouroboros.loopback_http import open_url
 from ouroboros.win_hosting import HostingError, fingerprint
 from ouroboros.win_hosting_script import RULE_NAME
 
@@ -386,7 +386,7 @@ def request_desktop_approval(port: int, preview_id: str, confirm_fn: Callable[[s
         return {"submitted": False, "error": "This desktop app cannot send an approval to the local server now."}
     try:
         url = f"http://127.0.0.1:{int(port)}/api/windows-hosting/preview/{preview_id}"
-        with urllib.request.urlopen(url, timeout=15) as resp:  # noqa: S310 - loopback, fixed path
+        with open_url(url, timeout=15) as resp:
             preview = json.loads(resp.read().decode("utf-8") or "{}")
     except (OSError, ValueError) as exc:
         return {"submitted": False, "error": f"Could not read the change from the local server: {exc}"}

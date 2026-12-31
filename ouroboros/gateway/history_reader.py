@@ -29,9 +29,10 @@ _MAX_METADATA = 16 * 1024 * 1024
 _HANDOFF_SECONDS = 2
 READ_PATH = ContextVar("room_history_read_path", default=None)  # optional observer for local acceptance instrumentation
 _DIAGNOSTICS = {
-    ("ouroboros.projects_registry", "readable_rooms"): "The Project registry vouches for no room; Main's saved history is withheld",
+    ("ouroboros.projects_registry", "warn_unreadable_rooms"): "The Project registry vouches for no room; Main's saved history is withheld",
     ("ouroboros.gateway.history", "_collect_chat_rows"): "Failed to read chat history",
     ("ouroboros.gateway.history", "_collect_progress_rows"): "Failed to read progress log",
+    ("ouroboros.gateway.history_paging", "show_rows"): "A history row could not be shown",
     ("ouroboros.i18n_memory", "cached_memory"): "Malformed translation memory ignored",
     ("ouroboros.delegate_custody_usage", "cost_snapshot"): "Cost custody unavailable",
 }
@@ -110,6 +111,7 @@ class HistoryReader:
         self._server_reads = 0
         self.ready = threading.Event()
         self._slots = asyncio.Semaphore(PARALLEL_READS)
+        self._census_turn = asyncio.Semaphore(1)  # not a Lock: locked() must also count a page already waiting
         self._unavailable = asyncio.Event()
         self._wait_loop = None
         self._failure = "not_started"
@@ -326,7 +328,7 @@ class HistoryReader:
                 else:
                     if repairs is not None and decoded is not None:
                         decoded["repairs"] = repairs  # only a complete matching frame
-                    future.set_result((status, body, kind))
+                    future.set_result((status, body, kind, reply.get("sections_ms")))
             # An abandoned dispatch may already have left the table. Drain its
             # frame to keep the next reply readable; do not invent a broken pipe.
 
@@ -363,6 +365,14 @@ class HistoryReader:
                 self._server_reads -= 1
                 self._lock.notify_all()
 
+    def _capture(self, root, selectors, capture, census):
+        if census:  # before the counted lease: a page that only waits for Q holds no store, so no store switch waits for it
+            from supervisor.queue import _queue_lock
+
+            with _queue_lock:
+                pass
+        return self._server_read(root, capture, root, selectors)
+
     def _fallback(self, root, inline, reason):
         return self._server_read(root, self._read_inline, root, inline, reason)
 
@@ -381,14 +391,14 @@ class HistoryReader:
         finally:
             count_read_path("server", time.perf_counter() - started)
 
-    async def _acquire(self, receive):
-        if not self._slots.locked():
-            await self._slots.acquire()
+    async def _acquire(self, gate, receive):
+        if not gate.locked():
+            await gate.acquire()
             return
         self._wait_loop = asyncio.get_running_loop()
         if self._stopped or not self.ready.is_set():
             raise ReaderUnavailable(self._failure)
-        acquire = asyncio.create_task(self._slots.acquire())
+        acquire = asyncio.create_task(gate.acquire())
         unavailable = asyncio.create_task(self._unavailable.wait())
         disconnect = asyncio.create_task(_disconnected(receive)) if receive is not None else None
         waits = (acquire, unavailable, disconnect) if disconnect is not None else (acquire, unavailable)
@@ -408,9 +418,24 @@ class HistoryReader:
                 elif not wait.cancelled():
                     wait.exception()
             if not acquire.done():
-                acquire.cancel()  # Semaphore returns a permit granted during cancellation
+                acquire.cancel()  # either gate returns a permit granted during cancellation
             elif not acquire.cancelled() and acquire.exception() is None and not admitted:
-                self._slots.release()  # both completed, or the outer task was cancelled
+                gate.release()  # both completed, or the outer task was cancelled
+
+    async def _reserve(self, census, receive):
+        """A build slot. Pages that wait for Q (``census``) take theirs one at a time, each until its live inputs are
+        copied (``_dispatch``): the other slot never waits for Q, so an older page or a jump gets one."""
+        if census:
+            await self._acquire(self._census_turn, receive)
+        try:
+            await self._acquire(self._slots, receive)
+            if not self.ready.is_set() or self._stopped:
+                self._slots.release()
+                raise ReaderUnavailable(self._failure)
+        except BaseException:
+            if census:
+                self._census_turn.release()
+            raise
 
     async def read(self, root, selectors, inline, *, receive=None):
         """Use a resolved route root and reserve slots only for a ready reader."""
@@ -418,20 +443,18 @@ class HistoryReader:
         try:
             if self._root == root and self.ready.is_set() and not self._stopped:
                 from ouroboros.gateway.history_live import capture
+                from ouroboros.gateway.history_paging import live_overlays
 
                 # A cancelled waiter has not started work; a dispatched build
                 # keeps its slot after its HTTP client goes away.
+                census, _ = live_overlays(selectors["cursor"], selectors["around"])
                 try:
-                    await self._acquire(receive)
-                    if self.ready.is_set() and not self._stopped:
-                        task = asyncio.create_task(self._dispatch(root, selectors, capture))
-                        task.add_done_callback(self._release_slot)
-                        result = await asyncio.shield(task)
-                        _observed("child")
-                        return result
-                    else:
-                        self._slots.release()
-                        reason = self._failure
+                    await self._reserve(census, receive)
+                    task = asyncio.create_task(self._dispatch(root, selectors, capture, census))
+                    task.add_done_callback(self._release_slot)
+                    result = await asyncio.shield(task)
+                    _observed("child")
+                    return result
                 except ReaderUnavailable as exc:
                     reason = str(exc)
             # No child reservation holds server fallback, including when the
@@ -442,32 +465,32 @@ class HistoryReader:
         except ReaderSwitching:
             return switching_response(selectors["cursor"])
 
-    async def _dispatch(self, root, selectors, capture):
+    async def _dispatch(self, root, selectors, capture, census):
         from ouroboros.gateway.history_attribution import count_read_path
         from ouroboros.gateway.history_paging import DECODED_CURSOR
-        from supervisor.queue import QueueReadTimeout
 
         started = time.perf_counter()
         try:
-            live = await asyncio.to_thread(self._server_read, root, capture, root, selectors)
+            live = await asyncio.to_thread(self._capture, root, selectors, capture, census)
         except ReaderSwitching:
             raise
-        except QueueReadTimeout as exc:
-            raise ReaderUnavailable("live_queue_timeout") from exc
         except Exception as exc:
             raise ReaderUnavailable("live_inputs_unavailable") from exc
+        finally:
+            if census:
+                self._census_turn.release()
         request_id, future = next(self._next_id), Future()
         future.set_running_or_notify_cancel()  # loop shutdown cannot cancel the physical reply
         with self._lock:
             self._requests[request_id] = (future, DECODED_CURSOR.get())
         try:
             await asyncio.to_thread(self._send, request_id, selectors, live)
-            result = await asyncio.wrap_future(future)
+            *result, sections = await asyncio.wrap_future(future)
         finally:
             with self._lock:
                 self._requests.pop(request_id, None)
-        count_read_path("child", time.perf_counter() - started)
-        return result
+        count_read_path("child", time.perf_counter() - started, sections)
+        return tuple(result)
 
     def _release_slot(self, task):
         self._slots.release()
@@ -516,6 +539,7 @@ def begin_generation(root):
 
 
 def _responses(source, output, data_root):
+    from ouroboros.context_timing import measured_sections, section_spans
     from ouroboros.gateway import history  # complete imports before READY
     from ouroboros.gateway.history_paging import DECODED_CURSOR, REPAIR_SETTLED
     from ouroboros.gateway.history_response import assemble
@@ -527,10 +551,11 @@ def _responses(source, output, data_root):
         decoded = {}
         cursor_token = DECODED_CURSOR.set(decoded)
         try:
-            with thread_read_connections():
+            with thread_read_connections(), measured_sections():
                 status, body, kind = assemble(history._assemble_history_response, data_root,
                                               **request["selectors"], live=request["live"])
-            meta = {"id": request["id"], "status": status, "cursor_kind": kind}
+                sections = section_spans()["sections_ms"]
+            meta = {"id": request["id"], "status": status, "cursor_kind": kind, "sections_ms": sections}
             if status == 200 and kind == "after" and decoded.get("repairs") == REPAIR_SETTLED:
                 meta["repairs"] = REPAIR_SETTLED
         except Exception:

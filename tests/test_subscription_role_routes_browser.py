@@ -274,8 +274,9 @@ def test_model_picker_roundtrips_openrouter_native_model_and_connection(role_ui,
             body = writes[0][1]
             guards = {'OUROBOROS_MODEL', 'USE_LOCAL_MAIN', 'OUROBOROS_MODEL_ACCOUNTS',
                       'OUROBOROS_MODEL_PROCESSING_PREFERENCES'}
-            if source_changed:
-                guards.add('OUROBOROS_MODEL_CONTEXT_WINDOWS')
+            if source_changed:  # the roles that follow Main move with it, and the chain may be proposed again
+                guards |= {'OUROBOROS_MODEL_CONTEXT_WINDOWS', 'OUROBOROS_MODEL_LIGHT', 'OUROBOROS_MODEL_SAFETY',
+                           'OUROBOROS_MODEL_VISION', 'OUROBOROS_MODEL_CONSCIOUSNESS', 'OUROBOROS_MODEL_FALLBACKS'}
             assert body == {'settings': {'OUROBOROS_MODEL': setting},
                             'if_unchanged': {key: settings['_meta']['tokens'][key] for key in guards}}
             assert settings['OUROBOROS_MODEL'] == setting and result.startswith('Saved')
@@ -491,7 +492,7 @@ def test_source_switch_and_catalog_refresh_keep_focus_and_draft(role_ui):
     configure_mixed(ui)
     lane = api_lane(ui, 'openai')
     api_lane(ui, 'openrouter')
-    row = open_agent(ui, "native")
+    row = open_agent(ui, "native", settled=True)
     page = ui["page"]
     page.wait_for_function("""() => document.querySelector('[data-subagent-field="route"]')
         ?.querySelector('option[value="subscription:opaque-source"]')""")
@@ -589,7 +590,7 @@ def test_catalog_failure_recovery_and_empty_read_keep_an_agents_form_nodes_and_d
     from playwright.sync_api import expect
     ui = role_ui
     configure_mixed(ui)
-    row = open_agent(ui, "native")
+    row = open_agent(ui, "native", settled=True)
     page = ui["page"]
     page.wait_for_function("""() => document.querySelector('[data-subagent-field="route"]')
         ?.querySelector('option[value="subscription:opaque-source"]')""")
@@ -724,3 +725,10 @@ def test_open_agent_source_menu_gets_subscription_without_losing_focus(role_ui):
     expect(row.locator('[data-subagent-field="route"]')).to_have_value("subscription:opaque-source")
     expect(button).to_be_focused()
     assert not ui["posts"]
+    # Back takes the open list and only it, though the keyboard stays on the button (layers.js ``back``).
+    button.click()
+    expect(popup).to_be_visible()
+    page.evaluate("window.__ouroLayers.back('host-back')")
+    expect(popup).to_have_count(0)
+    expect(button).to_be_focused()
+    expect(row.locator('[data-subagent-field="route"]')).to_have_value("subscription:opaque-source")

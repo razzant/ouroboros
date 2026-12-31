@@ -2,8 +2,8 @@
 // `GET /api/ui/contributions`, read at boot, on every socket (re)open, on `extension_lifecycle`, on the end of any skill
 // lifecycle job (its `skill_lifecycle` progress row: an install from Browse, an update, a turn-on once ready, whoever
 // started it) and on the page's own `ouro:skill-lifecycle`; overlapping triggers share one read and a failed read
-// keeps the last good snapshot. `onChange` hears a changed projection; `onLifecycle` hears every such lifecycle end,
-// for what the projection leaves out (an off skill's files). Its
+// keeps the last good snapshot. `onChange` hears the first read's outcome and changed projections. `onLifecycle` hears
+// every lifecycle end, for what the projection leaves out (an off skill's files). Its
 // selectors answer per placement and per provider kind; placements follow the owner's arrangement
 // (`preferences.contributions.hidden` and `order`, contributed items only: the host's own controls are not in this
 // store) and leave out a contribution that is off for this page. The fault book is that "off": a contribution whose
@@ -109,6 +109,7 @@ export function createContributionsStore({ client = apiClient } = {}) {
             if (destroyed) return Promise.resolve(false);
             if (reading) { again = true; return reading; }
             reading = (async () => {
+                const first = !loaded && !lastError;
                 let changed = false;
                 try {
                     do {
@@ -116,7 +117,7 @@ export function createContributionsStore({ client = apiClient } = {}) {
                         if (await readOnce()) changed = true;
                     } while (again && !destroyed);
                 } finally { reading = null; }
-                if (changed && !destroyed) notify();
+                if ((first || changed) && !destroyed) notify();  // even a failed first read ends the early stylesheets' wait
                 return changed;
             })();
             return reading;
@@ -264,7 +265,7 @@ export function draftPort(room) {
     };
 }
 
-/** The Widgets page at a skill's card (app.js listens): a contribution's `open.tab` names the skill, a placed card's
+/** The Widgets page at a skill's card (widgets.js listens): a contribution's `open.tab` names the skill, a placed card's
  *  door also its own `key` (`<skill>:<tab_id>`). */
 export function openSkillWidgets(skill, key = '') {
     globalThis.window?.dispatchEvent?.(new CustomEvent('ouro:open-widgets', { detail: { skill: String(skill || ''), key: String(key || '') } }));
@@ -276,12 +277,12 @@ export function widgetCardOf(page, { skill = '', key = '' } = {}) {
     return cards.find((card) => (key ? card.dataset.widgetKey === key : card.dataset.widgetKey.startsWith(`${skill}:`))) || null;
 }
 
-const defaultNotice = (text, tone = 'info') => showToast(text, tone);
+const defaultNotice = (text, tone = 'info', options) => showToast(text, tone, options);
 
 /**
  * Perform a placed control's verb (`draft.insert`, `skill.request`, `open.tab`, `notice`). `draft` is the visible
  * room's draft (`draftPort`), `row` the message a `message.action` was pressed on (message_actions.js `messageRow`),
- * `notice(text, tone)` the one honest line. Resolves true when the verb did its work; a failure says so in one line
+ * `notice(text, tone, { translate })` the one honest line. Resolves true when the verb did its work; a failure says so in one line
  * and leaves the draft as it was. `skill.request` clears the draft only after a 2xx answer, and only while the draft
  * is still the text it sent.
  */
@@ -313,9 +314,8 @@ export async function runContributionAction(item, { draft = null, row = null, no
     try {
         const reply = await post(action.url || item.route_url, payload);
         if (action.then === 'clear_draft' && sent !== null && draft?.text() === sent) draft.clear();
-        const said = typeof reply?.notice === 'string' && reply.notice.trim() ? reply.notice.trim()
-            : fmt('{label}: done.', { label });
-        notice(boundedText(said, 300), 'ok');
+        const answer = typeof reply?.notice === 'string' ? reply.notice.trim() : '';
+        notice(boundedText(answer || fmt('{label}: done.', { label }), 300), 'ok', { translate: !answer });
         return true;
     } catch (error) {
         notice(fmt('{label} did not work: {reason}', { label, reason: boundedText(error?.message || error || 'unknown error', 200) }),

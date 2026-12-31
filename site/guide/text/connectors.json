@@ -1,0 +1,159 @@
+{
+  "id": "connectors",
+  "name": ["Slack, почта, GitHub и календарь", "Slack, email, GitHub and calendar"],
+  "sub": [
+    "Подключение Slack, почты, GitHub и календаря через навыки из `Extensions`.",
+    "Connecting Slack, email, GitHub and calendars through skills in `Extensions`."
+  ],
+  "min": 4,
+  "what": [
+    "Внешние сервисы подключаются к Ouroboros через навыки со страницы `Settings` → `Extensions`. Навыки с местом (`Place`) принимают события из чатов и почты. Навыки-инструменты работают только по вашему запросу в задачах.",
+    "External services connect to Ouroboros through skills in `Settings` → `Extensions`. Skills with a place (`Place`) receive events from chats and email, while tool-only skills run on demand during your tasks."
+  ],
+  "need": [
+    [
+      "Ключи доступа, пароли или вход в аккаунт нужного сервиса.",
+      "Access keys, passwords or sign-in credentials for the service."
+    ]
+  ],
+  "when": [
+    [
+      "Нужно, чтобы Ouroboros сам принимал сообщения из Slack, письма или задачи GitHub.",
+      "You want Ouroboros to listen to Slack messages, emails or GitHub issues automatically."
+    ],
+    [
+      "Нужно читать и править документы, таблицы или календарь только по запросу.",
+      "You want Ouroboros to read and edit Docs, Sheets or Calendar only when you ask."
+    ]
+  ],
+  "table": {
+    "title": ["Основные сервисы и их навыки", "Main services and their skills"],
+    "head": [
+      ["Сервис", "Service"],
+      ["Навык", "Skill"],
+      ["Роль", "Role"],
+      ["Что умеет Ouroboros", "What Ouroboros can do"]
+    ],
+    "rows": [
+      [
+        ["Slack", "Slack"],
+        ["`Slack`", "`Slack`"],
+        ["Место в `Circles`", "Place in `Circles`"],
+        [
+          "Читает каналы, отвечает в обсуждениях, отправляет файлы",
+          "Reads channels, replies in threads, uploads files"
+        ]
+      ],
+      [
+        ["Почта (полная)", "Email (full)"],
+        ["`Email inbox`", "`Email inbox`"],
+        ["Место в `Circles` и инструмент", "Place in `Circles` and tool"],
+        [
+          "Читает и отправляет письма в Gmail и на почтовых серверах",
+          "Reads and sends email via Gmail and mail servers"
+        ]
+      ],
+      [
+        ["Почта (базовая)", "Email (basic)"],
+        ["`Email tools`", "`Email tools`"],
+        ["Только инструмент", "Tool only"],
+        ["Читает и отправляет письма во время задач", "Reads and sends mail during tasks"]
+      ],
+      [
+        ["GitHub", "GitHub"],
+        ["`GitHub`", "`GitHub`"],
+        ["Место в `Circles`", "Place in `Circles`"],
+        [
+          "Следит за задачами, обсуждениями и запросами на изменения и отвечает в них",
+          "Follows issues, pull requests and discussions, and replies"
+        ]
+      ],
+      [
+        ["Google Workspace", "Google Workspace"],
+        ["`Google Workspace`", "`Google Workspace`"],
+        ["Только инструмент", "Tool only"],
+        [
+          "Читает и правит Docs, Sheets, Drive и Calendar",
+          "Reads and edits Docs, Sheets, Drive and Calendar"
+        ]
+      ],
+      [
+        ["Календарь", "Calendar"],
+        ["`Calendar`", "`Calendar`"],
+        ["Инструмент и виджет", "Tool and widget"],
+        ["Показывает расписание и ставит напоминания", "Shows your schedule and sets reminders"]
+      ]
+    ]
+  },
+  "steps": [
+    {
+      "t": ["Установите навык через Browse", "Install the skill from Browse"],
+      "p": [
+        "Откройте `Settings` → `Extensions` → `Browse` (каталог навыков). Найдите нужный навык, например `Slack`, `Email inbox` или `GitHub`, и нажмите `Install`.",
+        "Open `Settings` → `Extensions` → `Browse` (the skill catalog). Find the skill you need, for example `Slack`, `Email inbox` or `GitHub`, and click `Install`."
+      ]
+    },
+    {
+      "t": ["Добавьте ключи и выдайте доступ", "Add keys and grant access"],
+      "p": [
+        "Сохраните ключи в `Settings` → `Accounts and keys` или войдите в аккаунт в настройках навыка. Затем в `Skills` нажмите `Grant access` и включите навык.",
+        "Save keys in `Settings` → `Accounts and keys` or sign in inside the skill’s settings. Then under `Skills`, click `Grant access` and turn the skill on."
+      ]
+    },
+    {
+      "t": ["Добавьте место, если навык его поддерживает", "Add a place if supported"],
+      "p": [
+        "Для навыков с поддержкой мест откройте `Circles` → `Add a place` и выберите сервис. Нажмите `Connect` у нужного аккаунта или канала: место начнёт работу в режиме `Silent`.",
+        "For place skills, open `Circles` → `Add a place` and pick the service. Click `Connect` next to the account or channel: the new place starts in `Silent`."
+      ]
+    }
+  ],
+  "know": [
+    [
+      "Навыки `Email tools`, `Google Workspace` и `Calendar` не появляются в `Add a place`, потому что работают только в задачах.",
+      "`Email tools`, `Google Workspace` and `Calendar` do not appear in `Add a place` because they are tool-only skills."
+    ],
+    [
+      "Навык `Email inbox` работает с почтой в задачах, даже если ящик не подключён как место.",
+      "`Email inbox` also gives tasks email tools even without connecting the mailbox as a place."
+    ],
+    [
+      "В отличие от `Email tools`, навык `Email inbox` добавляет виджет почтовых аккаунтов и принимает входящие письма.",
+      "Unlike `Email tools`, `Email inbox` adds an email accounts widget and handles incoming email."
+    ]
+  ],
+  "fix": [
+    {
+      "q": [
+        "Установленный навык не виден в `Circles` → `Add a place`",
+        "An installed skill is missing from `Circles` → `Add a place`"
+      ],
+      "a": [
+        "Это навык только для задач, например `Email tools`, `Google Workspace` или `Calendar`. Используйте его в чате, а для входящей почты установите `Email inbox`.",
+        "It is a tool-only skill such as `Email tools`, `Google Workspace` or `Calendar`. Use it directly in chat, or install `Email inbox` for incoming email."
+      ]
+    },
+    {
+      "q": ["Навык не даёт выбрать канал или ящик", "The skill will not let you pick a channel or mailbox"],
+      "a": [
+        "Навык выключен или ждёт подтверждения прав. Откройте `Settings` → `Extensions` → `Skills`, нажмите `Grant access` и включите переключатель.",
+        "The skill is switched off or waiting for permissions. Open `Settings` → `Extensions` → `Skills`, click `Grant access` and turn it on."
+      ]
+    },
+    {
+      "q": [
+        "После нажатия `Connect` список каналов пустой",
+        "The channel or mailbox list is empty after clicking `Connect`"
+      ],
+      "a": [
+        "Вы ещё не вошли в аккаунт сервиса. Откройте настройки навыка в `Settings` → `Extensions` → `Skills`, войдите в аккаунт и повторите выбор.",
+        "No account is signed in yet. Open the skill’s settings under `Settings` → `Extensions` → `Skills`, sign in and try again."
+      ]
+    }
+  ],
+  "rel": ["circles", "skills", "places", "widgets"],
+  "keys": [
+    "слак, гитхаб, гмейл, гугл докс, гугл таблицы, интеграции, почтовик",
+    "productivity, automation, third-party, plugin, sync, issue tracker, apps"
+  ]
+}

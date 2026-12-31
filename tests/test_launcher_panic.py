@@ -17,8 +17,11 @@ def no_native_process_effects(monkeypatch):
     import signal
     import subprocess
     import sys
-    from ouroboros import platform_layer
+    from ouroboros import platform_layer, launcher_server_reaper
 
+    # These tests spy on the captured walk. The Linux walk has its own descriptor tests.
+    monkeypatch.setattr(launcher_server_reaper, "stop_linux_server",
+                        lambda proc, spared, notes: platform_layer.kill_process_tree(proc))
     calls = []
 
     def refused(*args, **kwargs):
@@ -38,6 +41,7 @@ def no_native_process_effects(monkeypatch):
         monkeypatch.setattr(signal, "pidfd_send_signal", refused)
     monkeypatch.setattr(subprocess.Popen, "__init__", refused)
     monkeypatch.setattr(platform_layer, "terminate_job", refused)
+    monkeypatch.setattr(platform_layer, "kill_process_tree", refused)
     winapi = ModuleType("_winapi")
     winapi.TerminateProcess = refused
     monkeypatch.setitem(sys.modules, "_winapi", winapi)
@@ -55,7 +59,7 @@ def disarm_emergency_owners(monkeypatch, events):
     for path in ("ouroboros.startup_historical_audit.audit.stop", "ouroboros.maintenance.child.stop",
                  "ouroboros.storage.count.stop", "ouroboros.storage_free.free.stop"):
         monkeypatch.setattr(path, lambda: None)
-    for path in ("ouroboros.tools.shell.kill_all_tracked_subprocesses", "ouroboros.workspace_executor.kill_all_foreground",
+    for path in ("ouroboros.tools.shell_process.kill_all_tracked_subprocesses", "ouroboros.workspace_executor.kill_all_foreground",
                  "ouroboros.tools.services.kill_all_services", "ouroboros.extension_companion.panic_kill_all"):
         monkeypatch.setattr(path, lambda *a, **kw: [])
     monkeypatch.setattr("ouroboros.local_model.get_manager", lambda **kw: None)
@@ -110,7 +114,7 @@ def test_early_panic_never_posts_to_the_stale_or_default_port(stopped_world, mon
         def __exit__(self, *_):
             return False
 
-    monkeypatch.setattr(background.urllib.request, "urlopen",
+    monkeypatch.setattr(background, "open_url",
                         lambda request, **kw: posts.append(request.full_url) or AcceptingForeignServer())
     bg.request_panic()
     assert exited.wait(5), "a foreign server accepting /panic cannot keep this bootstrap alive"
@@ -386,7 +390,7 @@ def test_window_close_after_panic_keeps_the_local_owner_until_flag(settings, mon
     monkeypatch.setattr(platform_layer, "request_process_tree_kill", lambda *a, **kw: {"requested": True})
     monkeypatch.setattr(platform_layer, "kill_process_tree", lambda *a, **kw: None)
     monkeypatch.setattr(server_control, "execute_panic_stop", execute)
-    monkeypatch.setattr(background.urllib.request, "urlopen", lambda *a, **kw: pytest.fail("no HTTP Panic"))
+    monkeypatch.setattr(background, "open_url", lambda *a, **kw: pytest.fail("no HTTP Panic"))
     api = background.DesktopApi()
     api._background = bg
     assert api.panic_stop() == {"status": "stopping", "persisted": True}
@@ -420,7 +424,7 @@ def test_delayed_owner_never_reads_a_successor_binding_or_stops_its_child(stoppe
     bg.read_port = lambda: pytest.fail("Panic cannot read a mutable port")
     monkeypatch.setattr(platform_layer, "request_process_tree_kill", lambda proc, **kw: stops.append(proc))
     monkeypatch.setattr(platform_layer, "kill_process_tree", lambda proc: stops.append(proc))
-    monkeypatch.setattr(background.urllib.request, "urlopen", lambda *a, **kw: pytest.fail("no successor HTTP"))
+    monkeypatch.setattr(background, "open_url", lambda *a, **kw: pytest.fail("no successor HTTP"))
     thread = background.threading.Thread
     with monkeypatch.context() as held:  # only the stop's owner is delayed; its saved input runs (#5015)
         held.setattr(background.threading, "Thread", lambda **kw: SimpleNamespace(start=lambda: pending.append(kw))

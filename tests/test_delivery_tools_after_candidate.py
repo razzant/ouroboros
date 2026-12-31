@@ -30,7 +30,7 @@ def _run_loop(tmp_path, monkeypatch, responses, *, nudges=(True,), mode="off"):
         return ({"role": "assistant", **answer} if isinstance(answer, dict)
                 else {"role": "assistant", "content": answer}), 0.0
 
-    def nudge(_tools, _drive_root, _task_id, _trace, _content, messages, _emit_progress):
+    def nudge(_tools, _drive_root, _task_id, _trace, _content, messages):
         if not next(pending_nudges, False):
             return False
         messages.append({"role": "user", "content": "[SYSTEM REMINDER] Check the requested effect before finishing."})

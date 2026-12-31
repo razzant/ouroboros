@@ -68,25 +68,32 @@ _SELECTORS = ("rows", "story", "owner_words", "source_ref", "after_seq", "revisi
 _ORDER = "listed order"
 
 
-def members_text(root: Path, members: bool, words: Any, start: int, limit: int, *, room_id: Any, node_id: Any,
+def members_text(ctx: Any, root: Path, members: bool, words: Any, start: int, limit: int, *, room_id: Any, node_id: Any,
                  others: Mapping[str, Any]) -> str:
-    """``memory_read(members=true, …)``'s answer, after its own argument rules (ValueError: the tool's argument error)."""
+    """``memory_read(members=true, …)``'s answer, after its own argument rules (ValueError: the tool's argument error).
+    ``words`` alone are the search of what I wrote myself (``own_records.listing``); beside a record they filter its members."""
     check_call(room_id=room_id, node_id=node_id, words=words, members=members, others=others)
+    if not members and not str(node_id or "").strip():
+        from ouroboros.own_records import listing
+
+        return listing(ctx, root, words, start, limit, room_id=room_id)
     return read_members(root, room_id=room_id, node_id=node_id, start=start, limit=limit, words=words)
 
 
 def check_call(*, room_id: Any, node_id: Any, words: Any, members: bool, others: Mapping[str, Any]) -> None:
-    """The members call's own argument rules (ValueError): one address, no other mode, words only with members."""
-    if not members:
-        raise ValueError("words filters a members listing: memory_read(members=true, room_id=… or node_id=…, words=[…])")
+    """The call's own argument rules (ValueError): no other mode, and one address; words alone may name none."""
     given = [name for name in _SELECTORS if others.get(name) not in (None, False, 0, "", [], {})]
     if given:
-        raise ValueError(f"members=true is its own mode; it takes room_id or node_id, words and start, not {', '.join(given)}")
+        raise ValueError(f"{'members=true' if members else 'words'} is its own mode; it takes room_id or node_id, words and "
+                         f"start, not {', '.join(given)}")
+    from ouroboros.own_records import is_file_room
+
     room, node = room_id is not None and str(room_id).strip() != "", bool(str(node_id or "").strip())
-    if room == node:
+    if room == node and (room or members):
         raise ValueError("members=true needs one address: room_id=<chat id as text> (or 'legacy') for a room, "
                          "or node_id=<record id> for a record")
-    if room and str(room_id).strip() != LEGACY_ROOM_ID and not str(room_id).strip().lstrip("-").isdigit():
+    if room and str(room_id).strip() != LEGACY_ROOM_ID and not str(room_id).strip().lstrip("-").isdigit() and not (
+            words is not None and not members and is_file_room(str(room_id).strip())):
         raise ValueError(f"room_id {str(room_id).strip()!r} is not a room address: members reads one room by its chat id "
                          "as text (or 'legacy')")
     if words is not None:  # the shared predicate's own rules (``dialogue_words.parse``) name a bad item
@@ -220,7 +227,8 @@ class _Lister:
         if gaps:
             from ouroboros.room_appearances import GAP_DETAILS  # D15->D17 is lazy-only
 
-            head += "".join(f"; incomplete: {GAP_DETAILS.get(kind, kind)}" for kind in sorted(gaps))
+            details = {**GAP_DETAILS, **chat_chain.ROOM_RULE_GAPS}
+            head += "".join(f"; incomplete: {details.get(kind, kind)}" for kind in sorted(gaps))
         head += (f"; untold rows: {sum(len(run) for run in runs)} in {_n(len(runs), 'run')}" if runs else
                  "; untold rows: none observed" if gaps else "; untold rows: none")
         index = _position_map(every)  # one map for this room read, passed to each of its runs

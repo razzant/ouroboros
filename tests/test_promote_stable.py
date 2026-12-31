@@ -84,42 +84,56 @@ def test_every_install_surface_shows_the_same_homebrew_commands():
 
 # --------------------------------------------------------------------------- public facts
 
-def _asset(name, data):
+# The macOS receipts of v7.8.0 through v7.14.8 name exactly these checks. A published proof never changes,
+# so they are written out: a requirement added to today's code must not reach these releases.
+PUBLISHED_CHECKS = [
+    "applications_shortcut", "arm64_main_executable", "embedded_betterleaks_runtime", "embedded_claudexor_runtime",
+    "embedded_repo_bundle", "gatekeeper_app", "gatekeeper_dmg", "install_cli_command", "packaged_cli_help",
+    "stapled_app", "stapled_dmg"]
+# What release evidence carries from schema 7 on, beside those checks: written out for the same reason.
+APP_CHECKS = {
+    "installedApp": {"install": "passed", "chat": "passed", "stop": "passed", "skill_install": "passed",
+                     "panic": "passed", "update": "passed"},
+    "taggedCode": {"stop_review_race": "passed"},
+}
+
+
+def _asset(name, data, version):
     return {"name": name, "size": len(data), "digest": f"sha256:{hashlib.sha256(data).hexdigest()}",
-            "browser_download_url": f"https://github.com/razzant/ouroboros/releases/download/v7.8.0/{name}"}
+            "browser_download_url": f"https://github.com/razzant/ouroboros/releases/download/v{version}/{name}"}
 
 
-def _world(*, release=None, evidence=None, record=None, receipt=None, dmg_sum=DMG_SHA, sums=None, drop=(),
-           digest=None):
-    """A published v7.8.0 whose proof files can be altered one at a time."""
-    dmg = "Ouroboros-7.8.0.dmg"
+def _world(*, version="7.8.0", schema=3, app_checks=None, release=None, evidence=None, record=None, receipt=None,
+           dmg_sum=DMG_SHA, sums=None, drop=(), digest=None):
+    """A published release, v7.8.0 as it shipped by default, whose proof files can be altered one at a time."""
+    dmg = f"Ouroboros-{version}.dmg"
+    carried = {"appChecks": app_checks} if app_checks else {}
     receipt_doc = {"artifact": dmg, "kind": "packaged_artifact_smoke", "notarization": {"status": "notarized"},
-                   "proofId": "macos-arm64", "releaseTag": "v7.8.0", "schemaVersion": 1, "sha256": DMG_SHA,
-                   "sourceCommit": COMMIT, "status": "passed",
-                   "checks": sorted(release_proof.REQUIRED_SMOKE_CHECKS["macos-arm64"]
-                                    | release_proof.NOTARIZATION_SMOKE_CHECKS)}
+                   "proofId": "macos-arm64", "releaseTag": f"v{version}", "schemaVersion": 1, "sha256": DMG_SHA,
+                   "sourceCommit": COMMIT, "status": "passed", "checks": PUBLISHED_CHECKS, **carried}
     receipt_doc.update(receipt or {})
     receipt_bytes = json.dumps(receipt_doc).encode()
     record_doc = {"name": dmg, "notarization": {"status": "notarized"}, "proofId": "macos-arm64",
                   "sbom": "sbom-macos-arm64.cdx.json", "sha256": DMG_SHA, "size": len(PAYLOAD),
-                  "smokeReceipt": promotion.RECEIPT}
+                  "smokeReceipt": promotion.RECEIPT, **carried}
     record_doc.update(record or {})
-    evidence_doc = {"kind": "build_time_release_proof", "version": "7.8.0", "artifacts": [record_doc],
+    evidence_doc = {"schemaVersion": schema, "kind": "build_time_release_proof", "version": version,
+                    "artifacts": [record_doc],
                     "source": {"commit": COMMIT, "repository": "https://github.com/razzant/ouroboros",
-                               "tag": "v7.8.0"}}
+                               "tag": f"v{version}"}}
     evidence_doc.update(evidence or {})
     evidence_bytes = json.dumps(evidence_doc).encode()
     sums_bytes = (sums or f"{dmg_sum}  {dmg}\n{hashlib.sha256(receipt_bytes).hexdigest()}  {promotion.RECEIPT}\n"
                   ).encode()
     files = {dmg: PAYLOAD, "SHA256SUMS": sums_bytes, "release-evidence.json": evidence_bytes,
              promotion.RECEIPT: receipt_bytes}
-    assets = [_asset(name, data) for name, data in files.items() if name not in drop]
+    assets = [_asset(name, data, version) for name, data in files.items() if name not in drop]
     for row in assets:
         if digest and row["name"] in digest:
             row["digest"] = digest[row["name"]]
-    release_doc = {"tag_name": "v7.8.0", "draft": False, "prerelease": False, "assets": assets}
+    release_doc = {"tag_name": f"v{version}", "draft": False, "prerelease": False, "assets": assets}
     release_doc.update(release or {})
-    pages = {f"{promotion.API}/releases/tags/v7.8.0": json.dumps(release_doc).encode(),
+    pages = {f"{promotion.API}/releases/tags/v{version}": json.dumps(release_doc).encode(),
              **{row["browser_download_url"]: files[row["name"]] for row in assets}}
     return pages.__getitem__
 
@@ -129,6 +143,38 @@ def test_facts_bind_the_dmg_digest_across_every_published_proof():
     assert facts == {"tag": "v7.8.0", "version": "7.8.0", "commit": COMMIT,
                      "url": "https://github.com/razzant/ouroboros/releases/download/v7.8.0/Ouroboros-7.8.0.dmg",
                      "sha256": DMG_SHA, "size": len(PAYLOAD), "downloadVerified": True}
+
+
+@pytest.mark.parametrize(("version", "schema"), [
+    ("7.8.0", 3), ("7.13.3", 4), ("7.14.8", 5),
+    ("7.14.9", 6),  # the last schema without the app checks
+])
+def test_a_release_proven_before_the_app_checks_keeps_its_own_terms(version, schema):
+    facts = promotion.release_facts(f"v{version}", COMMIT, get=_world(version=version, schema=schema))
+    assert (facts["version"], facts["sha256"]) == (version, DMG_SHA)
+
+
+def test_a_release_with_app_checks_needs_each_of_them_in_both_proofs(subtests):
+    current = {"version": "7.15.0", "schema": 7}
+    complete = _world(**current, app_checks=APP_CHECKS)
+    assert promotion.release_facts("v7.15.0", COMMIT, get=complete)["sha256"] == DMG_SHA
+    for carrier, named in (("record", "release-evidence.json"), ("receipt", promotion.RECEIPT)):
+        for scope, names in APP_CHECKS.items():
+            for name in names:
+                for fault in ("lost", "failed"):
+                    with subtests.test(carrier=carrier, name=name, fault=fault):
+                        altered = json.loads(json.dumps(APP_CHECKS))
+                        if fault == "lost":
+                            del altered[scope][name]
+                        else:
+                            altered[scope][name] = "failed"
+                        get = _world(**current, app_checks=APP_CHECKS, **{carrier: {"appChecks": altered}})
+                        with pytest.raises(ValueError, match=rf"{named}, {scope}: .* not passed \['{name}'\]"):
+                            promotion.release_facts("v7.15.0", COMMIT, get=get)
+    for schema in (7, 8):  # a later schema does not drop them either
+        with subtests.test(schema=schema, fault="none recorded"):
+            with pytest.raises(ValueError, match="does not record macOS app checks"):
+                promotion.release_facts("v7.15.0", COMMIT, get=_world(version="7.15.0", schema=schema))
 
 
 OTHER = "0" * 64
@@ -145,6 +191,7 @@ REFUSALS = {
     "stale evidence of an older release": (dict(evidence={"version": "7.7.1"}), "not the proof of v7.8.0"),
     "evidence of another commit": (dict(evidence={"source": {"tag": "v7.8.0", "commit": "1" * 40}}),
                                    "not the proof of v7.8.0"),
+    "evidence of an unknown schema": (dict(evidence={"schemaVersion": None}), "names no schema version"),
     "unnotarized": (dict(receipt={"notarization": {"status": "not_notarized"}}), "notarized"),
     "no arm64 proof": (dict(receipt={"checks": ["stapled_app", "stapled_dmg", "gatekeeper_app", "gatekeeper_dmg"]}),
                        "arm64"),

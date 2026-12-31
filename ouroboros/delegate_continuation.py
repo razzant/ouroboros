@@ -124,7 +124,8 @@ class ContinuationStart(NamedTuple):
     snapshot: Optional[AdoptedSnapshot] = None
     note: str = ""                   # the caller's text, for the prompt once the run is bound
     words: str = ""                  # my human's rows of the starter's set, all of them (``continuation_words``)
-    owner_rows: Dict[str, Any] = {}  # what ``words`` printed, for its START_REQUESTED (``start_owner_evidence``)
+    owner_rows: Dict[str, Any] = {}  # what ``words`` printed, for its START_REQUESTED (``start_owner_evidence``), and
+                                     # the ``gaps`` of that read, which are no words: ``bind_continuation_memory`` tells them
     folder: Optional[str] = None    # fixed read scope: thread folder ("" if unknown) or payload target
     heads: Optional[list] = None    # a continuation's: the held heads its instructions hand to its prompt
     thread: Optional[Dict[str, Any]] = None  # a plan turn's: the engine's own record of its thread (``GET /v2/threads/:id``)
@@ -196,14 +197,17 @@ def still_continuable(drive: Any, entry: Any, live_task_ids=None, *, recoverable
     reads validate retry and Continue edges; missing/changed evidence keeps the
     registration. A caller rechecking under the queue lock passes the signed
     reads its unlocked check prepared, not the earlier verdict. This observation
-    grants no continuation or execution authority.
+    grants no continuation or execution authority. A review holds by ``delegate_registration_policy.review_use``.
     """
-    if entry.review_owned or not entry.run_id:
+    from ouroboros.delegate_registration_policy import review_use
+
+    use = review_use(drive, entry)
+    if not entry.run_id or use == "":
         return False
     if ((entry.task_id, entry.run_id, entry.invocation_id) in recoverable_handles
             or (entry.task_id, entry.run_id, "") in recoverable_handles):
         return True
-    if live_task_ids is None or not entry.task_id:
+    if live_task_ids is None or not entry.task_id or use == "owed":
         return True
     from ouroboros.remote_stops import maintained
 
@@ -241,6 +245,12 @@ def still_continuable(drive: Any, entry: Any, live_task_ids=None, *, recoverable
             if task_id in live:
                 return True
             current = reads.load(task_id)
+            if entry.review_owned:
+                from ouroboros.obligations import review_collection_pending
+                from ouroboros.plan_record import collection_pending
+
+                if review_collection_pending(current) or collection_pending(current.get("plan_record")):
+                    return True  # an open review or plan ask can outlive its author
             if not resolved(current):
                 return True
             if local_queue and queue.task_has_live_ownership(task_id, ownership=reads):
@@ -421,19 +431,26 @@ def inherited_access(ctx: Any, run_id: Any) -> Optional[str]:
     return access if access in SESSION_ACCESS_LOWERING else None
 
 
-def inherited_processing(ctx: Any, run_id: Any) -> Optional[str]:
-    """The tier a ``continue_from`` keeps: the continued run's captured one ('' when it asked for none);
-    None when it recorded none or custody is unreadable, so the selected row's own resolution stands."""
-    from ouroboros.delegate_custody_current import run
+def inherited_processing(entry: Any, route: tuple) -> Optional[str]:
+    """The tier a ``continue_from`` placed on ``route`` keeps: the continued run's captured one ('' when it asked for
+    none); None when it recorded none or the new route falls outside the original choice."""
+    from ouroboros.execution_domain import recorded_ref
+    from ouroboros.model_slots import ACCELERATED_TIERS
+    from ouroboros.remote_placement import session_processing
+    from ouroboros.supervisor_route import agent_tier_on_route, processing_source
 
-    drive = custody.custody_root(ctx)
-    try:
-        entry = None if custody.custody_log_unreadable(drive) else run(drive, str(run_id or "").strip())
-    except Exception:
-        log.debug("Continued run's processing unavailable for %s", run_id, exc_info=True)
-        return None
     captured = getattr(entry, "processing_preference", None)
-    return captured if isinstance(captured, str) else None
+    if not isinstance(captured, str):
+        return None
+    captured = captured.strip().lower()
+    if captured not in ACCELERATED_TIERS:
+        return captured
+    source = processing_source(getattr(entry, "processing_source", None))
+    chosen = source.get("processing_chosen_on")
+    tier = session_processing(captured, entry.route_id, recorded_ref(entry), chosen_on=chosen,
+                              model=getattr(entry, "model", ""), profile_id=getattr(entry, "profile_id", ""),
+                              recipient=source.get("processing_recipient"))
+    return agent_tier_on_route(tier, chosen, route) or None
 
 
 def payload_predecessor(ctx, drive, token, selector_root, bucket, skill_name):
@@ -643,6 +660,8 @@ def with_run_binding(start: ContinuationStart, authority: Any, binding: str, wor
             state = "could not be read" if problem else "is empty"
             status = (f"[Host: the current linked or room-claiming note selection {state}. Any earlier automatically "
                       "held note heads remain history only and are not current on this turn.]")
+    if not start.words:  # rows close with the gaps of their read; without rows those are host context too
+        status = "\n\n".join(filter(None, (status, *start.owner_rows.get("gaps", ()))))
     # The state of held notes is host context. Keep the owner's heading and the caller's final direction intact.
     if "workspace" not in start.facts:
         if not ((linked_rows and not linked_notice_only) or start.words or inputs or named_notes or heads
@@ -1039,9 +1058,10 @@ def _indexed_request_binding(record: Dict[str, Any], req: Dict[str, Any]) -> Dic
             "inline_request": inline if isinstance(inline, dict) and inline else None}
 
 
-def _open_pending_request(
+def open_pending_request(
     txn: Any, iid: str, *, check_free: bool = False,
 ) -> Optional[Tuple[Dict[str, Any], Dict[str, Any]]]:
+    """``(record, request event)`` of a still pending start nobody decided on; ``check_free``: nor bound or refused."""
     from ouroboros import delegate_invocation as inv
 
     open_row = txn.get_row("custody_open", f"invocation:{iid}")
@@ -1069,7 +1089,7 @@ def prepare_pre_admission_rejection_binding(
         return None
     iid, _tid, pred, _head, _store_id, digest, _wire_key, canonical = key
     with store.open_store(drive_root, write=False) as txn:
-        if (pair := _open_pending_request(txn, iid)) is None:
+        if (pair := open_pending_request(txn, iid)) is None:
             return None
     body = request_body(drive_root, pair[1])
     if (not isinstance(body, dict) or body.get("_thread_id") or body.get("_use_thread")
@@ -1093,7 +1113,7 @@ def can_settle_pre_admission_rejection(
     if (verified.get("invocation_id") != iid or verified.get("continuation_of") != pred
             or verified.get("predecessor_canonical_run_id", "") != canonical
             or verified.get("request_digest") != digest or not isinstance(verified.get("binding"), dict)
-            or (pair := _open_pending_request(txn, iid, check_free=True)) is None):
+            or (pair := open_pending_request(txn, iid, check_free=True)) is None):
         return False
     record, req = pair
     binding, req_ref, evt_ref = _indexed_request_binding(record, req), recorded_ref(req), recorded_ref(event)

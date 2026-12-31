@@ -1,12 +1,11 @@
 /** Context and Memory share one session. The interstitial comes before even a
  * catalogue read. No private query, text, item id or consent goes to storage. */
 import { bindDocumentFind, presentText } from './library_reader_text.js';
+import { isFindShortcut } from './chat_search.js';
 import { compactModel } from './harness_presentation.js';
 import { sectionHoldsTwoPanes } from './layout.js';
-import { shellLayers } from './layers.js';
 import { fluentIcon, SHELL_ICONS } from './page_icons.js';
 import { bindScrollFade, restoreFocusWithoutReveal } from './scroll_fade.js';
-import { bindDialogFocus } from './ui_interactions.js';
 
 const MAXIMIZE = fluentIcon('full-screen-maximize', 20, 'regular');
 const SIZE_KEY = 'ouroboros.library.textSize';
@@ -60,8 +59,7 @@ const READER = `
     </div>`;
 
 /** A paragraph rewraps as the reader fills the window. Keep the line under the
- * upper margin, not its old pixel offset. Remember a node, not a live Range:
- * reparenting the same article into the dialog collapses live ranges. */
+ * upper margin, not its old pixel offset. */
 function readingPlace(scroll, article) {
     const doc = scroll.ownerDocument;
     const top = scroll.scrollTop;
@@ -82,59 +80,27 @@ function readingPlace(scroll, article) {
     return () => { scroll.scrollTop += distance() - before; };
 }
 
-function fullScreen(panel, scroll, article, kind, finder) {
-    const doc = panel.ownerDocument;
-    const home = panel.parentElement;
+// Keep the same panel and the same DOM selection. Only its available measure changes.
+function fullScreen(panel, scroll, article, finder, resize) {
+    const sheet = panel.closest('.library-sheet');
     const expand = panel.querySelector('[data-library-expand]');
-    const layers = shellLayers();
-    const id = `library-full-${kind}`;
-    let dialog, offFocus;
-    function label(name, icon) {
+    function toggle() {
+        const restore = readingPlace(scroll, article);
+        const follow = finder.visible();
+        const on = sheet.classList.toggle('library-full');
+        const name = on ? 'Exit full screen' : 'Full screen';
         expand.title = name;
         expand.setAttribute('aria-label', name);
-        expand.innerHTML = icon;
-    }
-    function close(refocus = true) {
-        if (!dialog) return;
-        const restore = readingPlace(scroll, article);
-        const old = dialog;
-        dialog = null;
-        layers?.remove(id);
-        offFocus({ restoreFocus: false });
-        if (old.open) old.close();
-        home.append(panel);
-        old.remove();
-        scroll.classList.remove('is-quiet-focus');
-        label('Full screen', MAXIMIZE);
+        expand.innerHTML = on ? SHELL_ICONS.close : MAXIMIZE;
+        resize();
         restore();
-        finder.restore();
-        if (refocus) expand.focus({ preventScroll: true });
+        if (follow) finder.restore();
     }
-    expand.onclick = event => {
-        if (dialog) { close(); return; }
-        const restore = readingPlace(scroll, article);
-        const sheet = doc.createElement('dialog');
-        dialog = sheet;
-        sheet.className = 'library-full';
-        sheet.setAttribute('aria-modal', 'true');
-        sheet.setAttribute('aria-label', 'Full screen reader');
-        sheet.append(panel);
-        doc.body.append(sheet);
-        label('Exit full screen', SHELL_ICONS.close);
-        scroll.classList.toggle('is-quiet-focus', Boolean(event.detail));
-        sheet.onkeydown = () => scroll.classList.remove('is-quiet-focus');
-        sheet.showModal();
-        offFocus = bindDialogFocus(sheet, { initialFocus: scroll, onEscape: () => close() });
-        sheet.oncancel = event => { event.preventDefault(); close(); };
-        sheet.onclose = () => { if (dialog === sheet) close(); };
-        layers?.push({ id, el: sheet, focus: false, modal: false, opener: null, onClose: () => close() });
-        restore();
-        finder.restore();
-    };
-    return () => close(false);
+    expand.onclick = toggle;
+    return { exit: toggle, active: () => Boolean(sheet?.classList.contains('library-full')) };
 }
 
-function createReader(pane, kind, read) {
+function createReader(pane, kind, read, resize) {
     const doc = pane.ownerDocument;
     const panel = pane.querySelector('.library-panel');
     const tools = panel.querySelector('.library-tools');
@@ -143,7 +109,7 @@ function createReader(pane, kind, read) {
     const heading = panel.querySelector('.library-heading');
     const status = panel.querySelector('.library-status');
     const finder = bindDocumentFind(panel, article, scroll);
-    const offFull = fullScreen(panel, scroll, article, kind, finder);
+    const full = fullScreen(panel, scroll, article, finder, resize);
     const size = panel.querySelector('[data-library-size]');
     if (readingSize == null) {
         let saved;
@@ -158,11 +124,13 @@ function createReader(pane, kind, read) {
     setSize();
     size.onchange = () => {
         const restore = readingPlace(scroll, article);
+        const follow = finder.visible();
         const value = Number(size.value);
         if (!SIZES.includes(value)) return;
         readingSize = value;
         setSize();
         restore();
+        if (follow) finder.restore();
         try { doc.defaultView.localStorage.setItem(SIZE_KEY, size.value); }
         catch { /* Storage is optional; the two pages still share this window's choice. */ }
     };
@@ -170,10 +138,8 @@ function createReader(pane, kind, read) {
     const buttons = panel.querySelectorAll('[data-library-view]');
     let request, stopText, current, data;
     const shortcut = event => {
-        if (event.defaultPrevented || event.isComposing || event.altKey || !(event.ctrlKey || event.metaKey)
-            || event.key.toLowerCase() !== 'f' || tools.hidden || !panel.getClientRects().length || panel.closest('[inert]')) return;
-        const dialog = doc.querySelector('dialog[open]');
-        if (dialog && !dialog.contains(panel)) return;
+        if (!isFindShortcut(event, doc.defaultView) || tools.hidden || !panel.getClientRects().length || panel.closest('[inert]')) return;
+        if (doc.querySelector('dialog[open]:last-of-type')?.contains(panel) === false) return;
         event.preventDefault();
         finder.reveal();
     };
@@ -189,7 +155,14 @@ function createReader(pane, kind, read) {
         scroll.scrollTop = 0;
         article.setAttribute('aria-busy', 'true');
         status.textContent = 'Formatting…';
-        stopText = presentText(article, data.text, view === 'source', () => {
+        // A knowledge header is YAML, not a Markdown heading. Source always
+        // keeps it, as does a note with no separate body.
+        const source = view === 'source';
+        const body = !source && data.header_units ? data.text.slice(data.header_units) : data.text;
+        const shown = body !== data.text && !body.trim() ? data.text : body;
+        heading.querySelector('.library-note').textContent = [data.notice,
+            shown !== data.text && 'Note metadata is available in Source.'].filter(Boolean).join(' ');
+        stopText = presentText(article, shown, source, () => {
             article.setAttribute('aria-busy', 'false');
             status.textContent = data.text || data.notice ? '' : 'This document is empty.';
             finder.ready();
@@ -198,23 +171,35 @@ function createReader(pane, kind, read) {
     for (const button of buttons) button.onclick = () => {
         if (!button.classList.contains('active')) draw(button.dataset.libraryView);
     };
-    async function show(item, retry = false) {
-        scroll.focus({ preventScroll: true });
-        if (!retry && current === item) return;
+    function reset() {
         request?.abort();
-        request = new AbortController();
-        const { signal } = request;
-        current = item;
+        current = null;
         data = null;
         stopText?.();
+        stopText = null;
         finder.close(false);
         finder.reset();
         tools.hidden = true;
+        heading.hidden = true;
+        for (const node of heading.children) node.textContent = '';
+        article.replaceChildren();
+        article.setAttribute('aria-busy', 'false');
+        status.textContent = kind === 'context' ? 'Choose a call to read its request.' : 'Choose a document to read it here.';
+    }
+    async function show(item, retry = false) {
+        scroll.focus({ preventScroll: true });
+        if (!retry && current === item) return;
+        reset();
+        request = new AbortController();
+        const { signal } = request;
+        current = item;
         heading.hidden = false;
         heading.querySelector('h2').textContent = item.title;
-        heading.querySelector('.library-meta').textContent = [dateOf(item.ts)?.toLocaleString(), item.subtitle, item.detail].filter(Boolean).join(' · ');
+        // A note's summary or status can have changed since the catalogue was loaded.
+        heading.querySelector('.library-meta').textContent = kind === 'context'
+            ? ['List snapshot', dateOf(item.ts)?.toLocaleString(), item.subtitle, item.detail, item.id].filter(Boolean).join(' · ')
+            : item.id.startsWith('note:') ? item.subtitle : [dateOf(item.ts)?.toLocaleString(), item.subtitle].filter(Boolean).join(' · ');
         heading.querySelector('.library-note').textContent = '';
-        article.replaceChildren();
         article.setAttribute('aria-busy', 'true');
         status.textContent = 'Loading document…';
         scroll.scrollTop = 0;
@@ -225,6 +210,7 @@ function createReader(pane, kind, read) {
             if (signal.aborted) return;
             article.setAttribute('aria-busy', 'false');
             status.textContent = error?.status === 403 ? FORBIDDEN : 'Could not open this document.';
+            if (error?.status === 403) return;
             const retryButton = doc.createElement('button');
             retryButton.type = 'button';
             retryButton.className = 'btn btn-default';
@@ -236,17 +222,13 @@ function createReader(pane, kind, read) {
         if (signal.aborted) return;
         data = answer;
         heading.querySelector('h2').textContent = answer.title || item.title;
-        heading.querySelector('.library-note').textContent = answer.notice || '';
         tools.hidden = false;
         draw('formatted');
     }
-    status.textContent = kind === 'context' ? 'Choose a call to read its request.' : 'Choose a document to read it here.';
-    return { show, destroy() {
+    reset();
+    return { show, reset, full, destroy() {
         doc.removeEventListener('keydown', shortcut);
-        request?.abort();
-        stopText?.();
-        finder.close(false);
-        offFull();
+        reset();
         offFade();
     } };
 }
@@ -282,20 +264,24 @@ function rowFor(doc, item, calls) {
 
 /** Each cursor appends to this query only. A changed search retires even an
  * uncooperative pending page before the debounce starts. */
-function bindCatalogue(shell, kind, list, select) {
+function bindCatalogue(shell, kind, list, select, clearSelection) {
     const doc = shell.ownerDocument;
     const search = shell.querySelector('[data-library-search]');
     const groups = shell.querySelector('.section-list');
+    const collection = shell.querySelector('[data-library-group]');
+    search.maxLength = 512;
     const status = shell.querySelector('.library-list-status');
     const notice = shell.querySelector('.library-note');
     const more = shell.querySelector('[data-library-more]');
     const rail = shell.querySelector('.library-list');
-    let timer, request, rows, group, chosenId, cursor = '';
+    const sections = new Map();
+    let timer, request, chosenId, cursor = '', stale = false;
     const today = new Date().toDateString();
     function append(item) {
         const date = dateOf(item.ts);
         const key = item.group || (date?.toDateString() === today ? 'Today' : date?.toLocaleDateString(undefined, { dateStyle: 'medium' })) || '';
-        if (!rows || group !== key) {
+        let rows = sections.get(key);
+        if (!rows) {
             const section = doc.createElement('section');
             section.className = 'section-group';
             if (key) {
@@ -308,7 +294,7 @@ function bindCatalogue(shell, kind, list, select) {
             rows.className = 'ui-card section-rows';
             section.append(rows);
             groups.append(section);
-            group = key;
+            sections.set(key, rows);
         }
         const row = rowFor(doc, item, kind === 'context');
         if (item.id === chosenId) row.setAttribute('aria-current', 'page');
@@ -328,11 +314,15 @@ function bindCatalogue(shell, kind, list, select) {
         status.textContent = 'Loading…';
         let page;
         try {
-            page = await list({ query: search.value.trim(), cursor, signal });
+            const group = collection?.value;
+            page = await list({ query: search.value.trim(), cursor, signal, ...(group ? { group } : {}) });
         } catch (error) {
             if (signal.aborted) return;
             status.textContent = error?.status === 403 ? FORBIDDEN : 'Could not load the list.';
-            more.textContent = 'Retry';
+            if (error?.status === 403) { more.hidden = true; return; }
+            stale = Boolean(cursor && error?.status === 400);
+            if (stale) status.textContent = 'The list has changed.';
+            more.textContent = stale ? 'Refresh list' : 'Retry';
             more.disabled = more.hidden = false;
             return;
         }
@@ -342,9 +332,11 @@ function bindCatalogue(shell, kind, list, select) {
             const row = append(item);
             first ??= row;
         }
-        if (page.notice) notice.textContent = page.notice;
+        if (page.notice && !notice.textContent.includes(page.notice)) {
+            notice.textContent = [notice.textContent, page.notice].filter(Boolean).join(' ');
+        }
         cursor = page.next_cursor || '';
-        status.textContent = rows || cursor ? '' : search.value.trim() ? 'No matches.'
+        status.textContent = cursor && !first ? 'No matches in this batch.' : sections.size ? '' : search.value.trim() ? 'No matches.'
             : kind === 'context' ? 'No saved calls.' : 'No documents available.';
         more.textContent = 'Show more';
         more.disabled = false;
@@ -355,7 +347,10 @@ function bindCatalogue(shell, kind, list, select) {
         clearTimeout(timer);
         request?.abort();
         cursor = '';
-        rows = null;
+        stale = false;
+        sections.clear();
+        chosenId = null;
+        clearSelection();
         groups.replaceChildren();
         notice.textContent = '';
         status.textContent = 'Loading…';
@@ -364,11 +359,14 @@ function bindCatalogue(shell, kind, list, select) {
         if (immediate) void load();
         else timer = setTimeout(load, 220);
     }
+    if (collection) collection.onchange = () => refresh(true);
     search.oninput = () => refresh(false);
     search.onkeydown = event => {
+        if (event.key === 'Escape' && search.value) { event.preventDefault(); search.value = ''; refresh(true); }
         if (event.key === 'Enter' && !event.isComposing) { event.preventDefault(); refresh(true); }
     };
     more.onclick = async event => {
+        if (stale) { refresh(true); return; }
         const keyboard = !event.detail;
         const first = await load();
         if (first?.isConnected && keyboard && doc.activeElement === doc.body) first.focus();
@@ -377,11 +375,14 @@ function bindCatalogue(shell, kind, list, select) {
     return () => { clearTimeout(timer); request?.abort(); };
 }
 
-function openLibrary(root, kind, { list, read }) {
+function openLibrary(root, kind, { list, read, onBack }) {
     const calls = kind === 'context';
     root.innerHTML = `<div class="section-shell" data-section-view="auto">
         <div class="section-rail scroll-fade-y library-list">
-            ${searchField(calls ? 'Model, task or call ID' : 'Search memory', 'search')}
+            ${calls ? '' : `<select class="ui-control" data-library-group aria-label="Collection">
+                <option value="">All memory</option><option value="Core">Core</option><option value="People">People</option>
+                <option value="Knowledge">Knowledge</option><option value="Chronicle">Chronicle</option></select>`}
+            ${searchField(calls ? 'Model, task or call ID' : 'Search titles and summaries', 'search')}
             <p class="library-note" role="note" data-i18n-authored></p>
             <div class="section-list" data-i18n-authored></div>
             <div class="library-list-status" role="status"></div>
@@ -394,23 +395,20 @@ function openLibrary(root, kind, { list, read }) {
     const rail = shell.querySelector('.library-list');
     const pane = shell.querySelector('.section-pane');
     const scroll = pane.querySelector('.library-scroll');
-    const reader = createReader(pane, kind, read);
+    const reader = createReader(pane, kind, read, resize);
     const offFade = bindScrollFade(rail);
-    const layers = shellLayers();
-    const id = `library-page-${kind}`;
     let chosen, listTop = 0, pageTop = 0;
     function back() {
         pageTop = scroll.scrollTop;
         shell.dataset.sectionView = 'auto';
+        resize();
         rail.scrollTop = listTop;
         restoreFocusWithoutReveal(chosen?.isConnected ? chosen : rail.querySelector('input'));
     }
     function resize() {
+        if (reader.full.active()) shell.dataset.sectionView = 'page';
         const alone = shell.dataset.sectionView === 'page' && !sectionHoldsTwoPanes(root);
-        if (alone && !layers?.has(id)) {
-            layers?.push({ id, el: pane, page: true, focus: false, modal: false, opener: null,
-                back: { label: calls ? 'Context' : 'Memory' }, onClose: back });
-        } else if (!alone) layers?.remove(id);
+        onBack?.(reader.full.active() ? reader.full.exit : alone ? back : null);
     }
     const observer = new ResizeObserver(resize);
     observer.observe(root);
@@ -422,13 +420,19 @@ function openLibrary(root, kind, { list, read }) {
         resize();
         void reader.show(item);
         if (reopen) scroll.scrollTop = pageTop;
+    }, () => {
+        chosen = null;
+        reader.reset();
+        shell.dataset.sectionView = 'auto';
+        resize();
     });
+    rail.querySelector('input').focus({ preventScroll: true });
     return () => {
         observer.disconnect();
         offList();
         reader.destroy();
         offFade();
-        layers?.remove(id);
+        root.closest('.library-sheet')?.classList.remove('library-full');
         root.classList.remove('section-place');
     };
 }
@@ -441,6 +445,7 @@ export function mountLibraryReader(root, kind, options) {
             <h2>${memory ? 'This is private memory' : 'These are private requests'}</h2>
             <p>${memory ? 'These records may contain personal information, private conversations and Ouroboros’s own interpretations of people and events. Some observations may be incomplete or mistaken.'
         : 'Saved model requests may contain private conversations, files and personal information. Only continue if you can read them privately.'}</p>
+            <p>Open directly on this computer. Masking cannot catch every secret.</p>
             <div class="ui-section-actions">
                 <button type="button" class="btn btn-default" data-library-cancel>Cancel</button>
                 <button type="button" class="btn btn-default" data-primary data-library-continue>Continue</button>

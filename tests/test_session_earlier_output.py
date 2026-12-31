@@ -179,9 +179,12 @@ def test_a_pair_read_that_failed_for_now_keeps_the_final_and_names_the_gap(monke
     original["primaryOutput"] = meta(B_PATH, B)
     answer = opted(original, meta(A_PATH, A * 400, A[:40]))
     for error in (transient(), permanent()):
+        if error.status_code == 404 and failure == "read":
+            error.problem = {"context": {"storeId": "own-store"}}
         engine, _ = gateway(monkeypatch, answer, catalog=error if failure == "catalog" else None,
                             read_error=error if failure == "read" else None,
                             artifacts={A_PATH: error if failure == "artifact" else (A * 400).encode()})
+        monkeypatch.setattr(ClaudexorGateway, "store_identity", property(lambda _self: "own-store"))
         primary = resolve_terminal_primary(engine, RUN, original)[0]
         if error.code == "daemon_unreachable":
             assert earlier_read_retry(primary) == "transient"
@@ -199,6 +202,32 @@ def test_a_pair_read_that_failed_for_now_keeps_the_final_and_names_the_gap(monke
         else:
             gap = "terminal_read_unavailable" if failure == "read" else "artifact_unavailable"
             assert full_session_answer(engine, RUN, original) == (B, {"unavailable": gap})
+
+
+@pytest.mark.parametrize(("stage", "store", "retry"), [
+    ("detail", None, "transient"), ("detail", "other", "transient"), ("detail", "admitting", "changed_input"),
+    ("artifact", None, "changed_input"), ("artifact", "other", "transient"), ("artifact", "admitting", "changed_input"),
+    ("detail", "timeout", "transient"), ("artifact", "timeout", "transient"),
+])
+def test_earlier_read_uses_admitting_store_only_for_an_attributed_404(stage, store, retry):
+    from ouroboros.delegate_output import earlier_output_read
+    from tests._terminal_answer_pair import PairEngine
+
+    observed = detail()
+    error = transient() if store == "timeout" else permanent()
+    if store and store != "timeout":
+        error.problem = {"context": {"storeId": store}}
+
+    class Engine(PairEngine):
+        @property
+        def store_identity(self):
+            pytest.fail("Known admitting store or non-404: do not read cached transport identity")
+
+        def get_run_artifact(self, *_args, **_kwargs):
+            raise error
+
+    engine = Engine(opted(observed, meta(A_PATH, A, A[:5])), read_error=error if stage == "detail" else None)
+    assert earlier_read_retry(earlier_output_read(engine, RUN, observed, expected_store="admitting", owed=True)) == retry
 
 
 def test_light_gets_whole_role_pair_and_downstream_gets_only_valid_contract():
@@ -277,6 +306,7 @@ def test_only_the_admitted_empty_findings_envelope_is_a_whole_clear(earlier, liv
     ("change", [{"item": "tests", "verdict": "PASS", "severity": "advisory"}], False),
     ("change", [{"item": "tests", "verdict": "PASS", "severity": "advisory", "reason": "checked the suite"}], False),
     ("result", [{"item": "goal", "verdict": "FAIL", "reason": "result misses the table"}], False),
+    ("result", [{"item": "goal", "verdict": "FAIL", "severity": "critical", "evidence": "result misses the table"}], True),
     ("result", [{"item": "completeness", "verdict": "PASS", "reason": "14 tests passed"}], False),
     ("result", [{"item": "completeness", "verdict": "PASS", "severity": "advisory", "reason": "14 tests passed"}], False),
     ("result", [LABEL], False),
@@ -449,18 +479,27 @@ def test_cold_change_blocker_uses_native_explanation_before_panel_reduction(expl
         assert wave["aggregate"] == "PASS"  # the two clean seats suffice; A is not a vote
 
 
-@pytest.mark.parametrize(("severity", "rule", "expected"), [
-    ("critical", "advisory", "paired_verdict_unavailable"),
-    ("advisory", "critical", "paired_final_blocker"),
-])
-def test_a_skill_blocker_follows_the_configured_checklist_severity(severity, rule, expected):
-    row = {**LATCH, "item": "manifest_schema", "severity": severity}
-    text, method, _ = canonicalize_session_verdict(json.dumps([row]), conformance_passed=False,
-                                                   parts=("skill",), severity_policy={"manifest_schema": rule},
-                                                   earlier_assistant_output={"unavailable": "artifact_unavailable"},
-                                                   allow_extraction=False)
-    assert method == expected
-    assert bool(text) == (rule == "critical")
+@pytest.mark.parametrize(("spelled", "rule", "expected"), [
+    ({"severity": "critical"}, "advisory", "paired_verdict_unavailable"),
+    ({"severity": "advisory"}, "critical", "paired_final_blocker"),
+    ({"severity": ""}, "critical", "paired_final_blocker"),
+    ({"item": "manifest_schema "}, "critical", "paired_final_blocker"),
+    ({"item": "of my own", "severity": "critical"}, "critical", "paired_verdict_unavailable"),
+    ({"reason": "", "evidence": "SKILL.md:3"}, "critical", "paired_final_blocker"),
+    ({"reason": ""}, "critical", "paired_verdict_unavailable"),
+], ids=["ruled-advisory", "ruled-critical", "no-weight", "a-blank-in-the-item", "foreign-item", "evidence", "unexplained"])
+def test_a_skill_blocker_is_what_the_gate_reads_under_the_checklists_severity(spelled, rule, expected):
+    """Also when Light answers ``[]`` over the pair: a final that blocks alone, and says why, is never read as clean."""
+    final = json.dumps([{**LATCH, "item": "manifest_schema", **spelled}])
+    ask = dict(conformance_passed=False, parts=("skill",), severity_policy={"manifest_schema": rule, "*": "advisory"})
+    cold = canonicalize_session_verdict(final, **ask, allow_extraction=False,
+                                        earlier_assistant_output={"unavailable": "artifact_unavailable"})
+    live = canonicalize_session_verdict(final, **ask, llm=Light("[]"), earlier_assistant_output={"text": A})
+    blocks = expected == "paired_final_blocker"
+    assert cold[:2] == (json.dumps(json.loads(final), ensure_ascii=False) if blocks else "", expected)
+    assert live[:2] == (cold[:2] if blocks else ("[]", "light_model_extraction"))
+    alone = parse_seat_answer({"text": final}, ("skill",), severity_policy=ask["severity_policy"]).answers["skill"]
+    assert alone["verdict"] == ("FAIL" if blocks or spelled == {"reason": ""} else "PASS")
 
 
 def _ask_wire(text, **summary):

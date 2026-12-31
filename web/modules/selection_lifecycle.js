@@ -10,6 +10,23 @@ function editable(node) {
     return Boolean(node?.closest?.(EDITABLE));
 }
 
+/** Whether what is typed goes to `node`, the focused element: a field, or a frame, whose own fields this page cannot see. */
+export const takesTyping = (node) => editable(node) || node?.tagName === 'IFRAME';
+
+/** Asked at a press whose answer may come late; the function it gives says, when it has come, whether the answer may
+ *  still take the focus. A field the person has gone to since keeps it: what is typed must not land elsewhere. */
+export function focusWaits(doc = globalThis.document) {
+    const from = doc?.activeElement;
+    return () => doc?.activeElement === from || !takesTyping(doc?.activeElement);
+}
+
+/** A room that a closing window still covers can take no focus yet: `land` runs once it is uncovered (room_retire.js
+ * `cover`), else at once. */
+export function onceUncovered(target, land) {
+    const cover = target.closest?.('[data-covered]');
+    if (cover) cover.addEventListener('ouro:room-covered', land, { once: true }); else land();
+}
+
 function chromeTarget(doc, target) {
     const element = target?.nodeType === 1 ? target : target?.parentElement;
     if (!element) return false;
@@ -264,10 +281,19 @@ function keptOffsets(before, after, from, to, startsInside) {
     let tail = 0;
     while (tail < before.length - head && tail < after.length - head
         && before[before.length - 1 - tail] === after[after.length - 1 - tail]) tail += 1;
-    const place = (at, end = false) => (at <= head ? at
-        : at >= before.length - tail ? at + after.length - before.length : end ? after.length - tail : head);
+    const place = (at, end = false) => {
+        // At an insertion only a range starting on the unchanged suffix follows it.
+        if (at === head && tail > 0 && head + tail === before.length && !end && from !== to) return after.length - tail;
+        if (at <= head) return at;
+        if (at >= before.length - tail) return at + after.length - before.length;
+        return end ? after.length - tail : head;
+    };
     if (from === null || to === null) {
-        const at = from ?? to, fallback = place(at, !startsInside);
+        const at = from ?? to;
+        // An insertion that repeats its neighbours (App → Apple’s App) fits several places: a start whose whole
+        // suffix survives follows it. Text only added at the end is an append and moves nothing.
+        const follows = startsInside && tail > 0 && head + tail === before.length && after.endsWith(before.slice(at));
+        const fallback = follows ? at + after.length - before.length : place(at, !startsInside);
         const kept = at > head && at < before.length - tail ? keptEdge(before, after, at, startsInside, fallback) : fallback;
         return from === null ? [null, kept] : [kept, null];
     }

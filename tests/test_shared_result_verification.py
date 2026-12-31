@@ -121,6 +121,7 @@ def test_shared_decision_does_not_absorb_a_result_published_after_capture_read(e
     monkeypatch.setattr(integration, "_locate_child_patch", read_then_publish)
     out = invoke(parent, decision=decision, reason="decide the capture just read")
     assert "INTEGRATE_DISPOSITION_FAILED" in out and "CHILD_RESULT_STALE" in out, out
+    assert "Decision recorded" not in out, out
     assert not _current_child_result_disposition(load_effective_task_result(drive, "child"))
     assert verdict(drive)["outcome"] in {"verified_shared_workspace", "verified_registered_outputs",
                                         "accepted_shared_workspace", "rejected"}

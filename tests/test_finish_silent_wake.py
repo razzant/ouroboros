@@ -175,6 +175,20 @@ def test_clean_silent_wake_publishes_nothing_and_keeps_its_record(wake, answer, 
     assert metrics and "cost_accounting_status" in metrics[0], "cost stays on the record"
 
 
+@pytest.mark.parametrize("told", [True, False])
+def test_a_silent_run_stores_that_it_answered_someone_in_another_place(wake, told):
+    """That fact is the label's alone (docs/DESIGN.md "Consciousness"): the run stays silent for every notice and Main."""
+    from ouroboros import dialogue_store
+
+    dialogue_store.append(wake.root, "chat", {
+        "task_id": TASK_ID if told else "another-run", "type": "presence_delivery", "direction": "out", "chat_id": -7,
+        "source": "skill:mail", "text": "On it.", "ts": "2026-10-21T10:00:30Z", "transport": {"delivery": {"state": "accepted"}}})
+    text, usage, trace, bus = wake.run([finish(silent=True)])
+    pending, stored = emit(wake, text, usage, trace, bus=bus)
+    assert sends(pending) == [] and quiet_finish(stored) and "owner_message_sent" not in stored
+    assert stored.get("spoke_elsewhere", False) is told
+
+
 def test_internal_work_and_earlier_sends_remain(wake):
     wake.registry.override_handler("chat_history", lambda _ctx, **kw: "read result")
     note = call("send_user_message", {"text": "Found the regression source."})
@@ -320,7 +334,10 @@ def test_finish_schema_offers_optional_summary():
     assert parameters["properties"]["summary"]["type"] == "string"
     assert parameters["properties"]["summary"]["default"] == ""
     assert "summary" not in parameters["required"]
-    assert "silent=true sends no message (any answer stays your internal note)" in entry.schema["description"]
+    # A host notice of an unclean end may still go out, and a changed answer over findings comes back once without a reason.
+    assert "Where nobody is owed words, silent=true sends no reply" in entry.schema["description"]
+    assert "over findings, why I deliver" in parameters["properties"]["rationale"]["description"]
+    assert "any answer stays my internal note" in parameters["properties"]["silent"]["description"]
     assert "no owner-facing line" not in entry.schema["description"]
     send = next(entry for entry in get_tools() if entry.name == "send_user_message")
     assert "Do not pre-send" not in send.schema["description"], "the send description no longer forbids the act"
@@ -714,7 +731,8 @@ def test_owner_words_at_admission_close_void_quiet_bytes(wake, monkeypatch, hidd
     assert written and len(wake.calls) == 2
     assert "wake_silent" not in usage and text == ""
     pending, stored = emit(wake, text, usage, trace)
-    assert [e["text"] for e in sends(pending)] == ["⚠️ Model returned an empty response. Try rephrasing your request."]
+    assert [e["text"] for e in sends(pending)] == [
+        "⚠️ The model returned an empty response, and why is not known. What this work did before that stays recorded."]
     assert "wake_silent" not in stored
 
 
@@ -974,7 +992,7 @@ def test_forced_retention_of_stale_quiet_bytes_stays_internal(wake, monkeypatch)
     shown = sends(pending)
     assert len(shown) == 1 and shown[0]["text"].startswith("⚠️ This run chose to finish without a message")
     assert INTERNAL not in _spoken(wake, pending, bus)
-    assert "STALE-EVIDENCE NOTICE" in stored["terminal_host_notice"] and stored["result"] == INTERNAL
+    assert "may be out of date" in stored["terminal_host_notice"] and stored["result"] == INTERNAL
 
 
 def _batch(*calls):
@@ -1335,7 +1353,7 @@ def _hidden_relay(wake, monkeypatch, human_room):
         emitted.append(event)
         _handle_steer_task(event, sup)
     teller.event_queue = SimpleNamespace(put_nowait=dispatch)
-    assert "Message written" in _tell_task(teller, TASK_ID, "Please confirm the handoff to me.")
+    assert "Queued for" in _tell_task(teller, TASK_ID, "Please confirm the handoff to me.")
     wake.ctx.current_chat_id, wake.ctx.is_direct_chat = human_room, False
     return emitted[0]["relay_id"], metadata, task
 

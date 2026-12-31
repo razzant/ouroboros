@@ -37,7 +37,7 @@ def _finish(minute, room, task, mark=None, **extra):
     return shared.msg(_ts(minute), "Done.", chat_id=int(room), direction="system", type="task_summary", task_id=task,
                       root_task_id=task, summary_kind="terminal_root_projection", status="completed",
                       outcome_authority="canonical_task_result_after_finalization", terminal_origin="model_final",
-                      **({"read_spans": mark} if mark is not None else {}), **extra)
+                      **{"outcome_phase": "done", **({"read_spans": mark} if mark is not None else {}), **extra})
 
 
 def _mark(room, *spans, **more):
@@ -221,7 +221,7 @@ def test_a_terminal_reader_seals_only_the_rows_it_delivered_across_a_resumed_imp
     older = _finish(2, '1', 'writer01')
     middle = shared.msg(_ts(3), 'Between the terminal rows.', direction='out')
     newer = _finish(4, '1', 'writer01', outcome='finished')
-    unread = shared.msg(_ts(5), 'Outside the read range.')
+    unread = shared.msg(_ts(5), 'Outside the read range.', direction='out')
     store = resume_import_behind_live_rows(tmp_path, monkeypatch, first, older, [middle, newer, unread])
     writer = {**shared.MIND, 'task_id': 'writer01', 'focus': {**shared.MIND['focus'], 'task_id': 'writer01'}}
     page = store.publish_page(room_id='1', text='The opening.', author=writer,
@@ -340,6 +340,32 @@ def test_a_record_is_read_at_one_revision_and_its_windows_never_join_across_two(
     assert store.correct(short, "corrected later", shared.MIND).ok
     read(ctx, call_id="s2", node_id=short, revision=short)
     assert reading.record_of(ctx)["revisions"][short] == short  # the revision the read named, not the current one
+
+
+@pytest.mark.parametrize("kind", ["note", "withdrawn telling"])
+def test_a_node_read_credits_only_the_corrections_it_rendered(tmp_path, monkeypatch, kind):
+    store = ChronicleStore(tmp_path)
+    store.ensure_activated()
+    ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="reader", current_chat_id=1)
+    if kind == "note":
+        ident = store.write_note(room_id="1", task_id="t1", text="Count.", author=shared.MIND).record["id"]
+    else:  # the inactive telling's header has no revision, but its text includes corrections
+        ident = store.publish_telling(room_id="1", rooms={"1": ["row"]}, text="Count.", author=shared.MIND).record["id"]
+        assert store.decide(ident, False, shared.MIND, "withdrawn").ok
+    first = store.correct(ident, "Twelve.", shared.MIND).record["id"]
+    targeting = ChronicleStore.targeting
+
+    def changed(self, *args, **kwargs):
+        history = targeting(self, *args, **kwargs)
+        assert store.correct(ident, "Thirteen.", shared.MIND, expected_revision=first).ok
+        return history
+
+    with monkeypatch.context() as race:
+        race.setattr(ChronicleStore, "targeting", changed)
+        text = read(ctx, node_id=ident)
+    assert "Twelve." in text and "Thirteen." not in text and reading.record_of(ctx)["revisions"][ident] == first
+    original = read(ctx, call_id="original", node_id=ident, revision=ident)
+    assert "Twelve." not in original and "Thirteen." not in original and reading.record_of(ctx)["revisions"][ident] == ident
 
 
 def test_a_start_that_counts_its_older_pages_still_credits_the_accounts_and_pages_it_drew_whole():
@@ -859,7 +885,7 @@ def test_each_stamped_fold_keeps_its_sentence_and_sealing_its_finish_keeps_its_r
     # Drawn as the newest fold's line and one count line for the earlier ones, with their reader.
     assert "«The second question settled.»: 1 words read and folded" in text
     assert "«The first question settled.»: 1 words" not in text and text.count("words read and folded") == 2
-    assert "1 earlier folds of 1 words read and folded; memory_read(room_id=" in text
+    assert re.search(r"1 earlier folds of 1 words read and folded, \d{4}-\d\d-\d\d \d\d:\d\dZ; memory_read\(room_id=", text)
     from tests.test_memory_room_liveness import seal
     seal(tmp_path, room, fold_one)
     assert [(f["sentence"], f["count"]) for f in _room(_view(tmp_path, MAIN_TASK)[0], room)["folds"]] == expected
@@ -1398,8 +1424,8 @@ def test_a_helper_conversation_page_over_a_note_it_read_alone_is_accepted(tmp_pa
 
 def test_a_fallback_page_never_seals_a_row_of_running_work(tmp_path):
     """F19 through the fallback's real input: a running work's row stays out of the covers; a finished task's row is
-    given through its task's stamp line and sealed as before."""
-    from ouroboros import memory_fallback as mf
+    given through its task's stamp line and sealed as before; my human's message is the mind's to tell and stays open."""
+    from ouroboros import memory_fallback as mf, memory_inventory
 
     _install(tmp_path)
     seed_result(tmp_path, "run1", {"status": "running"})
@@ -1411,10 +1437,13 @@ def test_a_fallback_page_never_seals_a_row_of_running_work(tmp_path):
     entries = [(chat_chain.row_address(row), row, chat_chain.stream_position_of(tmp_path, chat_chain.row_address(row)))
                for row in (owner, summary, live)]
     segment = SimpleNamespace(from_addr=entries[0][0], to_addr=entries[-1][0], rows=entries)
-    draft = mf.build_writer_input(tmp_path, ChronicleStore(tmp_path), mf.FallbackUnit("page", "1", "open:1",
-                                                                                      segment=segment),
-                                  budget_tokens=None)
-    assert draft.covers["rows"] == [entries[0][0]["row_sha256"], entries[1][0]["row_sha256"]]
+    store, unit = ChronicleStore(tmp_path), mf.FallbackUnit("page", "1", "open:1", segment=segment)
+    draft = mf.build_writer_input(tmp_path, store, unit, budget_tokens=None)
+    his, told, running = (address["row_sha256"] for address, _row, _pos in entries)
+    assert draft.covers["rows"] == [told] and owner["text"] not in draft.prompt
+    assert mf._publish(tmp_path, store, unit, draft, {"text": "A report came.", "quotes": []}, {}, {}).ok
+    opened = {address["row_sha256"] for address, _row, _pos in memory_inventory.open_room_rows(tmp_path, "1")}
+    assert {his, running} <= opened and told not in opened
 
 
 def test_owner_rows_whole_in_a_childs_view_count_as_received(tmp_path):

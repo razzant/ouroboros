@@ -382,9 +382,9 @@ def test_checker_digest_ignores_metadata_but_binds_dispatch_credentials():
 _CARRIER_ENDPOINT = 'http://127.0.0.1:19876/carrier-only-sentinel'
 
 def test_claudexor_wire_projects_only_transport_fields(monkeypatch):
-    from ouroboros import llm_claudexor
+    from ouroboros import llm_claudexor, llm_substitution
     target = llm_routing.resolve_target('claudexor::codex=fixture', {})
-    monkeypatch.setattr(llm_claudexor, 'send_account', lambda *a, **kw: ({}, None))
+    monkeypatch.setattr(llm_substitution, 'send_account', lambda *a, **kw: ({}, None))
     messages = [{'role': 'user', 'content': 'complete input'}]
     before = llm_claudexor._request(target, messages, None, {})
     target['capability_route']['dispatch_base_url'] = _CARRIER_ENDPOINT
@@ -416,7 +416,7 @@ def test_transport_scopes_and_client_caches_ignore_metadata_changes(monkeypatch,
             build_request_wire_profile(target, payload, api_surface='chat.completions').fingerprint,
             vision_routing.image_route_scope(target),
             openrouter_cost.binding_for_target({**target, 'provider': 'openrouter'}),
-            client._get_remote_client(target), client._get_async_remote_client(target),
+            client._get_remote_client(target),
         )
 
     before = identities(target)

@@ -11,6 +11,7 @@ import { bindComposerFileTargets, cleanupUploadedAttachments } from './chat_medi
 import { composerText, createComposerAttachments } from './chat_attachments.js';
 import { bindScrollFade } from './scroll_fade.js';
 import { loadChatInputHistory, saveChatInputHistory, sendPanic } from './chat_activity.js';
+import { ownerCommand } from './owner_commands.js';
 import { isPanicFrame } from './panic.js';
 import { clientSurfaceField } from './client_surface.js';
 import { apiClient, apiFetch } from './api_client.js';
@@ -52,7 +53,7 @@ export function composerMarkup() {
     return `
                 <div id="chat-attachment-preview" class="chat-attachment-preview scroll-fade-y scroll-fade-x"></div>
                 <div class="chat-toolbar-row">
-                    ${renderMobileNavToggle({ inComposer: true })}
+                    ${renderMobileNavToggle()}
                     <div class="chat-model-mode" id="chat-model-mode"></div>
                     <div class="chat-subagents-mode" id="chat-subagents-mode"></div>
                     <div class="chat-context-mode" id="chat-context-mode" data-context-mode="max"></div>
@@ -102,6 +103,8 @@ export function createPlusMenu({ button, hostItems = [] }) {
         node.setAttribute('role', 'menuitem');
         node.dataset.plusItem = String(spec.key || '');
         if (spec.title) node.title = String(spec.title);
+        // A chip listed here (composer_chips.js) is described by its skill's answer, or in words it said itself.
+        if (node.dataset.plusItem.startsWith('chip:')) node.setAttribute('data-i18n-skip-attrs', '');
         node.disabled = Boolean(spec.disabled);
         if (spec.icon) {
             const icon = doc.createElement('span');
@@ -133,6 +136,10 @@ export function createPlusMenu({ button, hostItems = [] }) {
             heading.className = 'chat-plus-label';
             heading.setAttribute('aria-hidden', 'true');
             heading.textContent = String(section.label);
+            if (node.dataset.plusSection.startsWith('skill:')) {  // under a skill's name (composer_plus.js), never a word of the page
+                node.setAttribute('data-i18n-skip-attrs', '');
+                heading.setAttribute('data-i18n-authored', '');
+            }
             node.append(heading);
         }
         node.append(...section.items.filter(Boolean).map(item));
@@ -210,7 +217,7 @@ export function createPlusMenu({ button, hostItems = [] }) {
  * says whether the owner's own gesture took the room off its newest row (the phone fold reads it: composer_fold.js).
  */
 export function createComposer({ page, byId, ws, replies, chatSessionId, isMain, chatId, projectId, storeKey,
-    durableDraft = false, refreshState, openSettings = null, onLayout, onSent, readingBack }) {
+    durableDraft = false, refreshState, openSettings = null, onLayout, onSent, readingBack, waiting }) {
     const input = byId('input');
     const sendBtn = byId('send');
     const plusBtn = byId('plus');
@@ -321,7 +328,8 @@ export function createComposer({ page, byId, ws, replies, chatSessionId, isMain,
     });
 
     const releaseFileTargets = bindComposerFileTargets({ page, inputArea: byId('input-area'), input,
-        hint: page.querySelector('.chat-drop-hint'), isMain, stagePendingFiles: attachments.stage });
+        hint: page.querySelector('.chat-drop-hint'), isMain, stagePendingFiles: attachments.stage,
+        paste: { onPasting: holdForPaste, onFailure: sendFailed, insertText: (...args) => composer.insertAtCursor(...args) } });
 
     const inputHistory = loadChatInputHistory(sessionStorage, CHAT_INPUT_HISTORY_KEY);
     let inputHistoryIndex = inputHistory.length;
@@ -448,12 +456,13 @@ export function createComposer({ page, byId, ws, replies, chatSessionId, isMain,
                 uploadedAttachments = await attachments.upload(() => !stopped() && ws.ws?.readyState === WebSocket.OPEN, files);
             } catch (e) {
                 await cleanupUploadedAttachments(e.uploaded || []);
-                if (!stopped()) sendFailed('Upload error: ' + e.message, { felt: true });
+                // What a server answered stays as it said it; the page's own sentence translates.
+                if (!stopped()) sendFailed(fmt('Upload error: {reason}', { reason: e.status === undefined ? { own: e.message } : e.message }), { felt: true });
                 return;  // staged files and their previews remain so the user can retry
             } finally {
                 setSendBusy(false);
             }
-            // Model sees file names; /restart stays exact, bubbles use server views.
+            // Model sees file names; a host command stays exact, bubbles use server views.
             text = composerText(text, uploadedAttachments.map((item) => item.view?.name || item.display_name));
         }
         if (!text) return;
@@ -512,25 +521,42 @@ export function createComposer({ page, byId, ws, replies, chatSessionId, isMain,
     // Send mode lives on DOM so CSS and click/Enter share one source.
     const sendGroup = page.querySelector('.chat-send-group');
 
+    // Send waits while this draft is on its way, or while an image pasted into it is still being read; the send's own
+    // word is said first. A conversation feature reads the same `data-busy`, so its Talk waits with Send.
+    let sendingWord = '', pasting = false;
     function setSendBusy(busy, label = '') {
-        sendGroup.dataset.busy = busy ? '1' : '0';
-        sendBtn.disabled = busy;
-        if (busy) {
-            sendBtn.textContent = label || 'Sending';
-            sendBtn.title = label || 'Sending';
+        sendingWord = busy ? label || 'Sending' : '';
+        paintSendBusy();
+    }
+    /** A paste is read in a moment: its word stands in the button's present width, so nothing beside it moves (style.css). */
+    function holdForPaste(active) {
+        if (active) sendBtn.style.setProperty('--chat-send-held', `${sendBtn.getBoundingClientRect().width}px`);
+        pasting = active;
+        paintSendBusy();
+    }
+    function paintSendBusy() {
+        const word = sendingWord || (pasting ? 'Pasting' : '');
+        sendGroup.dataset.busy = word ? '1' : '0';
+        sendGroup.dataset.pasting = word === 'Pasting' ? '1' : '0';  // a send under way keeps its own look
+        sendBtn.disabled = Boolean(word);
+        if (word) {
+            sendBtn.textContent = word;
+            sendBtn.title = word;
         } else syncSendWord(true);  // the busy word was this composer's own
     }
 
     // What these words with this staged Reply are sent as, read one way for the Send word and for the send itself:
-    // null for an ordinary message, else the pick of another model made in this window. A slash command is never new
+    // null for an ordinary message, else the pick of another model made in this window. A host command is never new
     // work, and a Reply to a work's card or to a row inside it is that work's: it names no choice. Any other Reply is
     // `quoted`: only the host knows whether its row belongs to a work (`message_ingress.new_work_choice`), so it
     // names the choice and the host gives it to that work, or starts the new work when the row is a plain quote.
+    // A letter's part is quoted too: its `task_id` is the work that wrote it, where a jump goes, maybe ended since.
     function newWorkFor(text, ref) {
         const picked = ownerControls?.model?.newWork.armed() || null;
-        if (!picked || text.trimStart().startsWith('/')) return null;
+        if (!picked || ownerCommand(text)) return null;
         if (!ref) return { ...picked, quoted: false };
-        return ref.task_id || String(ref.address || '').startsWith('task:') ? null : { ...picked, quoted: true };
+        const ofWork = !ref.letter_part && (ref.task_id || String(ref.address || '').startsWith('task:'));
+        return ofWork ? null : { ...picked, quoted: true };
     }
     // Send says `New task` only where that is certain; a Reply the host still has to place keeps `Send` and says both
     // outcomes in the empty field and the button's name. A pick another window overtook promises nothing: the press
@@ -551,7 +577,9 @@ export function createComposer({ page, byId, ws, replies, chatSessionId, isMain,
         const face = sendBtn.textContent;
         if (retake || !face || SEND_WORDS.some((own) => shows(sendBtn, face, own))) {
             if (!shows(sendBtn, face, word)) sendBtn.textContent = word;
-            const title = sure ? fmt('Send as a new task on {model}', { model: picked.model })
+            const title = picked?.rules ? (sure ? tr('chat.send_new_by_rules', 'Send as a new task under your model rules')
+                : tr('chat.send_reply_by_rules', 'Send the Reply: its work takes it, or it starts a new task under your model rules'))
+                : sure ? fmt('Send as a new task on {model}', { model: picked.model })
                 : picked ? fmt('Send the Reply: its work takes it, or it starts a new task on {model}', { model: picked.model }) : 'Send message';
             if (!shows(sendBtn, sendBtn.title, title)) sendBtn.title = title;
         }
@@ -570,7 +598,7 @@ export function createComposer({ page, byId, ws, replies, chatSessionId, isMain,
     ownerControls = createComposerOwnerControls({ row: page.querySelector('.chat-toolbar-row'), box: page, byId, apiFetch, showToast,
         projectId, chatId, saveEffortRange: apiClient.ownerEffortRange,
         saveSubagentsMode: apiClient.ownerSubagentsMode, saveChatModel: apiClient.ownerChatModel,
-        openSettings: (tab) => openSettings?.(tab), refreshState, onLayout, readingBack,
+        openSettings: (tab) => openSettings?.(tab), refreshState, onLayout, readingBack, waiting,
         modelDeps: { onNewWork: () => syncSendWord() } });
 
     // Rooms outside the bounded sidebar still read their settings.
@@ -629,15 +657,16 @@ export function createComposer({ page, byId, ws, replies, chatSessionId, isMain,
         focus: () => input.focus({ preventScroll: true }),
         getDraft: () => input.value,
         invalidateDraft: changeComposition,
-        /** Whether the composer took the words. `quiet`: nobody pressed for it (a refused message's words coming
-         *  back), so only an empty composer takes them and one that cannot says nothing. */
+        /** Whether the composer took the words, with the quote (`ref`) that comes back beside them. `quiet`: nobody
+         *  pressed for it (a refused message's words coming back), so only an empty composer takes them and one that
+         *  cannot says nothing. */
         prepareNewMessage(words, ref, { quiet = false } = {}) {
             // A delivery doubt never borrows a draft's quote or files, or appends typed words under its own quote.
-            if (sendBtn.disabled || attachments.count || replies.echoRow() || ((ref?.excerpt || quiet) && input.value)) {
+            if (sendBtn.disabled || attachments.count || replies.echoRow() || ((ref || quiet) && input.value)) {
                 if (!quiet) showToast(tr('chat.send_as_new_draft', 'Finish or clear the current draft before using Send as new.'), 'info');
                 return false;
             }
-            if (ref?.excerpt) replies.start(ref);
+            if (ref) replies.start(ref);
             const draft = input.value.trimEnd();
             composer.setDraft(draft ? `${draft}\n\n${words}` : words);
             composer.focus();
@@ -649,18 +678,19 @@ export function createComposer({ page, byId, ws, replies, chatSessionId, isMain,
             onInput();
             input.dispatchEvent?.(new Event('change', { bubbles: true }));
         },
-        /** Insert words at the caret, replacing a selection, and leave the caret after them in the focused field, its
-         *  line in sight: words put in mid-draft push it down past the field's end, where no edit of the reader's
-         *  own would leave it. */
-        insertAtCursor(text) {
+        /** Insert words at the caret, or at the place the caller kept (`start`, `end`), replacing what is selected there,
+         *  and leave the caret after them in the focused field, its line in sight: words put in mid-draft push it down
+         *  past the field's end, where no edit of the reader's own would leave it. `focus: false` only adds them to the
+         *  draft: the cursor is in use elsewhere, and an older WebKit moves it here with any selection set in the field. */
+        insertAtCursor(text, { start = input.selectionStart ?? input.value.length, end = input.selectionEnd ?? start, focus = true } = {}) {
             const words = String(text ?? '');
-            const start = input.selectionStart ?? input.value.length;
-            const end = input.selectionEnd ?? start;
             input.value = input.value.slice(0, start) + words + input.value.slice(end);
-            input.focus({ preventScroll: true });
-            input.setSelectionRange(start + words.length, start + words.length);
+            if (focus) {
+                input.focus({ preventScroll: true });
+                input.setSelectionRange(start + words.length, start + words.length);
+            }
             onInput();
-            revealCaret(input);
+            if (focus) revealCaret(input);
             input.dispatchEvent?.(new Event('change', { bubbles: true }));
         },
         // After a send, once the feed shows it: the emptied field's height and the room's dock.
@@ -699,8 +729,11 @@ export function createComposer({ page, byId, ws, replies, chatSessionId, isMain,
         refuseNewWork(id) { ownerControls.model?.newWork.refused(id); },
         /** The owner gave up that message's unconfirmed copy: the choice it named waits for a message again. */
         releaseNewWork(id) { ownerControls.model?.newWork.released(id); },
-        // Unsendable client-side state: staged File objects or an upload in flight.
-        hasPendingWork: () => attachments.count > 0 || attachments.busy,
+        /** Stage files as Attach file does: shown as the draft's badges, uploaded on Send (a window's crop,
+         *  window_preview.js). */
+        stageFiles: (files) => attachments.stage(Array.from(files || [])),
+        // Unsendable client-side state: a pasted image still read, staged File objects or an upload in flight.
+        hasPendingWork: () => pasting || attachments.count > 0 || attachments.busy,
         destroy() {
             destroyed = true;
             clearFailure();

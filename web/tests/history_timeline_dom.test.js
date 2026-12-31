@@ -2,15 +2,17 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { bindLiveCardTimeline, buildTimelineItemHtml, selectionInside } from '../modules/chat_activity.js';
 import { createLiveCardTimelineRenderer, createTimelineAnchors, timelineScroll, updateLiveTimelineItem } from '../modules/chat_render_batch.js';
-import { historyNodeIsHeld, historyStamps, mergeHistoricalTimelineItem } from '../modules/chat_history_replay.js';
+import { copiedAnswer, historyNodeIsHeld, historyStamps, mergeHistoricalTimelineItem } from '../modules/chat_history_replay.js';
 import { lineReplyFields } from '../modules/chat_row_placement.js';
 import { createChatStatus } from '../modules/chat_status.js';
 import { delegatedLineView, reconcileDelegatedItems } from '../modules/delegated_activity.js';
 import { batch, measure } from '../modules/layout_batch.js';
 import { createRemoteSessions } from '../modules/remote_sessions.js';
+import { readLineFull } from '../modules/settled_card.js';
 import { notifyRetainedSelectionReleased } from '../modules/selection_lifecycle.js';
 import { createTaskMaps } from '../modules/task_map.js';
 import { installDom, restoreDom } from './chat_dom_fixture.js';
+import { drawn } from './helpers/shared_parts.js';
 
 // A real tree (including text nodes), with explicit removal effects on focus.
 // The injected renderer builds JSON trees so this fixture needs no HTML parser.
@@ -151,7 +153,7 @@ test(`a live ${kind} retains its physical page and exact row through canonical a
         card.matches = () => false;
         card.getBoundingClientRect = () => box(-messages.scrollTop, 1200);
         card.getClientRects = () => [card.getBoundingClientRect()];
-        card.querySelectorAll = () => f.record.timelineEl.children;
+        card.querySelectorAll = selector => (String(selector).split(',').some(s => s.trim() === '.chat-live-line') ? f.record.timelineEl.children : []);
         f.record.timelineEl.querySelectorAll = selector => selector === '.chat-live-line' ? f.record.timelineEl.children : [];
         card.parentElement = messages;
         f.record.timelineEl.parentElement = card;
@@ -280,17 +282,23 @@ test('collapsed subagent defers DOM writes and reconciles when opened', () => {
     assert.equal(f.record._timelineDirty, false);
 });
 
+// A delegated row as the card draws it: its words over a source link, or its folded slot.
+const delegatedRow = (item) => {
+    const view = item.activity && delegatedLineView(item);
+    const attrs = { 'data-live-line-key': item.lineKey };
+    if (view?.hidden) return JSON.stringify(['DIV', { ...attrs, hidden: '' }]);
+    const said = view?.parts.map(part => part.text + (part.answer && !part.answer.folded ? ' (open)' : '')).join('');
+    const count = view?.technical?.count;
+    const shown = said ? said + (count ? `×${count}` : '') : item.headline;
+    return JSON.stringify(['DIV', attrs, [['P', {}, [text(shown)]], ['A', {}, [text('Read source')]]]]);
+};
 for (const hold of ['selection', 'focus', 'retained selection']) {
 test(`an older delegated fragment leaves the mounted completion under ${hold} until release`, async t => {
     const words = 'Exact completed words';
     let renders = 0, retained = null;
     const f = rendererFixture({ retainedRanges: () => retained, buildTimelineItemHtml(item) {
         renders += 1;
-        const view = item.activity && delegatedLineView(item);
-        const attrs = { 'data-live-line-key': item.lineKey };
-        if (view?.hidden) return JSON.stringify(['DIV', { ...attrs, hidden: '' }]);
-        const shown = view?.parts.map(part => part.text).join('') || item.headline;
-        return JSON.stringify(['DIV', attrs, [['P', {}, [text(shown)]], ['A', {}, [text('Read source')]]]]);
+        return delegatedRow(item);
     } });
     const feed = new EventTarget();
     feed.ownerDocument = f.doc;
@@ -358,13 +366,378 @@ test(`an older delegated fragment leaves the mounted completion under ${hold} un
 });
 }
 
+// One live frame of a run, drawn as chat.js draws it, or a page of its history, and the words its rows show.
+function liveRun(f) {
+    const { record } = f;
+    const summarize = (parts, technical, from) => {
+        const through = (parts.at(-1)?.[3]?.last_seq ?? parts.at(-1)?.[0] ?? from - 1) + technical;
+        return { phase: 'working', headline: 'Count', dedupeKey: `delegated:run-1:${from}`, activity: { run_id: 'run-1',
+            after_seq: from - 1, through_seq: through, source: { kind: 'run_events', read_through: through, events: through - from + 1 },
+            parts: parts.map(([seq, words, speech, typed]) => ({ kind: 'message', actor: 'claude/a01', text: words, seq, last_seq: seq, speech, ...typed })),
+            ...(technical && { technical: { count: 1, labels: [['Edit', 1]], seqs: [[through, through]] } }) } };
+    };
+    const hear = (parts, technical = 0, from = parts[0][0]) => {
+        const summary = summarize(parts, technical, from);
+        const { timelineUpdate } = updateLiveTimelineItem(record, summary,
+            { ts: '12:00', rawTs: `2026-12-15T00:00:0${from}Z`, syntheticKey: summary.dedupeKey, headline: summary.headline });
+        if (timelineUpdate === 'render') f.renderLiveCardTimeline(record);
+        else f.appendTimelineItem(record.items.at(-1), record);
+    };
+    const page = (offset, parts, technical = 0, from = parts[0][0]) => {
+        mergeHistoricalTimelineItem(record, summarize(parts, technical, from), { history_id: `progress:${offset}`,
+            history_position: { source: 'progress', offset }, ts: `2026-12-15T00:00:0${offset}Z` }, '12:00');
+        f.renderLiveCardTimeline(record);
+    };
+    // A page leaves with the rows it drew: a folded slot bears no address and stays for the next paint.
+    const leave = (offset) => {
+        const { lineKey } = record.items.find(item => item.historyId === `progress:${offset}`);
+        record.timelineEl.children.find(node => node.dataset.liveLineKey === lineKey && !node.hasAttribute('hidden'))?.remove();
+        record.items = record.items.filter(item => item.lineKey !== lineKey);
+        f.renderLiveCardTimeline(record);
+    };
+    // A helper's closed card draws nothing until it opens.
+    const closed = (arrive) => {
+        [record.isSubagent, record.root.dataset.expanded] = [true, '0'];
+        arrive();
+        record.root.dataset.expanded = '1';
+        f.renderLiveCardTimeline(record);
+    };
+    const shown = () => record.timelineEl.children.filter(node => !node.hasAttribute('hidden'))
+        .map(node => node.firstElementChild.childNodes[0].nodeValue);
+    const together = (arrive) => f.replayTimelines(arrive, () => {}), project = () => reconcileDelegatedItems(record);
+    return { hear, page, leave, closed, together, project, shown };
+}
+
+// Live, the text that joins two drafts (`speech.joined`) changes rows the reader may hold: it takes the words of the second
+// one's row, or completes the first one's in the frame that brings the second. A page back from hiding draws its frames at once.
+for (const hold of ['', 'selection', 'focus', 'retained selection']) {
+for (const [change, { count = 0, own = false, kept = false }] of [["takes the second one's row", {}],
+    ["takes the second one's row with its count", { count: 1 }], ["completes the first one's row", { own: true }],
+    ["completes the first one's row, drawn with a later frame", { own: true, kept: true }]]) {
+test(`a live text joining two drafts ${change}${hold && `, held by ${hold}, once it is let go; what follows it shows at once`}`, async t => {
+    let retained = null, selected = null;
+    const f = rendererFixture({ retainedRanges: () => retained, buildTimelineItemHtml: delegatedRow });
+    const feed = Object.assign(new EventTarget(), { ownerDocument: f.doc });
+    t.after(f.bindHeldTimelines(feed, () => true));
+    const { record } = f, { hear, shown } = liveRun(f);
+    const second = [2, ' Part two.', { key: 'two', op: 'fragment' }];
+    hear([[1, 'Part one.', { key: 'one', op: 'fragment' }]]);
+    if (!own) hear([second], count);
+    const line = record.timelineEl.lastElementChild, [paragraph, source] = line.children, leaf = paragraph.childNodes[0];
+    const before = shown(), words = leaf.nodeValue;
+    f.doc.getSelection = () => selected;
+    f.doc.createRange = () => ({ setStart() {}, setEnd() {}, collapsed: false, intersectsNode: node => node.contains(leaf) });
+    if (hold === 'selection') selected = { isCollapsed: false, rangeCount: 1, getRangeAt: () => ({ startContainer: leaf,
+        endContainer: leaf, startOffset: 0, endOffset: 5, intersectsNode: node => node.contains(leaf) }) };
+    if (hold === 'retained selection') retained = [[leaf, 0, leaf, 5]];
+    if (hold === 'focus') source.focus();
+
+    const arrive = () => {
+        hear([...(own ? [second] : []), [4, 'Part one. Part two.', { key: 'one', op: 'complete', joined: ['one', 'two'] }]]);
+        for (const [seq, piece] of [[5, 'Rea'], [6, 'ding'], [7, ' on.']]) hear([[seq, piece, { key: 'three', op: 'fragment' }]]);
+        hear([[8, 'Bash failed.', undefined, { kind: 'problem', label: 'Bash' }]]);
+        hear([[9, 'Done.', undefined, { final: true }]]);
+    };
+    if (kept) f.replayTimelines(arrive, () => {});
+    else arrive();
+    const later = ['Reading on.', 'Bash failed.', 'Done.'], joined = ['Part one. Part two.', ...(count ? ['Count'] : []), ...later];
+    assert.deepEqual(shown(), hold ? [...before, ...later] : joined, 'a held row keeps its words, said nowhere else meanwhile');
+    if (!hold) return;
+    assert.deepEqual([leaf.isConnected, leaf.nodeValue, f.doc.activeElement], [true, words, hold === 'focus' ? source : null]);
+
+    selected = retained = f.doc.activeElement = null;
+    if (hold === 'retained selection') notifyRetainedSelectionReleased(f.doc);
+    else (hold === 'focus' ? feed : f.doc).dispatchEvent(new Event(hold === 'focus' ? 'focusout' : 'selectionchange'));
+    await Promise.resolve();
+    assert.deepEqual(shown(), joined, 'let go, the rows read as if nobody had held them');
+    assert.equal(line.hasAttribute('hidden'), !count && !own);
+});
+}
+}
+
+test('a row said while another is held goes on changing until the reader holds it too', () => {
+    let selected = null;
+    const f = rendererFixture({ buildTimelineItemHtml: delegatedRow }), { hear, shown } = liveRun(f);
+    f.doc.getSelection = () => selected;
+    hear([[1, 'One.', { key: 'one', op: 'fragment' }]]);
+    hear([[2, ' Two.', { key: 'two', op: 'fragment' }]]);
+    f.record.timelineEl.lastElementChild.lastElementChild.focus();
+    hear([[3, 'One. Two.', { key: 'one', op: 'complete', joined: ['one', 'two'] }]]);
+    hear([[4, 'Thr', { key: 'three', op: 'fragment' }]]);
+    hear([[5, 'ee.', { key: 'three', op: 'fragment' }], [6, ' Four.', { key: 'four', op: 'fragment' }]]);
+    assert.deepEqual(shown(), ['One.', ' Two.', 'Three.', ' Four.']);
+    const leaf = f.record.timelineEl.children[3].firstElementChild.childNodes[0];
+    selected = { isCollapsed: false, rangeCount: 1, getRangeAt: () => ({ startContainer: leaf, endContainer: leaf,
+        startOffset: 0, endOffset: 5, intersectsNode: node => node.contains(leaf) }) };
+    hear([[7, 'Three. Four.', { key: 'three', op: 'complete', joined: ['three', 'four'] }]]);
+    hear([[8, 'Five.', { key: 'five', op: 'fragment' }]]);
+    assert.deepEqual([leaf.isConnected, ...shown()], [true, 'One.', ' Two.', 'Three.', ' Four.', 'Five.']);
+
+    selected = f.doc.activeElement = null;
+    f.renderLiveCardTimeline(f.record);
+    assert.deepEqual(shown(), ['One. Two.', 'Three. Four.', 'Five.']);
+});
+
+// The reader holds `A B `, the text that joined a draft of an older page, while C begins the next reply. The older page and
+// what the run says then change no row he has seen: what a row shows leaves it for another only once the held one is let go.
+const piece = (seq, words, key, typed) => [seq, words, { key, op: 'fragment' }, typed];
+const joins = (seq, words, ...keys) => [seq, words, { key: keys[0], op: 'complete', joined: keys }];
+const codex = { actor: 'codex/a01' };
+const selectionOf = (nodes) => ({ isCollapsed: false, rangeCount: 1, removeAllRanges() {}, addRange() {}, getRangeAt: () => ({
+    startContainer: nodes[0], endContainer: nodes.at(-1), startOffset: 0, endOffset: 1,
+    intersectsNode: node => nodes.some(line => line.contains(node) || node.contains(line)) }) });
+// The same arrivals beside a held row (focused, or a list of rows selected) and with nobody holding one, then that row let go.
+const underHold = (draw, row, arrive, held, free) => {
+    for (const hold of [true, false]) {
+        const f = rendererFixture({ buildTimelineItemHtml: delegatedRow }), run = liveRun(f);
+        let selected = null;
+        f.doc.getSelection = () => selected;
+        f.doc.createRange = () => ({ setStart() {}, setEnd() {} });
+        draw(run);
+        const lines = f.record.timelineEl.children;
+        if (hold && Array.isArray(row)) selected = selectionOf(row.map(index => lines[index]));
+        else if (hold) lines[row].lastElementChild.focus();
+        arrive(run);
+        assert.deepEqual(run.shown(), hold ? held : free);
+        f.doc.activeElement = selected = null;
+        f.renderLiveCardTimeline(f.record);
+        assert.deepEqual(run.shown(), free, 'let go, the rows read as if nobody had held them');
+    }
+};
+for (const [name, { first = () => {}, then, held, free }] of Object.entries({
+    'words said since stay when a text joins them to held ones': {
+        then({ hear }) { hear([piece(5, 'D ', 'd')]); hear([joins(6, 'C D ', 'c', 'd')]); },
+        held: ['A B ', 'C ', 'D '], free: ['A B ', 'C D '] },
+    'words said since stay when a text joins them to held ones, though others in their row begin alike': {
+        then({ hear }) { hear([piece(5, 'D ', 'd'), piece(6, 'D too ', 'g', codex)]); hear([joins(7, 'C D ', 'c', 'd')]); },
+        held: ['A B ', 'C ', 'D D too '], free: ['A B ', 'C D ', 'D too '] },
+    'words that first come with the text joining them to held ones wait': {
+        then({ hear }) { hear([piece(5, 'D ', 'd'), joins(6, 'C D ', 'c', 'd')]); },
+        held: ['A B ', 'C '], free: ['A B ', 'C D '] },
+    'the reply after a held one goes on growing': {
+        then({ hear }) { hear([piece(5, 'D ', 'c'), piece(6, 'Rea', 'e')]); hear([piece(7, 'ding', 'e')]); hear([piece(8, ' on.', 'e')]); },
+        held: ['A B ', 'C ', 'Reading on.'], free: ['A B ', 'C D ', 'Reading on.'] },
+    'words said since stay when a lost frame comes back before them': {
+        then({ hear }) { hear([piece(6, 'E ', 'c')]); hear([piece(5, 'D ', 'c')]); },
+        held: ['A B ', 'C ', 'E '], free: ['A B ', 'C D E '] },
+    'words said since stay when another reader projects the frame that takes them before the paint': {
+        then({ hear, together, project }) { hear([piece(6, 'E ', 'c')]); together(() => { hear([piece(5, 'D ', 'c')]); project(); }); },
+        held: ['A B ', 'C ', 'E '], free: ['A B ', 'C D E '] },
+    'a draft said since settles to its whole text at once, and waits with one that corrects it': {
+        then({ hear }) {
+            for (const [seq, draft, whole] of [[5, 'D ', 'D'], [7, 'E ', 'F']]) {
+                hear([piece(seq, draft, draft)]);
+                hear([[seq + 1, whole, { key: draft, op: 'complete' }]]);
+            }
+        },
+        held: ['A B ', 'C ', 'D', 'E '], free: ['A B ', 'C ', 'D', 'F'] },
+    'a count said since stays when the held row before it gives its words away': {
+        first({ hear }) { hear([piece(5, 'D ', 'd')], 1); },
+        then({ hear }) { hear([], 1, 7); hear([joins(8, 'C D ', 'c', 'd')]); },
+        held: ['A B ', 'C ', 'D ×1', 'Count'], free: ['A B ', 'C D ', 'Count'] },
+    'a cut preview said since stays whole when an older read of its beginning waits': {
+        then({ hear, page }) {
+            hear([piece(5, 'D E F…', 'd', { last_seq: 7, cuts: [[6, 2], [7, 4]], truncated: true })]);
+            page(2, [piece(5, 'D E ', 'd', { last_seq: 6, cuts: [[6, 2]] })]);
+        },
+        held: ['A B ', 'C ', 'D E F…'], free: ['A B ', 'D E ', 'C ', 'F…'] },
+    // The space read alone beside D shows nothing yet: what it begins later takes neither D's place in the row nor the count's.
+    'words said since stay when a text joins them to held ones and a space beside them begins another': {
+        then({ hear }) {
+            hear([piece(5, 'D ', 'd'), piece(6, ' ', 'f', codex)]);
+            hear([joins(7, 'C D ', 'c', 'd'), piece(8, 'FF', 'f', codex)]);
+        },
+        held: ['A B ', 'C ', 'D '], free: ['A B ', 'C D ', ' FF'] },
+    'words said since stay when a lost frame comes back with the text a space beside them begins': {
+        then({ hear, together }) {
+            hear([piece(6, 'D ', 'c'), piece(7, ' ', 'f')]);
+            together(() => { hear([piece(5, 'X ', 'c')]); hear([piece(8, 'F ', 'f')]); });
+        },
+        held: ['A B ', 'C ', 'D '], free: ['A B ', 'C X D ', ' F '] },
+    'a count said since stays when a page that says it first comes with the text a space beside it begins': {
+        then({ hear, page, together }) {
+            hear([piece(5, 'D ', 'd'), piece(6, ' ', 'f')], 1);
+            together(() => { page(4, [], 1, 7); hear([piece(8, 'F ', 'f')]); });
+        },
+        held: ['A B ', 'C ', 'D ×1'], free: ['A B ', 'C ', 'Count', 'D  F '] },
+    'an answer said since stays open when a page brings an earlier message of its author': {
+        then({ hear, page }) { hear([[6, 'Done.', undefined, { ...codex, final: true }]]); page(5, [[5, 'Note.', undefined, codex]]); },
+        held: ['A B ', 'C ', 'Done. (open)'], free: ['A B ', 'C ', 'Note.', 'Done.'] },
+})) {
+test(`beside a held row ${name}`, () => underHold((run) => {
+    run.hear([piece(2, 'B ', 'b')]);
+    run.hear([joins(3, 'A B ', 'a', 'b')]);
+    run.hear([piece(4, 'C ', 'c')]);
+    first(run);
+}, 0, (run) => { run.page(1, [piece(1, 'A ', 'a')]); then(run); }, held, free));
+}
+
+// A plain frame projects the rows before their paint. An earlier piece of a draft, lost live and back since, gives its words to
+// the new row: the held one may only grow, and what stood beside it is what the last paint drew, also when several frames come at once.
+const twoDrafts = ({ hear }) => { hear([piece(1, 'A ', 'a')]); hear([piece(4, 'D ', 'd')]); };
+test('a held row grows with its draft and keeps its words when an earlier piece comes back', () => {
+    underHold(twoDrafts, 1, ({ hear }) => hear([piece(5, 'E ', 'd')]), ['A ', 'D E '], ['A ', 'D E ']);
+    underHold(twoDrafts, 1, ({ hear }) => hear([piece(3, 'C ', 'd')]), ['A ', 'D '], ['A ', 'C D ']);
+});
+
+test('frames drawn together leave the rows beside a held one as they were drawn', () => underHold(twoDrafts, 0,
+    ({ hear, together }) => together(() => { hear([piece(3, 'C ', 'd')]); hear([joins(5, 'A C D ', 'a', 'd')]); }),
+    ['A ', 'D '], ['A C D ']));
+
+test('an older page whose text says the held words again waits, though the run said that text later', () => {
+    const f = rendererFixture({ buildTimelineItemHtml: delegatedRow }), { page, shown } = liveRun(f);
+    f.doc.getSelection = () => null;
+    page(9, [piece(1, 'A ', 'a')]);  // a frame lost live, delivered again at the run's end
+    f.record.timelineEl.firstElementChild.lastElementChild.focus();
+    page(2, [piece(2, 'B ', 'b'), joins(3, 'A B ', 'a', 'b')]);
+    assert.deepEqual(shown(), ['A ']);
+    f.doc.activeElement = null;
+    f.renderLiveCardTimeline(f.record);
+    assert.deepEqual(shown(), ['A B ']);
+});
+
+// Pages leave and come back beside a held row. What stands frozen still shows the words of a page that left.
+const twoTexts = ({ page }) => {
+    page(2, [piece(2, 'B ', 'b')]);
+    page(3, [joins(3, 'A B ', 'a', 'b')]);
+    page(5, [piece(5, 'C ', 'c')]);
+    page(6, [piece(6, 'D ', 'd')]);
+    page(7, [joins(7, 'C D ', 'c', 'd')]);
+};
+const older = ({ page }) => page(1, [piece(1, 'A ', 'a')]), back = ({ page }) => page(6, [piece(6, 'D ', 'd')]);
+test('a page back beside a held row waits while a row still shows its words, though the page that joined them is away', () =>
+    underHold(twoTexts, 0, (run) => { older(run); run.leave(7); run.leave(6); back(run); }, ['A B ', 'C D '], ['A B ', 'C ', 'D ']));
+
+// In a closed card a folded slot outlives its page, and the page back finds it under its own key, yet nothing has drawn that row.
+for (const [order, rows, arrive, held, free = held] of [
+    ['after an older page', [0], (run) => { older(run); run.closed(() => { run.leave(6); back(run); }); }, ['A B ', 'C D ']],
+    ['before an older page', [0], (run) => run.closed(() => { run.leave(6); back(run); older(run); }), ['A B ', 'C D ']],
+    ['without the page that joined it, before a live frame and an older page', [0], (run) => run.closed(() => {
+        run.leave(7); run.leave(6); back(run); run.hear([piece(8, 'E ', 'e')]); older(run);
+    }), ['A B ', 'C D ', 'E '], ['A B ', 'C ', 'D ', 'E ']],
+    ['under a selection across its slot', [2, 3, 4], (run) => run.closed(() => { run.leave(6); back(run); }), ['A B ', 'C D ']],
+    ['under a selection across its slot, before a live frame', [2, 3, 4], (run) => run.closed(() => {
+        run.leave(6); back(run); run.hear([piece(8, 'E ', 'e')]);
+    }), ['A B ', 'C D ', 'E ']],
+]) test(`a page back in a closed card ${order} says no words twice when the card opens`, () => underHold(twoTexts, rows, arrive, held, free));
+
+// The child's own answer takes the report off the host's line, and gives it back when it leaves with its page
+// (chat_history_replay.js shownLine). The card draws both together.
+for (const hold of ['', 'toggle', 'selection', 'focus', 'retained selection']) {
+test(`the host's copy of a report leaves when the answer joins it and returns when it goes${hold && `, under ${hold}`}`, async t => {
+    let retained = null;
+    const f = rendererFixture({ retainedRanges: () => retained, buildTimelineItemHtml(item, record) {
+        const open = record.expandedLineKeys.has(item.lineKey);
+        const words = !open ? 'Closed' : copiedAnswer(item, record) ? 'Trace' : item.said || 'Report';
+        return JSON.stringify(['DIV', { 'data-live-line-key': item.lineKey, 'data-expanded': open ? '1' : '0' }, [
+            ['DIV', { role: 'button' }, [text(item.lineKey)]],
+            ['DIV', { class: 'body' }, [['P', {}, [text(words)]], ['A', {}, [text('Read source')]]]]]]);
+    } });
+    const feed = new EventTarget();
+    feed.ownerDocument = f.doc;
+    t.after(f.bindHeldTimelines(feed, () => true));
+    const { record } = f, notice = { lineKey: 'notice', report: { copied: '1:final' } }, answer = { lineKey: 'answer', finalKey: '1:final' };
+    record.isSubagent = true;
+    record.items.push(notice);
+    record.expandedLineKeys.add('notice');
+    f.appendTimelineItem(notice, record);
+    const line = record.timelineEl.firstElementChild, [toggle, body] = line.children, [paragraph, source] = body.children;
+    const leaf = paragraph.childNodes[0], held = ['selection', 'focus', 'retained selection'].includes(hold);
+    let selecting = false;
+    f.doc.getSelection = () => selecting ? { isCollapsed: false, rangeCount: 1,
+        getRangeAt: () => ({ startContainer: leaf, endContainer: leaf, startOffset: 0, endOffset: 5,
+            intersectsNode: node => node.contains(leaf) }) } : null;
+    f.doc.createRange = () => ({ setStart() {}, setEnd() {}, collapsed: false, intersectsNode: node => node.contains(leaf) });
+    const take = () => {
+        selecting = hold === 'selection';
+        if (hold === 'retained selection') retained = [[leaf, 0, leaf, 5]];
+        if (hold === 'toggle') toggle.focus();
+        if (hold === 'focus') source.focus();
+    };
+    const letGo = async () => {
+        selecting = false;
+        retained = f.doc.activeElement = null;
+        if (hold === 'retained selection') notifyRetainedSelectionReleased(f.doc);
+        else (hold === 'focus' ? feed : f.doc).dispatchEvent(new Event(hold === 'focus' ? 'focusout' : 'selectionchange'));
+        await Promise.resolve();
+    };
+    const shown = () => record.timelineEl.children.map(node => node.children[1].firstElementChild.childNodes[0].nodeValue);
+
+    take();
+    record.items.push(answer);
+    f.appendTimelineItem(answer, record);
+    assert.deepEqual(shown(), [held ? 'Report' : 'Trace', 'Report'], 'the answer opens where its copy was open');
+    assert.equal(record.timelineEl.firstElementChild, line);
+    if (hold === 'toggle') assert.equal(f.doc.activeElement, toggle, 'the row in focus is no hold on its body');
+    if (hold === 'focus') assert.equal(f.doc.activeElement, source);
+    assert.equal(leaf.isConnected, true);
+    await letGo();
+    assert.deepEqual(shown(), ['Trace', 'Report'], 'once let go, the report is said once');
+    assert.equal(record.timelineEl.firstElementChild, line);
+
+    // Without the answer the notice says the report again: words the reader holds in it wait for that until they are let go.
+    take();
+    record.items.pop();
+    f.renderLiveCardTimeline(record);
+    assert.deepEqual(shown(), [held ? 'Trace' : 'Report']);
+    if (hold === 'toggle') assert.equal(f.doc.activeElement, toggle);
+    if (hold === 'focus') assert.equal(f.doc.activeElement, source);
+    notice.said = 'Newer report';
+    f.patchTimelineItemAt(notice, record);
+    assert.deepEqual(shown(), [held ? 'Trace' : 'Newer report'], 'another frame of the notice waits too');
+    assert.equal(leaf.isConnected, true);
+    await letGo();
+    assert.deepEqual(shown(), ['Newer report'], 'let go, the notice says what is true now');
+    assert.equal(record.timelineEl.firstElementChild, line);
+
+    // Gone and back while its words are held, the answer leaves nothing owed; with it, once more only it says the report.
+    record.items.push(answer);
+    f.appendTimelineItem(answer, record);
+    assert.deepEqual(shown(), ['Trace', 'Report']);
+    take();
+    record.items.pop();
+    f.renderLiveCardTimeline(record);
+    record.items.push(answer);
+    f.appendTimelineItem(answer, record);
+    assert.deepEqual(shown(), ['Trace', 'Report']);
+    await letGo();
+    assert.deepEqual(shown(), ['Trace', 'Report']);
+    assert.equal(record.timelineEl.firstElementChild, line);
+});
+}
+
+test('the reader\'s own press closes a notice row whose copy a selection still holds', () => {
+    const f = rendererFixture({ buildTimelineItemHtml(item, record) {
+        const open = record.expandedLineKeys.has(item.lineKey);
+        return JSON.stringify(['DIV', { 'data-live-line-key': item.lineKey, 'data-expanded': open ? '1' : '0' }, [
+            ['DIV', { role: 'button' }, [text('row')]], ['DIV', {}, [text(!open ? 'Done' : copiedAnswer(item, record) ? 'Trace' : 'Report')]]]]);
+    } });
+    const { record } = f;
+    record.isSubagent = true;
+    record.items.push({ lineKey: 'notice', report: { copied: '1:final' } });
+    record.expandedLineKeys.add('notice');
+    f.renderLiveCardTimeline(record);
+    const line = record.timelineEl.firstElementChild, leaf = line.lastElementChild.childNodes[0];
+    f.doc.getSelection = () => ({ isCollapsed: false, rangeCount: 1, getRangeAt: () => ({ startContainer: leaf, endContainer: leaf,
+        startOffset: 0, endOffset: 3, intersectsNode: node => node.contains(leaf) }) });
+    record.items.push({ lineKey: 'answer', finalKey: '1:final' });
+    f.renderLiveCardTimeline(record);
+    assert.equal(line.lastElementChild.childNodes[0].nodeValue, 'Report', 'the selected words stay');
+    record.expandedLineKeys.delete('notice');
+    f.renderLiveCardTimeline(record);
+    assert.deepEqual([line.dataset.expanded, line.lastElementChild.childNodes[0].nodeValue], ['0', 'Done']);
+});
+
 test('timeline markup uses a selectable accessible header and exact history attribution', (t) => {
     const prior = globalThis.document;
     globalThis.document = { createElement: () => ({ textContent: '', get innerHTML() { return this.textContent; } }) };
     t.after(() => { globalThis.document = prior; });
     const html = buildTimelineItemHtml({ lineKey: 'one', historyId: 'source"1', phase: 'working', headline: '## Title\nNarration', fullHeadline: 'Full title', body: '## Body\nDetails' }, { expandedLineKeys: new Set(), groupId: 'task' });
-    assert.match(html, /<div\s+role="button" tabindex="0"/);
-    assert.doesNotMatch(html, /<button/);
+    const row = drawn(html);
+    const toggle = row.querySelector('[data-live-line-toggle]');
+    assert.ok(toggle?.matches('div[role="button"][tabindex="0"]'));
+    assert.equal(row.querySelector('button'), null);
+    assert.equal(row.querySelector('[data-live-line-read]'), null);
     assert.match(html, /data-history-id="source&quot;1"/);
     assert.match(html, /aria-controls="chat-live-line-body-task-one"/);
     assert.match(html, /Title<\/strong><br>/);
@@ -377,6 +750,33 @@ test('timeline markup uses a selectable accessible header and exact history attr
     assert.doesNotMatch(receipt, /data-history-id/);
     const live = buildTimelineItemHtml({ lineKey: 'live', phase: 'working', headline: 'Live only' }, { expandedLineKeys: new Set(), groupId: 'task' });
     assert.doesNotMatch(live, /history-id/);
+});
+
+test('a refused child detail keeps recovered words and names only the outstanding visible parts', async t => {
+    const reads = [];
+    let response = { ok: false, json: async () => ({ error: 'Reader unavailable' }) };
+    const { prior } = installDom(async url => { reads.push(url); return response; });
+    t.after(() => restoreDom(prior));
+    const report = { attempt: 1, copied: '1:final', result: 'Cut result', trace: 'Cut trace', error: 'Cut error',
+        resultCut: true, traceCut: true, errorCut: true };
+    const item = { report, lineKey: 'notice', fullRef: 'helper', headline: 'Stopped', truncated: true,
+        fullBody: 'Cut result\n\nCut trace\n\nCut error', bodyFormat: 'text', fetchedParts: { trace: 'Complete trace' } };
+    const answer = { finalKey: report.copied };
+    const record = { items: [item, answer], expandedLineKeys: new Set([item.lineKey]) };
+    const render = () => buildTimelineItemHtml(item, record);
+    await readLineFull(item, () => assert.fail('a refused response has no report'));
+    const refused = render();
+    assert.match(refused, /Complete trace[\s\S]*Cut error[\s\S]*The full error details are unavailable\./);
+    assert.doesNotMatch(refused, /saved report|full trace is unavailable|full result is unavailable|Reader unavailable/);
+    assert.match(refused, /data-live-line-read="notice">Show full/);
+
+    record.items.pop();  // after the author's page is released, the notice owes its result as well
+    response = { ok: true, json: async () => ({ task_id: 'helper', task_attempt: 2 }) };
+    await readLineFull(item, () => assert.fail('another attempt has no matching report'));
+    const unpaired = render();
+    assert.match(unpaired, /Cut result[\s\S]*Complete trace[\s\S]*The full result is unavailable\. The full error details are unavailable\./);
+    assert.doesNotMatch(unpaired, /saved report|full trace is unavailable/);
+    assert.deepEqual(reads, ['/api/tasks/helper', '/api/tasks/helper']);
 });
 
 test('a pending System note owns a row before save and keeps the pressed node through keyed confirmation', t => {
@@ -477,32 +877,57 @@ test('selection crossing a header is protected even with both endpoints outside'
     assert.equal(selectionInside(el, { isCollapsed: false, rangeCount: 1, getRangeAt: () => ({ intersectsNode: (node) => node === el }) }), true);
 });
 
-test('delegated header activation respects selection, nested controls and one keyboard activation', () => {
-    const handlers = {};
-    let selection = null, calls = 0, stopped = 0, prevented = 0;
-    const line = { dataset: { liveLineKey: 'one' }, contains: (node) => node === inside };
-    const inside = {};
-    const header = { matches: () => true };
-    const target = {
-        closest: (selector) => selector === '.chat-live-line.expandable' ? line
-            : selector === '[data-live-line-toggle]' ? header : header,
+test('delegated header activation respects selection, nested controls and one keyboard activation', (t) => {
+    const prior = globalThis.document;
+    globalThis.document = {
+        createElement: () => ({
+            textContent: '', value: '',
+            get innerHTML() { return this.textContent; },
+            set innerHTML(value) { this.value = String(value ?? ''); },
+        }),
     };
-    const owner = { contains: (node) => node === header, ownerDocument: { getSelection: () => selection }, addEventListener: (name, fn) => { handlers[name] = fn; } };
-    bindLiveCardTimeline(owner, (key) => { assert.equal(key, 'one'); calls += 1; });
-    const event = { target, stopPropagation: () => { stopped += 1; }, preventDefault: () => { prevented += 1; } };
-    selection = { isCollapsed: false, anchorNode: inside };
-    handlers.click(event);
-    assert.equal(calls, 0);
-    selection = null;
-    handlers.click(event);
-    handlers.keydown({ ...event, key: 'Enter' });
-    handlers.keydown({ ...event, key: ' ' });
-    handlers.keydown({ ...event, key: ' ', repeat: true });
-    assert.deepEqual([calls, stopped, prevented], [3, 4, 3]);
-    const link = { closest: (selector) => selector === '.chat-live-line.expandable' ? line : selector === '[data-live-line-toggle]' ? header : { matches: () => false } };
-    handlers.click({ ...event, target: link });
-    handlers.keydown({ ...event, target: link, key: 'Enter' });
-    assert.equal(calls, 3);
+    t.after(() => { globalThis.document = prior; });
+    const html = buildTimelineItemHtml({
+        lineKey: 'one', phase: 'working', headline: 'See [ref](#ref)', body: 'Details', fullBody: 'Full details',
+        truncated: true, fullRef: 'helper', report: { result: 'Cut', resultCut: true },
+    }, { expandedLineKeys: new Set(['one']), groupId: 'task' });
+    const owner = drawn(html);
+    const doc = owner.ownerDocument;
+    const line = owner.querySelector('.chat-live-line.expandable');
+    const header = line.querySelector('[data-live-line-toggle="one"]');
+    const words = header.querySelector('.chat-live-line-expand-label');
+    const link = header.querySelector('a');
+    assert.ok(link);
+    const copyBtn = line.appendChild(doc.createElement('button'));
+    copyBtn.setAttribute('data-live-line-copy', 'one');
+    const copyWords = copyBtn.appendChild(doc.createElement('span'));
+    const readBtn = line.querySelector('[data-live-line-read="one"]');
+    const seen = [];
+    bindLiveCardTimeline(owner, (key, _event, read) => seen.push([key, Boolean(read)]));
+    let stopped = 0, prevented = 0;
+    const makeEvent = (extra = {}) => ({
+        ...extra,
+        stopPropagation() { stopped += 1; this.stopped = true; },
+        preventDefault() { prevented += 1; this.defaultPrevented = true; },
+    });
+    doc.selection = { isCollapsed: false, anchorNode: words };
+    words.emit('click', makeEvent());
+    assert.equal(seen.length, 0);
+    doc.selection = null;
+    words.emit('click', makeEvent());
+    header.emit('keydown', makeEvent({ key: 'Enter' }));
+    header.emit('keydown', makeEvent({ key: ' ' }));
+    header.emit('keydown', makeEvent({ key: ' ', repeat: true }));
+    assert.deepEqual(seen, [['one', false], ['one', false], ['one', false]]);
+    assert.deepEqual([stopped, prevented], [4, 3]);
+    link.emit('click', makeEvent());
+    link.emit('keydown', makeEvent({ key: 'Enter' }));
+    copyWords.emit('click', makeEvent());
+    assert.equal(seen.length, 3);
+    assert.deepEqual([stopped, prevented], [4, 3]);
+    readBtn.emit('click', makeEvent());
+    assert.deepEqual(seen.at(-1), ['one', true]);
+    assert.deepEqual([stopped, prevented], [5, 3]);
 });
 
 test('a line disclosure or late full output keeps a pinned timeline where it is; a new newest line is followed', () => {
@@ -616,6 +1041,16 @@ test('retiring stamps before reconciliation keeps the same visible line at non-u
     f.renderLiveCardTimeline(f.record, { scroll, retiring: true });
     assert.equal(el.scrollTop, 310);
     assert.equal(timelineScroll(f.record).child, scroll.child);
+});
+
+test('a timeline put away while a helper is read in its task\'s place says no scroll of its own', () => {
+    const f = rendererFixture(), el = f.record.timelineEl;
+    f.record.items = Array.from({ length: 40 }, (_, i) => ({ lineKey: String(i) }));
+    f.renderLiveCardTimeline(f.record);
+    assert.ok(timelineScroll(f.record));
+    el.closest = (selector) => (selector.startsWith('[data-reading-helper]') ? el : null);
+    el.getBoundingClientRect = () => assert.fail('measured a box that is not drawn');
+    assert.equal(timelineScroll(f.record), null);
 });
 
 test('a timeline at its end stays there while older lines land above it, until a new newest line is followed', () => {

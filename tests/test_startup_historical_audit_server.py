@@ -104,7 +104,7 @@ class _BootSampler(threading.Thread):
 
 
 def _serving_session(data_dir: pathlib.Path) -> str:
-    """The serving generation's custody session: the one its own workers were recorded under at boot."""
+    """The serving generation's custody session: the one its event bus was in custody under before any use of the bus."""
     from ouroboros.process_custody import ledger_path
 
     rows = []
@@ -113,9 +113,9 @@ def _serving_session(data_dir: pathlib.Path) -> str:
             rows.append(json.loads(line))
         except ValueError:
             continue
-    workers = [row for row in rows if str(row.get("purpose") or "").startswith("worker:")]
-    assert workers, "the restarted server recorded no worker in custody"
-    return str(workers[-1]["session_id"])
+    buses = [row for row in rows if row.get("purpose") == "supervisor_event_queue_manager"]
+    assert buses, "the restarted server recorded no event bus in custody"
+    return str(buses[-1]["session_id"])
 
 
 @pytest.mark.ui_browser

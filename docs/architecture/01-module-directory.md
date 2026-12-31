@@ -1,670 +1,162 @@
 # 1.1 Module Directory
 
-I maintain this directory of selected modules and file groups by tree, purpose and owning section. `query_code`'s `module_map` projects the same addresses live with each file's lead.
+What my files do and which section tells how they work. Here: server, app, Git, settings. The live list: `query_code` (`module_map`).
 
 ```
-User → launcher.py (desktop/native) — lifecycle over packaged seed or managed checkout (Runtime topology; §2)
-  spawns server.py — Starlette/uvicorn HTTP/WS; binds via `OUROBOROS_SERVER_HOST` (§4; §7)
-web/ — build-free ES-module SPA (§3, plus unlisted modules/pages)
-  ui.css — shared palette/control stylesheet (SPA, onboarding, author pages) (§3 Navigation)
-  modules/ — browser modules (§3)
-    media_capture.js — shared audio/visual leases, device replacement, release
-    speech_providers.js, voice_recorder.js, dictation.js — speech hub, Opus/AAC/WAV recording, cancellable transcription, draft insert
-    conversation_controls.js — mounts Live Conversation contribution at composer (§13)
-    voice_controls.js, dictation_chooser.js, read_aloud.js — dictation mic, "+" → Add dictation…, Read aloud (DESIGN "Voice controls")
-    page_header.js, ui_interactions.js, scroll_fade.js — header/tabs/segmented-choice; dialog/menu/popup binders; scroll-edge fade (§3 Navigation)
-    utils.js — shared utilities
-    i18n.js, settings_language.js — chrome-only translation overlay; chat prose, logs, code and owner names never walked (§3 Settings)
-    chat_decision.js, question_presentation.js, secret_hitl.js, main_waiting.js, panic_recovery.js, chat_render_batch.js, task_phase_chip.js — decision/question cards, secret forms, Panic recovery, keyed timeline patches, phase chips (§3)
-    chat_history.js, chat_history_reveal.js, chat_history_replay.js, chat_preview.js, chat_reading_position.js, layout_batch.js, chat_row_sleep.js, chat_row_placement.js, room_archive.js — paging/replay, preview, reading position, batched reads, row sleep, child words vs notices, read-only archive (§3 Timeline ownership)
-    delegated_activity.js — executor activity and preview gaps (§§3, 6)
-    verification_presentation.js, task_activity_types.js — live/replayed failed-check rows, `ToolVerificationFact` (§6 Tool capability and execution)
-    welcome_preference.js, host_notice_text.js — Main empty state (`welcome`); notices (`host_notice.py`), legacy rows sans pictograph (DESIGN)
-    project_answer.js — Main Project lifecycle rows and folded mirrored answers (§3 Main rows)
-    work_portal.js, task_episodes.js, project_handoff.js — Main work card: portal/sources, Continue episodes, binding receipts (§3 Project handoff receipts)
-    task_map*.js — root’s subagent map, fork, places, team (`_roster`), member jump and row text (DESIGN §5)
-    chat_reply.js, chat_reply_quote.js, chat_row_receipts.js, chat_media_rows.js, chat_search*.js, chat_relay_deck.js, chat_row_menu.js, row_menu_gesture.js, message_actions.js, routing_receipt.js, text_fit.js — Reply, tile addresses, search, decks, menus/actions, routing, word fit (§3; DESIGN "Replies")
-    composer.js, composer_model.js, chat_model_routes.js, composer_subagents.js, capsule_fit.js, swarm_presentation.js, window_file_drop.js — composer chips, Swarm labels/receipts, file drags (§3)
-    chat_cards.js, card_components.js, card_frames.js — living cards, sandboxed app frames (CLIENT_CONTRACT §5)
-    contributions.js, composer_plus.js, composer_chips.js, host_modules.js, holds.js — skill contributions, skills' "+" items and capsule-row chips, host modules, start ledger/holds (CLIENT_CONTRACT §11; DESIGN "Skills in the page")
-    project_reference.js, task_reference.js — sole Project and Main task doors (DESIGN)
-    project_activity.js, work_status.js, status_mark.js — Project marks/room words from server `rooms`/`works` (§3 Liveness census)
-    room_work.js, project_read_state.js, chat_header.js, consciousness_status.js — room bar: work list (no execution authority), read receipt, Panic/Restart, consciousness chip/Shade (§3 Project rooms)
-    model_wait.js — model-wait actions (§6)
-    task_checkpoints.js, cancel_presentation.js, dashboard.js, live_pages.js, logs.js, worker_sha_presentation.js, costs.js, cost_project_days.js, costs_widgets.js, files.js — checkpoints/stop causes, Dashboard, the pages Settings shows too, Logs, worker SHA, Costs (spend, room days, widget placements), Files (§3)
-    extensions.js, section_levels.js, skills.js, skill_*.js — Extensions, Skills views/cards/publish (§3 Extensions and Widgets)
-    widgets.js, widget_*.js, masonry.js — Widgets host/renderer/framed mounts/chrome/masonry (§3)
-    settings_ui.js, settings_home.js, settings_rows.js, settings_provider_cards.js, settings_catalog.js, settings_controls.js, settings_policy.js, settings_secrets.js, settings_github_origin.js, settings_connections.js, *_preset.js, connection_*.js, settings_local_model.js, local_model_status.js, settings_autostart.js, settings_win_hosting.js, settings_win_hosting_passkeys.js, mcp_settings.js, mcp_header_fields.js, mcp_import_dialog.js — Settings: catalog, binders, policy, secrets, keys, local models (status shared with setup), MCP (§3)
-    settings_models.js — Models, roles and Web search pages (§3)
-    model_roles.js, model_role_values.js, model_chooser.js — Settings/setup/wait role editor, saved-value maps and route chooser; catalogs never assign (§3 Navigation)
-    subagents_settings.js, agent_reasoning_facets.js, subagent_status_primitives.js, route_editor_primitives.js, harness_account*.js, account_resources.js, account_credits.js, harness_login_{cards,facts,observed,steps}.js, harness_profile_names.js, claudexor_status_store.js — Agents & accounts (§3)
-    onboarding_agents_step.js, onboarding_starter_skills.js, onboarding_summary.js, onboarding_connection_card.js, qr_svg.js — first-run steps, connection card (QR) (§2)
-    onboarding_overlay.js — wizard frame sandbox policy, one security boundary (§2)
-    project_create.js — New Project dialog (§3 Project rooms)
-    review_command.js — `/review` chooser/send (§3)
-    review_presentation.js, review_opinions.js, plan_record_presentation.js, review_record_card.js, review_dom_patch.js, harness_presentation.js, executor_card_facts.js — read-side Review/plan cards, keyed patches; harness_presentation.js owns sole harness identity markup (§3)
-    acceptance_incident_presentation.js — stored acceptance incident, read-only; no reviewer authority (§6)
-skills/browser_speech/, skills/device_voice/, skills/templates/ — built-ins (`skills/builtin.json`): speech (ui/stt.js, ui/tts.js), starters
-skills/live_conversation/, skills/gemini_live/, skills/grok_realtime/, skills/openai_realtime/ — Live Conversation & native providers (§13)
-supervisor/ — background thread inside server.py (§5)
-  active_activity.py — inline-executor actors, start phases, turn receipts (§3)
-  message_bus.py — Web/transport-skill bus; re-exports ingress names (§10.3)
-  message_ingress.py — one accepted row per message id, durable dispatch (§4)
-  workers.py — pool: forkserver Linux, spawn elsewhere, never fork (why: its comment)
-  worker_assignment.py, dispatch_choice.py, worker_chat_lane.py, update_quiz_turn.py, worker_health.py, worker_pool_lifecycle.py, worker_process.py, worker_promotion.py — pool (§5; §6 Owner routing verbs)
-  worker_owner_wait.py — required owner wait lends active slot; task stays RUNNING, custodied
-  conversation_lane.py — lane slots, admission, spare, census (§5 Conversation lane)
-  inline_carrier.py — the two inline executors (§5 Conversation lane)
-  state.py, state_initialization.py — `state/state.json` updates (typed read quality); init witness (§2)
-  queue.py — queue state SSOT (PENDING/RUNNING)
-  loop_load.py — measures supervisor queue/loop load
-  queue_publication.py, park_confirmation.py — revisioned snapshots, exact parks and independent Activity receipts
-  queue_snapshot.py, queue_timeouts.py — re-exported by `supervisor.queue`: snapshot/restore; activity timeouts
-  queue_transitions.py, task_ownership.py — root seal (`acceptance_fences`), Resume, evolution stop, fenced Project delete; ownership reads precede queue lock (§6)
-  queue_schedules.py, schedule_lifecycle.py, followup_policy.py — `queue` exports: schedules, edits, `followup_relation`
-  schedule_time.py, schedule_occurrence.py — cron/tz; at most one root per occurrence
-  schedule_notes.py — due `notify` → signed `reminder` System row (no model/retry)
-  schedule_watch.py, schedule_view.py — watch reads and triggers; pure facts and digest
-  work_stop_migration.py — one-time boot conversion of legacy stops by `work_stop_format` (no execution authority)
-  restart_retention.py, restart_returns.py — stop retention and queue return (§9)
-  cognitive_operations.py — operation leases/wait marks (`wait_for_tasks` picks responsible parent); no durable ledger (§6)
-  silence_attention.py — silence episodes and mail to source and one waiting ancestor
-  task_model_wait.py — live model-wait projection with quota-clock reads (§6)
-  task_admission.py — duplicate-ingress reservation fences before effects
-  task_dispatch.py, workspace_preparation.py — admitted worker payload; off-loop workspace prep with durable phases
-  task_lifecycle.py — cancellation settlement, `sweep_cancel_intents`, root-budget fence (§10.14)
-  cancel_publication.py, ended_work_helpers.py — `CANCEL_*` settlement (artifact-honest fields); ended work's parked or stranded sleeping helpers close
-  owner_stop.py — graceful stop: `finalize_now`, then cancel on same cancel intent (`OWNER_STOP_OUTER_CAP_SEC`)
-  task_reaper.py — off-loop reaper (timeout never retries, crash, idle, unready; unconfirmed death keeps reaping; mints no cancel intents)
-  budget_resume.py, budget_resume_unstarted.py, exact_resume_publication.py — Resume grant and revocation, queued handoff and rollback, tree holds (§5–6)
-  sleep_wake.py — exact wake grants for ready sleeps/technical waits (§6)
-  consciousness_carriers.py — settles own-clock wake from carrier terminal (§6)
-  owner_pause_control.py — owner Pause fence, member wake, tree settlement (§6)
-  continuation_admission.py, tree_census.py — Continue admission (replay first, predecessor claim); writer census memo (§6)
-  terminal_delivery.py, terminal_cascade.py, terminal_supersession.py — dedupe, byte receipts, bounded outbox (`ouroboros/terminal_outbox.py`); one owner message per settled cascade (§10)
-  progress_delivery.py — named delivery's fixed predecessor cut and first send
-  progress_writer.py — one off-loop progress slot, inbox wake and child ending (§5, §9)
-  evolution_lifecycle.py, evolution_cleanup.py — campaign lifecycle, Git cleanup (§6)
-  events.py, event_observation.py — worker→supervisor dispatch; idle-input index, `main_llm_call_state`
-  subagent_task_truth.py — `task_done` delegation-truth enrichment (§11.1)
-  card_delivery.py — card chat row, `card`/`card_state`, `chat.card`, `chat.outbound` fallback (§3)
-  telemetry_events.py — rare typed telemetry-only; excludes high-rate narration
-  event_taxonomy.py, events_budget.py, events_chat_delivery.py, events_coop_checkpoint.py, events_evolution_done.py, events_mind_controls.py, events_project_routing.py, events_runtime_controls.py, events_schedule_task.py, events_subagent_admission.py, events_task_done.py, events_worker_reports.py — `EVENT_HANDLERS` leaves; taxonomy: `EVENT_Q` dispositions; routing refusals only from events_project_routing.py (§5)
-  log_addressing.py — task-log audience (project binding wins, `HIDDEN_CHAT_ID` = 0, A2A dropped at `push_log`; §4; §12)
-  steering.py — host-minted `issuer` mailbox steering (refused during pending cancel; §6)
-  direct_roots.py — retired: old file folded/removed at boot
-  git_ops.py — bounded Git facade: clone/checkout/rescue/rollback/push/credentials (§2, §8)
-  git_ops_remotes.py, git_ops_rescue.py, git_ignore_transition.py, git_ops_reset.py — remotes, rescue, future ignore rules, reset (§2)
-  git_ops_updates.py — status/Colab: `colab_checkout_kind`, `colab_update_pending`, `colab_boot_source_matches`, `advance_colab_recovery_point` (§8)
-  update_source.py — official update-source selection/network policy (§8)
-  update_recovery.py — pinned Restore, recovery observations and outcome projections (§2, §8)
-  update_merge.py — managed-update engine: 3-way/assisted merge, write-ahead tx, rollback, boot recovery (DEVELOPMENT "Managed Update Rule")
-  update_candidate.py — rerere-neutral merges, preservation branches, stash restore (§6)
-  update_carriers.py, update_merge_plan.py — protected carriers; merge planning (§8)
-  update_merge_policy.py — presentation-only conflict labels (§3)
-ouroboros/ — agent core and shared runtime (§6)
-  config.py, launch_roots.py — SSOT facade: paths, settings I/O, PID lock (§7)
-  settings_defaults.py, settings_scales.py, model_slots.py, review_model_routes.py, runtime_limits.py — settings vocabularies `config.py` re-exports (§7; §10.3)
-  version.py — VERSION (metadata fallback)
-  deployment_policy.py, deployment_extensions.py, execution_domain.py, work_domain.py, work_skill_payloads.py — deployment settings, Safety, body, extensions, work domains (§7; §13)
-  work_domain_commands.py — command Stop/wait ownership and stdin transport (§9)
-  remote_placement.py, remote_recipients.py — pick the computer; admit what a server may receive (§6.3)
-  remote_engines.py, remote_ssh.py, remote_identity.py — tunnel, principal proof, work ownership (§6.3)
-  remote_workspace.py, remote_directory.py, remote_collector.py, remote_returns.py, remote_fact_mirror.py, remote_retirement.py — stage folders, return results, retire copies (§6.3)
-  remote_session_policy.py, remote_deadline.py, remote_deadline_protocol.py, remote_stops.py — trusted silence interval, lease renewal, clock/capability protocol, Panic Stop debt (§6.3)
-  runtime_mode_policy.py — protected-path policy (§6 Safety and runtime mode)
-  secret_masking.py — Settings/MCP wire placeholders and secret repair (§7)
-  settings_integrity.py — settings pin and views; settings_launch_inputs.py — launch inputs and row bindings (§7)
-  route_choice.py — live route keys, turn route choice (§7)
-  video_routes.py — video routes and catalogs (§6.2)
-  credential_shapes.py — credential leaf names and physical locations (§6 Credential mutation and diagnostic redaction)
-  update_channels.py — Stable/QA/Development mapping (§8)
-  update_letter.py — update description: check facts, owner request, writer (§3)
-  update_qualification.py, update_generation_facts.py, update_impact.py — merge/check evidence; before/after facts; Apply effects (§3)
-  engine_pin_policy.py — pin rule shared by Apply and restart (§3; §9)
-  evolution_history.py — Evolution version history (§3)
-  colab_bootstrap.py — Colab source-mode bootstrap (Drive data, no-UI)
-  cli.py, cli_peer.py, cli_local_http.py — CLI, peer links and verified local transport (§1)
-  cli_interactive.py, cli_interactive_view.py, cli_interactive_wire.py, cli_rooms.py — terminal session, editor, wire and room placement (§1)
-  cli_questions.py, cli_work_controls.py, cli_attachments.py, cli_receipts.py — terminal questions, work controls, upload custody and send/routing receipts (§1)
-  packaged_cli.py, packaged_cli_install.py, git_selection.py — packaged CLI bridge, shim installer, Git selection (§2)
-  process_interpreters.py — Python/Node launch resolvers (§2; CLI / Headless Boundary)
-  agent.py — task orchestrator; crashes project captured evidence or `loop_evidence_unavailable`, never invented counters (§6 Task lifecycle)
-  agent_startup_checks.py — boot health (warning-only) and self-restart host adoption (§2)
-  agent_task_pipeline.py — pipeline: result, artifacts, frozen cost, review lens, root-only post-work (§6 Task lifecycle)
-  agent_dispatch.py, post_task_synthesis.py — delegated-child dispatch seam; post-task workers (§6 Post-task work)
-  focus.py — authored focus with typed source ref (no dialogue/path escapes)
-  startup_historical_audit.py — seal-audit child (own process group; §2; docs/MODEL_SEND_OBSERVABILITY.md); background children stop list
-  maintenance.py, maintenance_jobs.py, maintenance_retirement.py, plan_collection_job.py, record_compression.py, saved_state_retirement.py, temp_sweep.py — `job:<name>` maintenance children (§5)
-  task_finalization.py, swarm_rollup.py, swarm_receipt.py, swarm_receipt_sources.py, swarm_wait_facts.py — delivery finalization, fan-out facts, tree receipts (§6)
-  mutation_attribution.py — root baseline, predecessor adoption, committed delta (§6 Git and commit review)
-  post_task_checkpoint.py — root phase/cost, legacy Pause, replica overlay, owner words (§6)
-  terminal_projection.py, terminal_time.py — cognition-free settled-result/Main projection (§3); per-attempt end time
-  dialogue_provenance.py — exact transport-provenance rendering (§6)
-  dialogue_words.py, dialogue_recall.py, dialogue_word_index.py — word predicate, `chat_history(words=…)`, disposable postings (§6)
-  event_bus.py — skill-subscription bus (§13)
-  event_usage.py, event_token_totals.py — token counters, offline totals (§11.4)
-  evolution_checkpoints.py, evolution_fingerprint.py — append-only campaign checkpoints; canonical objective repeat fingerprint
-  improvement_backlog.py — authored backlog full text for evolution; no host writer (§6 Post-task work)
-  post_task_evolution.py — worker's durable promotion signal for supervisor idle tick (§6 Background consciousness and Evolution)
-  loop.py — LLM tool loop, nudges, FINAL ANSWER candidate (§6 Task lifecycle)
-  loop_llm_call.py — single-round calls, retries, usage accounting
-  transcript_prefix.py — prefix digests, origin breaks, signed-reasoning retirement (facts cross boundary at call time) (§6 Task lifecycle)
-  loop_transport.py — transport-outage waits, provider-failure text (§6 Context fitting)
-  loop_output_exhaustion.py — reply recovery and call admission (§6)
-  loop_delivery.py, delivery_facts.py, loop_budget.py, loop_completion_schema.py, loop_forced_finalization.py, loop_messages.py, loop_model_call.py, primary_route_observation.py, loop_nudges.py, loop_round_limits.py, loop_routes.py — `loop.py` rails; `loop_forced_finalization` owns the forced call (§6 Task lifecycle)
-  late_review_marks.py — reviews settled after author left, kept in room view until released (§6 Review stack)
-  result_material.py — exact copies of task products (§6 Result review)
-  result_excerpts.py — a packet seat's excerpts of those copies; a non-text or unread copy is named on its line (§6 Result review)
-  owner_source.py, answer_facts.py — owner input identity and answer frames; Main judges intent (§6 Owner routing verbs)
-  delivery_seal.py — root stop seal (§6 Result review)
-  review_price.py — measured per-row review price from usage ledger (§7)
-  task_pacing.py — round-money thresholds, reserve, `CostCeiling`, wire options (§6 Budget tracking)
-  vision_routing.py, vision_image_limits.py, image_preparation.py — Main/VLM image routing, route limits, byte prep (§6 Vision and local image evidence)
-  failure_classification.py — unified service failure facts, vendor Retry-After parsing, jittered floor backoff & fallback attempt helpers (`OUROBOROS_MODEL_FALLBACKS`)
-  model_concurrency.py — install-wide fair route queue (`OUROBOROS_MODEL_MAX_CONCURRENCY`; §7)
-  project_naming.py — admission/Continue/Light/lazy turn naming (§5; §7)
-  ui_translation.py — single translation worker, Light batches, `language_needs_model` (§7)
-  ui_language.py, i18n_memory.py — interface-language fact; `state/i18n/<tag>.json` memory: owner > imported > generated (§7; §10.29)
-  loop_tool_execution.py, tool_call_log.py, late_tool_results.py — tool dispatch, invocation logs, late settlements
-  deadline_utils.py — deadline parsing, transport-vs-logical wait seam
-  evidence_part_cache.py — read ordering and walk-bounded part reuse for evidence promotion (PERSISTENCE)
-  observability.py, redaction.py, source_retention.py, child_promotion_retry.py, shared_values.py — private call manifests and CAS, redaction, source retention, child-ref promotion retry and observations, `$shared` dedupe (§10; PERSISTENCE)
-  evidence_packs.py, evidence_index_retry.py, evidence_xz.py, unpack_evidence.py — frozen per-task XZ packs read where they lie: readers, seek, the index and its `evidence_index` maintenance job with its witnesses, standalone restore (§5); missing ≠ `evidence_corrupt` (PERSISTENCE)
-  finalization_timing.py — `task_finalization_timing` (§6)
-  model_send_seal.py, context_assembly_trace.py — `model-visible ⟺ logged` seal; proven source contributions (docs/MODEL_SEND_OBSERVABILITY.md)
-  process_logging.py, browser_output.py — bounded `server.log`/`agent_stdout.log`; Playwright stderr joins buffer (stdout stays protocol)
-  cancel_intents.py, cancel_retry_lineage.py — ingress, fenced claims and reciprocal retry proof (§5; §10.14–15)
-  owner_hurry.py — task-local `kind=hurry` latch, one line for running work, never a chat message (§5)
-  question_answers.py, room_reader.py, work_reply.py — accepted answers (asker, admitted successor, fresh head); sole live reader facts; accepted App Reply to reading work or source room (§5 Bridge intake)
-  owner_quiz.py, quiz_input_facts.py — first answer, publication, delivery debt, `owner_wait` reconcile; store-free late answers (§3; §11.1)
-  secret_requests.py — skill secret fields, form outcome (§3; §11.1)
-  card_store.py — living cards (`show_card`): `state/cards`, presses, content-addressed apps, Widgets pins (§4)
-  owner_wait.py, start_lease.py — cognition serialization, native waits, acknowledged restart handoffs; the answered start a timely cold return sends again (§5, §6)
-  model_sleep.py, model_detach.py, sleep_custody.py, native_task_wait.py — warm/cold sleep and the clauses that say it (mind and work line), same-id `continue_in_background`, cold-park custody, native task wait (body acceptance) (§6)
-  child_result_handoff.py — exact child-result exposure for the Finish reminder (§6.3)
-  task_carrier.py — attempt origin, lane/executor and the reader's actual dispatch (§5)
-  budget_pause.py, tool_custody.py, work_stop_view.py — exact pause/Resume; invocation futures, durable residuals; closed public stop/refusal projections (§6)
-  owner_pause.py, control_actor.py — whole-tree Pause fence/launch gate/review episode; mind-control attribution (§6 Owner Pause)
-  external_runs.py — task's delegated runs under one stop policy (§6 Owner Pause)
-  review_pause.py, review_waiting.py, ouroboros/tools/review_collection.py — review custody, wakes, cursors; collection and the author's conclusion by reference (§6)
-  working_checkpoint.py, working_checkpoint_encoding.py — rolling state, exact parts, delayed ACK and frozen recovery (§6 Saved working state)
-  local_custody_repair.py, custody_owed.py — ended claims retire on proof; unwritten facts stay owed (§6 Owner Continue)
-  owner_continue.py, schedule_continuation.py, api_continuation.py — Continue eligibility and sources (§6)
-  routing_wait.py — receipt waits, shared routing-act projection (§3)
-  outcomes.py — typed multi-axis outcome/objective authority (§10.1)
-  outcome_receipt_store.py — verification-receipt store; zero-run writes `incomplete`/`unknown` only (zero-run "complete" is unverifiable self-report)
-  depth_evidence.py — pure `requested_depth`/permitted/attempted/achieved projection
-  _outcome_receipts.py, _outcome_tool_errors.py — canonical receipt identity (§10.16); tool-error vocabularies (re-exported by `outcomes.py`)
-  code_intelligence.py, code_intelligence_architecture.py — derived inventory cache (no bodies); pinned domain/contract facts (Code navigation)
-  code_intelligence_module_map.py — `module_map`: live addresses and file leads, only under the named prefix (Code navigation)
-  code_navigation.py, code_occurrences.py, code_import_candidates.py, code_search_rg.py — `query_code` views/evidence/imports; gated ripgrep for `search_code` (Code navigation)
-  pricing.py — exact-route catalog lookup, nullable estimates (§6 Budget tracking)
-  manual_pricing.py — the owner's tariffs where no catalog prices (§6)
-  usage_accounting.py, usage_admission.py, _usage_wait.py — attempt admission (global/root/group, review wave) and pre-send waits (§6.2)
-  physical_attempt_context.py — per-attempt context fit and memory view (§6 Context fitting)
-  _usage_rows.py, _usage_money.py, _usage_response.py, usage_ledger.py — row reduction, Decimal cash, normalization, row rules and money lock (§6.2)
-  _usage_cache_splits.py — process-local cache split (miss: price full write) (§6)
-  _usage_settlement.py, video_order_receipts.py — settlement evidence outside the ledger transaction (§6.2)
-  usage_store.py, usage_period_reads.py, usage_journal.py, openrouter_cost.py, credit_admission_evidence.py — `state/usage.sqlite`, periods, journal I/O, OpenRouter receipts, credit choice per operation (charge separate; USAGE_STORE.md)
-  _usage_open_sets.py — indexed recovery, Stop, receiver custody and projection debt (USAGE_STORE.md)
-  usage_origin.py — usage scopes, immutable billing/cause (§6.2; USAGE_STORE.md)
-  cost_projection.py — sole task-cost projection (`accounted_upper_bound_usd`, null ≠ $0.00; §6.2)
-  synthesis_cost_text.py — task_summary cost fields
-  store.py, store_access.py, store_connections.py, store_capture.py, store_checkpoint.py, store_empty.py, store_journal.py, store_task_cards.py, store_bindings.py, store_timing.py, store_import.py, store_switch.py, install_identity.py — `state/current.sqlite` (atomic `meta.commit_seq`), SQLite leases and acquisition policy, task-to-Project bindings, import/export/cutover (§2; §6 Project registry and lease; §9; PERSISTENCE.md; USAGE_STORE.md)
-  dialogue_store.py, dialogue_read_budget.py, dialogue_history_evidence.py, dialogue_retry.py, dialogue_import.py, dialogue_unpack.py, dialogue_positions.py — `state/dialog.sqlite` `append`, ordinals, read-byte bounds, cutover/export, offline unpack, first-Project evidence (§3; PERSISTENCE.md)
-  storage.py, storage_deleted.py, storage_free.py, storage_free_view.py, storage_free_receipts.py, storage_removers.py, payload_release.py, payload_release_state.py — counts, Free plans/replies, release (§3; PERSISTENCE)
-  llm.py — function-shaped conversation facade across providers (§7)
-  llm_routing.py, llm_route_options.py, openrouter_routing.py, openrouter_serving_fit.py, serving_preferences.py, route_health.py, llm_attempt.py, llm_messages.py, llm_capability_policy.py, llm_fallback.py, llm_pricing.py, llm_openai_compatible.py, openai_responses.py, opencode_go.py, compatible_profiles.py, qwencloud.py, kimi_code.py, llm_anthropic.py, llm_gigachat.py, llm_local.py, llm_ollama*.py, llm_claudexor.py, claudexor_model_recovery.py, llm_substitution.py — `llm.py` leaves: routes, prefs, connection health, attempt/cache, shaping, recovery, prices, wire (Go/QwenCloud/Kimi Code via compatible Chat), substitution (§6 Caller-owned subscription model calls)
-  llm_helper_window.py — helper windows/replies (§6)
-  local_request_pages.py — local prefix caching: one user message per closed room page, changing turn content in the final user message; frames cost no memory or reply room (§6 Streams and transport waits)
-  local_role_order.py — strict local chat templates: one resend with alternating roles after refusal, ten-minute route record, dated route and server-declared tool facts in Settings › Models (§6 Prompt caching)
-  server_window.py, size_refusal.py, window_learning.py — limits, refusals, retry schemas (§6)
-  llm_stream.py, zai_chat.py — SSE assembly, Z.ai rejection (§6.2)
-  send_clock.py — Main prep clocks, candidate binding
-  transport_custody.py — attempt facts, strict one-send scope, write-ahead claims for timeout repeat or exact Resume of an unresolved round (§6.2)
-  openrouter_attribution.py — endpoint and app identity (§7)
-  llm_observability.py — call events and private wire custody
-  llm_probe.py — Provider Test, reachability (§6)
-  net_transport.py — shared httpx transport: TCP keepalive, `OUROBOROS_EXTRA_CA_BUNDLE` (§7)
-  model_wait.py — task/phase-bound quota/auth waits (§6 Quota and auth waits)
-  owner_model.py, lead_fact.py — durable work-local primary/processing choices and their text-free wake; factual acting `work_lead` (§6)
-  openai_chat_custom.py, openai_chat_dispatch.py — direct-OpenAI Chat codec and dispatch: custom first, exact-dialect fallback, task-local `none` last
-  request_wire_contract.py, request_wire_resolution.py, request_wire_receipts.py, request_wire_attempt.py, request_wire_custom_validation.py, request_wire_recovery.py, request_wire_refusal.py, request_wire_google.py, request_wire_temperature.py, effort_evidence.py — exact-route wire and effort evidence (§10.13)
-  anthropic_native_custody.py, openai_responses_custody.py — same-route replay custody (whole Anthropic reasoning blocks, whole Responses turns)
-  reasoning_artifacts.py — fail-closed sealed-vs-portable reasoning (`SIGNED_PORTABLE` decays until re-probed)
-  merge_receipts.py — task-owned PR merge intent, readback, receipt (§6)
-  upgrade_notices.py, notice_receipts.py — once-only owner notices with chat receipts (§7)
-  local_model.py, local_model_autostart.py, local_model_launch.py, local_model_probe.py — built-in llama-cpp server (§3)
-  mcp_client.py, mcp_discovery.py — MCP identity/masks/launch admission; manager-owned joinable listing/settle (§6 MCP)
-  watch_reader.py — pin skill/MCP reads (§5)
-  mcp_schema.py, mcp_catalog.py — literal-safe metadata; catalogs
-  mcp_oauth.py, oauth_engine.py — MCP sign-in; shared OAuth engine
-  mcp_headers.py, mcp_import.py — origin-bound headers; draft import
-  mcp_task_session.py, mcp_browser_guard.py — task stdio sessions; browser policy
-  skill_mcp.py — skill-declared MCP binding
-  safety.py — Safety Supervisor call/policy (§6 Safety Supervisor outcomes)
-  safety_config.py — work/consciousness coverage, checker, migration (§7)
-  safety_records.py, safety_evidence.py, safety_gates.py — verdict accounting, a work's shared flags (`WorkFlags`), `tell_owner_over_flag` and the mind's return (`returned_sources`); evidence diet, row authorship, prompt fitting and size-hold causes; shell/write gate predicates and nonce framing
-  ouroboros/gateway/safety_settings.py — owner Safety level/rules/checker endpoints (§4; §7)
-  consciousness.py, consciousness_controls.py, consciousness_wake.py, consciousness_observation_views.py, consciousness_standing.py, consciousness_transitions.py, consciousness_view.py, consciousness_hold.py, consciousness_clock.py, own_time_seed.py — background alarm, owner controls, wake input, proved-copy and interrupted-turn views, standing work, accepted transition chain, `wake_task_metadata`, read-only view, held wake, named times/zones, `wake`-claiming seed (§6 Background consciousness)
-  consciousness_authority.py, consciousness_allowance.py — autonomy ceilings (`observe`/`act`/`full`), rolling 24h allowance (§6 Background consciousness and Evolution)
-  chat_chain.py, chat_references.py, chronicle_store.py, chronicle_records.py, chronicle_pages.py, chronicle_heads.py, chronicle_rules.py, chronicle_quotes.py, chronicle_task_coverage.py — legacy `(gen, line)`, Replies, `retain_memory_source`; journal, frames, two-pass tail, rules, quotes, tasks, bound owner words (§6)
-  mark_anchors.py — tool/path-anchored marks (once per task) + live room/global updates (§6)
-  chronicle_import.py, memory_nomination_receipts.py, memory_inventory.py — `legacy` model-free import; frozen cursor/nominations; open/folded inventory (§6)
-  consolidator.py, memory_fallback.py — Light transport; one signed draft per root when wakes OFF (no knowledge writes) (§6)
-  memory.py — scratchpad, identity, chat history
-  knowledge.py, knowledge_edits.py, knowledge_versions.py, knowledge_rows.py, held_notes.py, held_note_relay.py, held_note_sources.py, text_change.py, memory_publication.py, memory_texts.py — Markdown notes, revision-checked writes (history row, then atomic replace); held_notes.py captures claimed/linked global heads once per work; held_note_relay.py tells a running work their later changes, and held_note_sources.py which linked sources' new rows it hears and owes
-  project_facts.py — `project_id` and `projects/<id>/knowledge` isolated from `memory/knowledge`
-  task_tree_ledger.py — `data/task_trees/<root>/blackboard.jsonl` (`tree_note`/`tree_read`), mirrored at root end
-  projects_registry.py, project_registry_layout.py, project_registry_recovery.py, project_admission.py, project_closure.py, project_folder.py — JSON slots, recovery, admission, closure, folders (§6 Project registry and lease)
-  project_handoff.py — Main transfer receipt via terminal outbox (§3)
-  project_dialogue.py, chat_annotations.py — chat lens/refusals; append-only routing receipts/picker claims (§3)
-  room_membership.py, room_appearances.py, room_messages.py, room_archive.py — cross-room membership, derived facts, read-only history (§3)
-  owner_words.py — dated verbatim owner words by value; schedule text as provenance (§10.26)
-  project_lease.py — one-writer shared-folder lanes per tree (§6 Project registry and lease)
-  context.py, context_timing.py — Main context, timing, subagent catalog (§6)
-  context_input_selection.py — declared inputs, historical author views (not criteria), overflow rescue (§6 Selected first-input sources; Context fitting)
-  main_context_authority.py — Main authority view, helpers' idempotent predecessor briefs (§6)
-  client_surface.py — bounded client-surface normalizer; identity comparison (`client_surface_identity`) excludes viewport/`narrow_layout` (§4)
-  context_fit.py, context_start_advice.py — immutable views, reclaim, cache seal; same-route window advice (§6.6)
-  context_measurement.py — route density, wire price and reply (§6.6)
-  context_budget.py, reply_source.py — reclaim SSOT, `estimate_message_chars`; Replies carry their source (§6.6)
-  memory_budget.py, memory_budget_counter.py, nano_budget_reference.py — Nano memory meter (§6.6)
-  context_mode_compat.py — normalizes/persists `OUROBOROS_CONTEXT_MODE`/`OUROBOROS_CONTEXT_MODE_AUTO_LOW` (§7 Default settings)
-  context_layout.py — doc-layout SSOT; reduction relocates (§6.6)
-  context_runtime_facts.py, engine_facts.py — runtime-section fact builders
-  memory_view.py, memory_view_job.py, memory_view_marks.py, memory_view_parts.py, memory_view_legacy.py, memory_view_account.py, memory_view_telling.py, memory_view_work.py, memory_view_events.py, memory_room_activity.py, memory_reading.py, memory_coverage.py, memory_waiting.py, memory_reader.py, text_sentences.py — story, a plan's held view and its capture job, marks, shared sink, legacy retellings, cross-room accounts, tellings, completion gists, work forms, source readers, place event facts, room catalogue, room considered points, reads, waiting acts, extensions' `read_memory`, sentence boundaries (§6)
-  memory_view_conversations.py, memory_view_conversation_forms.py — other conversations: capture and forms (§6)
-  ouroboros/gateway/completion_gist.py — short UI projections of whole gists (§6)
-  memory_floor.py, memory_forms.py, return_facts.py, memory_form_facts.py, memory_fold_receipt.py — distance-ordered fit, facts at human's word, form receipts/sources holding room, fold receipts (§6)
-  chronicle_lead.py — lead instruction and tool-description delivery evidence (§6)
-  capability_evidence.py, response_limits.py, density_identity.py, density_probe.py — window/density/reply evidence, tokenizer scope and cold calibration (§6 Prompt size, density and windows)
-  reference_books.py — ordered book reader/validator; worktree balance vs cached merge-base (unknown if unavailable, nonblocking; DEVELOPMENT "Documentation contract")
-  local_model_server.py — owned server: input measurement (with the Gemma 4 tail its prompt ends with), tool-argument retry (objects where a template fails on the text or, by a control call, leaves its value out of the text render and shows it in the object render (a call without arguments stays text); the Gemma 4 reader's calls as objects), a request's template arguments, child env
-  local_model_checkpoints.py — the built-in hybrid model's saved partial states: a chat call reads again only what changed (§6 Streams and transport waits)
-  local_reply_grammar.py — the built-in model's calls and thoughts read from its text replies, for its lane and Setup's Test: Qwen's by one rule (`read_qwen_reply`), Gemma 4's from a reply that starts in that grammar (where counted, only and wholly behind a prompt that ended as Gemma 4's template ends one)
-  context_compaction.py, context_source_view.py, context_renewal.py, context_health.py, arrival_notes.py — atomic compaction (transactional apply), source recovery, same-task renewal, health (own delegated obligations full, foreign work one exact-source pointer), dated arrival notes (§6 Context fitting)
-  context_review_menu.py — review-decision previews and exact menu files (§6 Context fitting)
-  headless.py, history_retention.py — child-drive isolation, adoption, patches, memory export, typed `sensitive_blocked` (§10)
-  drive_pruning.py, drive_use.py — drive selection, related-work and process retention in both layouts; task-tree pruning (§6 Headless finalization)
-  task_custody.py — sole child-drive deletion owner (`settle_child_drive`), custody lock (§6 Headless finalization)
-  owner_keep.py — task Keep (§6 Headless finalization)
-  review_thread_retention.py — archived reviewer threads, gated release (§6 Headless finalization)
-  headless_status.py — shared headless lifecycle states
-  workspace_patch_rules.py, workspace_patch_capture.py, workspace_capture_result.py — patch exclusions, patch/manifest I/O
-  workspace_copies.py — git-copy baseline identity, own-body policy (§6 Delegated subagents)
-  coop_checkpoint.py — quiescent checkpoint commits from mutative child's `write_root` (root mid merge/rebase/cherry-pick/revert skipped; §5)
-  delegate_custody.py, delegate_custody_reconcile.py, delegate_collection.py, delegate_state_sweep.py, delegate_custody_usage.py, delegate_capture_attempt.py, delegate_capture_job.py, delegate_named_evidence.py — run custody, collection, capture, usage (OWNED/FOREIGN/UNKNOWN) (§6 Nanny, transport and custody)
-  delegate_custody_current.py — SQLite custody: run rows, pending invocations, outbox, importer fold
-  delegate_start_claims.py — serializes custody recheck/`START_REQUESTED`, releasing root/store locks before waits (§6.3)
-  delegate_engine_claims.py — binds the Claudexor claim, one create, sender-return proof and recovery (§6.3)
-  delegate_hold.py — unknown-provider nanny hold (§6 Context fitting)
-  delegate_source_coverage.py — oversized work-order custody; incomplete source blocks PASS/apply
-  delegate_evidence.py — read-side execution evidence (§11.1)
-  delegate_output.py — retained terminal JSON with physical-task reads (§6 Terminal products)
-  delegate_directory.py, delegate_folder_delivery.py, workspace_file_outputs.py, delegate_folder_results.py — directory capture, apply/discard, folder results with before/after identities, an investigation's results as task files (§6 Terminal products)
-  delegate_activity.py, delegate_feed.py — typed activity/cursor; body feed (§6 Delegated activity)
-  delegate_containment.py — engine-derived isolation facts (§6 Access disclosure)
-  delegate_progress.py — current run views, streamed activity (§6 Delegated subagents)
-  nanny_pacing.py — round/cost/token anchors (no reset on coordination) (§6 Supervision)
-  delegate_interactions.py, delegate_shared.py — live nanny input (`waiting_on_user`, validated `_delegate_answer`, capability-gated `_delegate_message`); `_owned_run` control (§6 Delegated subagents)
-  route_spec.py — neutral route/effort normalization
-  configured_subagents.py, subagent_runtime.py, persistent_reasoning.py — `OUROBOROS_SUBAGENTS` SSOT; task-start snapshots, exact `subagent_id` selection, my human's one-task Persistent mode (§6 Delegated subagents)
-  subagent_route_health.py, claudexor_observations.py, subagent_inspection.py, route_inspection.py, subscription_census.py, main_room_state.py — route health, passive observations, actor/route inspection, census (PASSIVE_QUOTA_READ), live Main-room state facts for non-owner-Main roots
-  subagent_work_order.py, delegated_owner_projection.py, subagent_bootstrap.py, delegate_start_instructions.py — owner words whole, each body once a request; host pre-start, stable instructions (appendix hashed apart) (§6)
-  delegate_supervision.py, delegate_cut_mail.py — nanny sleep and owed wakes (§6 Supervision)
-  delegate_recovery.py, delegate_restart_records.py, owner_wait_restart.py — restart proof, receipt files and exact native waits (§9)
-  delegate_continuation.py, delegate_pending.py, delegate_accepted.py, delegate_resume.py — Continue/replay (§6)
-  delegate_registration_policy.py, delegate_workspace_hold.py, delegate_result_taken.py, historical_retirement.py, delegate_readonly_inputs.py, delegate_git_range.py, delegate_documents.py, helper_receipt.py — holds, retirement, readonly inputs/ranges/docs, receipts (§6)
-  delegate_terminal.py, owner_stop_receipt.py — terminal reconciliation, audit-only custody, custody cards; Wrap up receipt (§6 Delegated subagents)
-  subagent_dispatch_notes.py — executor-note exports (`agent.py`/`agent_dispatch.py`)
-  subagent_messages.py, subagents.py, subagent_history.py, subagent_metrics.py, subagent_metric_events.py — child messages, progress observations and voice, dispatch, dated measurements (no admission policy) (§6)
-  subagent_worktrees.py, worktree_removal.py — private-copy primitive (`copies.noindex/` under worktree root), `state/private_copies/` custody records, `refs/ouroboros/delegated*/` pins, GC (PERSISTENCE), removal retries (§6 Delegated subagents)
-  workspace_residual.py, private_copy_read.py, copy_environments.py — residual inventory (plain isolated Git), auto-capture & release of Git-ignored content for plain copies, body candidates and review seats; passive reads; `<copy>.env` folders (§6 Headless finalization)
-  task_source_store.py, task_source_views.py, task_source_export.py — per-task chunked SQLite container (`sources.sqlite`), CDC deduplication, virtual search/read/list, confinement & switch/merge export (§6 Artifacts)
-  genesis_project.py — standalone genesis project (never age-pruned) (§6)
-  force_remove.py, unindexed.py — permission-granting `force_rmtree`; `.noindex` names
-  body_candidate.py, body_adoption.py, body_switch.py — own-body authoring and restart-bound adoption before body imports (§6 Own-body candidates; §2)
-  artifacts.py, artifact_storage.py, artifact_directories.py — `artifact_store/`, clones, ZIPs, `.scratch_manifest.json` hashes, output audit (§6)
-  chat_uploads.py, confined_files.py — owner uploads (`data/uploads`, byte-proven kind); confined handle walks/opens (§4; §12)
-  retention.py — GC retention dates (§6)
-  workspace_preflight.py, session_scratch.py, session_scratch_allocation.py, session_scratch_removal.py — session facts, locked prep, custody (§6)
-  project_sources.py — attach/`init_git`/clone/`apply_folder` (no temp host copy, recorded `no_folder`)
-  project_volume.py — detect local allocation overlap by directory identity and volume naming rules (§6)
-  promotion_source.py — promoted-task source admission post-reservation (§5)
-  workspace_admission.py — disjoint roots, Project binding, never system-repo fallback (§6 Owner routing verbs; CLI / Headless Boundary)
-  deep_self_review.py — whole-system diagnostic review (default Main; §6 Deep self-review)
-  review.py, code_shape_facts.py — shrink-only size ceilings, diff pulse (§6 Structural gates, Commit preflight)
-  size_ratchet_manifest.py — data-only size-debt manifest (`scripts/regenerate_size_ratchet.py`)
-  review_execution_projection.py — `api` | `harness` | `native` distinguishes packet/retrieving review on one model
-  preflight_runner.py, preflight_probe.py, preflight_packages.py, preflight_diagnosis.py, preflight_reading.py, preflight_case_facts.py, preflight_node.py, preflight_receipts.py, test_evidence.py — Gate and proof (§6)
-  test_selection.py, preflight_inventory.py, preflight_qualification.py, test_parallelism.py, test_environment.py, test_bytecode.py, safe_test_supervisor.py — scope, inventory, adoption, slots, warm, teardown (§6; §8)
-  review_substrate.py — seat coordinator (transport, parse, verdict, coverage and quorum distinct; §6.4)
-  review_custody.py, review_source_closure.py, review_operation.py, review_live_join.py — no-resend custody, retained inputs, waits and live joins (§6.4)
-  review_owner_custody.py — reserved/paid attempts bind `(server session, pid)`; settlement requires proven owner death (§6.4)
-  review_execution.py, review_session_preparation.py — `delivery_retrieves(route, native_retrieval)`; session prep without fallback (§6.4)
-  review_native_episode.py, review_native_images.py — read-only native API episodes, image staging (§6 Native tool-round episode)
-  review_session_reads.py — harness-journal diagnostics (`harness_observed`), never verdict/quorum/retry authority (§6 Review delivery)
-  review_verdict_extraction.py — `array`/`object`: strict parse then Light extraction, single or paired; `report` pass-through (§6)
-  review_session_custody.py, review_checking.py, review_checking_prune.py — pre-POST checkpoints, writable copies, pruning after custody repair (§6.4)
-  review_slot_cancel.py — typed cancel outcomes reporting only proof (`ReviewSessionSucceededResultUnavailable`, never "may still be live")
-  review_seat_outcome.py, review_wave.py — seat outcomes; detach latch, worker permits (§6)
-  review_session_usage.py, review_thread_continuity.py — session usage attribution; thread continuity
-  commit_admission.py — release/syntax admission, bound test proof (§6)
-  reviewer_slot_config.py — sole builder `review_pool_slots` over enabled `review_eligible` rows (§7)
-  review_pool_migration.py, review_pool_receipts.py — lane→pool migration and rollback receipts (`state/review_migrations/`; §11.4)
-  review_run_isolation.py — pre-`config` contributor-review isolation (private data, cap, attach-only) (§6 Delegated subagents; Monetary authority and projections)
-  review_state.py — `state/advisory_review.json` (old rows verbatim); legacy exports from review_state_model.py, review_state_records.py and review_state_custody.py (source loans, operation custody, attach-only claim recovery; §6.4)
-  review_records.py, review_doctrine.py, review_verdict.py, review_projection.py, review_evidence_sections.py — panel records, reducers, redacted projections, tolerant legacy acceptance reads and evidence sections (§6.4)
-  review_ledger.py, review_continuation.py — per-wave records, explicit continuations (§6 Review ledger record)
-  review_body_fact.py — own-body predicate and checklist layer (§6 Change review on any root)
-  review_cycles.py — cap SSOT (`OUROBOROS_REVIEW_MAX_CYCLES`; §10.17)
-  review_dispatch.py — row identities, write-ahead paid stamps (§6 Paid stamp and owner custody)
-  reviewer_window.py — sizing-only per-route windows (unknown keeps disclosed assumption) (§6 Prompt size, density and windows)
-  triad_review.py — JSON-array extraction, quorum, `REVIEW_JSON_ARRAY_CONTRACT` (clean `[]`), `review_output_shape(surface)`
-  review_evidence.py — same-execution evidence (visibility only), task/checkout review record
-  review_frames.py — the author's frames: frozen once with the subject, delivered by each seat's own road (§6 Commit review evidence)
-  review_status_projection.py, review_overrides.py — status projection over `review_state` (review_evidence.py); owner-visible trace of FAIL/no verdict (skills left on included) (§6 Own-body candidates)
-  onboarding_wizard.py, subscription_install_presets.py — desktop/web onboarding; all-or-nothing sibling install compilers (§2)
-  settings_setup_contract.py — setup SSOT, `resolve_total_budget_usd` (`TOTAL_BUDGET`; §2; §7)
-  owner_relay.py, owner_held_state.py — relays, carriage and held rows (§10.26)
-  owner_mailbox.py, unanswered_owner_mail.py — per-task mailbox: revocation-aware drain, proven-empty peek; words an ended turn left say Not answered (the module's docstring owns the flow)
-  peer_roster.py — live roots/Presence (hidden included), waits, `forward_to_worker` mailboxes (§12)
-  plan_intention_ledger.py — ask `intention` record; never a verdict
-  plan_record.py — per-task plan record (schema 3) (§6 Plan construction and review)
-  provider_models.py, provider_connections.py — kind table, route grammar, connection rows and revisions; `ACTIVE_MODEL_SETTING_KEYS` excludes Heavy (§7)
-  schedule_contract.py — 5-field cron, IANA zones and watch definitions (§5)
-  repo_remotes.py — Git fetch URLs (`managed` read/update-only official vs `origin` personal; §8)
-  betterleaks_runtime.py — pinned Betterleaks across six platforms (§8)
-  server_auth.py — non-localhost `OUROBOROS_NETWORK_PASSWORD` gate (warns unset), recall peer (§4; §8)
-  server_control.py — server restart and panic stop (§4)
-  server_entrypoint.py — CLI parsing, data-root admission (`admit_data_root`), port binding (§2; §4)
-  server_runtime.py, asgi_beat.py — startup wiring, WS liveness (§2; §4)
-  server_web.py — `ServedUI` static/SPA mounts (§4)
-  starlette_backport.py, multipart_backport.py — form and route fixes for Starlette 1.6.0 and python-multipart 0.0.32 (§4; DEPLOYMENT.md)
-  server_process.py, server_liveness.py, server_boot.py, server_maintenance.py, server_event_consumers.py, display_projections.py, server_restart.py — composition-root leaves: process facts, boot document/wedge detection, startup (§2), upkeep, telemetry consumer (§5), display projections, shutdown and restart (§9)
-  server_owner_routing.py, server_routing_context.py — owner-message routing, bounded per-turn facts (§5)
-  terminal_cost_reconciliation.py — late terminal usage recovery (§6 Budget tracking)
-  task_continuation.py — durable review continuation state
-  task_results.py — atomic result merge-writes, `resolve_ctx_lineage` (§6 Task lifecycle)
-  task_store.py, task_reads.py — indexed SQLite task views; capture in tx, decode after close (PERSISTENCE.md)
-  pause_notices.py — technical-pause reasons and confirmed-pause System notices (§5)
-  task_result_schema.py — `_schema_version` admission; unstamped/future/malformed quarantined (§11.4)
-  queue_observation.py — off-lock queue reader expanding `$shared`/heartbeats (§5)
-  task_status.py — `execution_owner`/`execution_observation` (lifecycle vs liveness); worker cancel predicate fails open toward liveness (§5; §10.14)
-  git_shell_policy.py — shell Git argv checks
-  protected_artifacts.py — execute-only black-box policy for protected artifacts
-  shell_parse.py — POSIX wrapper parser (observation, not permission) (§6 Safety and runtime mode)
-  argv_budget.py — ARG_MAX byte admission (argv + env; checked by `skill_exec`)
-  workspace_executor.py, workspace_executor_paths.py, docker_process_observer.py — executor backends/output paths; docker_process_observer.py needs `sh`, `cat`, `/proc` (§9)
-  deliverables_paths.py — lexical/case-folded Deliverables views
-  tool_capabilities.py — SSOT for core, inert-read, untruncated, browser, Presence-memory tool sets
-  tool_access.py — ToolProfile × ResourceRoot × Operation matrix, closed-enum `required_capabilities`
-  tool_access_types.py, tool_access_roots.py, tool_access_paths.py, tool_access_user_files.py, tool_access_reads.py — matrix types/roots; inherited reads, separate action authority (§6 Resource roots and physical file identity)
-  tool_policy.py — round-one visibility, Nano standing set (others: tool_capabilities.py)
-  capability_breakage.py — dated breaks: notice once at start, one tail row on change (PERSISTENCE)
-  icon_geometry.py — bounded `currentColor` connector icons
-  browser_policy.py — browser grants and service identity (§6 MCP)
-  chromium_runtime.py — pinned Chromium supply/sandbox (§6)
-  skill_payload_binding.py — `.seed-origin` targeting (read/list/search only for read profiles)
-  utils.py — atomic/locked JSON, hashes, sanitization, subprocess, `truncate_review_artifact`
-  jsonl_tail.py — `JsonlChainSnapshot` (swarm rollup), rotated log tails
-  markdown_source.py — byte-preserving Markdown/YAML (SHA ranges; `markdown_words` drawn words; `MarkdownSourceError` keeps grammar/YAML errors visible)
-  world_profiler.py — `WORLD.md` startup block; `update_world` owns the rest (§6)
-  obligations.py — atomic current sets (incl. `owner_questions`; published before work, retired after discharge; §10.10)
-  startup_migrations.py, startup_task_files.py — inherited-state import/repair, addressed file recovery (§2)
-  verified_download.py — digest-verified cached downloads
-  node_runtime.py — Node pin and probes (§6)
-  platform_layer.py, platform_win32_abi.py, platform_darwin_abi.py, platform_drives.py, platform_file_rename.py, platform_process_target.py, platform_tcp_owner.py, process_identity.py, host_memory.py — locks, processes, RAM, drives, rename, ABI, birth tokens (Platform substrate)
-  presence_admission.py, presence_context.py, presence_message_facts.py, presence_authority.py, presence_capabilities.py, presence_bindings.py — event→place resolution, FOCUS context/facts; frozen readers of old ceilings/bindings (§12)
-  place_intake.py, place_reply.py, place_projection.py, places_migration.py, presence_runner.py, presence_continuation.py, presence_observations.py, presence_delivery.py, presence_history.py, presence_recovery.py, presence_owner_contact.py, presence_carrier.py, presence_executions.py — model-free attention, automatic reply Silent/Safety boundary, views/import, focus turn execution/recovery/waiters (§12)
-  places.py, place_words_history.py, conversation_lease.py, own_sends.py — place/circle store (removed words kept), conversation leases, own sends (§12)
-  peer_links.py, peer_link_store.py, peer_letters.py, peer_replies.py, peer_channel.py, peer_channel_queue.py, peer_door.py, peer_tls.py, peer_channel_tls.py, peer_opener_tls.py, peer_ssh.py, peer_ssh_argv.py, peer_ssh_exec.py, peer_ssh_manager.py, peer_ssh_tls.py, peer_remote_cli.py, peer_win_ssh.py, peer_win_endpoint.py — links, letters, queues, Unix/TLS doors, SSH/CLI (§4, §12)
-  tool_effects.py, place_guard.py — connector effects (read · message · gesture · write), send refusals (Advises, Silent/Paused, one author), destination notes/circle words beside sends (§12)
-  extension_companion.py, extension_reconcile_queue.py — transport companions; worker→server reconcile markers (§13)
-  extension_health.py — process-qualified skill health/companion failures (§12)
-  call_peers.py, call_protocol.py — meeting PCM mixing, companion codec (§12)
-  presence_call.py, presence_events.py — Presence call admission, shared event identity (§12)
-  skill_token.py — opaque Host Service tokens (§12)
-  service_sign_in.py, service_sign_in_declaration.py, sign_in_offers.py, link_actions.py — declared-service sign-ins, offered as a chat place (§13)
-  skill_loader.py, skill_catalogue.py — discovery (`OUROBOROS_SKILLS_REPO_PATH`), `data/state/skills/<name>/`, paged catalogue, delegate index (§13)
-  skill_context_snapshot.py — passive tail skill facts, lease renewal (§6)
-  skill_readiness.py — execution readiness (review/hash/enablement/grants/deps/conflicts) (§13)
-  skill_peer_inventory.py, skill_conflicts.py — `SkillPeer` (reads payload only for required package), sole conflict verdict (§13)
-  skill_dependencies.py — dependency resolution, package-readying seam (§13)
-  skill_repair_admission.py — repair admission vs immutable `base_content_hash` (no long shell lock/rollback; §6)
-  skill_owner_attestation.py — Skip review/Turn on anyway (exact bytes accepted without LLM review) (§13)
-  skill_identity.py, skill_install_record.py, skill_acceptance.py, skill_grant_follow.py, skill_builtin.py, skill_discovery_reuse.py — release digest, install/acceptance, grants, built-ins, discovery reuse (§13)
-  skill_publish_snapshot.py, skill_publish_scanner.py, skill_publish_result.py, skill_publish_github.py, skill_publish_client.py, skill_publish_eligibility.py, skill_publish_destination.py — Betterleaks-scanned PR publish leaves (§6)
-  skill_review_status.py — review gate → `executable_review` (§11.1)
-  skill_review.py, skill_review_packs.py, skill_review_output.py — frozen review, installed `review.json` and review block (§13)
-  skill_candidate.py, skill_candidate_activation.py — staged review identity and separate local replacement (§13)
-  skill_review_history.py — legacy history/ledger reader, saved exports (§13)
-  skill_review_runner.py — `review_job.json`/`skill_review_*` events (separate review/dep/ext outcomes) (§13)
-  extension_loader.py, extension_process_runner.py — in-process `PluginAPIImpl`/child proxies; child processes (scrubbed env, per-skill deps, timeouts) (§13)
-  extension_route_stream.py — stdio ASGI stream for out-of-process routes (§3)
-  extension_ui_validation.py, extension_widget_assets.py, extension_contributions.py — widget/contribution schema, asset capture, manifest staging (§3)
-  extension_isolated_deps.py — non-reentrant `sys.path` leases (RLock serializes cache sweeps, not plugin execution) (§13)
-  extension_plugin_api.py, extension_registry_state.py, extension_liveness.py, extension_child_catalog.py, extension_import_staging.py, extension_surface_names.py — extension runtime leaves (`PluginAPI`, registries, liveness, child catalog, staged imports, surface names) (§13)
-  live_conversation.py, live_connections.py — `LiveHost`, connection admission, End and receipts (§13)
-  live_timing.py — renewal timing journal (§13)
-  live_tool_lane.py — serialized tool-effect lane (§13)
-  realtime_session.py — native socket connect/close boundary, JSON transport (§13)
-  realtime_item_echo.py — item ACK comparison (images by type, rest exact) (§13)
-  realtime_turn.py, realtime_setup.py, realtime_credentials.py — call route evidence, provider input, session credential capture (§13)
-  skill_sources.py, skill_source_git.py, skill_source_catalog.py, skill_source_search.py, skill_source_install.py, skill_starter.py, onboarding_connections.py — sources, caches, catalogs, search/Turn-0 index, installs, starter, setup cards (§13)
-  skill_lifecycle_queue.py — single FIFO skill-mutation lane (§13)
-  skill_lifecycle_actions.py — shared grant/toggle/turn-on-when-ready effects, admission (§13)
-  skill_uninstall_state.py — uninstall tombstones, sole removal rule both removers admit by (§13)
-  marketplace/ — ClawHub substrate (§13)
-    clawhub.py, fetcher.py, adapter.py, install.py, install_specs.py, isolated_deps.py, provenance.py — registry, fetch, adapt, specs, isolated deps, receipts
-  launcher_bootstrap.py, runtime_venv.py, launcher_onboarding.py — bootstrap/source handoff, runtime venv, desktop `/onboarding` (§2)
-  launcher_readiness.py — published endpoint, current binding and `/api/health` waits (§2 Boot order)
-  launcher_windows_runtime.py — Windows runtime, Setup-owned identity/handoff, pre-import legacy GUI repair (§2)
-  launcher_server_reaper.py — strays, close/Panic/Job cleanup, Quit stop (§9)
-  launcher_startup_failure.py, desktop_renderer.py — Startup Failed/crash page; a dead renderer's face (§2)
-  launcher_pre_main.py — exact native startup close for Quit, Setup completion and fuse handoff (§9)
-  launcher_background.py — desktop consent, close/quit, `DesktopApi` (MainApi methods: §3)
-  panic_source.py, platform_peer.py — diagnostic Panic source, peer lookup (§9)
-  launcher_tray.py, launcher_tray_macos.py — Windows tray; macOS menu bar, Dock reopen, quit marking (§9)
-  launcher_appearance.py, launcher_window_chrome.py, launcher_page_zoom.py, launcher_context_menu.py, standalone_page.py, launcher_context_report.py — chrome/zoom/menus, inline `theme.js`/`ui.css`, offline Windows report window (§3)
-  desktop_media.py — GTK display probe, own-loopback audio grant (other shells keep native prompts; §8)
-  desktop_notifications.py — native notifications with click tokens (DESIGN §9)
-  desktop_autostart.py, windows_autostart.py — host sign-in adapters (Runtime topology)
-  win_hosting.py, win_hosting_setup.py, win_hosting_script.py, win_hosting_copy.py, win_hosting_consent.py, win_hosting_keys.py, win_hosting_passkeys.py — Windows SSH hosting, Setup/Undo, Copy commands, the owner's approval of each change (desktop app or passkey), removing one added key (§12)
-  claudexor_runtime.py, claudexor_runtime_retention.py, claudexor_node_seed.py — reviewed next-spawn `data/state/cx` pin (seed/fetch, verify/probe, atomic promote; no mutable current, §6); unpinned non-serving copy retirement (§5); Node generations apart from tree identity, `reviewed_node`/`planned_node` seeds (§6)
-  claudexor_exit_facts.py — saved exits, live/capacity/route-health facts (no lifecycle policy) (§9)
-  claudexor_served_runtime.py — release that served this engine data (`claudexor/ouroboros-served-engine.json`, forward only); cold-start runtime/CLI choice; a lower pin starts the retained build (§9)
-  claudexor_daemon.py, claudexor_ca.py — owned `data/claudexor`: lazy start (extra CA), auth attach, `stop_outcome`, latch (§9)
-  claudexor_credits.py, claudexor_credit_dispatch.py — consent and per-send approval; engine grants and account selection (§6.2)
-  claudexor_startup_failure.py — stdlib `ExitFact` (labels diagnostic-only) (§9)
-  claudexor_restart.py — owner Restart Claudexor (§3)
-  harness_maintenance.py — vendor maintenance, Connect install (§6)
-  process_containment.py, process_lifeline.py, process_overload.py, command_memory.py — token/Job custody, POSIX guardian, pressure stop (§9; DEV §9), Linux cgroup memory
-  process_scope.py, process_census.py — work scopes; kernel-state readers (§9)
-  process_custody.py, launch_custody.py — `spawn_supervised`, ledger, `retained_purposes`; kept-service list/Stop, measured identity/exit (§9)
-  owned_shutdown.py — ownership set, bounded exit stop, next-start retry, `state/shutdown_entry.json` (§9)
-  contracts/ — Frozen ABI package (§11.1)
-    tool_context.py — ToolContextProtocol
-    tool_abi.py — ToolEntryProtocol, GetToolsProtocol
-    plugin_api.py — `PluginAPI`, ExtensionRegistrationError, `FORBIDDEN_SKILL_SETTINGS`, `VALID_EXTENSION_PERMISSIONS`, `VALID_EXTENSION_ROUTE_METHODS` (§11.1)
-    chat_id_policy.py — human-visible vs synthetic chat IDs SSOT (§12)
-    task_contract.py — task-contract normalization, acceptance-claim binding (semantics: §11.1)
-    task_constraint.py — `VALID_WRITE_SURFACES`, fail-closed surface/write_root check
-    skill_payload_policy.py — payload confinement/sidecars
-    skill_manifest.py — unified manifest parser (`VALID_SKILL_TYPES`)
-    live_conversation.py — native session events, media, host input (§13)
-    schema_versions.py — opt-in `_schema_version` (§11.2)
-    record_contract.py — JSONL ledger passport (§11.1)
-  gateways/ — Thin outbound adapters; no business logic (§6)
-    claudexor_images.py — `requestKind=image` upload/ACK (docs/IMAGE_GENERATION.md)
-    image_api.py, video_api.py — image and video APIs (one create, bounded results, cost evidence; §6.2)
-    search_api.py — `web_search` wire
-    claudexor.py, claudexor_uploads.py, claudexor_threads.py, claudexor_identity.py — `discover_daemon_at` (`daemon/control-api.json`)/handshake/runs/quota; uploads; threads/export/retirement; final-attempt proof, the submitted `--model` member of an Antigravity/Cursor attempt (§6)
-    claudexor_metadata.py — handshake/catalog cache (`storeId`); account view, resources, failure evidence; `model_families_declaration`, `model_contexts_declaration`
-    claudexor_run_events.py, claudexor_observation.py, claudexor_start_claims.py — journal SSE/cursors (no poller), run observation, exact claim wire (§6.3)
-    claudexor_routing.py — passive account/model marks (§3)
-    claudexor_route_health.py — passive route failure shares (§9)
-    claudexor_live_runs.py — passive live runs (§3)
-    peer.py — outbound `peer` run adapter over `/api/letters*` (§6 Delegated subagents)
-  gateway/ — Gateway Boundary v1 (below): inbound route ownership and frontend contract SSOT (§4)
-    contracts.py, reference_contracts.py — WS/HTTP envelope owner; stored-row identity (`row_address`, `reply_to`)
-    decision_contracts.py, history_contracts.py, attachment_contracts.py, schedule_contracts.py, health_contracts.py, card_contracts.py, update_contracts.py, local_model_contracts.py — ingress-validated leaves re-exported by contracts.py
-    ui_i18n_contracts.py, model_route_contracts.py, mcp_import_contracts.py, skill_mcp_contracts.py, client_contracts.py, management_contracts.py — browser-twin envelopes (§11.1)
-    endpoint_index.py — `HTTP_ENDPOINTS`/`HTTP_SHAPES`/`WS_SHAPES` (routers own Route objects)
-    schema.py — JSON Schema ingress validation; `contract_document` (`GET /api/contract`; §11)
-    router.py — Starlette `/api/*`+`/ws` collector (§4)
-    ws.py — WS manager, extension WS dispatch, broadcast (§4 WebSocket protocol)
-    call_ws.py, host_call.py, call_contracts.py — owner/companion calls, media contract (§12)
-    state.py, state_publication.py — `/api/health`, `/api/contract`, versioned `/api/state` (§4)
-    reply_preparation.py — active awaited replies (no store/scheduler/public census; §6)
-    main_decisions.py — Main questions/controls, gaps explicit (§3)
-    work_status.py, work_projection.py, work_contracts.py — room/work status in `/api/state` (§3)
-    tasks.py, task_list_projection.py — headless task API (`stop_policy`: §5; CLI / Headless Boundary) and compact `/api/tasks` list/queue projections
-    task_archive.py, task_reviews.py — confined ZIP/files; review pages/sources (§6)
-    task_events.py — SSE: GET ranks, POST v2 cursors (§3)
-    task_hurry.py, task_pause.py, task_continue.py, task_owner_keep.py — POST hurry, Pause, Continue, owner-keep (§6)
-    task_decision.py, secret_decision.py — `POST /api/decisions` (`KIND_QUIZ_ANSWER`; §11.1); `/secret` form
-    cards.py, card_decision.py — `/api/cards/*` reads (apps as inert text)/pins; presses mailed as `KIND_CARD_INPUT` or the owner's submission
-    task_model_wait.py — model-wait mailbox decisions
-    routing_decision.py — legacy `needs_manual_target` clicks (none produced)
-    logs.py, storage.py, kept_services.py — log reads; Storage; kept services/Stop (§3)
-    schedules.py — schedule HTTP
-    files.py — File Browser, chat upload
-    control.py — `/api/reset`, `/api/command` (agent notes: `agent_note.py`), `/api/git/*`, `/api/update/*`, `/api/evolution-data`
-    update_progress.py — last-attempt update observation, WS invalidation (§3)
-    models.py — model catalog, probes, local-model HTTP
-    cost_breakdown.py, cost_period.py, route_preferences_api.py — ledger projections, route observation & preference recovery (§3; §6)
-    projects.py, project_folder_contracts.py — `/api/projects*`, `/folder` (§6)
-    onboarding.py, onboarding_host.py — atomic `POST /api/onboarding/complete` (503 persists nothing except `settings_save_timeout`); passive reads (§2)
-    owner_settings.py, owner_effort.py — lock-as-precondition, `CommitBoundary` (below); effort range
-    settings_secrets.py, secret_rows.py — single-secret reveal; list-row masking/rehydration (§3)
-    github_origin.py — GitHub code copy: status, previewed connect/create, local only; no push (§4)
-    settings.py — `/api/settings`, `/api/owner/*`, `GET /api/review-pool` (`ReviewPoolResponse`; unreadable catalog → `config_error`, never 500; §7)
-    desktop_autostart.py — `/api/desktop/autostart`, `/api/desktop/background` (§4)
-    win_hosting.py, win_hosting_passkeys.py — `/api/windows-hosting/*` (§4)
-    ui_preferences.py — `state/ui_preferences.json` (§3)
-    ui_holds.py — UI holds as System rows (§4)
-    ui_i18n.py — `GET/POST /api/ui/i18n*` (locked owner-settings write; §7)
-    extensions.py — Extensions/skills HTTP surface (routes: §4)
-    contributions.py — live contributions, voice availability (CLIENT_CONTRACT §11)
-    extension_receipts.py — process-qualified extension receipts (§12)
-    widgets.py, widget_assets.py — widgets, scoped browser-file leases (§3)
-    skill_publish.py — read-only publish preflight (five-state, no task/GitHub effect; §6)
-    marketplace.py, skill_sources.py, skill_my_skills.py, skill_source_contracts.py — ClawHub, sources, My skills (§13)
-    mcp.py — `MCPManager` HTTP (§6)
-    sign_in.py, sign_in_contracts.py — owner service sign-in HTTP (§13)
-    claudexor_accounts.py — daemon status/login/account proxies; owner Refresh or Agents activation wakes it, status reads never do (no auth logic/browser token; only successful reads prove absence; §3)
-    claudexor_quota.py — daemon refresh/reset/receipt proxies (catalog negotiation, typed errors, no start/retry/browser token; §3)
-    claudexor_credits.py — owner consent proxy, not dispatch (§4)
-    claudexor_passive.py, claudexor_contracts.py — passive quota HTTP (docs/PASSIVE_QUOTA_READ.md)
-    engine_connections.py, engine_connection_contracts.py — connected computers (§4)
-    harness_maintenance.py — maintenance HTTP (§6)
-    host_service.py, host_notify.py, host_project_notice.py, host_sign_in.py, host_late_result.py — loopback Host Service, skill and Project notices, sign-ins, call-bound late returns (§12)
-    places_api.py — owner place/circle choices (every write is my human's; §12)
-    peer_contracts.py, peer_letters_api.py — peer-link doors, `/api/letters*` (§4, §12)
-    history.py, history_deliveries.py — Chat projection, `msg_type` (§3)
-    history_reader.py, history_live.py, history_response.py — history process, admission facts, shared response (§3)
-    history_paging.py, history_chronology.py, history_attribution.py, chat_search.py, chat_receipts.py, chat_archive.py, recall.py — pages, Project `latest_arrival`, read reasons/min, search, late saves, read-only archive, neighbours (no history copy; §§3–4)
-    _helpers.py — `request_json_or`, error envelope, `run_sync_to_completion`
-  tools/ — Auto-discovered tool plugins (§6)
-    registry.py — registry SSOT; owns shell-guard/process-tool membership sets
-    registry_core.py, registry_guards.py, registry_guard_process.py, tool_context.py — load/dispatch, capability/resource/update/skill guards, process admission, `ToolContext`/`BrowserState` (contracts/tool_context.py) (§6 Safety and runtime mode)
-    core.py — `read_file`, `list_files`, `write_file`, `edit_text`, `send_photo`, `send_video`, `send_file`, `send_links`, `show_card`, `search_code`, `escalate`, `forward_to_worker`
-    cards.py — `show_card` (stored before `send_card`; §4)
-    core_file_tools.py, core_secret_paths.py, core_artifacts.py — file reads/lists (opt-in bounded tree), delegated action/runtime-secret helpers, human artifact delivery (§6 Credential mutation and diagnostic redaction)
-    core_task_mail.py — `forward_to_worker`'s handler: a task's message written to another task's mailbox; `ended_work_facts`: an ended recipient's room and recorded Continue or retry in its and `tell_task`'s refusals
-    secret_hitl.py — `showSecretHitl` (§11.1)
-    shell.py — `run_command`/`run_script` (§9)
-    shell_guards.py — process-path inspection/extractors (registry_guard_process.py admits) (§6)
-    shell_process.py, shell_effects.py, shell_outputs.py — command execution, tree effects, declared outputs
-    deliverables_shell.py — shell write-check/output-audit paths
-    shell_audit.py — post-exec custody audit
-    process_facts.py — per-call env, egress masking, `check_output_views`, `run_script` ref
-    write_shape.py — Python AST, Node/Ruby write targets (observation, not permission) (§6 Safety and runtime mode)
-    git.py, git_plumbing.py, git_repo_edit.py, git_vcs_ops.py, vcs_read.py, git_review_cycle.py, git_managed_postcommit.py, git_evolution.py — Git (§6)
-    kept_staging.py — replaced index entries
-    git_rollback.py — emits `rollback_request` (§2; §8)
-    release_sync.py — `sync_release_metadata`, `VERSION_CARRIER_SPANS` SSOT (§10.2)
-    search.py — `web_search` (`search_routes.py`) (§6 Web access mechanisms)
-    browser.py, browser_session.py, browser_download.py — Playwright; session loop, document facts and file handoff (§6 MCP)
-    mcp_sign_in.py — MCP OAuth sign-in (§6 MCP)
-    imagegen.py, video_tools.py — explicit routes, artifacts first, separate view/send (IMAGE_GENERATION.md, VIDEO_GENERATION.md)
-    vision.py, vision_process.py, vision_media.py — VLM tools; tracked vision-child IPC (parent-owned cancel); video/audio/PDF originals for `vlm_query` and the Main send
-    media.py — `extract_pdf_text` (`ocr_pdf`; text layer, not OCR), `youtube_transcript`, `extract_video_frames`, `read_archive` (`archive_reader.py`; nothing extracted); `archive_reader.byte_kind` also names a non-text file's kind for `read_file` and the result subject
-    task_retention.py — `set_task_retention` (Keep)
-    knowledge.py — topic knowledge files/index
-    chronicle.py — `chronicle_write`/`memory_read`/`memory_mark` (`memory_members.py`, via `knowledge.py`), source-paged (§6)
-    chronicle_coverage.py — what the chronicle's writers share: a call's room, the rows its selectors name, host stamp, quote check, typed reply (§6)
-    chronicle_telling.py — the telling writer of `chronicle_write`: one holder, the read floor for every author, offers (§6)
-    memory_tools.py — `registry.md` tools
-    health.py — codebase health tool
-    compact_context.py — context compaction tool (§6 Context fitting)
-    project_journal.py, project_journal_reader.py — journal/workpad (foreign writes refused), `update_focus`, tree mirror
-    presence.py — `configure_presence`, `presence_cancel_work` (§12)
-    peer_delegate.py, peer_letter.py — `delegate_to_ouroboros`, `message_ouroboros`, `ask_sender` (§6, §12)
-    task_tree.py — `tree_note`/`tree_read`
-    followup.py, followup_trigger.py — `manage_schedules` (all read, roots edit with audit), `schedule_followup` (§5)
-    join_ledger.py — direct-child dispositions, `peek_task`, `discard_child_result` (§6)
-    control.py — restart, timeout, scheduling, review, chat history, model switch, `schedule_subagent` (§6 Delegated subagents)
-    control_delegation.py — delegation-budget affordances, `move_to_project` (§6 Project placement)
-    control_events.py, control_mind.py, control_models.py, control_relay.py, control_route_options.py, control_routing.py, control_runtime.py, control_scheduling.py, control_storage.py, control_subagent_spec.py, control_task_results.py, control_ui_translation.py, control_update_description.py, task_result_views.py — control leaves: events, mind/models, `tell_task`, route options, routing, runtime, scheduling, Storage Free, subagent spec, child results, UI translation, update text (§3)
-    tool_discovery.py — `list_available_tools`/`enable_tools`/`call_tool` (+ legacy hidden `call_mcp_tool`, grants nothing)
-    tool_result.py, tool_catalog.py, tool_resolution.py — `ToolResult`, descriptors, arg/target binding
-    arg_feedback.py — ignored-arg disclosures, typed refusals (DEVELOPMENT "LLM-first affordances")
-    owner_delivery.py — live/sticky `pending_events`, room-naming receipts, a stored file's link
-    recent_tasks.py — read-only context recovery
-    query_code.py — `query_code` (Code navigation)
-    edit_ops.py — `apply_patch`/`edit_batch` syntax/diff backing `write_file`, diff pulse
-    verify.py — independent `verify` via pre-exec guards, not a process tool by design (§6 Tool capability and execution)
-    services.py, kept_service_outputs.py — background services, outside-stop capture (§9)
-    git_pr.py — five non-core PR tools
-    github.py, github_read.py, github_write.py — `github_read`/`github_write`/`pr_merge` (Project-bound `gh` unless the call names `repo`, unprobed credentials)
-    github_checks.py — checks rollup, source gaps, one deadline
-    github_workflows.py, github_pr_write.py — workflow run/log/artifact reads; PR create/update
-    plan_review_references.py — read-only references (no plan authority)
-    plan_review.py — `plan_task` (free write/read, paid ask, `PLAN_*` refusals; §6 Plan construction and review)
-    plan_ask.py — ask participants, delivery, dispatch, settlement
-    plan_review_runtime.py — `run_plan_review_slots`/`plan_review_slots`
-    plan_spec.py — `resolve_constitutional`, earlier-schema reads (no I/O)
-    plan_evidence.py — evidence manifest
-    plan_packet.py — delivery builder, `PLAN_REPLY_CONTRACT`
-    plan_delivery.py — repeat-participant cross-talk/retained texts
-    plan_review_artifacts.py, plan_author_history.py — earlier-schema waves/author lineage
-    review.py — multi-model review, pre-commit gate (§6 Review stack)
-    review_response.py — review-row response envelopes
-    review_synthesis.py — window caps, coupling brief part, plan messages
-    preflight_review.py — `preflight_review` (`advisory_review`), free `deterministic_only`, `review_status` (§6 Commit preflight)
-    commit_gate.py — block classification, paid cycle cap, contract fingerprint
-    parallel_review.py — pre-wave seat prep/admission (§6 Surfaces and money admission)
-    review_subject.py — frozen subjects and managed deltas; review_checkout.py — checkout preparation, writer-end holds and retirement under Keep (§6 Subject operation)
-    review_change.py, review_change_binding.py — review waves and target binding (§6 Change review on any root)
-    review_change_custody.py — open-wave rejoin (§6 Subject operation)
-    review_result.py — `review_change(subject="result")` (§6 Result review)
-    review_skill.py — `review_change(subject="skill")`, manual-lane ceiling (§13)
-    review_admission.py — packet fit, retrieving briefs, wave money admission (§6 Surfaces and money admission)
-    review_revalidation.py — contract fingerprint revalidation
-    review_brief_coupling.py — two-part retrieving brief (change + coupling) (§6 The coupling question (Part 2 of the brief))
-    review_multi_model.py, review_file_pack.py, review_prompt_text.py — commit-wave packs, carrier cut, inline-governance exclusions (§6 Guaranteed-fit ladder)
-    review_checklist.py — layered `docs/CHECKLISTS.md` (`## Header`), `checklist_fingerprint` (§6 Change review on any root)
-    review_context_atlas.py — `repository_index` (no file bodies) (§6 The coupling question)
-    governance_context.py — tiered governance (omitted inline bodies have explicit disposition) (§6 Governance delivery)
-    review_helpers.py — governance loading, checklist slicing, prompt-size SSOT, density cap
-    review_binary_context.py — staged/parent Git object metadata
-    scope_window.py — scope sizing (fallbacks stay disclosed, never review authority)
-    scope_review_contract.py — `coupling` parser (`normalize_scope_items`, `scripts/validate_scope_receipt.py`)
-    scope_required_sources.py — required-source manifest (hash/policy version bind replay)
-    extension_dispatch.py — extension tool dispatch (discovery stays in registry.py; §13)
-    skill_exec.py — `list_skills`/`skill_review`/`skill_exec` (interpreter allowlist, enablement/review/hash gates; §13)
-    skill_owner_actions.py — `toggle_skill`/`skill_owner_action` (§13)
-    skill_publish.py, skill_source_tools.py — PR-receipt-gated publish; source/install/update tools (§13)
-    skill_preflight.py — read-only preflight (widget entries stay classic unless explicitly ESM; §3; §13)
-    delegate.py — `delegate_start` (`retry_of`)/`delegate_wait`/`delegate_cancel`/`delegate_answer`/`delegate_message` (§6 Delegated subagents)
-    delegate_integration.py — mutation authority, snapshots, terminal capture, skill-payload CAS apply (§6 Snapshots, capture and disposition)
-    delegate_payload_patch.py — skill-payload patch pipeline
-    delegate_terminal_evidence.py — terminal story of one delegated run
-    subagent_integration_delegated.py — `integrate_delegated_patch`
-    subagent_integration.py — `integrate_subagent_patch` (protected-path gated, genesis refused), `compare_subagent_patches`
-    patch_verdict.py, patch_staging.py — verdict writer (`run_<rid>`, `delegate_run_patch_verdict`); Git index staging
+web/, web/ui.css, web/modules/ — my interface in plain JavaScript and its styles; §3 begins with the modules
+skills/browser_speech/, skills/device_voice/, skills/templates/ — built-in speech and starter skills (`skills/builtin.json`)
+skills/live_conversation/, skills/gemini_live/, skills/grok_realtime/, skills/openai_realtime/ — built-in live calls and the providers behind them (§13.1)
+```
+
+In a row a name without a folder takes the last one shown before it (`ouroboros/` is left out; `server.py` and `launcher.py` stand above it), files that belong together share a row, and `query_code` with `module_map` gives the first words of each file (§1 "Code navigation").
+
+The folders: `supervisor/` runs in a thread of the server (§5). In `ouroboros/`, `contracts/` holds the frozen contracts (§11.1), `gateway/` everything that comes in over HTTP and WebSocket (§1, §4), `gateways/` thin adapters for what I call outside, without rules of their own (§1), `tools/` my tools, where a file is found by itself (§6.1), and `marketplace/` the skill hub ClawHub (§13).
+
+**Supervisor: queue, workers, events and runtime control.** The way in is the loop `_run_supervisor` in `server.py`. `supervisor/queue.py` holds the queue, and a worker's reports come back through `supervisor/events.py`.
+
+```
+supervisor/queue.py, queue_publication.py, queue_snapshot.py, queue_transitions.py, ouroboros/queue_observation.py — the task queue and its saved copy (§5.1)
+supervisor/dispatch_choice.py, worker_assignment.py, task_admission.py, task_ownership.py — which task is admitted and who gets it (§5)
+supervisor/workers.py, worker_pool_lifecycle.py, pool_admission.py, worker_process.py, worker_health.py, task_reaper.py — the worker processes: how many, what one runs, a dead one (§5, §5.1)
+supervisor/queue_timeouts.py, cognitive_operations.py, silence_attention.py — time limits; silence alone ends nothing (§5.1)
+supervisor/__init__.py — only marks `supervisor/` as a Python package
+supervisor/state.py, state_initialization.py, first_meeting.py — `state/state.json`, budget left, new or reset installation (§2)
+supervisor/work_stop_migration.py, direct_roots.py — one-time takeover of what older versions saved about tasks
+supervisor/message_bus.py, message_ingress.py, log_addressing.py, ouroboros/owner_commands.py — messages taken once, addressed, commands (§4.1)
+supervisor/worker_chat_lane.py, program_turn.py, conversation_lane.py, inline_carrier.py, active_activity.py, update_quiz_turn.py — conversation workers and admission (§5)
+supervisor/worker_promotion.py, events_project_routing.py, events_coop_checkpoint.py, ouroboros/promotion_source.py — tasks and Projects begun from chat, a Project folder's commit (§6.7)
+supervisor/events.py, event_observation.py, event_taxonomy.py, events_worker_reports.py — the event bus from the workers (§5)
+supervisor/events_task_done.py, events_chat_delivery.py, card_delivery.py, progress_writer.py, progress_delivery.py — a task's progress, chat messages and cards, up to Done (§5.1)
+supervisor/events_schedule_task.py, events_subagent_admission.py, workspace_preparation.py, task_dispatch.py, subagent_task_truth.py — helpers from `schedule_subagent`: admission, caps, start (§6.3)
+supervisor/events_runtime_controls.py, events_evolution_done.py, consciousness_carriers.py — Evolution, consciousness, rollback (§6.13)
+supervisor/events_budget.py, budget_resume.py, budget_resume_unstarted.py, exact_resume_publication.py — usage, the money limit and the return of paused work (§6.8)
+supervisor/owner_pause_control.py, owner_pause_resume.py, events_mind_controls.py, ouroboros/tools/control_mind.py — Pause and Resume of a whole tree, by my human or me (§6.8)
+supervisor/worker_owner_wait.py, park_confirmation.py, sleep_wake.py, month_return.py, ended_work_helpers.py — tasks that wait or sleep: the kept worker, wake, the return on the first of the month and close (§5.1, §6.8)
+supervisor/continuation_admission.py, tree_census.py, ouroboros/local_custody_repair.py, custody_owed.py — Continue after an interruption (§6.8)
+supervisor/queue_schedules.py, schedule_lifecycle.py, schedule_occurrence.py, schedule_time.py, schedule_watch.py, schedule_notes.py, schedule_view.py, followup_policy.py — schedules: the table, due times, watches and notes (§5)
+tools/followup.py, followup_trigger.py, ouroboros/schedule_contract.py, ouroboros/gateway/schedules.py — making schedules, tool and API (§5)
+tools/control.py, control_routing.py, control_events.py, control_runtime.py, control_models.py — my tools that steer work and myself (§6.1, §6.3)
+```
+
+**Cancellation, my human's controls and the processes I started.** Every Stop enters through `request_cancel` in `ouroboros/cancel_intents.py`, which only writes it down; `supervisor/task_lifecycle.py` carries it out. `ouroboros/process_custody.py` decides what survives the server.
+
+```
+cancel_intents.py, cancel_stop_observation.py, cancel_retry_lineage.py, supervisor/task_lifecycle.py, cancel_publication.py — every Stop: saved first, then carried out and written as a result (§5.1)
+supervisor/owner_stop.py, expired_park_close.py, ouroboros/owner_hurry.py — Wrap up, Hurry and Close of expired paused work (§5.1)
+supervisor/terminal_delivery.py, terminal_cascade.py, terminal_supersession.py, ouroboros/terminal_outbox.py — a task's last message, owed until it has a receipt (§5.1)
+server_control.py, server_restart.py, installation_stop.py, panic_source.py, supervisor/panic_choice.py, restart_retention.py, restart_returns.py — Restart and Panic, and what they keep and bring back (§9)
+supervisor/steering.py, ouroboros/owner_source.py — notes to running tasks, and my human's words behind a task (§6.7)
+owner_quiz.py, quiz_input_facts.py, answer_facts.py, question_answers.py — my questions to my human and how answers get back (§5, §11.1)
+model_wait.py, reply_wait.py, supervisor/task_model_wait.py — waiting for a model's quota or login (§6.8)
+process_custody.py, process_scope.py, process_census.py, process_identity.py, launch_custody.py, held_launches.py, engine_scopes.py, owned_shutdown.py, ouroboros/gateway/kept_services.py — the processes and services I start, and who stops them (§9)
+process_containment.py, process_lifeline.py, process_overload.py, test_parallelism.py, command_memory.py — contained test runs and memory bounds of commands (§9)
+```
+
+**Gateway, server and web interface.** Every request passes `ouroboros/server_auth.py` first. A new endpoint is a handler in `ouroboros/gateway/`, mounted in `router.py` and listed in `endpoint_index.py`.
+
+```
+server.py, ouroboros/server_entrypoint.py, server_process.py, server_boot.py, server_liveness.py, server_web.py — the server process: start, port and served interface (§2)
+startup_migrations.py, startup_task_files.py, startup_historical_audit.py, recovery_turn_facts.py — recovery at a start: old data, task files, a turn after a fault (§2, §9)
+server_maintenance.py, maintenance.py, terminal_cost_reconciliation.py — recurring upkeep and late costs (§5)
+maintenance_retirement.py, record_compression.py, saved_state_retirement.py, temp_sweep.py, ouroboros/gateway/storage.py — deleting and compressing old files, the Storage panel (PERSISTENCE)
+supervisor/loop_load.py, telemetry_events.py, ouroboros/asgi_beat.py, server_event_consumers.py, display_projections.py — telemetry, load and shown totals, off the busy loops (§5)
+upgrade_notices.py, notice_receipts.py, host_notice.py — notices of the host to my human (§7.1)
+server_auth.py, browser_boundary.py, peer_door.py — who may reach the server: passwords, sites, linked peers (§4, §12.1)
+starlette_backport.py, multipart_backport.py — later fixes for two libraries kept for Python 3.10 (DEPLOYMENT)
+gateway/library.py — the private Dashboard library, direct loopback only (§4)
+gateway/router.py, __init__.py, endpoint_index.py, schema.py, _helpers.py — routes, endpoint list and checks of bodies (§4, §11)
+gateway/ws.py, chat_receipts.py, task_events.py — live frames to pages and a task's event stream (§3.1, §4.1)
+gateway/state.py, state_publication.py, work_projection.py, work_status.py, member_usage.py — `/api/state`, each work's status and what its helpers spent (§3.1)
+gateway/main_decisions.py, ouroboros/obligations.py — what is still owed and what waits for my human in Main (§3.1)
+server_owner_routing.py, server_routing_context.py, work_reply.py, room_reader.py — where my human's message goes (§5)
+client_surface.py, chat_references.py, peer_letter_reply.py — a message's screen and quoted words (§11.1)
+gateway/control.py, agent_note.py — commands, reset, Git, update and Evolution endpoints (§3, §8)
+gateway/tasks.py, task_list_projection.py, task_archive.py, task_reviews.py — `/api/tasks`, task files and reviews (§1, §4)
+gateway/task_pause.py, task_continue.py, task_close.py, task_hurry.py, task_owner_keep.py, task_model.py, task_model_wait.py — my human's controls on one work, such as Pause and model (§5.1, §6.8)
+gateway/task_decision.py, secret_decision.py, card_decision.py, routing_decision.py, cards.py — cards, answers, requested secrets (§11.1)
+gateway/history.py, history_paging.py, history_lineage.py, history_chronology.py, history_response.py, history_deliveries.py, place_history.py, completion_gist.py — the pages of a room's history, their rows, order and helpers (§3.1)
+gateway/history_reader.py, history_live.py, history_attribution.py — the child process that builds history pages (§3.1)
+gateway/chat_search.py, chat_archive.py, recall.py, logs.py — read-only search of chats, room archive, log tails (§4)
+gateway/window_preview.py — the Window panel: one checked picture or command (§4)
+gateway/projects.py, files.py — Projects, folder browsing, files and attachments (§3, §6.15)
+gateway/cost_breakdown.py, cost_month.py, cost_period.py — costs added up from the usage ledger (§6.2)
+gateway/models.py, route_preferences_api.py — model catalog, provider test, local model, serving route (§4, §6.2)
+gateway/widgets.py, widget_assets.py, ui_holds.py, ui_preferences.py — the Widgets page and what pages remember or hold back (§3)
+gateway/claudexor_accounts.py, claudexor_passive.py, claudexor_quota.py, claudexor_credits.py — agent accounts, their quota and paid credits (§3.2)
+gateway/harness_maintenance.py, ouroboros/tools/control_maintenance.py — upkeep of the coding agents' programs (§6.3)
+gateway/extensions.py, extension_receipts.py, skill_publish.py, skill_sources.py, skill_my_skills.py, marketplace.py — skills: list, switch, review, install and publish (§13)
+gateway/mcp.py, sign_in.py, host_sign_in.py — outside tool servers and skills' service sign-ins (§6.5, §13)
+gateway/places_api.py, peer_letters_api.py, peer_contracts.py — outside chats, circles, linked installations (§12.1)
+gateway/call_ws.py, host_call.py, ouroboros/call_peers.py — live calls and who joins them (§12.1, §13.1)
+gateway/host_service.py, host_service_places.py, host_notify.py, host_project_notice.py, host_late_result.py — the local API by which reviewed skills call back (§12)
+gateway/host_telegram_feed.py, reply_preparation.py, supervisor/message_origin.py — Telegram: reply typing, source labels, my human's own bot (§13.1)
+gateway/contracts.py, client_contracts.py, management_contracts.py, health_contracts.py, update_contracts.py, project_folder_contracts.py — described shapes of the HTTP and WebSocket API (§11.1, CLIENT_CONTRACT)
+gateway/work_contracts.py, history_contracts.py, decision_contracts.py, card_contracts.py, attachment_contracts.py, schedule_contracts.py — shapes of work and chat data, including attachment receipts (CLIENT_CONTRACT)
+gateway/local_model_contracts.py, model_route_contracts.py, mcp_contracts.py, mcp_import_contracts.py, claudexor_contracts.py — shapes of models, the engine and MCP (CLIENT_CONTRACT)
+gateway/skill_source_contracts.py, skill_mcp_contracts.py, sign_in_contracts.py, engine_connection_contracts.py, ui_i18n_contracts.py — shapes of skills, computers and language (CLIENT_CONTRACT)
+```
+
+**Launcher, packaging, platform and common code.** The installed app starts with `launcher.py`, which runs `server.py` as a child. Code that needs the operating system imports `ouroboros/platform_layer.py`.
+
+```
+launcher.py, ouroboros/launcher_bootstrap.py, launcher_readiness.py, launcher_server_reaper.py, launcher_windows_runtime.py — starts the installed app and its server, restarts it (§1, §2)
+launcher_startup_failure.py, launcher_pre_main.py, desktop_renderer.py, standalone_page.py — what shows when a start or a page fails (§2)
+launcher_background.py, launcher_tray.py, launcher_tray_macos.py — closing the window, background run, tray and menu bar (§9)
+desktop_autostart.py, windows_autostart.py, ouroboros/gateway/desktop_autostart.py — opening at sign-in, running without a window (§1)
+stay_awake.py, supervisor/unfinished_work.py — keeps the computer awake while work is unfinished (§5.1)
+launcher_window_chrome.py, launcher_appearance.py, launcher_page_zoom.py, launcher_context_menu.py, launcher_context_report.py — the desktop window's frame, zoom and right-click menu (§3)
+desktop_media.py, desktop_files.py, desktop_notifications.py — the app's microphone, saved files and notifications (§3)
+packaged_cli.py, packaged_cli_install.py, cli.py, cli_peer.py, cli_local_http.py — the `ouroboros` command, a client of the server (§1)
+cli_interactive.py, cli_interactive_view.py, cli_interactive_wire.py, cli_rooms.py, cli_questions.py, cli_work_controls.py, cli_attachments.py, cli_receipts.py — `ouroboros interactive`, the chat in a terminal (§1)
+runtime_venv.py, git_selection.py, node_runtime.py — which Python environment, Git and Node are used (§2, §6.5)
+platform_layer.py, platform_lock_stamp.py, platform_win32_abi.py, platform_darwin_abi.py, platform_linux_abi.py, platform_process_target.py, platform_drives.py, platform_file_rename.py, host_memory.py — OS calls and lock stamps (§1)
+loopback_http.py, platform_tcp_owner.py, platform_peer.py — local connections: no proxy, and who is at the other end
+win_hosting.py, win_hosting_setup.py, win_hosting_script.py, win_hosting_copy.py, win_hosting_keys.py, ouroboros/gateway/win_hosting.py — SSH access to a Windows computer: needs, Setup, Undo, keys (§12.1)
+win_hosting_consent.py, win_hosting_passkeys.py, ouroboros/gateway/win_hosting_passkeys.py — my human's approval of one exact Windows hosting change (§12.1)
+utils.py — shared base: whole writes, locked JSON, logs, masking, shortening (DEVELOPMENT)
+confined_files.py, tree_reading.py, git_observation.py — reading files and checkouts without following links, writing or hanging
+jsonl_tail.py, shared_values.py — record files: newest log rows, repeated values stored once (PERSISTENCE)
+markdown_source.py, reference_books.py, text_sentences.py — Markdown of books and notes, and first sentences (§6.15)
+verified_download.py — keeps a download only if its size and SHA-256 are as expected
+force_remove.py, unindexed.py — machine-made copies: kept out of Spotlight, removed even if read-only
+```
+
+**Git, updates and releases.** My own commit enters through `commit_reviewed` in `ouroboros/tools/git.py`. An official update is applied by `supervisor/update_merge.py`.
+
+```
+tools/git.py, git_review_cycle.py, commit_gate.py, review_revalidation.py, kept_staging.py, git_evolution.py, git_managed_postcommit.py — `commit_reviewed`: checks, review, a commit of the reviewed bytes (§6.4)
+tools/git_repo_edit.py — the writes of `write_file`, `edit_text` and `apply_patch`, with their receipts
+tools/git_plumbing.py, git_vcs_ops.py, vcs_read.py, git_rollback.py — Git status, history, pull, restore, revert, rollback (§6.14, §8)
+tools/git_pr.py, github.py, github_read.py, github_checks.py, github_workflows.py, github_write.py, github_pr_write.py — reading and writing GitHub, integrating pull requests (§6.4)
+merge_receipts.py, github_pr_identity.py — the record of a pull request merge and which request it means (§6.4)
+tools/release_sync.py, ouroboros/version.py — the copies of the version number and the running version (§10)
+size_ratchet_manifest.py — generated list of modules and functions over the size limits (§6.4)
+__init__.py, body_adoption.py, body_switch.py, store_switch.py — changing to another commit of my body at a restart (§2, §6.4)
+body_git_store.py — upkeep of the Git store that my checkout and its copies share (§5)
+evolution_history.py — the version history of the Evolution view (§3)
+repo_remotes.py, supervisor/git_ops_remotes.py, ouroboros/gateway/github_origin.py — official repository and my human's copy (§8)
+supervisor/git_ops.py, git_ops_reset.py, git_ops_rescue.py, git_ignore_transition.py — moving my checkout, unsaved work rescued (§2)
+supervisor/update_merge.py, update_merge_plan.py, update_candidate.py, update_carriers.py, update_merge_policy.py, update_recovery.py — applying an official update, and the way back from it (§8)
+supervisor/update_source.py, git_ops_updates.py, ouroboros/update_channels.py — update channels and which update is waiting (§8)
+update_letter.py, update_qualification.py, update_impact.py, update_generation_facts.py, ouroboros/gateway/update_progress.py — what a waiting update brings and what the last one did (§3)
+colab_bootstrap.py — starts me from source in a Google Colab notebook (§8)
+```
+
+**Settings and configuration.** Readers and writers go through `ouroboros/config.py`. A new setting starts in `ouroboros/settings_defaults.py`.
+
+```
+config.py, settings_defaults.py, settings_scales.py, runtime_limits.py, launch_roots.py — settings, defaults, limits, folders (§7, §7.1)
+settings_integrity.py, settings_launch_inputs.py, deployment_policy.py — task snapshot, launch and managed values (§7.1)
+settings_tier_boot.py — compatible tier writes until this Update boot is confirmed (§7.1)
+gateway/settings.py, owner_settings.py, owner_authorship.py — `/api/settings` and the one write of `settings.json` (§7.1)
+secret_masking.py, ouroboros/gateway/secret_rows.py, settings_secrets.py — secrets stay masked, shown only on request (§4, §7.1)
+model_slots.py, review_model_routes.py, server_runtime.py — models of roles and reviewers, ready providers (§2, §6.2, §7)
+composer_cognition.py, room_choices.py, route_choice.py, gateway/owner_effort.py — room and work choices (§6.2, §7.1)
+routing_policy.py, ouroboros/gateway/model_routing.py — rules by which a plugin chooses a work's model (§6.2)
+safety_config.py, ouroboros/gateway/safety_settings.py — how much Safety checks, by which model and rules (§6.1)
+remote_placement.py, remote_recipients.py, ouroboros/gateway/engine_connections.py — engines on other computers, consent (§4, §6.3)
+search_routes.py, search_sources.py — which source answers `web_search` (§6.14)
+review_run_isolation.py — a contributor review's own data folder and money cap (§6.4)
+gateway/onboarding.py, onboarding_host.py, ouroboros/onboarding_wizard.py, launcher_onboarding.py, settings_setup_contract.py, setup_bootstrap.py, subscription_install_presets.py — first setup: the page, one save, proposed agents (§2)
+ui_language.py, i18n_memory.py, i18n_cleanup.py, ui_translation.py, ouroboros/gateway/ui_i18n.py — the interface language and its translations (§3.2, §10)
 ```

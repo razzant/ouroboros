@@ -15,8 +15,8 @@ def test_retained_telegram_panic_is_rejected_with_visible_reply(tmp_path, monkey
     asyncio.run(plugin._handle_owner_message(FakeApi(tmp_path), client, {
         'message': {'text': '/panic', 'date': 100, 'chat': {'id': 7}, 'from': {'id': 8}}}, 1, 'full_access', 'en'))
     inject.assert_not_awaited()
-    assert 'not executed again' in client.sent[0][1]
-    assert 'previous outcome is unknown' in client.sent[0][1]
+    assert 'what became of it is unknown' in client.sent[0][1]
+    assert 'send /panic again' in client.sent[0][1]
 
 
 def test_fresh_telegram_panic_failure_is_not_retried(tmp_path, monkeypatch):
@@ -80,8 +80,8 @@ def test_panic_generation_filter_depends_on_host_clock(tmp_path, monkeypatch, ho
     if accepted:
         assert client.sent == []
     else:
-        assert 'not executed again' in client.sent[0][1]
-        assert 'previous outcome is unknown' in client.sent[0][1]
+        assert 'what became of it is unknown' in client.sent[0][1]
+        assert 'send /panic again' in client.sent[0][1]
 
 
 @pytest.mark.parametrize("old", [False, True])

@@ -10,7 +10,7 @@ test "$(cat /proc/self/oom_score_adj)" = 0 || {
     exit 1
 }
 preflight_workers=${OUROBOROS_PREFLIGHT_TEST_WORKERS:-2}
-preflight_timeout=${OUROBOROS_PREFLIGHT_TIMEOUT_SEC:-3600}
+preflight_timeout=${OUROBOROS_PREFLIGHT_TIMEOUT_SEC:-}
 root=/data/local/ouroboros-phone/rootfs
 bb=/data/adb/magisk/busybox
 "$bb" mount --make-rprivate /

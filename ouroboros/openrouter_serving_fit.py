@@ -92,7 +92,7 @@ def comparison_fields(target, messages, tools, reply, parameters, *, counts=None
                     reply, limit(), target, routing, input_counts=counted, endpoint_offer=offer)) if reply else None)
 
 
-def dispatch_tariff_reader(target, payload):
+def dispatch_tariff(target, payload):
     """The one endpoint lookup already owed by a raised, explicitly tiered Chat reservation. Others stay cache-only here."""
     from ouroboros.context_budget import MAIN_REPLY_CEILING_TOKENS
     from ouroboros.usage_accounting import current_physical_attempt_context
@@ -110,7 +110,7 @@ def dispatch_tariff_reader(target, payload):
             or not openrouter_endpoint_slug(model) or carries_add_on_charge(payload) or carries_nontext_output(payload)):
         return None
 
-    return functools.partial(_read_endpoint_catalog, model, allow_live_fetch=True)
+    return _read_endpoint_catalog(model, allow_live_fetch=True)
 
 
 def reply_offer(endpoints: Mapping[str, Any], need: int, reply: int, *,
@@ -141,6 +141,43 @@ def reply_offer(endpoints: Mapping[str, Any], need: int, reply: int, *,
         if (not prompt or need <= prompt) and (not total or 0 < remaining and sized <= remaining):
             best = max(best, sized)
     return PoolReply(best, best if best >= 0 else fallback)
+
+
+def reask_has_room(target, payload, catalog, routing, size, reply) -> bool:
+    """A provider name may select several endpoints. Every possible destination must hold this send."""
+    from ouroboros.response_limits import _public_openrouter_target
+    from ouroboros.transport_custody import submitted_processing_mode
+
+    if not _public_openrouter_target(target) or not routing.get("only"):
+        return False
+    pool = offer_endpoints(catalog, routing, unproven=True, prompt_tokens=size,
+                           model=str(target.get("usage_model") or target.get("resolved_model") or ""),
+                           processing_mode=submitted_processing_mode(target, payload), parameters=request_parameters(payload))
+    return bool(pool and pool[0]) and all(
+        type(limit := (getattr(row, "source", {}) or {}).get("context_length")) is int and limit >= size + reply
+        and reply_offer({tag: row}, size, reply).fitted >= reply for tag, row in pool[0].items())
+
+
+def adds_room_after_refusal(target, payload, baseline, size, reply) -> bool:
+    """Can dropping the mind's choice admit an endpoint that holds this measured request?"""
+    from ouroboros.pricing import _read_endpoint_catalog
+    from ouroboros.response_limits import _public_openrouter_target
+    from ouroboros.transport_custody import sealed_provider_routing, submitted_processing_mode
+
+    if not _public_openrouter_target(target):
+        return False
+    model = str(target.get("usage_model") or target.get("resolved_model") or "")
+    catalog = _read_endpoint_catalog(model, allow_live_fetch=False)
+    fields = dict(model=model, processing_mode=submitted_processing_mode(target, payload),
+                  parameters=request_parameters(payload), prompt_tokens=size)
+    owner = offer_endpoints(catalog, baseline, unproven=False, **fields)
+    tried = offer_endpoints(catalog, sealed_provider_routing(payload), unproven=True, **fields)
+    if not owner or not tried:
+        return False
+    # An undeclared window permits a first send, but proves no gain after a measured refusal.
+    added = {tag: row for tag, row in owner[0].items() if tag not in tried[0]
+             and type(window := (getattr(row, "source", {}) or {}).get("context_length")) is int and window > 0}
+    return reply_offer(added, size, reply).fitted >= reply
 
 
 def serving_shortfall(catalog: Any, routing: Any, baseline: Any, input_tokens: Callable[[], int], reply_tokens: int = 0,

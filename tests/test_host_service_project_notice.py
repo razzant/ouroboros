@@ -456,7 +456,7 @@ def test_project_close_and_delivery_have_one_commit_order(mailbox, monkeypatch):
 
 
 def test_a_later_project_turn_reads_the_notice_as_the_signed_skills_addressed_data(mailbox):
-    from ouroboros.chat_chain import resolve_row
+    from ouroboros.chat_chain import full_address, resolve_row
     from tests._memory_view_context import room_text
 
     _grant(mailbox)
@@ -466,9 +466,10 @@ def test_a_later_project_turn_reads_the_notice_as_the_signed_skills_addressed_da
     rendered = room_text(mailbox.root, {"id": "next-project-turn", "type": "task", "chat_id": chat_id})
     [line] = [line for line in rendered.splitlines() if "A parcel is ready for pickup." in line]
     header, _ = line.split("] ", 1)
-    label = '[Program "synthetic-mailbox" (host-signed skill); '  # the skill's words, under the host's signature
-    assert header.startswith(f"{label}row:{chat_id}@")
-    row, _ = resolve_row(mailbox.root, header.removeprefix(label))
+    label = '; Program "synthetic-mailbox" (host-signed skill); '  # the skill's words, under the host's signature
+    _when, ident = header.split(label)
+    assert ident.endswith(f" in chat {chat_id}")
+    row, _ = resolve_row(mailbox.root, full_address(mailbox.root, ident.split(" in chat ")[0]))
     assert row is not None and (row["direction"], row["type"], row["source"], row["ts"]) == (
         "system", "project_notice", "synthetic-mailbox", response.json()["ts"])
     assert "A parcel is ready for pickup." in rendered
@@ -487,12 +488,13 @@ def test_chat_history_substring_distinguishes_identical_notices_by_signed_skill(
     addresses = [frame["row_address"] for frame in mailbox.frames]
     assert len(set(addresses)) == 2
     ctx = SimpleNamespace(drive_root=mailbox.root, task_metadata={}, pending_events=[], task_id="notice-search")
-    quotes = [f'[Program "{name}" (host-signed skill); {address}] {words}'
+    signed = [(address, f'Program "{name}" (host-signed skill)')
               for name, address in zip(("synthetic-mailbox", "synthetic-dispatch"), addresses)]
-    for query, expected in [("SYNTHETIC-MAILBOX", quotes[:1]), ("synthetic-dispatch", quotes[1:]), ("pickup", quotes)]:
-        lines = [line for line in str(_chat_history(ctx, search=query)).splitlines() if words in line]
-        assert len(lines) == len(expected)
-        assert all(any(line.endswith(quote) for line in lines) for quote in expected)
+    for query, expected in [("SYNTHETIC-MAILBOX", signed[:1]), ("synthetic-dispatch", signed[1:]), ("pickup", signed)]:
+        page = str(_chat_history(ctx, search=query)).split("\n\n", 1)[1].splitlines()
+        heads, texts = page[::2], page[1::2]  # the heading names the skill and the address; the words stand once under it
+        assert len(heads) == len(expected) and texts == [f"  {words}"] * len(expected)
+        assert all(head.startswith(f"{address} · ") and f" · {who}" in head for head, (address, who) in zip(heads, expected))
 
 
 def test_reply_and_search_share_the_committed_notice_address(mailbox, monkeypatch):
@@ -578,8 +580,8 @@ def test_text_readers_keep_a_saved_reply_distinct_from_its_project_note(mailbox,
     ctx = ToolContext(repo_dir=mailbox.root, drive_root=mailbox.root, task_id="pickup-reader", current_chat_id=chat)
     locator = f"[Reply to {author} at {target}; source retained by address]"
     views = (_chat_history(ctx, search=text), _memory_read(ctx, room_id=str(chat), rows=True, **{"from": address, "to": address}))
+    assert f"\n  {text}\n  {locator}" in str(views[0]) and f"{text}\n{locator}" in str(views[1])
     for view in views:
-        assert f"{text}\n{locator}" in str(view)
         assert row["reply_to"]["snippet"] not in str(view) and note_words not in str(view)
     assert check_quotes(mailbox.root, [{"address": address, "text": text, "speaker": "human"},
                                        {"address": target, "text": note_words, "speaker": "agent"}]) == (True, None)

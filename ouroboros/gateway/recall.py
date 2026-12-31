@@ -74,22 +74,11 @@ def _outward(text: str) -> str:
     return str(text).replace("my human's", "the owner's").replace("my human", "the owner")
 
 
-def _speaker_label(row: Mapping[str, Any], author: Mapping[str, Any], api_door: bool) -> str:
-    from ouroboros.dialogue_provenance import dialogue_provenance
-    from ouroboros.dialogue_recall import API_DOOR_NOTE
-
-    who = str(author.get("label") or "author not recorded")
-    provenance = dialogue_provenance(row)
-    if provenance and provenance not in who:
-        who += f" [{provenance}]"
-    return who + (f"; {API_DOOR_NOTE}" if api_door else "")
-
-
 def row_view(hit: Mapping[str, Any], *, labels: Any, query: Any = None) -> Dict[str, Any]:
     """The closed outward projection of one hit in ``dialogue_recall.search``'s shape. Only the visible rooms that
     show the row are named (the caller admitted it by them). With ``query`` (a search answer) a plain message shows
     its matched field as an excerpt and a card every field; without it (a reopened row) every field whole."""
-    from ouroboros.dialogue_recall import EXCERPT_CHARS
+    from ouroboros.dialogue_recall import EXCERPT_CHARS, room_label, row_speaker
     from ouroboros.dialogue_words import excerpt
 
     row, written = hit["row"], int(hit["written_chat"])
@@ -100,9 +89,9 @@ def row_view(hit: Mapping[str, Any], *, labels: Any, query: Any = None) -> Dict[
     card = len(fields) > 1 or bool(fields and fields[0]["name"] != "text")
     listed = fields if query is None or card else [field for field in fields if field["name"] in hit["matched"]]
     view: Dict[str, Any] = {
-        "address": address, "room_id": str(own), "room": labels.label({"chat_id": own}),
+        "address": address, "room_id": str(own), "room": room_label(row, own, labels),
         "rooms": [str(own), *(str(chat) for chat in visible if chat != own)],
-        "ts": str(row.get("ts") or ""), "speaker": _speaker_label(row, hit["author"], hit["api_door"]),
+        "ts": str(row.get("ts") or ""), "speaker": row_speaker(row, hit["author"]),
         "matched": list(hit["matched"]),
         "fields": [{"name": field["name"], "speaker": _FIELD_SPEAKERS.get(field["speaker"]) or field["label"],
                     "text": field["text"] if query is None else excerpt(query, field["text"], EXCERPT_CHARS)}
@@ -169,6 +158,7 @@ def search(root: pathlib.Path, words: List[str], values: Mapping[str, str]) -> D
     if current is None:  # no continuation of a capture that moved or is still importing
         notes.append(_UNSTABLE_SAID.get(found.get("unstable") or "edit", UNSTABLE_READ))
     labels = RoomLabelResolver(root)
+    labels.warm({chat for hit in hits for chat in hit["rooms"]})
     return {"mode": "search", "words": list(words), "room_id": room_text, "voice": voice, "order": order or "newest",
             "total": found["total"], "observed": found["observed"], "offset": found["offset"], "more": more,
             "snapshot": current, "next": _reader(following) if following else None,
@@ -211,10 +201,9 @@ def reopen(root: pathlib.Path, text: str) -> Dict[str, Any]:
         raise Refusal(404, "recall_row_not_found", _NOT_FOUND)
     authors, notes = label_authors(root, [(found["seq"], row)])  # as the search names it, lineage epoch included
     author = authors[found["seq"]]
-    surface = row.get("client_surface") if isinstance(row.get("client_surface"), Mapping) else {}
     reply = row.get("reply_to") if isinstance(row.get("reply_to"), Mapping) else {}
     hit = {"row": row, "written_chat": written, "sha256": source_row_id(row), "rooms": rooms, "author": author,
-           "api_door": surface.get("channel") == "api_command", "matched": [],
+           "matched": [],
            "reply_to": str(reply.get("address") or ""), "reply_unresolved": bool(reply.get("unresolved")),
            "fields": [{"name": field.name, "text": field.text, "speaker": field.speaker,
                        "label": field_speaker(field, row, author)} for field in fields_of(row)]}

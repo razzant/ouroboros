@@ -47,9 +47,11 @@ def test_default_list_is_the_recommended_builtin_and_official_skills(setup):
 
 @pytest.mark.parametrize("value", [[], "[]"])
 def test_explicit_empty_starter_list_installs_nothing(setup, value, monkeypatch):
+    from ouroboros.config import settings_of_document
+
     drive, _hub, repo = setup
-    settings = {"OUROBOROS_STARTER_SKILLS": value}
-    monkeypatch.setattr("ouroboros.config.load_settings", lambda: settings)
+    settings = settings_of_document({"OUROBOROS_STARTER_SKILLS": value})
+    monkeypatch.setattr("ouroboros.config.load_settings", lambda **_: settings)
     assert skill_starter.starter_ids(drive, settings, repo_dir=repo) == []
     monkeypatch.setattr("ouroboros.skill_source_catalog.refresh_source",
                         lambda *a, **k: pytest.fail("an empty list needs no fetch"))
@@ -80,7 +82,7 @@ def test_first_setup_voice_ticks_use_only_the_bundled_providers_flat_keys(tmp_pa
     assert {slug for slug in _VOICE_KEYS if items[slug]["recommended"]} == {"builtin/gemini_live"}
     assert items["builtin/device_voice"]["recommended"] and items["builtin/live_conversation"]["recommended"]
     assert not items["builtin/browser_speech"]["recommended"]
-    settings.update(OPENAI_API_KEY="fixture-openai-key", XAI_API_KEY="fixture-xai-key")
+    settings.update(OPENAI_API_KEY="abcd...", XAI_API_KEY="fixture-xai-key")
     assert all(offer()[slug]["recommended"] for slug in _VOICE_KEYS)
     settings["OPENAI_BASE_URL"] = "https://example.invalid/compatible"
     openai = offer()["builtin/openai_realtime"]
@@ -810,7 +812,7 @@ def test_shared_test_seam_keeps_the_starter_off_unless_a_test_opts_in(tmp_path, 
 
 
 _HUB_ROW = {"id": "ouroboros", "name": "Official", "kind": "hub", "trust": "trusted", "part": "official",
-            "confirmed": True}
+            "url": "https://example.invalid/official", "confirmed": True}
 
 
 def _voice_entry(name, keys):

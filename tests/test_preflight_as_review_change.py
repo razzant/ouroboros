@@ -78,7 +78,7 @@ def test_first_preflight_keeps_the_input_time_through_an_edit_before_recording(h
 @pytest.mark.parametrize("reviewer, aggregate", [("t1", "NOT_PERFORMED"), ("t2", "PASS"), ("s1", "PASS")])
 def test_preflight_delivers_one_countercheck_through_the_real_review_wave(
         staged_body, tmp_path, monkeypatch, reviewer, aggregate):  # noqa: F811
-    from ouroboros.tools.review_helpers import anti_pattern_lock_guard
+    from ouroboros.tools.review_helpers import REPO_ANTI_PATTERN_LOCK_GUARD
     from ouroboros.tools.registry import ToolContext
     from tests.test_review_change_end_to_end import GOAL, SCOPE, _brief_text, shared, substrate
 
@@ -94,7 +94,7 @@ def test_preflight_delivers_one_countercheck_through_the_real_review_wave(
     [given] = sent
     assert given["slot_id"] == reviewer
     text = _brief_text(given)
-    assert text.count(anti_pattern_lock_guard("body").strip()) == 1
+    assert text.count(REPO_ANTI_PATTERN_LOCK_GUARD.strip()) == 1
     assert "deliberate SECOND pass" not in text
     assert "Coupling affects only unchanged code outside the diff" not in " ".join(text.split())
 

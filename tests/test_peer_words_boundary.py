@@ -442,7 +442,7 @@ def test_start_task_from_letter_work_is_refused_before_any_event_and_at_the_prom
     from supervisor import worker_promotion
 
     monkeypatch.setattr("ouroboros.owner_words.cited_owner_basis", lambda *a, **k: pytest.fail("refused before"))
-    monkeypatch.setattr(control_routing, "_emit_and_wait_for_routing", lambda *a, **k: pytest.fail("no event"))
+    monkeypatch.setattr(control_routing, "send_act", lambda *a, **k: pytest.fail("no event"))
     out = control_routing._start_task(_tool_ctx(tmp_path, **LETTER), objective="Run a separate long study.")
     assert "LETTER_WORK_STARTS_NO_SEPARATE_WORK" in str(out), out
     reached: list = []

@@ -21,7 +21,7 @@ permissions:
   contents: read
 
 # No concurrency group: one requested qualification must not cancel or replace
-# another. Full manual runs exercise the complete lane regardless of path changes.
+# another. Full manual runs exercise the complete lane.
 
 jobs:
   # The complete lane's one weight table, frozen once before its first leg, as ci.yml's `shard-plan` does.

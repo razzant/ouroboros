@@ -30,12 +30,15 @@ def test_execution_binding_makes_private_root_the_only_work_product_target():
 
 
 def test_runtime_child_environment_drops_launcher_authority(monkeypatch):
-    from ouroboros.settings_integrity import runtime_environ
+    from ouroboros.settings_integrity import runtime_environ, successor_settings_environ
 
     monkeypatch.setenv("OUROBOROS_MANAGED_BY_LAUNCHER", "1")
     monkeypatch.setenv("OUROBOROS_MANAGED_REPO_DIR", "/private/launcher-repo")
+    monkeypatch.setenv("OUROBOROS_SERVER_REEXEC_ARGV_JSON", '["server.py"]')
     assert "OUROBOROS_MANAGED_BY_LAUNCHER" not in runtime_environ()
     assert "OUROBOROS_MANAGED_REPO_DIR" not in runtime_environ()
+    assert "OUROBOROS_SERVER_REEXEC_ARGV_JSON" not in runtime_environ(), "a server started here restarts as itself"
+    assert successor_settings_environ()["OUROBOROS_SERVER_REEXEC_ARGV_JSON"] == '["server.py"]', "as this one does"
 
 
 def test_directory_copy_binding_does_not_invent_source_as_execution_root():

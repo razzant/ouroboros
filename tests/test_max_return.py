@@ -141,6 +141,7 @@ def work(tmp_path, monkeypatch, request):
                                          body="Its facts in detail. " * 48, ratio=1)
     f.ctx.task_id, f.ctx.task_attempt, f.ctx.budget_drive_root = TASK, 1, f.ctx.drive_root
     f.schemas, f.sent, f.refused, f.dispatch, f.rotate, f.handled = [], [], [], {}, {}, []
+    f.tokens = lambda _kwargs: 100  # the input an answer reports: by default no count of these bytes, so no anchor
 
     def plan_on(model, preferred="max"):  # a new capture: its start fit has seen no choice of mine
         return replace(build(WINDOWS[model], preferred=preferred, tool_schemas=[]), model=model, provider="openrouter",
@@ -178,8 +179,8 @@ def work(tmp_path, monkeypatch, request):
         replies, first = iter(replies), len(f.sent)
 
         class Provider:
-            def default_model(self):
-                return registry._ctx.context_fit_plan.model
+            def default_model(self):  # Main as Settings name it, whatever model acts
+                return "primary"
 
             def chat(self, **kwargs):
                 ua.adopt_physical_attempt_capture(None)
@@ -217,11 +218,18 @@ def work(tmp_path, monkeypatch, request):
                                               profile=fit.profile, account=getattr(fit, "dispatch_account", ""),
                                               rows=rows, system=rows[0], text=json.dumps(rows[1:], ensure_ascii=False),
                                               told=told))
-                reply = next(replies)
-                message = reply(kwargs) if callable(reply) else deepcopy(reply)
-                ua.adopt_physical_attempt_capture(ua.PhysicalAttemptCapture(
-                    attempt, request.model, request.provider, "settled", "canonical_json_v1", **facts))
-                return message, {"prompt_tokens": 100, "completion_tokens": 10, "cost": 0.0, "provider": "openai"}
+                reply, state = next(replies), "settled"
+                try:
+                    message = reply(kwargs) if callable(reply) else deepcopy(reply)
+                except Exception as error:  # a request that never left, or whose answer was lost, says so itself
+                    state = getattr(error, "attempt_state", state)
+                    error.physical_attempt_capture = ua.PhysicalAttemptCapture(
+                        attempt, request.model, request.provider, state, "canonical_json_v1", **facts)
+                    raise
+                finally:  # an answer and a refusal both settle their attempt, as the ledger does
+                    ua.adopt_physical_attempt_capture(ua.PhysicalAttemptCapture(
+                        attempt, request.model, request.provider, state, "canonical_json_v1", **facts))
+                return message, {"prompt_tokens": f.tokens(kwargs), "completion_tokens": 10, "cost": 0.0, "provider": "openai"}
 
         loop.run_llm_loop(messages=messages, tools=registry, llm=Provider(), initial_effort="medium",
                           drive_logs=registry._ctx.drive_root / "logs", drive_root=registry._ctx.drive_root,
@@ -247,7 +255,7 @@ def test_my_ask_decides_the_next_request_and_without_it_the_low_and_its_room_sta
     assert (start.model, start.mode, start.told) == ("primary", "max", "max") and LONG in start.text and SHORT in start.text
     assert (moved.model, moved.route, moved.mode, moved.profile, moved.account) == (
         "small", "small-route", "low", "task_local_low", "auto")
-    assert moved.told.startswith("low, temporarily") and moved.system != start.system
+    assert moved.told.startswith("low for this window") and moved.system != start.system
     assert LONG in moved.text and SHORT in moved.text and TOLD not in moved.text
     assert (folded.model, folded.account) == ("small", "auto") and NOTE in folded.text and LONG not in folded.text
     assert TOLD not in folded.text and work.refused == [] and len(work.sent) == 3
@@ -282,7 +290,7 @@ def test_unbound_claudexor_auto_sends_the_folded_low_when_max_is_asked(work, mon
     assert (moved.model, moved.mode, moved.profile, moved.account) == ("small", "low", "task_local_low", "auto")
     assert LONG in moved.text and SHORT in moved.text
     assert (folded.model, folded.mode, folded.profile, folded.account) == ("small", "low", "task_local_low", "auto")
-    assert folded.told.startswith("low, temporarily")
+    assert folded.told.startswith("low for this window")
     assert any((meta := _capsule_metadata(row)[1]) and meta.get("authorship") == "actor"
                and NOTE in row["content"][0]["text"] for row in folded.rows)
     assert LONG not in folded.text and SHORT not in folded.text
@@ -323,7 +331,7 @@ def test_the_send_seam_sends_the_low_fold_when_the_final_request_no_longer_leave
     _start, moved, sent = work.start().sends(_move("small"), _fold("fold", MAX_RETURN), DONE)
     assert [physical.rendered_mode for physical in work.refused] == ["max"] and len(added) == 1
     assert (sent.model, sent.route, sent.mode, sent.profile) == ("small", "small-route", "low", "task_local_low")
-    assert sent.told.startswith("low, temporarily") and sent.system == moved.system
+    assert sent.told.startswith("low for this window") and sent.system == moved.system
     assert GROWTH.strip() in sent.text and NOTE in sent.text and LONG not in sent.text
     assert TOLD in sent.text and "did not go on this attempt: as it went out it needed" in sent.text
     assert getattr(work.ctx, "_max_wish", None) is None and work.ctx.active_context_mode == "low"
@@ -347,7 +355,7 @@ def test_an_ask_goes_only_to_the_recipient_of_the_view_i_saw(work, change):
     assert moved.account == "api:small#rev-1"
     assert (sent.model, sent.account) == (("small", "api:small#rev-2") if change == "account" else ("other", ""))
     assert [physical.rendered_mode for physical in work.refused] == ["max"]
-    assert (sent.mode, sent.profile) == ("low", "task_local_low") and sent.told.startswith("low, temporarily")
+    assert (sent.mode, sent.profile) == ("low", "task_local_low") and sent.told.startswith("low for this window")
     assert NOTE in sent.text and LONG not in sent.text
     assert TOLD in sent.text and "did not go on this attempt: it was not bound for the connection and account I asked on" in sent.text
     assert getattr(work.ctx, "_max_wish", None) is None and work.ctx.active_context_mode == "low"
@@ -507,7 +515,7 @@ def test_a_cold_restore_brings_my_forms_and_my_ask_to_the_new_context(work, tmp_
         lambda _kwargs: call("compact_context", {"restore_unit_refs": [refs]}, "restore"), DONE])
     assert tuple(pages) in walks[before:]  # the restore's own fit walked with the forms it kept
     assert (first.model, first.route, first.mode, first.profile) == ("small", "small-route", mode, profile)
-    assert first.told == "max" if asked else first.told.startswith("low, temporarily")
+    assert first.told == "max" if asked else first.told.startswith("low for this window")
     assert _pointer(pages[0]) in json.dumps(first.system) and PAGE not in json.dumps(first.system)
     assert "continued from its saved owner wait" in first.text and NOTE in first.text
     assert f"{KEPT}{retired}." in first.text and first.text.count(KEPT) == 1 and TOLD not in first.text
@@ -586,7 +594,7 @@ def test_a_stepped_down_start_never_sends_a_max_labeled_low(work):
     assert LONG in moved.text and SHORT in moved.text and work.page not in low and detail not in low
     assert NOTE in decided.text and LONG not in decided.text and SHORT not in decided.text  # the ask's own fold applied
     assert (decided.model, decided.mode, decided.profile) == ("small", "low", "task_local_low")
-    assert decided.system == moved.system and decided.told.startswith("low, temporarily")
+    assert decided.system == moved.system and decided.told.startswith("low for this window")
     assert TOLD in decided.text and "is not taken on this request" in decided.text
     # The start's own reason: all but my memory fits there, the Map whole; with my shortest telling beside it, it does not.
     assert f"(cause: memory), and the window holds {WINDOWS['small']:,}" in decided.text
@@ -918,7 +926,7 @@ def test_voluntary_max_preserves_both_limits_with_the_same_recipient(monkeypatch
 
 
 # The engine build whose contract a ``codex.responses.v1`` row's binding was read at (``llm_substitution._BOUND_FORMS``).
-BOUND_ENGINE = ("6.7.0", "2d782c92c866ea97c81f02e1620c2c214a7a689b")
+BOUND_ENGINE = ("6.12.0", "33a5f4bcc0e500f9d6a38ca81d21bc85cd82aac6")
 
 
 def test_a_row_binds_on_the_shipped_build_its_contract_was_read_at_and_on_no_other(monkeypatch):
@@ -1069,6 +1077,7 @@ def test_a_reprepared_max_rebound_keeps_only_the_last_dispatched_view(auto_max, 
         gateway.results[1], gateway.dispatch[1] = native.result(outcome="unknown"), "unknown"
     first, high = f.ctx.unsent_max, f.ctx.context_fit_plan
     low, slot = first.low, f.tool_ctx
+    high.model = low.model = native.MODEL  # a plan always names it: a size refusal of this round is kept by model
     high.model_route = low.model_route = native.ROUTE
     low.core, low.preferred_mode = SimpleNamespace(memory_view=object()), "max"
     second = SimpleNamespace(**{**vars(high), "name": "standard-max"})
@@ -1126,7 +1135,7 @@ def test_a_reprepared_max_rebound_keeps_only_the_last_dispatched_view(auto_max, 
             raise model_wait.ModelWaitInterrupted("owner_pause", role="main")
         return deepcopy(messages)
 
-    measured = SimpleNamespace(measurement=None)
+    measured = SimpleNamespace(measurement=SimpleNamespace(capacity_total_tokens=WINDOWS["small"], raised_reply_tokens=0))
     request = llm_claudexor._attempt_request
 
     def late_size(target, payload, **kwargs):
@@ -1138,7 +1147,7 @@ def test_a_reprepared_max_rebound_keeps_only_the_last_dispatched_view(auto_max, 
     monkeypatch.setattr(llm_claudexor, "_attempt_request", late_size)
     monkeypatch.setattr(llm_claudexor, "model_sources", lambda **_kw: {
         "sources": [{"id": "codex", "processingPreferences": ["standard", "economy"]}]})
-    monkeypatch.setattr(model_slots, "send_processing_options", lambda *_a, **_kw: {"processing_preference": "economy"})
+    monkeypatch.setenv(model_slots.MODEL_PROCESSING_PREFERENCES_KEY, '{"main":"economy"}')
     monkeypatch.setattr(loop, "_rebind_context_fit_plan", lambda plan, *_a, **kw: (plan, kw["start_mode"]))
     monkeypatch.setattr(loop, "_measure_round_main_fit", lambda *_a, **_kw: measured)
     monkeypatch.setattr(loop, "_task_deadline_epoch", lambda *_a: None)
@@ -1368,7 +1377,7 @@ def test_a_max_whose_engine_is_replaced_before_its_create_was_not_sent(auto_max,
 
 
 @pytest.mark.parametrize("case", ["same_build", "another_build", "known_operation"])
-def test_a_max_whose_create_may_stand_is_rejoined_only_on_the_build_it_was_checked_on(auto_max, monkeypatch, case):
+def test_a_max_whose_create_may_stand_is_rejoined_only_on_the_build_it_was_checked_on(auto_max, native_setup, monkeypatch, case):
     """The reply to an Auto Max's create is lost, so its operation may stand. The gateway opened in its place repeats
     that create, with its idempotency key, only once a normal handshake proves the same build there: a recovery-only
     daemon of that build is the same outage, asked nothing, and the next normal one returns the one operation. Another
@@ -1376,10 +1385,13 @@ def test_a_max_whose_create_may_stand_is_rejoined_only_on_the_build_it_was_check
     instead of giving way to its Low, and the round starts no new generation over it. Once the operation's id is known,
     reading it carries no body and goes on through any build (control)."""
     from ouroboros import loop_llm_call, loop_transport
+    from ouroboros.task_results import write_task_result
+    from tests._task_controls import running
 
     f, transport, reopened = auto_max, native.transport, []
-    monkeypatch.setattr(transport, "current_model_wait", lambda: SimpleNamespace(
-        tool_context=SimpleNamespace(task_id="task-one", is_direct_chat=False), control_reason=lambda: None))
+    root, _, _ = native_setup
+    write_task_result(root, "task-one", "running")
+    owner = running(SimpleNamespace(task_id="task-one", is_direct_chat=False), root, "task-one")
     monkeypatch.setattr(transport.config, "NETWORK_WAIT_BACKOFF_START_SEC", 0.001)
     monkeypatch.setattr(transport.config, "NETWORK_WAIT_BACKOFF_MAX_SEC", 0.001)
     _handshaken(f.gateway, f.descriptor)
@@ -1396,7 +1408,7 @@ def test_a_max_whose_create_may_stand_is_rejoined_only_on_the_build_it_was_check
 
     monkeypatch.setattr(transport, "read_owned_gateway", reopen)
     if case == "another_build":
-        with pytest.raises(transport.ClaudexorModelError) as caught:
+        with owner, pytest.raises(transport.ClaudexorModelError) as caught:
             f.send()
         error = caught.value
         assert (error.code, error.problem["code"]) == ("model_outcome_unknown", "model_engine_replaced")
@@ -1406,7 +1418,8 @@ def test_a_max_whose_create_may_stand_is_rejoined_only_on_the_build_it_was_check
             "_pending_transport_outcome": {"same_operation_recoverable": error.same_operation_recoverable}})
         assert len(reopened) == 1 and reopened[0].creates == reopened[0].reads == [] and f.states() == ["unresolved"]
     else:
-        hint, answer = f.send()
+        with owner:
+            hint, answer = f.send()
         assert answer["content"] == native.result()["message"]["content"] and not hint.rebound
         assert reopened[0].creates == [] and f.states() == ["settled"]
         if case == "same_build":
@@ -1829,7 +1842,7 @@ def test_a_reprepared_request_decides_my_ask_before_its_reasoning_and_facts(monk
     from ouroboros import lead_fact, loop_llm_call, loop_messages, loop_model_call
 
     steps, low, high = [], SimpleNamespace(name="low"), SimpleNamespace(name="max")
-    measured = SimpleNamespace(measurement=SimpleNamespace(raised_reply_tokens=0))
+    measured = SimpleNamespace(measurement=SimpleNamespace(capacity_total_tokens=1000, raised_reply_tokens=0))
 
     def step(name, result=None):
         def record(*_args, **_kwargs):
@@ -1913,7 +1926,7 @@ def test_the_round_limits_last_request_carries_the_max_i_asked_back_in_one_send(
     assert "[ROUND_LIMIT]" in final.text and "[ROUND_LIMIT]" not in folded.text
     assert (final.model, final.mode, final.profile, final.system) == ("small", "max", "owner_max", start.system)
     rows, earlier = _facts(final.rows), _facts(folded.rows)
-    assert rows[:-1] == earlier and folded.told.startswith("low, temporarily")
+    assert rows[:-1] == earlier and folded.told.startswith("low for this window")
     assert earlier[-1].startswith(f"[CONTEXT_FACTS] round 3 of 3 max | mode {folded.told} |")
     assert rows[-1].startswith("[CONTEXT_FACTS] round 4 | mode max |") and final.told == "max"
     assert retired[-1] == work.ctx.messages[0] != retired[-2] and rails == ["round_limit"]
@@ -1972,7 +1985,7 @@ def test_my_ask_beside_a_fold_in_my_last_tool_turn_is_answered_on_the_one_last_r
     assert "[ROUND_LIMIT]" in final.text and (final.mode, final.system) == ("low", moved.system)
     assert LONG in final.text and SHORT in final.text  # the fold did not apply
     assert (f"{TOLD} with compact_context mode:max, is not taken: the round limit ends the work before the tool boundary "
-            "that would apply the fold it came with. It stays Low, temporarily, for the window.") in final.text
+            "that would apply the fold it came with. It stays Low for this window.") in final.text
     assert _facts(final.rows) == _facts(moved.rows) and final.told == moved.told and rails == ["round_limit"]
     assert work.refused == [] and len(work.sent) == 3 and getattr(work.ctx, "_max_wish", None) is None
     assert "max_return" not in (getattr(work.ctx, "_pending_compaction", None) or {})
@@ -2168,7 +2181,7 @@ def test_the_round_limits_auto_max_goes_where_its_row_binds_or_its_low_is_the_ra
         assert all(any(message is kept for message in ctx.messages) for kept in (answer, signed))
         return
     line = (f"{TOLD} with compact_context mode:max, did not go on this attempt: the engine refused it before any "
-            "dispatch: it did not accept a continuation it carried. It stays Low, temporarily, for the window.")
+            "dispatch: it did not accept a continuation it carried. It stays Low for this window.")
     assert line in told and told.count(TOLD) == 1 and tool_ctx._max_wish is None
     if case == "timeout_repeat":
         assert result == (None, None) and later == []
@@ -2406,7 +2419,7 @@ def test_a_max_and_its_low_share_the_two_attempts_of_their_call(work, monkeypatc
         assert (went.mode, went.account, low.mode, low.account) == ("max", "api:small#rev-1", "low", "api:small#rev-2")
         assert [physical.rendered_mode for physical in work.refused] == ["max"] and len(work.sent) == 4 and ended == [1]
         assert TOLD in low.text and "did not go on this attempt: it was not bound for the connection and account I asked on" in low.text
-        assert low.told.startswith("low, temporarily") and work.handled == []
+        assert low.told.startswith("low for this window") and work.handled == []
         assert went.told == "max" and (_facts(went.rows)[-1] in _facts(low.rows)) is (case == "unavailable")
     else:
         *_sent, went = work.start().sends(_move("small"), fold_then_rotate, DONE)

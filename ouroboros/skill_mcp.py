@@ -19,7 +19,7 @@ agent_python servers; binding and preview stay passive. While the skill is missi
 its current bytes, off, short of grants or dependencies, in conflict, an extension the domain cannot
 start, or no longer declares the server, only that server is unavailable and no process starts
 anywhere; its Settings row stays as the owner left it. A deployment policy's refusal of the write is
-typed (``managed_by_deployment``). Unbound MCP rows never reach this module.
+typed (``managed_by_deployment``). Unbound rows share stdio launch preparation but bypass skill binding and leases.
 """
 
 from __future__ import annotations
@@ -32,12 +32,13 @@ import os
 import pathlib
 import sys
 from contextlib import asynccontextmanager
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 log = logging.getLogger(__name__)
 
 CONNECT_KEYS = ("MCP_SERVERS", "MCP_ENABLED")
 _DERIVED_KEYS = ("command", "args", "cwd")
+_UNSETTLED = "Retry once skill replacement settles."  # ends the refusal that ``binding_unsettled`` knows
 _STALE_DOCUMENT = "The MCP settings changed while connecting, so nothing was written. Open Connect tools again."
 
 
@@ -140,22 +141,31 @@ def _skill_env(drive_root: pathlib.Path, skill: Any, *, start: bool) -> Tuple[Di
     values), for the binding's identity. A start makes the state folder and refuses missing grants; a binding reads."""
     from ouroboros.config import SETTINGS_DEFAULTS
     from ouroboros.execution_domain import skill_state_dir  # managed: the work domain's own state folder
+    from ouroboros.gateway.secret_rows import typed_connection_secret_fields
     from ouroboros.marketplace.isolated_deps import augment_env_for_skill_deps
-    from ouroboros.secret_masking import MASKED_SECRET_SETTING_KEYS, is_custom_secret_setting_key
+    from ouroboros.secret_masking import MASKED_SECRET_SETTING_KEYS, diagnostic_secret_values, is_custom_secret_setting_key
     from ouroboros.skill_loader import grant_status_for_skill, skill_state_dir_path
-    from ouroboros.tools.skill_exec import _grant_refusal, _scrub_env
+    from ouroboros.tools.skill_exec import _grant_refusal, _scrub_env, load_settings, skill_settings
 
     grants = grant_status_for_skill(drive_root, skill)
     if start and (refusal := _grant_refusal(skill.name, grants)):
         raise ValueError(refusal)
     declared = {str(key).strip() for key in skill.manifest.env_from_settings or [] if str(key).strip()}
+    settings = skill_settings(load_settings) if declared else {}
     env = _scrub_env(sorted(declared), (skill_state_dir if start else skill_state_dir_path)(drive_root, skill.name),
-                     skill.name, granted_keys=list(grants.get("granted_keys") or []), drive_root=drive_root)
+                     skill.name, granted_keys=list(grants.get("granted_keys") or []), settings=settings, drive_root=drive_root)
     named = {key.upper() for key in declared}
     secrets = tuple(value for key, value in env.items() if value and key.upper() in named and (
         key.upper() in MASKED_SECRET_SETTING_KEYS
         or is_custom_secret_setting_key(key, known_setting_keys=SETTINGS_DEFAULTS)))
     delivered = {key: value for key, value in env.items() if key.upper() in named}
+    # A list is handed over whole, with the key of each row; a blank or a local stub ("ollama") is no key.
+    rows = settings["MCP_SERVERS"] if "MCP_SERVERS" in delivered else ()
+    pairs = {("auth_token", token) for row in rows if isinstance(row, dict)
+             and isinstance(token := row.get("auth_token"), str)}
+    if "OUROBOROS_CONNECTIONS" in delivered:
+        pairs.update(typed_connection_secret_fields(settings["OUROBOROS_CONNECTIONS"]))
+    secrets += diagnostic_secret_values(pairs)
     digest = hashlib.sha256(json.dumps(delivered, sort_keys=True).encode()).hexdigest() if delivered else ""
     return (augment_env_for_skill_deps(env, pathlib.Path(skill.skill_dir)) if start else env), secrets, digest
 
@@ -203,9 +213,124 @@ async def leased_stdio(cfg: Any, transport):
             yield streams
 
 
+def stdio_launch(cfg: Any, host_env: Optional[Dict[str, str]]):
+    """Bind the host's local entries only after selecting the executor. Managed starts see none of them. The file with
+    the person's holds goes to every local start the host names one for, the preview address only with the right to
+    show pictures."""
+    from ouroboros.execution_domain import attached_launch
+    from ouroboros.mcp_browser_guard import STOP_ENV_NAMES
+    from ouroboros.window_preview import HOLDS_ENV, PREVIEW_ENV
+
+    preview = {PREVIEW_ENV, HOLDS_ENV}
+    argv, cwd, env = work_start(cfg, {**cfg.env, **(host_env or {})})
+    env = {key: value for key, value in env.items() if key.upper() not in STOP_ENV_NAMES | preview}
+    launch = attached_launch(argv, cwd, env)
+    if launch is None and host_env is not None:
+        if cfg.task_session:
+            _require_local_stdio_command(argv[0], cwd, env)
+        # Losing ``frame`` takes the view away; the person's hold still binds what the server may do.
+        given = STOP_ENV_NAMES | (preview if getattr(cfg, 'window_preview', False) else {HOLDS_ENV})
+        env.update({key: host_env[key] for key in given & host_env.keys()})
+    return argv, cwd, env, launch
+
+
+def _windows_stdio_candidates(command: str) -> Optional[Iterable[str]]:
+    """Check the configured executable, never derive executable names from possibly private arguments.
+
+    Let the SDK handle aliases it found and ambiguous paths. When it returns the original bare
+    name, include the native process search directories as well as the parent's (not child's) PATH.
+    """
+    import ntpath
+
+    from mcp.os.win32.utilities import get_windows_executable_command
+
+    absolute = pathlib.PureWindowsPath(command).is_absolute()
+    if ((ntpath.dirname(command) and not absolute) or '"' in command
+            or get_windows_executable_command(command) != command):
+        return None
+
+    native_names = (command, command + ".exe")
+    if absolute:
+        return native_names
+
+    from ouroboros.platform_layer import windows_process_search_paths
+
+    if (paths := windows_process_search_paths()) is None:
+        return None
+    executable, current, system, windows, native_path = paths
+    image = ntpath.dirname(executable)
+    parent_path = os.environ.get("PATH", os.defpath)
+    if (native_path is None or '"' in native_path or '"' in parent_path
+            or not all(pathlib.PureWindowsPath(folder).is_absolute()
+                       for folder in (image, current, system, windows))):
+        return None
+    system_root = ntpath.dirname(system)
+    native_dirs = (image, current, system, ntpath.join(system_root, "System"), system_root,
+                   ntpath.join(windows, "System"), windows, ntpath.join(system_root, "Sysnative"),
+                   *native_path.split(";"))
+    # Keep conservative checks for SDK aliases that which() may have been unable to read.
+    # CreateProcess does not append .ps1 to a bare name; an explicit PATHEXT without
+    # .PS1 also prevents the SDK's executable lookup from selecting that shim directly.
+    names = (*native_names, command + ".cmd", command + ".bat")
+    pathext = os.environ.get("PATHEXT")
+    if not pathext or any(ext.rstrip(".").lower() == ".ps1" for ext in pathext.split(";")):
+        names += (command + ".ps1",)
+    return (ntpath.join(folder, name) for folder in dict.fromkeys((*native_dirs, *parent_path.split(";")))
+            for name in names)
+
+
+def _require_local_stdio_command(command: str, cwd: Optional[str], env: Dict[str, str]) -> None:
+    """Only positive local pre-launch evidence can refuse without starting the SDK."""
+    import errno
+    import stat
+
+    def missing(exc: OSError) -> bool:
+        return (isinstance(exc, (FileNotFoundError, NotADirectoryError))
+                and getattr(exc, "winerror", None) in (None, 2, 3, 267))
+
+    windows = sys.platform == "win32"
+    # A plain relative cwd names the same directory for stat and launch in this parent.
+    if cwd and (not windows or pathlib.PureWindowsPath(cwd).is_absolute()
+                or not pathlib.PureWindowsPath(cwd).anchor):
+        try:
+            mode = os.stat(cwd).st_mode
+        except OSError as exc:
+            if missing(exc):
+                raise FileNotFoundError(errno.ENOENT, "the local MCP working directory is missing before launch",
+                                        cwd) from None
+            return  # a failed observation is not absence
+        if not stat.S_ISDIR(mode):
+            raise NotADirectoryError(errno.ENOTDIR, "the local MCP working directory is not a directory", cwd)
+
+    if windows:
+        paths = _windows_stdio_candidates(command)
+        if paths is None:
+            return
+        observe = os.lstat  # an existing reparse point is not evidence of absence
+    else:
+        from mcp.client.stdio import get_default_environment
+
+        # The SDK overlays the supplied env on its defaults. POSIX resolves both relative
+        # argv[0] and relative (including empty) PATH entries in the child's cwd.
+        search = (command,) if os.path.dirname(command) else tuple(
+            os.path.join(folder, command) for folder in os.get_exec_path({**get_default_environment(), **env}))
+        paths = (os.path.join(cwd or "", path) for path in search)
+        observe = os.stat
+    for path in paths:
+        try:
+            observe(path)
+        except OSError as exc:
+            if missing(exc):
+                continue
+        except ValueError:
+            pass  # native path syntax the observation cannot establish
+        return
+    raise FileNotFoundError(errno.ENOENT, "the local MCP executable is missing before launch", command)
+
+
 def work_start(cfg: Any, env: Dict[str, str]) -> Tuple[List[str], Optional[str], Dict[str, str]]:
-    """``(argv, cwd, env)`` that one real stdio start of ``cfg`` hands ``execution_domain.attached_launch`` (listing,
-    Test, calls and task sessions all start in ``mcp_client._transport_factory``). An unbound server starts as
+    """``(argv, cwd, env)`` for ``stdio_launch`` before executor selection (listing, Test, calls and task sessions
+    all start in ``mcp_client._transport_factory``). An unbound server starts as
     configured with ``env``. A skill-bound server starts with its skill's script environment (``_skill_env``) under
     ``env`` (the row's own env and settings references, then the host's task and guard entries), its name and state
     folder kept; under a managed execution domain, Node uses the verified work copy of its reviewed payload with
@@ -303,17 +428,24 @@ def bind_config(cfg: Any, drive_root: Optional[pathlib.Path] = None, *, previous
         return dataclasses.replace(cfg, command="", args=[], cwd="", skill_revision=prior.skill_revision,
                                    skill_settings=prior.skill_settings, skill_installation=prior.skill_installation,
                                    task_session=prior.task_session, browser_policy=prior.browser_policy,
+                                   window_preview=prior.window_preview,
                                    skill_error=f"MCP_SKILL_UNAVAILABLE: {exc}. No new work was sent to server "
-                                               f"{cfg.id!r}. Retry once skill replacement settles.")
+                                               f"{cfg.id!r}. {_UNSETTLED}")
     except Exception as exc:  # noqa: BLE001 - an unreadable skill is an unavailable server, never a crash
         return _unavailable(cfg, f"{type(exc).__name__}: {exc}")
+
+
+def binding_unsettled(cfg: Any) -> bool:
+    """Whether ``bind_config`` met this skill while it was being replaced: a refusal for the moment, which does not say
+    that the server is gone."""
+    return (getattr(cfg, "skill_error", "") or "").endswith(_UNSETTLED)
 
 
 def _unavailable(cfg: Any, reason: str, *, domain_refused: bool = False) -> Any:
     until = ("this deployment decides where it runs." if domain_refused
              else "it works again once the skill is ready on its Skills card.")
     return dataclasses.replace(cfg, command="", args=[], cwd="", skill_revision="", skill_settings="",
-                               skill_installation="", skill_error=(
+                               skill_installation="", window_preview=False, skill_error=(
         f"MCP_SKILL_UNAVAILABLE: server {cfg.id!r} runs from skill {cfg.skill!r}, which cannot run it now "
         f"({reason}). Nothing was started. Its Settings row is kept; {until}"))
 
@@ -333,8 +465,10 @@ def _bind(root: pathlib.Path, cfg: Any) -> Any:
     # The accepted declaration, not the saved row, decides the call lifetime: an update that adds browser_policy
     # is never launched unguarded from an older row.
     secrets = tuple(dict.fromkeys((*cfg.secret_values, *granted)))
+    preview = (cfg.enabled and decl["task_session"] and skill.manifest.window_preview_mcp_server == cfg.id
+               and (not cfg.allowed_tools or "frame" in cfg.allowed_tools))
     return dataclasses.replace(cfg, **launch, task_session=decl["task_session"], browser_policy=decl["browser_policy"],
-                               skill_revision=skill.content_hash, skill_settings=digest, skill_error="",
+                               window_preview=preview, skill_revision=skill.content_hash, skill_settings=digest, skill_error="",
                                skill_installation=_installation(root, skill), secret_values=secrets)
 
 

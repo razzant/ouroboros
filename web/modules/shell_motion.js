@@ -1,7 +1,7 @@
-/** The shell's motion between places (docs/DESIGN.md §10 "Moving between places"; owner 20.10, 4A; 21.10 floating shell),
- * presentation only.
+/** The shell's motion between rooms (docs/DESIGN.md §10 "Moving between places"; owner 20.10, 4A; 21.10 floating shell),
+ * presentation only. The window that Settings and the other places open in moves by itself (place_window.js).
  *
- * On a phone the room is the card the drawer pushes aside. A place chosen in the open drawer selects its row at once
+ * On a phone the room is the card the drawer pushes aside. A room chosen in the open drawer selects its row at once
  * and changes inside that card as the drawer closes: the leaving room's words fade out and the arriving room fades in
  * with one breath while the drawer's own close brings the card home.
  *
@@ -33,7 +33,7 @@ export function createShellMotion({ doc = globalThis.document, win = globalThis.
     isStack = () => true, projectRoom, modals = () => [], offerRead = () => {} } = {}) {
     const drawerIsPainted = () => Boolean(doc?.body?.classList.contains('nav-drawer-open'));
     let painted = drawerIsPainted();
-    let lastScene = null;  // the scene the next handover will leave
+    let lastRoom = null;  // the room the next handover will leave: a Project's id, '' for Main
     let wait = null;      // the motion settled() answers for: { done, cancel }
     let beat = null;      // the handover in flight; its cover can outlast the drawer's transform
     let arrival = null;   // the Project panel's current wait for words and its CSS entrance
@@ -64,30 +64,28 @@ export function createShellMotion({ doc = globalThis.document, win = globalThis.
         return wait ? wait.done : Promise.resolve('none');
     }
 
-    // A place chosen in the open drawer changes inside the room card as the drawer closes (owner 20.10, 4A; 21.10).
+    // A room chosen in the open drawer changes inside the room card as the drawer closes (owner 20.10, 4A; 21.10).
     function handoverBetween(from, to, panel) {
-        const room = (scene, other) => (scene.project
-            ? (other.project ? projectRoom?.(scene.project) : panel)
-            : doc.getElementById(`page-${scene.page}`));
+        const room = (project, other) => (project ? (other ? projectRoom?.(project) : panel) : doc.getElementById('page-chat'));
         const arriving = room(to, from);
         const breathe = panel && arriving === panel ? [...panel.children].filter((el) => !el.classList.contains('room-veil')) : [arriving];
         return { leaving: [room(from, to)].filter(Boolean), arriving, breathe: breathe.filter(Boolean) };
     }
 
-    /** Before the drawer class is painted, hand over to the selected scene. Report possible exposure changes even
-     *  when the real navigation runs without animation. */
-    function syncScene(scene, drawerOpen, panel) {
-        const from = lastScene;
-        lastScene = scene;
-        const changed = from !== null && (from.page !== scene.page || from.project !== scene.project);
+    /** Before the drawer class is painted, hand over to the selected room (a Project's id, '' for Main). Report possible
+     *  exposure changes even when the real navigation runs without animation. */
+    function syncRoom(project, drawerOpen, panel) {
+        const from = lastRoom;
+        lastRoom = project;
+        const changed = from !== null && from !== project;
         const closing = drawerIsPainted() && !drawerOpen;
         if (changed && closing && isStack()) {
-            if (scene.project && panel) {
+            if (project && panel) {
                 panel.hidden = false;
                 panel.classList.add('open');
                 void panel.offsetWidth;
             }
-            handover(handoverBetween(from, scene, panel));
+            handover(handoverBetween(from, project, panel));
         } else if (changed) cancel();
         return changed || closing;
     }
@@ -187,19 +185,18 @@ export function createShellMotion({ doc = globalThis.document, win = globalThis.
         if (doc.body) modalWatch.observe(doc.body, { childList: true });
     }
 
-    // ---- one beat at a time: what it animates and marks, so the next navigation or its end undoes it all
+    // ---- one beat at a time: what it animates and covers, so the next navigation or its end undoes it all
     function newBeat() {
         finish();
         let uncover;
         const done = new Promise((resolve) => { uncover = resolve; });
-        const b = { anims: [], covers: [], marks: [], done, uncover };
+        const b = { anims: [], covers: [], done, uncover };
         b.animate = (el, frames, timing) => {
             if (!animatable(el)) return null;
             const anim = el.animate(frames, timing);
             b.anims.push(anim);
             return anim;
         };
-        b.mark = (el) => { if (el && !el.hasAttribute('data-leaving')) { el.setAttribute('data-leaving', ''); b.marks.push(el); } };
         beat = b;
         return b;
     }
@@ -209,7 +206,6 @@ export function createShellMotion({ doc = globalThis.document, win = globalThis.
         beat = null;
         for (const anim of b.anims) { try { anim.cancel(); } catch { /* gone */ } }
         b.covers.forEach((node) => node.remove());
-        b.marks.forEach((el) => el.removeAttribute('data-leaving'));
         b.uncover();
     }
 
@@ -227,7 +223,7 @@ export function createShellMotion({ doc = globalThis.document, win = globalThis.
         b.animate(cover, frames.map((f) => ({ opacity: 1 - f.opacity })), timing);
     }
 
-    /** A place chosen in the open drawer. `leaving`: what holds the old room's words (a page, the Project panel, a
+    /** A room chosen in the open drawer. `leaving`: what holds the old room's words (Main's page, the Project panel, a
      * retired Project instance); `arriving`: the new room's element, `breathe`: what of it takes the breath (the
      * room itself, or the panel's content where the panel is the card). */
     function handover({ leaving = [], arriving = null, breathe = [] } = {}) {
@@ -239,8 +235,6 @@ export function createShellMotion({ doc = globalThis.document, win = globalThis.
             return;
         }
         for (const el of leaving) {
-            // A page that lost .active stays displayed for the handover.
-            if (el?.classList?.contains('page') && !el.classList.contains('active')) b.mark(el);
             fade(b, el, [{ opacity: 1 }, { opacity: 0 }], { duration: MOTION.out, easing: 'ease-in', fill: 'forwards' });
         }
         const timing = { delay: MOTION.inDelay, duration: MOTION.in, fill: 'both' };
@@ -255,7 +249,7 @@ export function createShellMotion({ doc = globalThis.document, win = globalThis.
         });
     }
 
-    /** Ends whatever runs, at once: animations to the stylesheet's state, covers and marks gone. */
+    /** Ends whatever runs, at once: animations to the stylesheet's state, covers gone. */
     function cancel() {
         finish();
     }
@@ -266,7 +260,7 @@ export function createShellMotion({ doc = globalThis.document, win = globalThis.
 
     return {
         settled,
-        syncScene,
+        syncRoom,
         arrivePanel,
         cancelArrival,
         afterExposure,

@@ -632,8 +632,9 @@ def budget_remaining(
     ``projection`` is an optional pre-computed global usage projection (same limit and drive
     root) so a caller that already replayed the ledger — e.g. ``/api/state`` — does not replay
     it again. It is accepted only when its ``limit_usd`` is exactly the unrounded ``max(0.0, limit)``
-    ``usage_projection`` stamps for the limit this call resolved; any other value, however close,
-    falls through to the read below.
+    ``usage_projection`` stamps for the limit this call resolved, and its ``period`` the month that
+    limit counts now (none without a monthly limit); any other value, however close, falls through
+    to the read below.
 
     ``display_only`` reads published usage within the display allowance, with no exact retry.
     Otherwise ``allow_stale`` is a loop-thread pre-check: it rides the
@@ -641,13 +642,13 @@ def budget_remaining(
     attempt still passes ``reserve_attempt``): an answer at or below ``refuse_below`` and a cold
     memo are decided on the exact locked read; a passed ``projection`` is display, never re-read.
     """
-    from ouroboros.settings_setup_contract import resolve_total_budget_usd
+    from ouroboros.settings_setup_contract import limit_identity
 
-    total = resolve_total_budget_usd()
+    total, month = limit_identity()
     if total is None:
         return float('inf')
     root = DRIVE_ROOT if drive_root is None else drive_root
-    if projection is not None and projection.get("limit_usd") != max(0.0, total):
+    if projection is not None and (projection.get("limit_usd"), projection.get("period", "")) != (max(0.0, total), month):
         projection = None
     try:
         if projection is None:
@@ -1214,9 +1215,9 @@ def per_task_cost_summary(max_tasks: int = 10, tail_bytes: int = 512_000) -> Lis
 
 def reconstruct_task_cost(
     task_id: str, *, fields: bool = False, drive_root: Optional[pathlib.Path] = None,
-    breakdown: Optional[Dict[str, Any]] = None, custody_root=None,
+    breakdown: Optional[Dict[str, Any]] = None, custody_root=None, strict: bool = False,
 ) -> Any:
-    """Reconstruct cost; an indexed breakdown belongs to this drive after legacy import."""
+    """Reconstruct cost; an indexed breakdown belongs to this drive after legacy import. ``strict`` raises a failed read."""
     want = str(task_id or "")
     if not want:
         projection = {
@@ -1269,6 +1270,8 @@ def reconstruct_task_cost(
                 **({"cost_custody": bucket["cost_custody"]} if "cost_custody" in bucket else {}),
             }
         except Exception:
+            if strict:
+                raise
             log.error("Failed to reconstruct ledger task cost for %s", task_id, exc_info=True)
             projection = {
                 "cost_accounting_status": "unavailable", "cost_final": False,
@@ -1303,15 +1306,39 @@ def _token_text(value: Any, form: str = "{}", unknown: str = "unknown") -> str:
     return unknown if value is None else form.format(int(value))
 
 
+def _month_status(limit: float) -> str:
+    """The monthly limit in one line: its month, when it starts over and, while there is a pace, how long it lasts."""
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    from ouroboros.usage_days import month_facts
+
+    facts = month_facts(DRIVE_ROOT)
+
+    def day(name: str) -> str:
+        return datetime.fromisoformat(facts[name]).astimezone(ZoneInfo(facts["zone"])).date().isoformat()
+
+    lasts = f", lasts until about {day('lasts_until')}" if facts["lasts_until"] not in (None, facts["resets_at"]) else ""
+    return f"budget_month: ${limit:.2f} for {facts['key']}, starts over {day('resets_at')} ({facts['zone']}){lasts}"
+
+
 def status_text(workers_dict: Dict[int, Any], pending_list: list,
                 running_dict: Dict[str, Dict[str, Any]]) -> str:
     """Build status text from worker and queue state."""
+    from ouroboros.config import REPO_DIR
+    from ouroboros.launch_roots import packaged_body, packaged_commit
+    from ouroboros.version import get_version
+    from supervisor.evolution_lifecycle import PACKAGED_BLOCK
+
     st = load_state()
     now = time.time()
+    # This data may hold the branch, commit and Evolution switch of a checkout that shares it: none is a package's.
+    package = packaged_body()
+    branch, sha = ("", packaged_commit(REPO_DIR)) if package else (st.get("current_branch"), st.get("current_sha"))
     lines = []
     lines.append(f"owner_id: {st.get('owner_id')}")
     lines.append(f"session_id: {st.get('session_id')}")
-    lines.append(f"version: {st.get('current_branch')}@{(st.get('current_sha') or '')[:8]}")
+    lines.append("version: " + (f"{branch or get_version()}@{sha[:8]}" if sha else get_version()))
     busy_count = sum(1 for w in workers_dict.values() if getattr(w, 'busy_task_id', None) is not None)
     lines.append(f"workers: {len(workers_dict)} (busy: {busy_count})")
     lines.append(f"pending: {len(pending_list)}")
@@ -1348,9 +1375,9 @@ def status_text(workers_dict: Dict[int, Any], pending_list: list,
             lines.extend([f"  - {d}" for d in details])
     if running_dict and busy_count == 0:
         lines.append("queue_warning: running>0 while busy=0")
-    from ouroboros.settings_setup_contract import resolve_total_budget_usd
+    from ouroboros.settings_setup_contract import limit_identity
 
-    limit = resolve_total_budget_usd()  # one read for every line below; None: the owner set no limit
+    limit, month = limit_identity()  # one read for every line below; None: the owner set no limit
     accounting_available = True
     try:
         from ouroboros.usage_accounting import usage_breakdown, usage_projection
@@ -1367,7 +1394,7 @@ def status_text(workers_dict: Dict[int, Any], pending_list: list,
         open_holds = uncounted_money_text(ledger_projection)  # each uncounted part by its ledger name (P8)
         pct = (spent / limit * 100.0) if limit is not None and limit > 0 else 0.0  # a share needs a positive limit
         remaining_text = (  # no limit is named as such, never "$inf"
-            f"${float(ledger_projection.get('remaining_known_usd') or 0.0):.0f}"
+            f"${float(ledger_projection.get('remaining_known_usd') or 0.0):.{2 if month else 0}f}"
             if limit is not None
             else "no limit"
         )
@@ -1379,7 +1406,7 @@ def status_text(workers_dict: Dict[int, Any], pending_list: list,
         accounting_available = False
         spent = pct = remaining_text = open_holds = None
         spent_calls = prompt_tokens = completion_tokens = cached_tokens = None
-    lines.append("budget_total: no limit" if limit is None else f"budget_total: ${limit:.0f}")
+    lines.append("budget_total: no limit" if limit is None else _month_status(limit) if month else f"budget_total: ${limit:.0f}")
     if not accounting_available:
         lines.append("accounting: unavailable (physical-attempt ledger read failed; dispatch is fail-closed)")
         lines.append("budget_remaining: unavailable")
@@ -1396,6 +1423,7 @@ def status_text(workers_dict: Dict[int, Any], pending_list: list,
             lines.append(f"spent_usd: ${spent:.2f}")
         if open_holds:
             lines.append(f"not counted as spending: {open_holds}")
+        lines.extend(["all time:"] if month else [])  # the calls, tokens and breakdowns below never start over
         lines.append(f"spent_calls: {spent_calls}")
         lines.append(
             f"prompt_tokens: {prompt_tokens}, completion_tokens: {completion_tokens}, "
@@ -1427,10 +1455,12 @@ def status_text(workers_dict: Dict[int, Any], pending_list: list,
                 pt, ct = (_token_text(stats[name], "{:,}", "?") for name in ("prompt_tokens", "completion_tokens"))
                 lines.append(f"  {model_name}: ${cost:.2f} ({calls} calls, {pt}p/{ct}c tok)")
 
+    known, switch = (True, False) if package else control_value(st, "evolution_mode_enabled")
     lines.append(
         "evolution: "
-        + f"enabled={int(bool(st.get('evolution_mode_enabled')))}, "
-        + f"cycle={int(st.get('evolution_cycle') or 0)}")
+        + f"enabled={int(bool(switch)) if known else 'unknown'}, "
+        + f"cycle={int(st.get('evolution_cycle') or 0)}"
+        + (f" ({PACKAGED_BLOCK})" if package else ""))
     lines.append(f"last_owner_message_at: {st.get('last_owner_message_at') or '-'}")
     lines.append("active_liveness: idle+deadline+absolute_ceiling+reaper")
     return "\n".join(lines)

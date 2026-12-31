@@ -11,7 +11,7 @@ from ouroboros.task_results import write_task_result
 # Import host_call before another test temporarily replaces host_service._authenticated
 # (a lazy first import during a Places fixture would otherwise bind that fixture's stub).
 from ouroboros.gateway import host_call  # noqa: F401
-from ouroboros.gateway.host_service import create_host_service_app
+from ouroboros.gateway.host_service import HostServiceContext, create_host_service_app
 from ouroboros.event_bus import CHAT_OUTBOUND, publish_event
 from ouroboros.skill_loader import SkillReviewState, save_enabled, save_review_state
 from tests._host_service_shared import _seed_token  # Retain the existing import for other tests.
@@ -545,7 +545,8 @@ def test_a_settled_resend_keeps_its_answer_after_an_upgrade_retires_its_signal(t
 def test_a_sealed_import_reads_the_place_only_for_its_scope_and_current_choices(tmp_path, monkeypatch):
     """Once the legacy import sealed, an arrival's admission reads the place store for its scope and attention reads
     it for the owner's current choices; nothing reads it again for the migration. A pause made since still holds
-    the event, and the carrier's own re-admission still reads when a focus starts."""
+    the event. A wake reads those choices once more after its money question, which may outlast a pause, and the
+    carrier's own re-admission still reads when a focus starts."""
     from ouroboros import extension_registry_state as registry, place_intake, places, presence_admission
 
     connector = "telegram-bot"
@@ -583,7 +584,8 @@ def test_a_sealed_import_reads_the_place_only_for_its_scope_and_current_choices(
         reads.clear()
         woken = _post_inbox(client, "/presence/turn", binding, _inbox_event("after-pause", "direct_message"))
         assert woken.status_code == 200 and woken.json()["text"] == "Hello back", woken.text
-    assert starts == ["after-pause"] and reads == ["presence_admission", "place_intake", "presence_admission"]
+    assert starts == ["after-pause"]
+    assert reads == ["presence_admission", "place_intake", "place_intake", "presence_admission"]
 
 
 def test_pending_group_message_waits_while_a_previous_mailbox_delivery_replays(tmp_path, monkeypatch):
@@ -1185,6 +1187,25 @@ def test_allocate_internal_chat_ids_are_distinct(tmp_path: pathlib.Path) -> None
     assert first < 0
     assert second < 0
     assert second != first
+
+
+def test_a_count_that_was_not_read_gives_out_no_chat_id_and_a_damaged_one_starts_anew(tmp_path, monkeypatch) -> None:
+    """The same id given twice would join two conversations; a damaged file holds no count to wait for."""
+    ctx = HostServiceContext(tmp_path)
+    counter = ctx.skills_state_dir / "a2a" / "chat_id_counter.json"
+    given = [ctx.allocate_internal_chat_id("a2a", "a2a") for _ in range(2)]
+    kept = counter.read_bytes()
+    with monkeypatch.context() as broken:
+        def unread(path):
+            raise OSError(f"fixture: {path} was not read")
+
+        broken.setattr("ouroboros.utils.read_text_across_replace", unread)
+        broken.setattr(pathlib.Path, "read_text", lambda self, *_a, **_k: unread(self))
+        with pytest.raises(OSError, match="was not read"):
+            ctx.allocate_internal_chat_id("a2a", "a2a")
+    assert counter.read_bytes() == kept
+    counter.write_text("{", encoding="utf-8")
+    assert given == [-1, -2] and ctx.allocate_internal_chat_id("a2a", "a2a") == -1
 
 
 def test_chat_inject_requires_permission_grant(tmp_path: pathlib.Path) -> None:

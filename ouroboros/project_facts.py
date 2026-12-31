@@ -22,6 +22,9 @@ import pathlib
 import re
 from typing import Any, Dict, Iterable
 
+from ouroboros import project_folders
+from ouroboros.project_folders import _normalized_workspace
+
 _SAFE = re.compile(r"[^a-zA-Z0-9_.-]")
 # A character a slug cannot carry: whitespace maps to "-" deterministically, so it
 # is not loss; anything else disappears and two different names can collapse onto
@@ -92,6 +95,44 @@ def project_id_from_display_name(value: Any) -> str:
     return slug
 
 
+def project_name_key(name: Any) -> str:
+    """A digest equal for display names that are one Project name: one derived id, and no difference past its
+    64 characters. "" for an empty name."""
+    pid = project_id_from_display_name(name)
+    whole = re.sub(r"-{2,}", "-", _SAFE.sub("-", str(name or "").strip())).strip("-.").casefold()
+    return hashlib.sha256(f"{pid}:{whole}".encode("utf-8")).hexdigest() if pid else ""
+
+
+def same_project_name(first: Any, second: Any) -> bool:
+    """True when two display names are one Project name (``project_name_key``)."""
+    key = project_name_key(first)
+    return bool(key) and key == project_name_key(second)
+
+
+def keyed_project_name(title: str, display: str) -> str:
+    """Keep long-title identity with a witness to the exact fallback the writer stored."""
+    return f"{project_name_key(title)}:{hashlib.sha256(display.encode('utf-8')).hexdigest()}"
+
+
+def active_project_name_key(room: dict) -> str:
+    """A rollback writer can change the name without clearing fallback metadata."""
+    key, shown = room.get("name_key"), room.get("name") or room["id"]
+    if room.get("name_is_fallback", True) is not True or not isinstance(key, str) or not isinstance(shown, str):
+        return ""
+    identity, separator, display = key.partition(":")
+    if not separator:  # earlier keyed rows showed only their id
+        return identity if shown == room["id"] else ""
+    return identity if display == hashlib.sha256(shown.encode("utf-8")).hexdigest() else ""
+
+
+def has_project_name_fallback(room: dict) -> bool:
+    """A shown name still stands in for an omitted or overlong title."""
+    if room.get("name_key"):
+        return bool(active_project_name_key(room))
+    return ((room.get("name") or room["id"]) == room["id"]
+            and room.get("name_is_fallback", room.get("origin") in ("promote_chat_to_task", "reconcile")) is True)
+
+
 # A NEW project folder keeps its human name (#1308): only what a supported
 # filesystem cannot hold is replaced — path separators, the Windows-forbidden set,
 # control characters — and whitespace runs become "-". Leading/trailing dots,
@@ -139,15 +180,6 @@ def can_be_workspace_shelf(project_id: str) -> bool:
     return project_id.startswith("proj_") and explicit_project_id_ok(project_id)
 
 
-def _normalized_workspace(workspace: str) -> str:
-    """normcase(realpath) of a workspace path — the canonical key used for BOTH the
-    derived-id hash and the registry-first match, so a folder maps to ONE identity on
-    case-insensitive filesystems (identity on case-sensitive Linux)."""
-    import os
-
-    return os.path.normcase(str(pathlib.Path(workspace).resolve(strict=False)))
-
-
 def _registered_project_for_workspace(canon_workspace: str) -> str:
     """v6.58.0 (slice 0) — registry-first: return the id of a REGISTERED project whose
     normalized working_dir equals ``canon_workspace``, else "". So a `/api/tasks`
@@ -169,70 +201,26 @@ def _registered_project_for_workspace(canon_workspace: str) -> str:
     return ""
 
 
-def _folder_identity(path: pathlib.PurePath) -> Any:
-    """``(device, inode)`` of an existing folder, else None. Normalized spelling cannot tell that ``repo/Sub`` and
-    ``repo/sub`` are one folder on a filesystem that ignores letter case (macOS, Windows); the folder itself can."""
-    import os
-
-    try:
-        found = os.stat(str(path))
-    except (OSError, ValueError):
-        return None
-    return (found.st_dev, found.st_ino) if found.st_ino else None
-
-
 def open_project_for_folder(drive_root: Any, folder: str) -> Dict[str, Any]:
-    """The open Project whose room a program working in ``folder`` speaks to: the one whose ``working_dir`` is that
-    path or its closest ancestor (whole path components). ``{status: exact | ancestor | ambiguous | no_match, project,
-    candidates}``; a tie is ``ambiguous``, never a guess, and a worktree is not followed to its parent repository.
-    An existing folder is matched by what it is (one stat each, ``_folder_identity``), so two spellings of one folder
-    reach one room; a path that does not exist is matched by its name.
+    """Address a note to the nearest open Project. An unreadable registry raises.
 
-    It addresses words only. A task's scope keeps the exact folder, closed Projects included
-    (``project_admission.project_scope_admission``, ``_registered_project_for_workspace``): work started in a
-    subfolder is never adopted by the Project above it. A registry that cannot be read whole raises, as it does
-    there: a folder it may hide is not ``no_match``."""
-    from ouroboros.projects_registry import list_projects
-
-    _absolute_folder(folder)
-    return folder_owner(list_projects(drive_root, strict=True, closed=False), folder)
-
-
-def _absolute_folder(folder: str) -> None:
-    if not pathlib.PurePath(str(folder or "")).is_absolute():
-        raise ValueError("workspace_path must be an absolute path")
+    Work keeps its exact folder, closed Projects included (``project_admission.project_scope_admission``).
+    """
+    rows, _ = project_folders.folder_candidates(drive_root, project_folders.FolderQuery(folder, include_closed=False))
+    return folder_owner(rows, folder)
 
 
 def folder_owner(projects: Iterable[Dict[str, Any]], folder: str) -> Dict[str, Any]:
-    """``open_project_for_folder``'s answer over rows a caller already read whole: the open Projects (``id``,
-    ``name``, ``chat_id``, ``working_dir``). The terminal client matches its caller's folder this way against the
-    list its server answered (``GET /api/projects?all=1`` with ``complete: true``, ``cli_rooms``)."""
-    _absolute_folder(folder)
-    here = pathlib.PurePath(_normalized_workspace(folder))
-    owners: Dict[Any, list] = {}
-    for project in projects:
-        if working_dir := project.get("working_dir"):
-            path = pathlib.PurePath(_normalized_workspace(working_dir))
-            owners.setdefault(_folder_identity(path) or path, []).append(project)
-    keyed = ((path, _folder_identity(path) or path) for path in (here, *here.parents))
-    home, key = next(((path, key) for path, key in keyed if key in owners), (None, None))
-    if home is None:
-        return {"status": "no_match", "project": None, "candidates": []}
-    found = owners[key]
-    return {"status": "ambiguous" if len(found) > 1 else "exact" if home == here else "ancestor",
+    """Address words to a room. The address grants no folder access."""
+    status, found = project_folders.nearest_folder(projects, folder, for_note=True)
+    return {"status": status,
             "project": found[0] if len(found) == 1 else None,
             "candidates": [{"project_id": row["id"], "name": str(row.get("name") or ""), "chat_id": row["chat_id"],
                             "working_dir": row["working_dir"]} for row in found]}
 
 
 def _bound_project_id(task_id: str) -> str:
-    """Project a task is DURABLY bound to, read at the canonical DATA_DIR, else "".
-
-    Fail-OPEN, exactly like ``_registered_project_for_workspace``: this runs on
-    the hot resolution path of every context build, and an unreadable bindings
-    store must not stop the work. The one caller that AUTHORIZES creating a
-    project (``ensure_project_scope``) reads the same binding strictly instead.
-    """
+    """Best-effort display lookup. A context build may use the last known room."""
     if not task_id:
         return ""
     try:
@@ -265,8 +253,11 @@ def resolve_project_id(task: Dict[str, Any]) -> str:
     if not isinstance(task, dict):
         return ""
     bound = _bound_project_id(str(task.get("id") or task.get("task_id") or "").strip())
-    if bound:
-        return bound
+    return bound or unbound_project_id(task)
+
+
+def unbound_project_id(task: dict) -> str:
+    """The scope of the execution before any move. Only a workspace without an admission needs a folder lookup."""
     pid = sanitize_project_id(task.get("project_id"))
     if pid:
         return pid
@@ -310,8 +301,8 @@ def project_store_access_block(rel_path: Any) -> "str | None":
     normalized = _os.path.normpath(raw).replace("\\", "/").lstrip("/")
     first = normalized.split("/", 1)[0].casefold() if normalized else ""
     if first == "projects":
-        return ("⚠️ ACCESS_DENIED: the per-project facts store (projects/<id>/) is not "
-                "reachable via generic data tools. " + _project_store_reader_hint(normalized.split("/")[1:]))
+        return ("⚠️ ACCESS_DENIED: the per-project facts store (projects/<id>/) is read and written by tools of its "
+                "own. " + _project_store_reader_hint(normalized.split("/")[1:]))
     return None
 
 

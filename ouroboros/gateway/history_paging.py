@@ -40,7 +40,7 @@ from ouroboros.chat_annotations import _ANNOTATIONS_NAME, InferredPlacement
 from ouroboros.gateway.completion_gist import short_gist
 from ouroboros.project_dialogue import ROOM_FIXED_ROW_TYPES, owner_message_entries
 from ouroboros.room_archive import ordinary_room
-from ouroboros.store import StoreError, StoreMigrating
+from ouroboros.store import StoreBusy, StoreError, StoreMigrating
 from ouroboros.subagent_messages import subagent_message_meta
 
 _SOURCES = ("chat", "progress")
@@ -74,8 +74,7 @@ _CURSOR_CHARS = 8192
 _REQUEST_LINE_RESERVE = 8192 - 8190 + 256
 # Bound on a packed cursor's JSON once inflated: a cursor that fits the query bound never needs more.
 _UNPACKED_CURSOR_BYTES = 256 * 1024
-# A projection that failed part-way: the rows after the failing one are missing
-# from the response, so neither its coverage nor its newest arrival is known.
+# A stream with a row that could not be shown, or none at all: neither its coverage nor its newest arrival is known.
 PROJECTION_FAILED = "projection_failed"
 # A stream's page stopped at the archive import's frontier: older rows exist and are not readable yet.
 IMPORTING = "importing"
@@ -94,6 +93,20 @@ QUESTION_HISTORY_KINDS = ("quiz", *QUESTION_EVIDENCE_KINDS)
 _AROUND_OLDER_SHARE = 4
 
 log = logging.getLogger(__name__)
+
+
+def show_rows(entries, show, gaps: set, stream: str) -> None:
+    """``show`` each row by itself: one that fails is left out and named in ``gaps``, the rows after it stay. A store
+    that will answer later fails the whole read, which is asked again."""
+    for entry in entries:
+        try:
+            show(entry)
+        except (StoreBusy, StoreMigrating):
+            raise
+        except Exception:
+            if PROJECTION_FAILED not in gaps:  # one line a page, whatever made its rows fail
+                log.warning("A row of the %s history could not be shown", stream, exc_info=True)
+            gaps.add(PROJECTION_FAILED)
 
 
 def chat_quota_predicate(row_matches_thread, stored_chat_id):
@@ -173,6 +186,21 @@ class HistoryCursorError(ValueError):
 class RegistryUnavailable(StoreError):
     """Main's rows cannot be told from a Project's (a registry row's identity unreadable): its 503 offers ``room_archive``."""
     fields = {"project_registry": "unavailable"}
+
+
+def history_quotes(rooms, chat, refs):
+    """Lend the identities checked for this page to the two quote readers. Source
+    previews still recheck the file identity after reading (RoomResolver.read_source_reply).
+    A partial registry or stale bindings can never prove visibility.
+    """
+    from ouroboros.projects_registry import RoomResolver
+
+    index = getattr(rooms, "index", None)
+    if not index or not index.stamp or not index.stamp[0] or not rooms.complete:
+        return {}
+    strict = RoomResolver(rooms.root, strict=True, indexed=True, reserved=index)
+    return {("strict_room", chat): (index.by_chat.keys(), refs, strict),
+            ("source_reply_reservations", str(rooms.root)): (index.stamp, index)}
 
 
 def failed_read_facts(exc: Exception, data_dir: Any, thread_id: int, newest: bool, profile_scope: str) -> Dict[str, Any]:
@@ -333,6 +361,12 @@ def decode_cursor(value, thread_id, view):
             if any(type(cursor["lower"][source]) is not int
                    or not 0 <= cursor["lower"][source] <= cursor["before"][source] for source in _SOURCES):
                 raise ValueError
+            pivots = cursor.get("pivots", {})
+            if not isinstance(pivots, dict) or any(
+                    source not in _SOURCES or source == "chat" and timed or cursor["recent"]
+                    or type(seq) is not int or not cursor["lower"][source] <= seq < cursor["before"][source]
+                    for source, seq in pivots.items()):
+                raise ValueError
     except (ValueError, TypeError, KeyError, zlib.error):
         raise HistoryCursorError("history_cursor_invalid", 400) from None
     if cursor.get("chat_id") != thread_id or cursor.get("view") != view:
@@ -396,25 +430,23 @@ def _descendants(data_dir: pathlib.Path, tasks: list, strict: bool = False) -> l
 def room_lens(data_dir: pathlib.Path, thread_id: int, project_chat_ids: set, source_refs: list,
                bindings_by_task: Dict[str, int], *, strict: bool = False) -> Dict[str, RoomLens]:
     """How the room's rows are addressed in the store, per stream (``room_membership`` decides each
-    candidate; the lens is its superset). A Project reads its own chat, the lineage columns of the
-    tasks bound to it, the task ids of their descendants (the store's lineage: a child's row the
-    supervisor recorded under Main with its task id alone belongs to the room its parent was turned
-    into) and the owner rows its bindings name (by client id, else by chat and time). Other rooms
+    candidate; the lens is its superset). A Project reads its own chat, the lineage columns for
+    bound tasks and their descendants (even a missing child can name one as its parent) and
+    the owner rows its bindings name (by client id, else by chat and time). Other rooms
     probe their stored chat only. Main retains the historical non-Project candidate superset
     (A2A and hidden traffic excluded), rows without a chat and its question pointers; membership
-    filters out place rows. Its conversation probes leave out rooms holding place arrivals
-    (``place_arrivals.place_room_chats``), which Main never shows, so a bulk import there never
+    filters out place rows. Its conversation probes leave out place rooms (told by their
+    number, ``dialogue_store.PLACE_ROOMS``), which Main never shows, so a bulk import there never
     buries Main's own rows; their narration stays probed. A place-room read never scans another
     room's history."""
     if thread_id in project_chat_ids:
         bound = sorted(task for task, chat in bindings_by_task.items() if chat == thread_id)
+        tasks = bound + _descendants(data_dir, bound, strict)
         keys: list = [("chat_id", thread_id)]
-        for task in bound:
+        for task in tasks:
             keys.extend((("task_id", task), ("parent_task_id", task), ("root_task_id", task)))
-        descendants = _descendants(data_dir, bound, strict)
-        keys.extend(("task_id", task) for task in descendants)
         # Rows written elsewhere that this room also shows (``room_membership.appearance_keys``).
-        shown = (("appearance", f"room:{thread_id}"), *(("appearance", f"task:{task}") for task in (*bound, *descendants)))
+        shown = (("appearance", f"room:{thread_id}"), *(("appearance", f"task:{task}") for task in tasks))
         seqs = {entry.seq for entry in owner_message_entries(data_dir, source_refs).values() if entry is not None}
         return {"chat": RoomLens((*keys, *shown), tuple(sorted(seqs))),
                 "progress": RoomLens(tuple(keys))}
@@ -423,13 +455,10 @@ def room_lens(data_dir: pathlib.Path, thread_id: int, project_chat_ids: set, sou
 
         own = RoomLens((("chat_id", thread_id),))
         return {"chat": own._replace(chrono=holds_history_import(data_dir, thread_id)), "progress": own}
-    from ouroboros.place_arrivals import place_room_chats
-
     chats = [room["chat_id"] for room in ds.rooms(data_dir) if room["chat_id"] not in project_chat_ids
              and room["chat_id"] != HIDDEN_CHAT_ID and not is_a2a_chat_id(room["chat_id"])]
     keys = [("chat_id", chat) for chat in chats] + [("chat_id", None)]
-    placed = place_room_chats(data_dir)
-    spoken = [key for key in keys if key[1] not in placed]
+    spoken = [key for key in keys if key[1] is None or not ds.PLACE_ROOMS[0] <= key[1] <= ds.PLACE_ROOMS[1]]
     # A Project number can also be the physical address of the owner bot. The indexed
     # inbound candidates still pass the canonical row/room check, including for old rows.
     telegram = tuple(("telegram_inbound_chat", chat) for chat in sorted(project_chat_ids))
@@ -655,6 +684,7 @@ def select_history_page(data_dir, thread_id, view, cursor, quotas, predicates, c
     # stream waits for its peer without starting another batch; a page
     # handle freezes the remainder alongside the selected rows.
     pending = continuation.get("pending") if continuation else None
+    pivots = continuation.get("pivots", {}) if continuation and continuation["kind"] == "page" else {}
     remainder = {}
     selections, upper, before, page_ends, importing = {}, {}, {}, {}, []
     horizon, chains, chrono = {}, {}, {}
@@ -687,7 +717,16 @@ def select_history_page(data_dir, thread_id, view, cursor, quotas, predicates, c
                 repair_ids.update(entry["history_id"] for entry in again)
                 selections[source] = (again + entries, lower, gaps)  # in stored order: ties keep it
         elif continuation and continuation["kind"] == "page":
+            # The pivot can predate admission: a row by task id alone, written in Main, whose
+            # task is now native to a Project without ever having acquired an explicit binding.
+            # A cursor supplies a coordinate, never membership. Union it before the usual filter.
+            if source in pivots:
+                reader.lens = lens[source]._replace(seqs=(*lens[source].seqs, pivots[source]))
             selections[source] = reader.replay(continuation["lower"][source], page_ends[source])
+            if source in pivots:
+                hit = next((row for row in selections[source][0] if reader.coordinate(row) == pivots[source]), None)
+                if hit is None or not room_member_predicate(*thread_filter)(hit, source == "progress"):
+                    raise HistoryCursorError("history_view_changed")
         elif continuation:
             want, allowance = pending.get(source, (0, 0)) if pending else (quotas[quota], _READ_CEILING_ROWS)
             selections[source] = reader.older(page_ends[source], want, predicates[source],
@@ -713,7 +752,7 @@ def select_history_page(data_dir, thread_id, view, cursor, quotas, predicates, c
             raise HistoryCursorError("history_cursor_invalid", 400)
         evidence = [entry.row]
     return {"v": 1, "chat_id": thread_id, "view": view, "upper": upper, "unfinished": [],
-            "answer_seq": answer_seq, "projection_entries": evidence,
+            "answer_seq": answer_seq, "projection_entries": evidence, "pivots": pivots,
             "quotas": quotas, "recent": recent, "after": after, "replayed": bool(continuation),
             "quiet": bool(continuation and continuation["quiet"]), "lens": lens, "notes": notes,
             "selections": selections, "before": before, "page_ends": page_ends, "importing": importing,
@@ -774,6 +813,8 @@ def _select_around(data_dir, thread_id, view, task_id, quotas, predicates, lens,
                 page["chrono"][source] = {"lower": None, "top": None, "origin": None}
             continue
         start, older_want = reader.coordinate(pivot), want // _AROUND_OLDER_SHARE
+        if not lens[source].chrono:
+            page.setdefault("pivots", {})[source] = start
         reader.pin(pivot)
         page["chains"][source] = reader.chain  # a time-ordered pivot begins a chain of its own
         older, lower, older_gaps = reader.older(start, older_want, counts) if older_want else ([], start, set())
@@ -877,6 +918,38 @@ def history_page_coverage(page, stream_gaps):
     return {"v": 1, "view": page["view"], "upper": {**page["upper"], **page.get("horizon", {})}, "spans": spans}
 
 
+def window_metadata(
+    stream_limits: tuple[tuple[int, int, bool], ...],
+    rows_dropped: bool,
+    lineage_truncated: bool,
+    stream_gaps: Dict[str, set[str]] | None = None,
+    importing: tuple = (),
+) -> Dict[str, Any]:
+    """Additive window metadata (perf2 P3; frozen contract extended explicitly).
+
+    The reader learns WHETHER this window is the complete reachable history
+    and WHAT bounded it. Excess matching rows mean quota slicing. A requested
+    stream can also stop short of its start at its quota or read ceiling ("quota").
+    A zero quota requests no rows. Other bounds are the lineage cap ("lineage_cap"),
+    a stream gap (``<stream>_<gap>``) or the archive import's frontier
+    (``<stream>_importing``: older rows exist and are not readable yet). The client
+    gates its "Load older" affordance on this instead of guessing; no existing
+    field changes meaning."""
+    stream_limited = any(
+        rows > quota or (quota != 0 and not reached_start)
+        for rows, quota, reached_start in stream_limits
+    )
+    truncated_by = ["quota"] if rows_dropped or stream_limited else []
+    if lineage_truncated:
+        truncated_by.append("lineage_cap")
+    for stream in ("chat", "progress"):
+        for gap in (*sorted((stream_gaps or {}).get(stream, set())), *([IMPORTING] if stream in importing else [])):
+            cause = f"{stream}_{gap}"
+            if cause not in truncated_by:
+                truncated_by.append(cause)
+    return {"complete": not truncated_by, "truncated_by": truncated_by}
+
+
 def delivered_history_gaps(root, page, stream_gaps):
     """Recheck narrowed import spans; projection failures have no narrower proof. A Project page
     reaching rows the appearance index has not derived yet (``room_appearances``: a store from
@@ -895,8 +968,16 @@ def delivered_history_gaps(root, page, stream_gaps):
             page["before"][source], page["page_ends"][source])
     shown = [key for column, key in getattr(page["lens"]["chat"], "keys", ()) if column == "appearance"]
     if page.get("quotas", {}).get("human", True) and shown:
-        stream_gaps["chat"] = stream_gaps["chat"] | read_gaps(root, page["chat_id"], shown, page["before"]["chat"],
-                                                              page["page_ends"]["chat"])
+        start, end = page["before"]["chat"], page["page_ends"]["chat"]
+        missing = read_gaps(root, page["chat_id"], shown, start, end)
+        stream_gaps["chat"] |= missing
+        # A quiet page proves absence only across its whole search. It can have looked
+        # below the delivered span, whose own coverage must keep its actual boundaries.
+        searched = page.get("quiet_from")
+        if searched is not None and (missing or searched < start and read_gaps(
+                root, page["chat_id"], shown, searched, start)):
+            page["quiet_below"] = False
+            page["arrival_incomplete"] = True
     return stream_gaps
 
 
@@ -976,6 +1057,7 @@ def history_page_tokens(page, messages=(), reads=None, partial=False):
         **({"continues_page": True} if pending else {}),
         "page_cursor": encode_cursor({**state, "kind": "page", "before": page["page_ends"], "quiet": page["quiet"],
                                       "lower": {source: value[1] for source, value in page["selections"].items()},
+                                      **({"pivots": page["pivots"]} if page.get("pivots") else {}),
                                       **({"answer_seq": page["answer_seq"]} if page.get("answer_seq") is not None else {}),
                                       "recent": page["recent"], **page_keys,
                                       **({"pending": pending} if pending else {})}),
@@ -1152,7 +1234,7 @@ def _arrived_unread(data_dir, chat_id):
 
 
 def latest_arrival(rows, page, data_dir, row_matches_thread, stored_chat_id, projected_gaps=frozenset(),
-                   task_result=lambda _task_id: {}):
+                   task_result=lambda _task_id: {"_history_result_absent": True}):
     """``window.latest_message`` of a recent Main or Project read (DESIGN "Unread").
 
     The window is ordered and tailed by event time, but a room's message counts
@@ -1166,8 +1248,8 @@ def latest_arrival(rows, page, data_dir, row_matches_thread, stored_chat_id, pro
     ``task_result`` or this page's progress recovers — the projection's own authority, which shows such a
     row in the child's card; a photo, video, file, link card or question a child
     delivers is shown alone and is a message. ``None``: its arrival is unknown — its
-    projection failed part-way (``projected_gaps`` holds ``PROJECTION_FAILED``: any row
-    after the fault may be the newest) or a line the import could not store lies after
+    projection failed part-way (``projected_gaps`` holds ``PROJECTION_FAILED``: the row
+    it lacks may be the newest) or a line the import could not store lies after
     the newest readable row — and on a replayed recent page, which cannot see what
     arrived after its frozen boundary.
 
@@ -1211,15 +1293,22 @@ def latest_arrival(rows, page, data_dir, row_matches_thread, stored_chat_id, pro
         task_id = str(row.get("task_id") or "")
         if not task_id:
             return False
-        if task_id in known_children or subagent_message_meta(task_result(task_id), task_id=task_id):
+        if task_id in known_children:
             return True
-        if frozen is None:
-            return False
-        if task_id not in scheduled:  # the row naming this task as its child lies on a portion this read did not draw
+        result = task_result(task_id)
+        if subagent_message_meta(result, task_id=task_id):
+            return True
+        if frozen is not None and task_id not in scheduled:  # another portion may name this task as its child
             observed = ds.probe_rows(data_dir, "progress", [("subagent_task_id", task_id)],
                                      before=frozen, limit=1)
             scheduled[task_id] = any(member(item.row, True) and subagent_message_meta(item.row) for item in observed)
-        return scheduled[task_id]
+        if scheduled.get(task_id):
+            return True
+        # A confirmed miss carries _history_result_absent. An unread speaker cannot establish
+        # either an arrival or a quiet span, even when the extra older search alone reached it.
+        if not result:
+            page["speaker_unavailable"] = True
+        return False
 
     offset = lambda row: row["history_position"]["offset"]  # noqa: E731
     words = lambda row: _card_content(row, str(row.get("system_type") or ""), child)  # noqa: E731
@@ -1236,13 +1325,15 @@ def latest_arrival(rows, page, data_dir, row_matches_thread, stored_chat_id, pro
                                                               reverse=True) if not words(row)), "")
     shown = page.get("newest", "")
     page["newest"] = max(shown, newest) if page["after"] else newest
-    if PROJECTION_FAILED in projected_gaps or (
+    if page.get("speaker_unavailable") or PROJECTION_FAILED in projected_gaps or (
             gaps and _skipped_row_after(data_dir, offset(latest) if latest else start, end)):
         return {"latest_message": None}
     if page["after"]:  # what arrived since the window's last read: its newest message, if one did
         return {"latest_message": {"history_id": latest["history_id"], "out_of_order": str(latest.get("ts") or "") < shown
                                    or any(offset(row) < offset(latest) and str(row.get("ts") or "") > str(latest.get("ts") or "")
                                           and not words(row) for row in feed)}} if latest else {}
+    if latest is None:
+        page["quiet_from"] = start
     if not page["recent"]:
         page["quiet_below"] = latest is None
         if latest:
@@ -1255,12 +1346,16 @@ def latest_arrival(rows, page, data_dir, row_matches_thread, stored_chat_id, pro
         entries, before, gaps = HistorySource(data_dir, "chat", page["lens"]["chat"], end).older(
             start, 1, message, min(_ARRIVAL_SEARCH_ROWS, _READ_CEILING_ROWS))
         found = next(filter(message, entries), None)  # ``older`` stops at the newest one
-        if gaps and _skipped_row_after(data_dir, offset(found) if found else before, start):
+        if page.get("speaker_unavailable") or gaps and _skipped_row_after(data_dir, offset(found) if found else before, start):
             return {"latest_message": None}
-        if not found and before > 0:
+        if found:
+            page.pop("quiet_from")
+            return {"latest_message": {"history_id": found["history_id"], "out_of_order": True}}
+        page["quiet_from"] = before
+        if before > 0:
             page["quiet_below"] = True
             return {"latest_message": None, "latest_before": before}
-        return {"latest_message": {"history_id": found["history_id"], "out_of_order": True}} if found else {}
+        return {}
     if latest is None:
         return {}
     ts = str(latest.get("ts") or "")

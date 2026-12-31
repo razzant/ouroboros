@@ -25,13 +25,11 @@ def test_a_root_promoted_from_a_carried_turn_names_its_conversation_and_keeps_it
     from ouroboros.tools.control_routing import _start_task
     from supervisor.events import _handle_promote_chat_to_task
     from supervisor.log_addressing import task_event_queue
-    from tests.test_promote_chat_flow import _confirm_promote
 
     root, _pending, first_request = fired_context
     registry, turn = _source_turn(root, THREAD)
     monkeypatch.setattr(workers, "DRIVE_ROOT", root)
     monkeypatch.setattr(queue, "DRIVE_ROOT", str(root))
-    _confirm_promote(monkeypatch)
     pending, crossed = [], []
     handler = types.SimpleNamespace(
         DRIVE_ROOT=root, WORKERS={0: types.SimpleNamespace()}, PENDING=pending, bridge=None,
@@ -46,7 +44,7 @@ def test_a_root_promoted_from_a_carried_turn_names_its_conversation_and_keeps_it
     registry._ctx.event_queue = task_event_queue(types.SimpleNamespace(put=supervisor_side, put_nowait=supervisor_side),
                                                  carried)
     out = _start_task(registry._ctx, "Compile the requested report", title="Report", destination="place")
-    assert out.startswith("OK: task"), out
+    assert out.startswith("Queued to start: separate task"), out
     [promoted] = pending
     assert promoted["metadata"]["presence"]["event"] == turn["metadata"]["presence"]["event"]
     assert not promoted.get("_presence_turn") and reply_carrier(promoted["metadata"])

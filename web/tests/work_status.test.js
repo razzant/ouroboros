@@ -19,12 +19,13 @@ import { markView } from '../modules/status_mark.js';
 import { clockTime } from '../modules/utils.js';
 import { summarizeRoom } from '../modules/project_activity.js';
 import {
-    OUTCOME_TONES, activityWord, amberNote, applyCardWorkViews, behindWords, cardControlGuard, cardControls, cardMenuActions, cardWorkView, clock,
-    emptyWorkState, indexDeadlineExpired, memberDeadlineExpired, memberPaused, memberState, ownStopPress, promoteChildCard, reasonText, reconcileWorkState, resumeAttemptClause,
+    OUTCOME_TONES, activityWord, amberNote, applyCardWorkViews, behindWords, cardControlGuard, cardControls, cardMenuActions, cardWorkView, changedOffers, clock,
+    emptyWorkState, indexDeadlineExpired, memberDeadlineExpired, memberOffer, memberPaused, memberState, ownStopPress, promoteChildCard, reasonText, reconcileWorkState, resumeAttemptClause,
     resayCardWorkView, resumeAttemptWords,
-    resumeTargets, roomAmber, roomStatusView, workControls, workLine, workMenuActions, workQuestion, workRowView,
+    resumeTargets, returnsOn, roomAmber, roomStatusView, workControls, workLine, workMenuActions, workQuestion, workRowView,
 } from '../modules/work_status.js';
 import { SERVER_REASONS, SERVER_SLEEPS, projection, room, serverMark, work as builtWork } from './work_fixture.js';
+import { inZone } from './helpers/time_zone.js';
 
 setMissTransport(() => Promise.resolve(null));
 const CASES = JSON.parse(readFileSync(new URL('./fixtures/work_projection_cases.json', import.meta.url), 'utf8')).cases;
@@ -42,6 +43,7 @@ test('the room says one short word for every activity, transition and exact call
     const words = {
         held_continue: 'Working', working_call: 'Sending', paused_by_owner: 'Paused', spending_limit: 'Paused',
         model_access: 'Waiting', sleeping: 'Waiting', queued_and_pausing: 'Pausing…', finalizing_failed: 'Finalizing…',
+        finalizing_cut_off: 'Finalizing…',
         unknown: 'Activity unconfirmed', ended_with_runs: 'Working', paused_review_finishing: 'Paused',
         unconfirmed_run: 'Activity unconfirmed', paused_unattributed: 'Paused', pausing_with_queued_helper: 'Pausing…',
         two_works_one_pausing: 'Working', working_with_review: 'Working', paused_stop_unknown: 'Paused',
@@ -197,6 +199,33 @@ test('a turn still preparing says its start step beside Preparing on the bar and
     // Only a preparing room says a line in the bar: a working room's reason stays beside its work.
     assert.equal(workLine(stateOf('held_continue').works[0]), 'Continue starts when 3 subagents of the earlier attempt finish');
     assert.equal(roomStatusView(stateOf('held_continue')).text, 'Working');
+});
+
+test('work the monthly limit stopped says when it goes on by itself, by the member of its live episode', (t) => {
+    const at = (returns_on, more = {}) => {
+        const stopped = { ...work('monthly_limit'), ...more };
+        stopped.members.states[stopped.episode.task_id].returns_on = returns_on;
+        return stopped;
+    };
+    const january = 'Monthly limit reached · goes on by itself on January 1';
+    // The same first of the month at the limit's midnight in Moscow, New York and Auckland, whatever zone reads it.
+    for (const reader of ['America/New_York', 'UTC', 'Pacific/Auckland']) {
+        inZone(t, reader);
+        for (const midnight of ['2100-12-31T21:00:00+00:00', '2101-01-01T05:00:00+00:00', '2100-12-31T11:00:00+00:00']) {
+            assert.equal(workLine(at(midnight)), january, `${midnight} read in ${reader}`);
+        }
+    }
+    const stopped = work('monthly_limit');  // as the server sends it
+    assert.equal(workRowView(stopped).secondary, january);
+    assert.equal(cardWorkView(stopped).secondary, january);
+    assert.equal(workLine(stopped.members.states[stopped.episode.task_id]), january, 'a helper\'s card says its own');
+    // Its moment has come: it only waits for its turn, and a date would be wrong.
+    assert.equal(workLine(at('2026-01-01T00:00:00+00:00')), 'Monthly limit reached · goes on by itself soon');
+    // An older server, or work that waits for a person: today's words.
+    assert.equal(workLine(work('spending_limit')), 'Spending limit reached');
+    // Past its deadline nothing continues it, and another stop's words stay its own.
+    assert.equal(workLine(at('2100-12-31T21:00:00+00:00', { deadline_expired: true })), 'Spending limit reached');
+    assert.match(workLine(at('2100-12-31T21:00:00+00:00', { because: work('paused_by_owner').because })), /^You paused it/);
 });
 
 test('reasons read their code through the catalog; counts stay parameters; an unknown code reads its sentence', () => {
@@ -563,6 +592,8 @@ test('rows: their word, the line beside it, tone, mark and the owner\'s move fro
     assert.deepEqual(row('finalizing_failed'), { word: 'Failed', secondary: 'Finalizing…', tone: 'failed', mark: 'moving',
         ...quiet, outcome: 'error' });
     assert.deepEqual(markView(row('finalizing_failed')), { shape: 'dot', hue: 'failed' });
+    assert.deepEqual(row('finalizing_cut_off'), { word: 'Stopped', secondary: 'Finalizing…', tone: 'stopped', mark: 'moving',
+        ...quiet, outcome: 'cancelled' });
     assert.deepEqual(['word', 'tone', 'mark'].map((key) => row('unknown')[key]), ['Activity unconfirmed', 'unknown', 'ring']);
     assert.deepEqual([row('ended_with_runs').word, row('ended_with_runs').secondary], ['Working', '2 external runs still working']);
     assert.deepEqual([row('helper_after_parent').word, row('helper_after_parent').secondary], ['Working', '1 subagent still working']);
@@ -1183,7 +1214,7 @@ test('on every surface the word is the work\'s word alone and the line carries i
         for (const item of works) {
             const word = activityWord(item);
             const line = workLine(item);
-            const reason = reasonText(item.because[0]);
+            const reason = returnsOn(item) ? 'Monthly limit reached' : reasonText(item.because[0]);
             if (reason && reason !== word) assert.ok(line.startsWith(reason), `${name}: the episode's sentence leads the line`);
             // Helpers and external runs still working side by side are one sentence; every other tail says its own.
             const both = ['helpers_running', 'delegated_running'].every((code) => item.tails.some((tail) => tail.code === code));
@@ -1407,5 +1438,26 @@ test('A Project hold\'s other labels read the shared code as Telegram does and a
     } finally {
         setMissTransport(() => Promise.resolve(null));
         applyPayload(prior);
+    }
+});
+
+test('a helper\'s offer changes with what it may do, never with a body that only moves its tokens, and not at all without a read', () => {
+    const controls = (id = 'k') => [{ action: 'wrap_up', target: id }, { action: 'stop', target: id, scope: 'cascade' }];
+    const stateWith = (extra) => reconcileWorkState(emptyWorkState(), { supervisor_ready: true, ...projection(1, [builtWork({ activity_id: 'r', chat_id: 1 },
+        { members: { ids: ['r', 'k'], states: { k: { activity: 'working', confirmed: true, live: true, turn: [], because: [], tails: [], mark: 'moving', ...extra } } } })],
+    room('working')) }, 1);
+    const record = { groupId: 'k', isSubagent: true, root: {} }, records = new Map([['k', record]]);
+    const offered = stateWith({ controls: controls(), usage: { total_tokens: 1 } });
+    assert.deepEqual(workMenuActions(workControls(memberOffer(offered, record).work)), [ACTION_FINALIZE, ACTION_STOP_NOW]);
+    assert.deepEqual(changedOffers(records, offered, stateWith({ controls: controls(), usage: { total_tokens: 2 } })), []);
+    assert.deepEqual(changedOffers(records, offered, stateWith({ controls: controls().slice(1) })), [record]);
+    assert.deepEqual(changedOffers(records, stateWith({}), offered), [record]);
+    const gone = reconcileWorkState(offered, null, 1);
+    assert.deepEqual([changedOffers(records, offered, gone), memberOffer(gone, record).work], [[record], undefined], 'a failed read offers nothing');
+    for (const [why, extra, card] of [['an older server', {}, record], ['another task\'s control', { controls: controls('other') }, record],
+        ['a door helpers do not have', { controls: [{ action: 'pause', target: 'k' }, { action: 'hurry', target: 'k' }] }, record],
+        ['a member nobody confirms', { controls: controls(), confirmed: false }, record],
+        ['an ended card', { controls: controls() }, { ...record, finished: true }], ['a task\'s own card', { controls: controls() }, { ...record, isSubagent: false }]]) {
+        assert.equal(memberOffer(stateWith(extra), card).work, undefined, why);
     }
 });

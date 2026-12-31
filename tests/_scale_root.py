@@ -23,8 +23,8 @@ rows belong to OTHER rooms and are NEWER than the requested room's rows (a LIMIT
 walk), ``CUSTODY_PER_K`` closed delegated-run custody records, one settled task per unit that
 still carries an answered, fully delivered owner question. Undelivered answers are CURRENT
 facts under ``quiz_needs_retention`` and must not scale with history. ``NEVER_ACTIVE_PROJECTS``
-stays constant: a registered project is a current fact (every ``/api/state`` lists it), and one
-project that never had a row already sends a boot through the whole growing archive.
+stays constant. State reserves every project chat id but lists a bounded recent slice plus pins
+and waiting rooms. One project that never had a row already sends a boot through the growing archive.
 
 The duties' own shapes (the 22.10 class, counted from the owner's snapshot, never census-sized):
 CURRENT and constant, three held candidates whose captures await their owner's apply or reject,
@@ -75,8 +75,7 @@ CHILDREN_PER_K = 3
 CUSTODY_PER_K = 5
 SEGMENTS_PER_K = {"chat": 1, "progress": 2, "tools": 2, "events": 2}
 ROWS_PER_SEGMENT = 150
-# A registered project is a current fact (the sidebar lists it on every /api/state), so their
-# number stays constant; one never-active project already sends a boot through the archive.
+# Registration count varies independently in tests/_registration_root.py.
 NEVER_ACTIVE_PROJECTS = 1
 HELD_RUNS = (("cur-legacy-a", "legacy"), ("cur-legacy-b", "legacy"), ("cur-cand-a", "candidate"))
 COMPANION_RUN = "cur-inv-late"  # its copy exists; no custody row until the driver's companion starts it

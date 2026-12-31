@@ -4,53 +4,97 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from functools import partial
 from typing import Any, Dict
 
 from starlette.requests import Request
 from starlette.responses import JSONResponse, PlainTextResponse, Response
 from starlette.routing import Route
 
-from ouroboros.config import load_settings
+from ouroboros import config, mcp_catalog
 from ouroboros.gateway._helpers import json_error, request_base, request_json_or
 from ouroboros.mcp_client import (
     canonical_server_id,
     get_manager,
     raw_server_id,
-    reconfigure_from_settings,
 )
+from ouroboros.mcp_discovery import SettingsChanged
 from ouroboros.mcp_headers import MCPHeaderPlaceholderUnmatched
 from ouroboros.net_transport import ExtraCaBundleError
 from ouroboros.oauth_engine import CertificateRefused
+from ouroboros.settings_integrity import SettingsDocumentUnknown
 
 log = logging.getLogger(__name__)
+load_settings = partial(config.load_settings, strict=True)
+_SETTINGS_UNREADABLE = (SettingsDocumentUnknown, config.SettingsIntegrityError)
 
 
-def _ensure_configured() -> None:
-    """Reconcile manager with settings; cheap guard against out-of-band edits."""
+def _settings_with_token() -> tuple[dict, str]:
+    """The effective values and the editor's existing list token from a single saved snapshot."""
+    from ouroboros.gateway.owner_settings import SettingsDocumentUnreadable, setting_tokens, settings_read_view
+
     try:
-        reconfigure_from_settings(load_settings())
-    except Exception:
-        log.warning("MCP reconfigure_from_settings failed", exc_info=True)
+        settings, document = settings_read_view(strict=True)
+    except SettingsDocumentUnreadable as exc:
+        raise SettingsDocumentUnknown("MCP settings could not be read") from exc
+    return settings, setting_tokens(document, ("MCP_SERVERS",), effective=settings)["MCP_SERVERS"]
+
+
+def _checked_settings(body: dict) -> dict:
+    if "if_unchanged" not in body:
+        return load_settings()
+    settings, token = _settings_with_token()
+    if body["if_unchanged"] != {"MCP_SERVERS": token}:
+        raise SettingsChanged()
+    return settings
+
+
+def _settings_changed(exc: SettingsChanged) -> JSONResponse:
+    return json_error(str(exc), 409, ok=False, code="MCP_SETTINGS_CHANGED")
+
+
+def _ensure_configured():
+    """Adopt a passive settings observation without starting discovery."""
+    manager = get_manager()
+    manager.discovery.adopt_saved(load_settings)
+    return manager
 
 
 def _status_with_weights() -> Dict[str, Any]:
-    """The status snapshot plus each server's catalog potential (``tool_connections.catalog_weights``)."""
+    """Keep the status, catalog weights and editor token on the same adopted revision."""
     from ouroboros.tool_connections import catalog_weights
 
-    payload = get_manager().status_payload()
-    weights = catalog_weights()
-    for server in payload["servers"]:
-        server.update(weights["servers"].get(server["id"], {}))
-    payload["weights"] = weights["totals"]
-    return payload
+    manager, token = get_manager(), ""
+
+    def read():
+        nonlocal token
+        settings, token = _settings_with_token()
+        return settings
+
+    for _ in range(2):
+        try:
+            revision = manager.discovery.adopt_saved(read, bind_revision=True)
+        except SettingsChanged:
+            continue
+        payload = manager.status_payload()
+        weights = catalog_weights()
+        with manager._lock:
+            if manager._configuration_revision != revision:
+                continue
+        for server in payload["servers"]:
+            server.update(weights["servers"].get(server["id"], {}))
+        return {**payload, "weights": weights["totals"], "server_list_token": token}
+    raise SettingsChanged()
 
 
 async def api_mcp_status(request: Request) -> JSONResponse:
     """GET /api/mcp/status — masked status snapshot for the UI."""
     try:
-        await asyncio.to_thread(_ensure_configured)
-        payload = await asyncio.to_thread(_status_with_weights)
-        return JSONResponse(payload)
+        return JSONResponse(await asyncio.to_thread(_status_with_weights))
+    except SettingsChanged:
+        return json_error("MCP settings changed while reading status.", 503)
+    except _SETTINGS_UNREADABLE:
+        return json_error("Could not read the saved MCP settings.", 503)
     except Exception as exc:
         log.exception("api_mcp_status failed")
         return json_error(f"{type(exc).__name__}: MCP status failed")
@@ -63,16 +107,39 @@ async def api_mcp_refresh(request: Request) -> JSONResponse:
         if not isinstance(body, dict):
             return json_error("request body must be a JSON object", 400)
         server_id = canonical_server_id(body.get("server_id") or "")
-        await asyncio.to_thread(_ensure_configured)
-        manager = get_manager()
         if server_id:
-            outcome = await asyncio.to_thread(manager.refresh_server, server_id)
+            manager = get_manager()
+            _, cfg = await asyncio.to_thread(manager.discovery.adopt_saved, lambda: _checked_settings(body), target=server_id)
+            outcome = await asyncio.to_thread(manager.refresh_server, server_id,
+                                              expected_identity=mcp_catalog.identity(cfg) if cfg is not None else "")
             return JSONResponse({"server_id": server_id, **outcome})
+        if "if_unchanged" in body:
+            return json_error("Supply a saved MCP server id for a conditional refresh.", 400, ok=False)
+        manager = await asyncio.to_thread(_ensure_configured)
         outcome = await asyncio.to_thread(manager.refresh_all)
         return JSONResponse(outcome)
+    except SettingsChanged as exc:
+        return _settings_changed(exc)
+    except _SETTINGS_UNREADABLE:
+        return json_error("Could not read the saved MCP settings.", 503)
     except Exception as exc:
         log.exception("api_mcp_refresh failed")
         return json_error(f"{type(exc).__name__}: MCP refresh failed")
+
+
+async def _listing_after_sign_in(manager, server_id: str, expected_identity: str, expected_consent: str) -> dict:
+    """Report only this catalog operation. The exchange already succeeded and is never retried here."""
+    try:
+        listing = await asyncio.to_thread(manager.refresh_server, server_id, expected_identity=expected_identity,
+                                          expected_consent=expected_consent)
+        return {key: listing[key] for key in (
+            "ok", "complete", "partial", "retained_previous", "listed_at", "tool_count", "published",
+            "publication_error", "not_started", "code", "reason", "signed_in", "error",
+        ) if key in listing}
+    except Exception:
+        log.warning("MCP catalog refresh could not finish after sign-in for %s", server_id)
+        return mcp_catalog.refresh_unavailable("Could not confirm the tool catalog after sign-in.",
+                                               code="MCP_REFRESH_ERROR")
 
 
 async def api_mcp_sign_in(request: Request) -> JSONResponse:
@@ -83,16 +150,25 @@ async def api_mcp_sign_in(request: Request) -> JSONResponse:
     if not isinstance(body, dict) or body.get("action") not in ("begin", "complete", "sign_out"):
         return json_error("supply action begin, complete or sign_out", 400)
     try:
-        if body["action"] == "complete" and body.get("returned_url"):
-            body = {"action": "complete", **mcp_oauth.parse_return(body["returned_url"])}
-        state = str(body.get("state") or "")
-        server_id = (mcp_oauth.server_of(state) if body["action"] == "complete"
-                     else canonical_server_id(body.get("server_id") or ""))
+        action = body["action"]
+        if action == "complete":
+            returned = mcp_oauth.parse_return(body["returned_url"]) if body.get("returned_url") else body
+            state = str(returned.get("state") or "")
+            server_id = mcp_oauth.server_of(state)
+            if "server_id" in body and (not isinstance(body["server_id"], str)
+                                        or canonical_server_id(body["server_id"]) != server_id):
+                return json_error("not a sign-in return for this MCP server", 400)
+        else:
+            server_id = canonical_server_id(body.get("server_id") or "")
     except ValueError as exc:
         return json_error(str(exc), 400)
-    await asyncio.to_thread(_ensure_configured)
     manager = get_manager()
-    cfg = manager.server_config(server_id)
+    try:
+        _, cfg = await asyncio.to_thread(manager.discovery.adopt_saved, lambda: _checked_settings(body), target=server_id)
+    except SettingsChanged as exc:
+        return _settings_changed(exc)
+    except _SETTINGS_UNREADABLE:
+        return json_error("Could not read the saved MCP settings.", 503)
     if cfg is None or not mcp_oauth.applies(cfg):
         return json_error(f"no remote MCP server {server_id!r} that signs in", 404)
 
@@ -100,22 +176,27 @@ async def api_mcp_sign_in(request: Request) -> JSONResponse:
         return asyncio.to_thread(asyncio.run, step)
 
     try:
-        if body["action"] == "begin":
+        if action == "begin":
             result = await run(mcp_oauth.begin(cfg, return_base=request_base(request),
                                                client_id=str(body.get("client_id") or ""),
                                                client_secret=str(body.get("client_secret") or "")))
-        elif body["action"] == "complete":
-            result = await run(mcp_oauth.complete(
-                cfg, state=state, code=str(body.get("code") or ""), iss=body.get("iss"),
-                error=str(body.get("error") or ""), error_description=str(body.get("error_description") or "")))
-            listing = await asyncio.to_thread(manager.refresh_server, cfg.id)
-            result["listing"] = {key: listing[key] for key in ("ok", "tool_count", "error") if key in listing}
+        elif action == "complete":
+            expected_identity = mcp_catalog.identity(cfg)
+            result, consent = await run(mcp_oauth.complete(
+                cfg, state=state, code=str(returned.get("code") or ""), iss=returned.get("iss"),
+                error=str(returned.get("error") or ""), error_description=str(returned.get("error_description") or "")))
+            result["listing"] = await _listing_after_sign_in(manager, cfg.id, expected_identity, consent)
         else:
             result = await run(mcp_oauth.sign_out(cfg))
         return JSONResponse({"ok": True, **result})
     except mcp_oauth.MCPAuthRequired as exc:
         return JSONResponse({"ok": False, "server": cfg.id, "code": exc.code, "reason": exc.reason,
+                             **({"redirect_uri": exc.redirect_uri} if exc.redirect_uri else {}),
                              "error": exc.detail or exc.reason})
+    except mcp_oauth.StaleRequest as exc:
+        return json_error(str(exc), 409, ok=False, code=exc.code)
+    except _SETTINGS_UNREADABLE:
+        return json_error("Could not read the saved MCP settings.", 503)
     except (ExtraCaBundleError, CertificateRefused) as exc:  # stopped here before anything changed at the provider
         words, detail = mcp_oauth.not_sent(exc)  # fixed words; the path, host and OpenSSL's text stay in ``detail``
         return JSONResponse({"ok": False, "server": cfg.id, "code": "MCP_UNAVAILABLE", "reason": mcp_oauth.NOT_SENT,
@@ -126,17 +207,19 @@ async def api_mcp_sign_in(request: Request) -> JSONResponse:
 
 
 async def api_mcp_test(request: Request) -> JSONResponse:
-    """Probe the edited candidate with the same URL rehydration as Settings."""
+    """Probe a saved row or an edited candidate with the same URL rehydration as Settings."""
     from ouroboros.gateway.secret_rows import MCPSecretIdentityAmbiguous, rehydrate_mcp_servers as _rehydrate_mcp_servers_payload
 
     try:
         body: Dict[str, Any] = await request_json_or(request, {})
         if not isinstance(body, dict):
             return json_error("request body must be a JSON object", 400)
-        await asyncio.to_thread(_ensure_configured)
         manager = get_manager()
         server_id = canonical_server_id(body.get("server_id") or "")
-        settings = await asyncio.to_thread(load_settings)
+        if not server_id and "if_unchanged" in body:
+            return json_error("Supply a saved MCP server id for a conditional Test.", 400, ok=False)
+        reader = (lambda: _checked_settings(body)) if server_id else load_settings
+        settings, _ = await asyncio.to_thread(manager.discovery.adopt_saved, reader, target=server_id)
         if server_id:
             servers = settings.get("MCP_SERVERS") or []
             # The loader's identity (id, slug or name), so a saved server without an
@@ -161,7 +244,7 @@ async def api_mcp_test(request: Request) -> JSONResponse:
                 # auth_token entirely to intentionally test without auth.
                 probe = _rehydrate_mcp_servers_payload([candidate], [target])[0]
                 target = probe
-            outcome = await asyncio.to_thread(manager.test_server, target, settings=settings)
+            outcome = await asyncio.to_thread(manager.test_server, target, settings=settings, saved="server" not in body)
             return JSONResponse(outcome)
         candidate = body.get("server")
         if not isinstance(candidate, dict):
@@ -175,6 +258,10 @@ async def api_mcp_test(request: Request) -> JSONResponse:
         return JSONResponse(outcome)
     except (MCPHeaderPlaceholderUnmatched, MCPSecretIdentityAmbiguous) as exc:
         return JSONResponse({"ok": False, "code": exc.code, "error": str(exc)}, status_code=409)
+    except SettingsChanged as exc:
+        return _settings_changed(exc)
+    except _SETTINGS_UNREADABLE:
+        return json_error("Could not read the saved MCP settings.", 503)
     except Exception as exc:
         log.exception("api_mcp_test failed")
         return json_error(f"{type(exc).__name__}: MCP test failed")

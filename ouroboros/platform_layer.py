@@ -16,25 +16,31 @@ import sys
 import threading
 import time
 from typing import Any, Callable, List, Optional
+from ouroboros import platform_lock_stamp
+from ouroboros.platform_linux_abi import LinuxChild  # noqa: F401 — platform facade
 from ouroboros.git_selection import keep_reached_git
-from ouroboros.platform_darwin_abi import local_boot_witness  # noqa: F401 — platform facade
+from ouroboros.platform_darwin_abi import (  # noqa: F401 — platform facade
+    app_location_labels, is_unstable_macos_app_path, local_boot_witness, start_token,
+)
 from ouroboros.platform_peer import local_connection_peer  # noqa: F401 — platform facade
 from ouroboros import platform_tcp_owner as windows_tcp_owner  # noqa: F401 — loopback TCP owner / owner-only paths
 from ouroboros.platform_process_target import (  # noqa: F401 — platform facade
     capture_process_stop_target, observe_child_exit, retained_child_group, job_members_running, release_job_members,
-    linux_process_stat, proc_start_ticks as _proc_start_ticks, windows_process_observation,
+    linux_process_stat, proc_start_ticks as _proc_start_ticks, windows_process_observation, signal_process,
+    process_name, process_start_date, process_start_time_legacy, set_apart, still_running, end_measured,
+    port_listeners, linux_process_children, windows_process_children, windows_end_process, windows_end_tree,
+    windows_boot_id, windows_end_held, windows_end_owed, windows_tree_asked, windows_tree_owed, end_held_now,
+    capture_tree_signals, kill_measured_tree, seen_ended, can_hold_children, hold_child, held_child, child_runs, child_births, HeldPid,
 )
 
 log = logging.getLogger(__name__)
 
-# Platform flags.
 IS_WINDOWS = sys.platform == "win32"
 IS_MACOS = sys.platform == "darwin"
 IS_LINUX = sys.platform.startswith("linux")
 
 PATH_SEP = ";" if IS_WINDOWS else ":"
 SHUTDOWN_SIGNALS = (signal.SIGINT, signal.SIGTERM)
-_SUBPROCESS_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if IS_WINDOWS else 0
 WINDOWS_CREATE_SUSPENDED = getattr(subprocess, "CREATE_SUSPENDED", 0x4)
 _PATH_BOOTSTRAPPED = False
 
@@ -242,7 +248,6 @@ def _lock_identity(target: "int | pathlib.Path") -> tuple:
 # Other errors fail closed (ARCHITECTURE §1 "Platform substrate").
 _LOCK_HELD_ERRNOS = frozenset({errno.EAGAIN, errno.EWOULDBLOCK})
 _LOCK_UNSUPPORTED_ERRNOS = frozenset({errno.EOPNOTSUPP, errno.ENOTSUP, errno.ENOSYS})
-_POSIX_LOCK_WON = b"ouroboros_flock=won"  # stamp slot value: a COMPLETED kernel acquisition, never a creator's intent
 _WIN32_LOCK_ERRNOS = {33: errno.EAGAIN, 1: errno.ENOSYS, 50: errno.EOPNOTSUPP}  # violation = held; invalid function / not supported = no byte-range locks here
 _KERNEL_LOCK_TIER: dict = {}  # lock directory -> (kernel locks enforced there, the errno that selected the name tier or None)
 _KERNEL_LOCK_TIER_LOCK = threading.Lock()  # one probe per directory, one verdict for every thread
@@ -281,6 +286,37 @@ def kernel_file_locks_enforced(lock_path: pathlib.Path, *, known: Optional[tuple
     return tier is not False
 
 
+_BIRTH_IN_STAMP = not sys.platform.startswith("linux")  # there each container numbers its processes for itself
+
+
+def _birth(pid: int) -> str:
+    from ouroboros.process_identity import own_kernel_birth, process_kernel_birth
+
+    return own_kernel_birth() if pid == os.getpid() else process_kernel_birth(pid) or ""
+
+
+def _owner_gone(pid: int, born: str) -> bool:
+    """Only confirmed death or a different measured birth disproves a stamped owner."""
+    from ouroboros.process_identity import different_birth
+
+    return pid_provably_gone(pid) or (bool(born) and different_birth(_birth(pid), born))
+
+
+def lock_owner_may_hold(path: pathlib.Path, fd: int) -> bool:
+    """Display only. Read a newly opened sidecar without creating a probe file or reclaiming the lock."""
+    pid, born, completed = platform_lock_stamp.read(os.read(fd, 512), windows=IS_WINDOWS)
+    if pid and completed and kernel_file_locks_enforced(path, probe=False):
+        with contextlib.suppress(OSError):
+            file_lock_shared(fd, blocking=False)
+            file_unlock(fd)
+            return False
+    return not pid or not _owner_gone(pid, born)
+
+
+class _ClearPidOnRelease(int):
+    __slots__ = ()  # Keep the acquisition policy without rechecking a path or tracking reusable fd numbers.
+
+
 def acquire_exclusive_file_lock(
     lock_path: pathlib.Path,
     *,
@@ -289,12 +325,15 @@ def acquire_exclusive_file_lock(
     metadata: str = "",
     poll_sec: float = 0.05,
     owner_aware_stale: bool = False,
+    recover_released: bool = False,
     refuse_name_tier_errnos: frozenset = frozenset(),
     writable_stale_probe: bool = False,
+    confirm_contention: bool = False,
     outcome: Optional[dict] = None,
 ) -> Optional[int]:
-    """Acquire a descriptor-owned lock. Only contention retries. An absent outcome is unknown.
-    Owner-aware recovery protects live writers. Name-tier refusal is caller policy (ARCHITECTURE §1)."""
+    """Both options recover completed, released kernel holds. Otherwise recover_released keeps age expiry
+    and owner_aware_stale protects a stamped PID until proven gone. No recorded outcome means unknown.
+    confirm_contention spaces the four Windows zero-time probes so a pending deletion can finish."""
     def report(reason, error=None):
         if outcome is not None:
             outcome.update(reason=reason, errno=getattr(error, "errno", None))
@@ -303,63 +342,61 @@ def acquire_exclusive_file_lock(
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     enforced = kernel_file_locks_enforced(lock_path)
     if not enforced and _KERNEL_LOCK_TIER.get(os.path.realpath(str(lock_path.parent)), (False, None))[1] in refuse_name_tier_errnos:
-        report("name_tier_refused")
         log.warning("Name-tier lock refused by caller policy at %s: no lock taken", lock_path)
-        return None
-    mark_owner = owner_aware_stale and enforced and not IS_WINDOWS
+        return report("name_tier_refused")
+    mark_owner = enforced and (owner_aware_stale or recover_released)
+    stamp_birth = owner_aware_stale and (IS_WINDOWS or not enforced) and _BIRTH_IN_STAMP
+    binary = getattr(os, "O_BINARY", 0)
+    stamp = (metadata or f"pid={os.getpid()} ts={time.time()}\n").encode("utf-8", "backslashreplace")
+    stamp, mark_slot = platform_lock_stamp.prepare(
+        stamp, birth=_birth(os.getpid()) if stamp_birth else "", mark=mark_owner, windows=IS_WINDOWS)
     deadline = time.monotonic() + timeout_sec
+    repeats = 4 if IS_WINDOWS and timeout_sec <= 0 else 0  # of an ambiguous refusal; a call that waits polls anyway
     while True:
         try:
-            fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0), 0o644)
-            stamp = (metadata or f"pid={os.getpid()} ts={time.time()}\n").encode("utf-8")
-            mark_slot = stamp.partition(b"\n")[0].find(b" ") + 1 if mark_owner and stamp.startswith(b"pid=") else 0
-            if mark_slot:  # the marker rides as the stamp's second token (legacy readers skip it)
-                stamp = stamp[:mark_slot] + b"ouroboros_flock=... " + stamp[mark_slot:]  # placeholder, never won
+            fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY | binary, 0o644)
             try:  # Publish the PID before flock so a reclaimer need not judge a fresh file empty.
-                written = os.write(fd, stamp)
-                while mark_slot and 0 < written < len(stamp) and (count := os.write(fd, stamp[written:])) > 0:
-                    written += count
+                written = platform_lock_stamp.write_all(fd, stamp)
             except Exception:
-                written = 0
+                written = False
                 log.debug("Failed to write lock metadata to %s", lock_path, exc_info=True)
             try:
                 if enforced:
                     file_lock_exclusive_nb(fd)
             except OSError as exc:
+                if IS_WINDOWS and owner_aware_stale:
+                    platform_lock_stamp.retire(fd)  # no hold, but a reader can keep the file alive
                 if exc.errno not in _LOCK_HELD_ERRNOS:
                     release_exclusive_file_lock(lock_path, fd)  # ours, yet never a hold
                     log.warning("Kernel lock refused at %s (errno %s): no lock taken", lock_path, exc.errno)
                     return report("kernel_refused", exc)
             else:
+                marked = mark_slot and written and platform_lock_stamp.complete(fd, mark_slot, windows=IS_WINDOWS)
                 won, named = _lock_identity(fd)[:2], _lock_identity(lock_path)[:2]
+                blind_creator = not enforced and (not won or not named)
+                if owner_aware_stale and not marked and (IS_WINDOWS or blind_creator):
+                    fd = _ClearPidOnRelease(fd)  # a Windows reader or failed admission can leave the name behind
                 if won and won == named:
-                    if mark_slot and written == len(stamp):
-                        # A refused or partial fill leaves the held lock unmarked (PERSISTENCE).
-                        with contextlib.suppress(OSError):
-                            os.pwrite(fd, _POSIX_LOCK_WON, mark_slot)
                     report("acquired")
                     return fd
                 if not won or not named:
-                    with contextlib.suppress(OSError):
-                        if lock_path.read_bytes() == stamp:
-                            os.unlink(str(lock_path))
-                    os.close(fd)
-                    log.warning("Lock identity unreadable at %s: no lock taken", lock_path)
+                    release_exclusive_file_lock(lock_path, fd)
+                    log.warning("Lock identity unreadable at %s: no lock taken", lock_path.name)
                     return report("identity_unreadable")
             if IS_WINDOWS:  # a lock goes before its handle (see _win32_unlock)
                 file_unlock(fd)
-            os.close(fd)  # A racing evictor locked or removed our newly created name;
-            report("contention")  # creation alone is not ownership, so re-contend.
+            os.close(fd)
+            report("contention")  # A racing evictor locked or removed the new name.
         except (FileExistsError, PermissionError) as creation_error:
             permission_refused = isinstance(creation_error, PermissionError)
             report("permission" if permission_refused else "contention", creation_error if permission_refused else None)
-            refused = probe = None
+            probe = evicting = winerror = None
             try:
-                if mark_owner or (enforced and writable_stale_probe):
+                if (mark_owner and not IS_WINDOWS) or (enforced and writable_stale_probe):
                     with contextlib.suppress(PermissionError, IsADirectoryError):
-                        probe = os.open(str(lock_path), os.O_RDWR)  # NFS may require this for LOCK_EX.
+                        probe = os.open(str(lock_path), os.O_RDWR | binary)  # NFS may require this for LOCK_EX.
                 if probe is None:
-                    probe = os.open(str(lock_path), os.O_RDONLY)
+                    probe = os.open(str(lock_path), os.O_RDONLY | binary)
                 with contextlib.ExitStack() as probe_hold:
                     probe_hold.callback(os.close, probe)
                     if IS_WINDOWS:
@@ -367,53 +404,57 @@ def acquire_exclusive_file_lock(
                     judged = _lock_identity(probe)
                     if not judged:
                         return report("identity_unreadable")
-                    # The bounded header precedes the free-form target (also used by _lock_holder).
-                    fields = os.read(probe, 512).partition(b"\n")[0].partition(b" target=")[0].split()
-                    owner_pid = ([int(f[4:]) for f in fields if f.startswith(b"pid=") and f[4:].isdigit()] or [0])[-1]
+                    owner_pid, born, completed = platform_lock_stamp.read(os.read(probe, 512), windows=IS_WINDOWS)
                     stale = (time.time() - judged[2] / 1e9) > stale_sec
-                    if owner_aware_stale and owner_pid > 0:
-                        stale = (mark_owner and fields[1:2] == [_POSIX_LOCK_WON]
-                                 or not pid_is_alive(owner_pid))  # still needs the same-inode flock below
+                    if owner_pid > 0 and mark_owner and completed:
+                        stale = True  # still needs the same-file kernel lock below
+                    elif owner_pid > 0 and owner_aware_stale:
+                        stale = _owner_gone(owner_pid, born)
                     if stale and enforced:
                         try:
                             file_lock_exclusive_nb(probe)
-                        except OSError as exc:  # a live kernel hold, or a refusal:
-                            stale = False  # either way, never evict without the hold
-                            refused = None if exc.errno in _LOCK_HELD_ERRNOS else exc
+                        except OSError as exc:  # never evict without the hold
+                            if exc.errno not in _LOCK_HELD_ERRNOS:
+                                log.warning("Kernel lock refused on stale %s (%s): no lock taken", lock_path, exc)
+                                return report("kernel_refused", exc)
+                            stale = False  # another live kernel hold
                     if stale:
                         if IS_WINDOWS:  # Windows cannot delete this open file; unlock before close.
                             probe_hold.close()
-                        if _lock_identity(lock_path) == judged:
+                        if evicting := (_lock_identity(lock_path) == judged):
                             lock_path.unlink()
                             continue  # only our own eviction outlives the deadline
             except Exception as exc:
-                # Windows refuses opens while the name is delete-pending or a DELETE handle
-                # is not shared by CPython's open. That, like a vanished name, is contention.
-                name_gone = not permission_refused and isinstance(exc, FileNotFoundError)
-                deleting = IS_WINDOWS and isinstance(exc, PermissionError)
-                if probe is None and (name_gone or deleting):
+                # A Windows delete can deny opens. A caller retrying only known holds needs a sharing violation
+                # or a fresh create after that denial; ordinary callers keep polling through delete-pending.
+                name_gone = isinstance(exc, FileNotFoundError) and (evicting or probe is None)  # not inside the probe
+                deleting = probe is None and IS_WINDOWS and isinstance(exc, PermissionError)
+                winerror = getattr(exc, "winerror", None) if evicting else None  # the deletion's; 32: open elsewhere
+                permission_refused = permission_refused and name_gone and not evicting  # else the failure answers
+                if deleting and confirm_contention and getattr(exc, "winerror", None) not in (32, 33):
+                    permission_refused = True
+                    report("permission", exc)
+                elif deleting or winerror == 32 or (name_gone and not permission_refused):
                     report("contention", exc)
-                else:
+                elif not (IS_WINDOWS and permission_refused):  # there the create's own refusal stands
                     report("permission" if isinstance(exc, PermissionError) else "unknown", exc)
                     log.debug("Failed to inspect/remove stale lock %s", lock_path, exc_info=True)
-            if refused is not None:
-                report("kernel_refused", refused)
-                log.warning("Kernel lock refused on stale %s (%s): no lock taken", lock_path, refused)
-                return None
+            if (permission_refused or winerror == 5) and repeats:  # a deletion or a denial: only a new create tells
+                repeats -= 1
+                if confirm_contention:
+                    time.sleep(0.02)  # leave a scheduler tick for the last handle to close, at most 80 ms in all
+                continue
         except Exception as exc:
             log.warning("Failed to acquire lock at %s", lock_path, exc_info=True)
             return report("unknown", exc)
-        remaining = deadline - time.monotonic()
-        if remaining > 0:
+        if (remaining := deadline - time.monotonic()) > 0:
             time.sleep(min(poll_sec, remaining))
         if not time.monotonic() < deadline:  # contention polls only inside the deadline
             return None
 
 
 def refresh_exclusive_file_lock(lock_path: pathlib.Path, lock_fd: Optional[int]) -> bool:
-    """Refresh only our held inode; False requires abandoning protected work.
-
-    Extends the stale-age clock without renewing a stolen/replaced lock."""
+    """Extend only our inode's stale-age clock. False requires abandoning protected work."""
     if lock_fd is None:
         return False
     held = _lock_identity(lock_fd)
@@ -428,75 +469,80 @@ def refresh_exclusive_file_lock(lock_path: pathlib.Path, lock_fd: Optional[int])
 
 
 def _unlink_lock_path(lock_path: pathlib.Path, held: Optional[tuple]) -> None:
-    """Unlink only the held identity (None means unconditional path-only cleanup). Retry transient Windows sharing
-    refusal within the bounded release window; leave a replaced path alone. See ARCHITECTURE §1 "Platform substrate"."""
+    """Retry Windows sharing refusals, rechecking identity each time (None means path-only cleanup)."""
     deadline = time.monotonic() + 2.0
     while True:
+        operation = "stat"
         try:
-            if held is None or (held and _lock_identity(lock_path)[:2] == held):
-                os.unlink(str(lock_path))
+            if held is not None:
+                named = lock_path.stat()
+                if not held:
+                    log.warning("Could not identify lock %s on release", lock_path.name)
+                    return
+                if (named.st_ino, named.st_dev) != held:
+                    return
+            operation = "unlink"
+            os.unlink(str(lock_path))
             return
         except Exception as exc:
             if IS_WINDOWS and isinstance(exc, PermissionError) and time.monotonic() < deadline:
                 time.sleep(0.005)
                 continue
             if not isinstance(exc, FileNotFoundError):
-                log.debug("Failed to unlink lock file %s", lock_path, exc_info=True)
+                log.warning("Failed to %s lock file %s (winerror %s, errno %s)", operation, lock_path.name,
+                            getattr(exc, "winerror", None), getattr(exc, "errno", None))
             return
 
 
 def release_exclusive_file_lock(lock_path: pathlib.Path, lock_fd: Optional[int]) -> None:
-    """Release only this descriptor's lock path, never a successor's. POSIX unlinks under the hold; Windows
-    unlocks/closes before identity-checked unlink. See ARCHITECTURE §1 "Platform substrate" for the sharing gap."""
+    """Unlink our file under the POSIX hold or after unlock and close on Windows (ARCHITECTURE §1)."""
     lock_path = pathlib.Path(lock_path)
     if lock_fd is None:
         return
     held = _lock_identity(lock_fd)[:2]
+    if isinstance(lock_fd, _ClearPidOnRelease):
+        platform_lock_stamp.retire(lock_fd)
     if IS_WINDOWS:
         file_unlock(lock_fd)
     else:
         _unlink_lock_path(lock_path, held)
     try:
         os.close(lock_fd)
-    except Exception:
-        log.debug("Failed to close lock fd %s for %s", lock_fd, lock_path, exc_info=True)
+    except Exception as exc:
+        log.warning("Failed to close lock file %s (errno %s)", lock_path.name, getattr(exc, "errno", None))
     if IS_WINDOWS:
         _unlink_lock_path(lock_path, held)
 
 
 def unlink_lockfile(lock_path: pathlib.Path) -> None:
-    """Best-effort cleanup for path-only locks whose fd was closed after acquire
-    (the same transient Windows refusal is retried, see :func:`_unlink_lock_path`)."""
+    """Best-effort cleanup for path-only locks whose fd was closed after acquire."""
     _unlink_lock_path(pathlib.Path(lock_path), None)
 
 
-def open_path_external(path: pathlib.Path) -> None:
-    """Open a local path with the platform default application."""
+def open_path_external(path: pathlib.Path) -> "subprocess.Popen | None":
+    """Open a local path with the platform default application; the started helper's exit says whether there was one."""
 
     target = pathlib.Path(path)
     if IS_MACOS:
-        subprocess.Popen(["open", str(target)])
-    elif IS_WINDOWS:
-        os.startfile(str(target))  # type: ignore[attr-defined]
-    else:
-        from ouroboros.desktop_media import host_environment
+        return subprocess.Popen(["open", str(target)])
+    if IS_WINDOWS:
+        return os.startfile(str(target))  # type: ignore[attr-defined]  # raises when nothing opens it
+    from ouroboros.desktop_media import host_environment
 
-        subprocess.Popen(["xdg-open", str(target)], env=host_environment())
-
-
-def app_location_labels(path) -> list:
-    """What is measured about where an app copy runs: ``translocated`` (an ``AppTranslocation`` path component),
-    ``read-only mount`` (``statvfs`` sets ``ST_RDONLY``; a path that cannot be measured gets no label)."""
-    labels = ["translocated"] if any("AppTranslocation" in pathlib.Path(p).parts for p in (path, os.path.realpath(path))) else []
-    try:
-        return labels + (["read-only mount"] if os.statvfs(path).f_flag & os.ST_RDONLY else [])
-    except (OSError, AttributeError):  # Windows has no statvfs
-        return labels
+    return subprocess.Popen(["xdg-open", str(target)], env=host_environment())
 
 
-def is_unstable_macos_app_path(path: pathlib.Path) -> bool:
-    """Whether an app copy is translocated or on a read-only mount (a disk image); a writable volume is not."""
-    return bool(app_location_labels(path))
+def windows_process_search_paths() -> tuple[str, str, str, str, str | None] | None:
+    """Current Windows process's executable path, cwd, system and Windows directories, and native PATH.
+
+    Callers select this only for Windows. A failed observation returns None, not an empty directory set.
+    """
+    with contextlib.suppress(ImportError, OSError):
+        import win32api
+        with contextlib.suppress(win32api.error):
+            return (win32api.GetModuleFileName(0), os.getcwd(), win32api.GetSystemDirectory(),
+                    win32api.GetWindowsDirectory(), win32api.GetEnvironmentVariable("PATH"))
+    return None
 
 
 def ensure_windows_user_path(path: pathlib.Path) -> None:
@@ -533,10 +579,7 @@ def _broadcast_windows_environment_change() -> None:
 
 
 def _hidden_run(command: list[str], **kwargs):
-    if _SUBPROCESS_NO_WINDOW:
-        kwargs = dict(kwargs)
-        kwargs["creationflags"] = kwargs.get("creationflags", 0) | _SUBPROCESS_NO_WINDOW
-    return subprocess.run(command, **kwargs)
+    return subprocess.run(command, **merge_hidden_kwargs(kwargs))
 
 
 # PID file locking.
@@ -631,27 +674,22 @@ def signal_pid(pid: int, signum: int = 0) -> bool:
     return True
 
 
-def pid_is_signalable(pid: int) -> bool:
-    """Whether this caller can signal a PID (POSIX signal-zero, Windows presence); not identity/ownership."""
-    return pid > 0 and (pid_is_alive(pid) if IS_WINDOWS else signal_pid(pid))
-
-
 # Typed ``deliver_signal`` outcomes: delivery proves no identity and no exit; only ``absent`` (ESRCH) means gone.
 SIGNAL_SENT, SIGNAL_ABSENT, SIGNAL_DENIED = "sent", "absent", "denied"
 SIGNAL_FAILED, SIGNAL_UNSUPPORTED = "failed", "unsupported"
 
 
-def deliver_signal(pid: int, *, graceful: bool) -> str:
-    """Send TERM (``graceful``) or KILL to ONE POSIX pid, never to a group; the typed outcome is evidence about
-    the SIGNAL alone: ``denied`` (EPERM: it exists and refuses us) and ``failed`` (any other OSError) are unknowns
-    the scope reaper discloses, never counts as ended; it re-measures the pid's birth before calling. Windows:
-    ``unsupported`` — its Job/TerminateProcess paths stay the truth."""
+def deliver_signal(pid: int, *, graceful: bool, birth: str = "") -> str:
+    """Send TERM (``graceful``) or KILL to ONE POSIX pid, never to a group; to a ``HeldPid`` by its descriptor alone.
+    ``denied`` (EPERM: it exists and refuses us) and ``failed`` (any other OSError) are unknowns the scope reaper
+    discloses, never counts as ended. Windows only forces the end of who bears ``birth``; else ``unsupported``."""
     if IS_WINDOWS:
-        return SIGNAL_UNSUPPORTED
+        return windows_end_process(pid, birth) if birth and not graceful else SIGNAL_UNSUPPORTED
     if pid <= 1 or pid == os.getpid():
         return SIGNAL_FAILED
+    sig = signal.SIGTERM if graceful else signal.SIGKILL
     try:
-        os.kill(int(pid), signal.SIGTERM if graceful else signal.SIGKILL)
+        pid.ask(sig) if isinstance(pid, HeldPid) else os.kill(int(pid), sig)
     except OSError as exc:
         return {errno.ESRCH: SIGNAL_ABSENT, errno.EPERM: SIGNAL_DENIED}.get(exc.errno, SIGNAL_FAILED)
     return SIGNAL_SENT
@@ -724,9 +762,8 @@ def _win32_unlock(fd: int) -> None:
 # Process management.
 
 def request_process_tree_kill(proc, *, job_handle=None, exit_code: int = 1) -> dict:
-    """Issue native termination now; never wait, scan descendants or touch disk. Accept a live owner Popen or
-    custody-validated target. Windows uses ``exit_code`` for the Job or held root HANDLE; the receipt proves
-    only a request to the named scope, not its exit."""
+    """Issue native termination now, to a live owner's Popen or a custody-validated target: no wait, descendant scan or
+    disk. ``exit_code``: what Windows ends the Job or held root HANDLE with. The receipt proves a request, no exit."""
     pinned = isinstance(proc, dict)
     pid = int(proc["pid"] if pinned else proc.pid)
     result = {"pid": pid, "requested": False, "scope": "process"}
@@ -747,11 +784,14 @@ def request_process_tree_kill(proc, *, job_handle=None, exit_code: int = 1) -> d
             import _winapi
             handle = proc["handle"] if pinned else getattr(proc, "_handle", None)
             _winapi.TerminateProcess(handle if handle is not None else proc._popen._handle, exit_code)
+        elif pinned and IS_MACOS:  # no handle signals here: the captured birth, read again now, stands for one
+            if not proc["birth"] or start_token(pid) != proc["birth"]:
+                raise ProcessLookupError("the captured process no longer holds this PID")
+            os.kill(pid, signal.SIGKILL)
         elif pinned:
-            if IS_MACOS:
-                proc["handle"].close()
-                raise RuntimeError("attached Darwin watch is not a signalable identity")
-            signal.pidfd_send_signal(proc["handle"].fileno(), signal.SIGKILL)
+            signal_process(proc["handle"].fileno(), signal.SIGKILL)
+        elif (child := held_child(proc)) is not None:  # Panic can see a worker before its stop socket is attached
+            child.kill()
         else:
             if (proc.poll() if hasattr(proc, "poll") else proc.exitcode) is not None:
                 raise ProcessLookupError("owned child already exited")
@@ -767,12 +807,13 @@ def request_process_tree_kill(proc, *, job_handle=None, exit_code: int = 1) -> d
     return result
 
 
-def kill_process_tree(proc: subprocess.Popen, *, exclude_pids: "set[int] | None" = None) -> None:
-    """Capture then kill; retain caller-selected branches (selective PIDs on Windows)."""
+def kill_process_tree(proc: subprocess.Popen, *, exclude_pids: "set[int] | None" = None, wait: float = 0.0) -> None:
+    """Capture then kill; retain caller-selected branches (selective PIDs on Windows). ``wait``: seconds for a held
+    child's handle that another thread is reading, which refuses the kill otherwise."""
     held = vars(proc)
     if "_ouroboros_group_held" in held:
         if not exclude_pids and proc.pid > 0:
-            retained_child_group(proc, kill=True)  # an absent/unknown witness never falls back to a numeric PID/group
+            retained_child_group(proc, kill=True, wait=wait)  # an absent/unknown witness never falls back to a numeric PID/group
     elif IS_WINDOWS and not exclude_pids and (held.get("_ouroboros_job") is not None
                                              or held.get("_ouroboros_containment_attempted")):
         request_process_tree_kill(proc)  # Job failure falls back only to the owned process HANDLE
@@ -781,8 +822,12 @@ def kill_process_tree(proc: subprocess.Popen, *, exclude_pids: "set[int] | None"
 
 
 def terminate_process_tree(proc: subprocess.Popen) -> None:
-    """Gracefully terminate a subprocess and its process tree; a child in the caller's own group gets SIGTERM alone."""
-    if IS_WINDOWS or (pgid := process_group_id(proc.pid)) == current_process_group_id():
+    """Gracefully terminate a subprocess and its process tree, a held child's group even after its root's exit; a child
+    in the caller's own group gets SIGTERM alone."""
+    if "_ouroboros_group_held" in vars(proc):
+        if not retained_child_group(proc, term=True, wait=1.0) and proc.poll() is None:
+            proc.terminate()  # nothing vouches for its group now; the live root itself is this process's own child
+    elif IS_WINDOWS or (pgid := process_group_id(proc.pid)) == current_process_group_id():
         proc.terminate()
     elif pgid:
         terminate_process_group_id(pgid)
@@ -860,37 +905,17 @@ def _proc_boot_id() -> str:
 
 
 def process_start_time(pid: int) -> str:
-    """Birth token: Linux boot-qualified ticks, ps wall clock on macOS/BSD or fallback, Windows FILETIME. Mint order,
-    cross-boot limits and downgrade-compatible ledger fields: ARCHITECTURE §1 "Platform substrate"."""
+    """Birth token: Linux boot-qualified ticks, the macOS kernel's own start, Windows FILETIME; ``ps``'s date only where
+    none of them answers. What each can prove, and the downgrade field: ARCHITECTURE §1 "Platform substrate"."""
     if pid <= 0:
         return ""
     if IS_WINDOWS:
         return _windows_process_start_time(pid)
-    if not (ticks := _proc_start_ticks(pid)):
-        return process_start_time_legacy(pid)  # no /proc here (macOS, BSD): ps is the only source
+    if not (ticks := _proc_start_ticks(pid)):  # no /proc here (macOS, BSD)
+        return start_token(pid) or process_start_date(pid)
     if boot := _proc_boot_id():
         return f"{ticks}.{boot}"
-    return legacy if (legacy := process_start_time_legacy(pid)) and legacy != str(ticks) else f"{ticks}."  # ps failed too
-
-
-def process_start_time_legacy(pid: int) -> str:
-    """Legacy ps wall-clock token (bare ticks as last resort); Windows FILETIME.
-
-    Used for downgrade-safe ledger writes and _legacy_start_matches comparison."""
-    if pid <= 0:
-        return ""
-    if IS_WINDOWS:
-        return _windows_process_start_time(pid)
-    try:
-        out = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)],
-                             capture_output=True, text=True, timeout=5)
-        text = (out.stdout or "").strip()
-        if out.returncode == 0 and text:
-            return text
-    except Exception:
-        pass
-    ticks = _proc_start_ticks(pid)
-    return str(ticks) if ticks else ""
+    return process_start_date(pid) or f"{ticks}."  # ps failed too
 
 
 def process_command(pid: int) -> str:
@@ -911,26 +936,32 @@ def process_command(pid: int) -> str:
         return ""
 
 
-def force_kill_pid(pid: int) -> None:
-    """Force-kill a single process by positive PID; ignore nonpositive targets."""
+def force_kill_pid(pid: int) -> bool | None:
+    """Force-kill a single process by positive PID; ignore nonpositive targets. False: POSIX did not deliver it."""
     if pid <= 0:
-        return
+        return None
     if IS_WINDOWS:
         with contextlib.suppress(Exception):
             _hidden_run(["taskkill", "/F", "/PID", str(pid)], capture_output=True, timeout=10)
-    else:
-        signal_pid(pid, getattr(signal, "SIGKILL", 9))  # spelled portably: a test may drive this branch on Windows
+        return None
+    return signal_pid(pid, getattr(signal, "SIGKILL", 9))  # spelled portably: a test may drive this branch on Windows
 
 
 def kill_pid_tree(pid: int, exclude_pids: "set[int] | None" = None, *,
-                  include_process_group: bool = False) -> None:
-    """Ignore nonpositive roots; PID callers kill selectively, Popen also uses unspared groups."""
+                  include_process_group: bool = False, birth: "str | None" = None,
+                  left: "dict[int, str] | None" = None, force: bool = True, child=None) -> bool | None:
+    """Ignore nonpositive roots; PID callers kill selectively, Popen also uses unspared groups. The answer is the root's
+    own (``force_kill_pid``). On Windows ``taskkill /T`` follows a dead parent's number to whoever has it now: one of
+    known birth ends by ``windows_end_tree``. A recorded POSIX root (``birth``, "" unread): ``kill_measured_tree``."""
     if pid <= 0:
-        return
+        return None
+    if birth is not None and not IS_WINDOWS:
+        return kill_measured_tree(pid, birth, exclude_pids, group=include_process_group, left=left, force=force,
+                                  child=child)
     if IS_WINDOWS and not exclude_pids:
         with contextlib.suppress(Exception):
             _hidden_run(["taskkill", "/F", "/T", "/PID", str(pid)], capture_output=True, timeout=10)
-        return
+        return None
 
     targets, spared = _tree_kill_targets(pid, exclude_pids)
     if include_process_group and not IS_WINDOWS:
@@ -938,41 +969,41 @@ def kill_pid_tree(pid: int, exclude_pids: "set[int] | None" = None, *,
         # A child left in the caller's own group dies by PID below: a killpg there would kill the caller (#2353).
         if pgid > 0 and pgid != current_process_group_id() and not any(process_group_id(p) == pgid for p in spared):
             kill_process_group_id(pgid)
-    for dpid in targets:
-        force_kill_pid(dpid)
+    delivered = None
+    for dpid in targets:  # the root last
+        delivered = force_kill_pid(dpid)
+    return delivered
 
 
-def _tree_kill_targets(pid: int, exclude_pids: "set[int] | None") -> tuple[list[int], set[int]]:
-    """Capture before signalling; a spared root keeps its entire branch alive."""
+def _tree_kill_targets(pid: int, exclude_pids: "set[int] | None",
+                       unread: "list[int] | None" = None) -> tuple[list[int], set[int]]:
+    """Capture before signalling; a spared root keeps its entire branch alive. ``unread`` gains the root when the table
+    could not be read: whoever is named then was found one by one, and others may be missing."""
     exclude = {int(p) for p in (exclude_pids or ())}
     children = _process_children()
+    if children is None and unread is not None:
+        unread.append(pid)
     descendants = _snapshot_descendants(pid, children)
     spared = exclude | {p for root in exclude for p in _snapshot_descendants(root, children)}
     return [p for p in [*descendants, pid] if p not in spared], spared
 
 
 def _process_children() -> dict[int, list[int]] | None:
-    """One PID/PPID snapshot per walk; unavailable POSIX snapshots retain pgrep."""
-    children: dict[int, list[int]] = {}
+    """One PID/PPID snapshot per walk; unavailable POSIX snapshots retain pgrep. A Linux without ``ps`` has ``/proc``."""
     if IS_WINDOWS:
-        import psutil
-        for process in psutil.process_iter(["pid", "ppid"]):
-            parent = process.info.get("ppid")
-            if parent is not None:
-                children.setdefault(int(parent), []).append(process.pid)
-    else:
-        try:
-            out = subprocess.run(["ps", "-axo", "pid=,ppid="],
-                                 capture_output=True, text=True, timeout=3, check=True)
-            for line in out.stdout.splitlines():
-                pid, parent = map(int, line.split())
-                if pid <= 0 or parent < 0:
-                    return None
-                children.setdefault(parent, []).append(pid)
-            return children or None
-        except Exception:
-            return None
-    return children
+        return windows_process_children()
+    children: dict[int, list[int]] = {}
+    try:
+        out = subprocess.run(["ps", "-axo", "pid=,ppid="],
+                             capture_output=True, text=True, timeout=3, check=True)
+        for line in out.stdout.splitlines():
+            pid, parent = map(int, line.split())
+            if pid <= 0 or parent < 0:
+                return None
+            children.setdefault(parent, []).append(pid)
+        return children or None
+    except Exception:
+        return linux_process_children() if IS_LINUX else None
 
 
 def _snapshot_descendants(pid: int, children: dict[int, list[int]] | None) -> list[int]:
@@ -1036,32 +1067,6 @@ def tcp_keepalive_socket_options() -> List[tuple]:
         if hasattr(socket, name):
             options.append((socket.IPPROTO_TCP, getattr(socket, name), value))
     return options
-
-
-def kill_process_on_port(port: int) -> None:
-    """Kill any process listening on the given TCP port."""
-    try:
-        if IS_WINDOWS:
-            # psutil's socket table, not netstat's text, whose state words and code page are localized.
-            import psutil
-
-            listeners = list(dict.fromkeys(  # a dual-stack listener has an IPv4 and an IPv6 row
-                conn.pid for conn in psutil.net_connections(kind="tcp")
-                if conn.status == psutil.CONN_LISTEN and conn.laddr and conn.laddr.port == port and conn.pid
-            ))
-        else:
-            # -sTCP:LISTEN scopes the sweep to the listener (a bare tcp:PORT
-            # selector also matches ESTABLISHED client sockets — on browser
-            # installs that would SIGKILL the owner's browser mid-session);
-            # -nP skips name resolution so a slow resolver can't eat the 5s.
-            res = subprocess.run(["lsof", "-nP", "-ti", f"tcp:{port}", "-sTCP:LISTEN"],
-                                 capture_output=True, text=True, timeout=5)
-            listeners = [int(pid) for pid in res.stdout.split() if pid.isdigit()]
-        for pid in listeners:
-            if pid != os.getpid():
-                force_kill_pid(pid)
-    except Exception:
-        pass
 
 
 # Embedded Python paths.
@@ -1314,16 +1319,14 @@ def install_shutdown_signal_handlers(handler) -> None:
 
 def subprocess_hidden_kwargs() -> dict:
     """Return kwargs to suppress Windows console windows."""
-    if IS_WINDOWS:
-        return {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)}
-    return {}
+    return merge_hidden_kwargs({})
 
 
 def merge_hidden_kwargs(kwargs: dict) -> dict:
     """Merge Windows hidden-window flags without dropping caller flags."""
     result = dict(kwargs)
-    if hidden := subprocess_hidden_kwargs():
-        result["creationflags"] = result.get("creationflags", 0) | hidden.get("creationflags", 0)
+    if IS_WINDOWS:
+        result["creationflags"] = result.get("creationflags", 0) | getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
     return result
 
 
@@ -1356,7 +1359,7 @@ if IS_WINDOWS:
         _JOB_OBJECT_LIMIT_BREAKAWAY_OK, _JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK, _JOBOBJECTINFOCLASS_EXTENDED,
         _JOBOBJECTINFOCLASS_PROCESS_ID_LIST, _JOBOBJECT_BASIC_PROCESS_ID_LIST, _PROCESS_SET_QUOTA, _PROCESS_TERMINATE,
         _PROCESS_SUSPEND_RESUME, _CREATE_SUSPENDED, _JOBOBJECT_BASIC_LIMIT_INFORMATION, _IO_COUNTERS,
-        _ExtendedLimitInfo, _ntdll, restrict_to_owner, _advapi32, _iphlpapi, _ws2_32,
+        _ExtendedLimitInfo, _ntdll, restrict_to_owner, _advapi32, _iphlpapi, _ws2_32, hold_idle_sleep, on_mains,
     )
 
 

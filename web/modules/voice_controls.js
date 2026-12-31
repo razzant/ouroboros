@@ -3,10 +3,10 @@
 // records the engine's way (the host's recorder for a server engine, the browser's recognizer for a client one) and
 // the slot becomes the recording face: a level dot, the elapsed time, Stop in the mic's place and Cancel. Stop
 // transcribes; the words go in at the caret saved at Stop when the draft has not changed since, otherwise an offer
-// above the composer holds them (Insert, Copy). Nothing here sends. Esc and Cancel discard; the room hiding, Panic
-// and the engine leaving end a recording. The chevron lists the speech-to-text engines with where their audio goes,
-// Get another engine… and Turn off dictation. `startVoice` (app.js, once) wires the page: page modules' providers,
-// the "+" item and Read aloud.
+// above the composer holds them (Insert, Copy). Nothing here sends. Esc and Cancel discard; the room hiding, something
+// covering it, Panic and the engine leaving end a recording. The chevron lists the speech-to-text engines with where
+// their audio goes, Get another engine… and Turn off dictation. `startVoice` (app.js, once) wires the page: page
+// modules' providers, the "+" item and Read aloud.
 import { fmt, tr } from './i18n.js';
 import { controlIcon } from './page_icons.js';
 import { showToast } from './toast.js';
@@ -18,6 +18,7 @@ import { setDictationOffer } from './composer_plus.js';
 import { createDictation } from './dictation.js';
 import { openDictationChooser } from './dictation_chooser.js';
 import { registerReadAloud } from './read_aloud.js';
+import { takesTyping } from './selection_lifecycle.js';
 import { getSpeech } from './speech_providers.js';
 
 const ACTIVE = new Set(['permission', 'recording', 'transcribing']);
@@ -53,7 +54,7 @@ function button(doc, { className, label, icon = '', text = '', onPress }) {
  * Keep one room's dictation mic in step with the chosen engine. `composer` is the room's composer (composer.js);
  * `speech` the page's hub (speech_providers.js `getSpeech`). Returns the disposer.
  */
-export function bindVoiceControls({ composer, speech = getSpeech(), notice = (text, tone = 'info') => showToast(text, tone),
+export function bindVoiceControls({ composer, speech = getSpeech(), notice = (text, tone = 'info', options) => showToast(text, tone, options),
     makeDictation = createDictation, chooser = openDictationChooser, copy = copyTextWithToast,
     win = globalThis.window, lang = () => globalThis.navigator?.language || '' }) {
     const slot = composer?.voiceSlot;
@@ -61,6 +62,8 @@ export function bindVoiceControls({ composer, speech = getSpeech(), notice = (te
     if (!slot || !input) return () => {};
     const doc = slot.ownerDocument;
     const wrap = slot.closest?.('.chat-input-wrap') || slot.parentElement;
+    const roomRoot = slot.closest?.('.page, .chat-instance-panel');  // what covers the room says so there (room_retire.js `cover`)
+    const covered = () => Boolean(roomRoot?.hasAttribute('data-covered'));
     let provider = null;  // the chosen speech-to-text engine, when it can run here
     let running = null;  // the engine of the recording in progress
     let face = 'idle';
@@ -79,10 +82,13 @@ export function bindVoiceControls({ composer, speech = getSpeech(), notice = (te
         return { value: input.value, revision, start, end: input.selectionEnd ?? start };
     };
 
-    function insertAt(text, start, end) {
-        input.setSelectionRange?.(start, end);
-        composer.insertAtCursor(spacedWords(input.value.slice(0, start) + input.value.slice(end), start, text));
+    function insertAt(text, start, end, focus = true) {
+        composer.insertAtCursor(spacedWords(input.value.slice(0, start) + input.value.slice(end), start, text), { start, end, focus });
     }
+
+    /** Words that come once their transcription ends are nobody's press: they take the cursor to the draft unless the
+     *  person types elsewhere by now (those keys, and their Enter, must not land here) or something covers the room. */
+    const cursorFree = () => !covered() && (doc.activeElement === input || !takesTyping(doc.activeElement));
 
     function closeOffer() {
         disposeOfferFade?.();
@@ -184,7 +190,7 @@ export function bindVoiceControls({ composer, speech = getSpeech(), notice = (te
 
     const dictation = makeDictation({
         readDraft,
-        notice: (text) => notice(text, 'warn'),
+        notice: (text, error) => notice(text, 'warn', { translate: error?.authored ? false : !error?.status || 'server' }),  // an engine's words stay as they came
         onState({ state, startedAt: at = 0, stream = null }) {
             face = state;
             startedAt = at || startedAt;
@@ -192,7 +198,7 @@ export function bindVoiceControls({ composer, speech = getSpeech(), notice = (te
             render(stream);
         },
         onTranscript(result) {
-            if (result.kind === 'insert') insertAt(result.text, result.start, result.end);
+            if (result.kind === 'insert') insertAt(result.text, result.start, result.end, cursorFree());
             else if (result.kind === 'offer') showOffer(result.text);
         },
     });
@@ -238,12 +244,12 @@ export function bindVoiceControls({ composer, speech = getSpeech(), notice = (te
         };
         for (const row of speech.list('stt')) {
             item('menuitemradio', row.label, row.available ? row.destinationLabel : row.reason,
-                () => { void speech.choose('stt', row.key).catch((error) => notice(String(error?.message || error), 'danger')); },
+                () => { void speech.choose('stt', row.key).catch((error) => notice(String(error?.message || error), 'danger', { translate: false })); },
                 { checked: row.key === chosen, disabled: !row.available });
         }
         item('menuitem', tr('voice.menu.another', 'Get another engine…'), '', () => chooser({ composer }));
         item('menuitem', tr('voice.menu.off', 'Turn off dictation'), '',
-            () => { void speech.choose('stt', '').catch((error) => notice(String(error?.message || error), 'danger')); });
+            () => { void speech.choose('stt', '').catch((error) => notice(String(error?.message || error), 'danger', { translate: false })); });
         doc.body.append(list);
         const binding = bindMenu(list, { anchor, onClose: () => {
             list.remove();
@@ -264,7 +270,7 @@ export function bindVoiceControls({ composer, speech = getSpeech(), notice = (te
             if (!provider) return;
             const mic = button(doc, { className: 'voice-btn voice-mic ui-hit-area', label: tr('voice.dictate', 'Dictate'), icon: 'mic',
                 onPress: record });
-            mic.title = fmt('Dictate · {line}', { line: provider.destinationLabel });
+            mic.title = fmt('Dictate · {line}', { line: { own: provider.destinationLabel } });
             const more = button(doc, { className: 'voice-btn voice-chevron', label: tr('voice.menu.open', 'Dictation engine'),
                 icon: 'chevron', onPress: () => openMenu(more) });
             more.setAttribute('aria-haspopup', 'menu');
@@ -312,11 +318,12 @@ export function bindVoiceControls({ composer, speech = getSpeech(), notice = (te
         if (face === 'idle') render();
     }
 
-    // The room hidden (its page left or its panel closed) releases the microphone; a transcription carries on.
+    // The room hidden (its page left or its panel closed) or covered, its field still in its box, releases the
+    // microphone; a transcription carries on.
     const hidden = () => !slot.isConnected || !(slot.getClientRects?.().length || input.getClientRects?.().length);
-    const onPageShown = () => { if (HOLDS_MIC.has(face) && hidden()) dictation.suspend(); };
+    const releaseMic = () => { if (HOLDS_MIC.has(face) && (covered() || hidden())) dictation.suspend(); };
     const observer = typeof win?.IntersectionObserver === 'function'
-        ? new win.IntersectionObserver(onPageShown) : null;
+        ? new win.IntersectionObserver(releaseMic) : null;
     observer?.observe(wrap);
     const onPanic = () => { if (ACTIVE.has(face)) dictation.cancel('panic'); };
     const onKey = (event) => {
@@ -327,7 +334,8 @@ export function bindVoiceControls({ composer, speech = getSpeech(), notice = (te
     };
     input.addEventListener('input', onInput);
     wrap.addEventListener('keydown', onKey, true);
-    win?.addEventListener?.('ouro:page-shown', onPageShown);
+    win?.addEventListener?.('ouro:page-shown', releaseMic);
+    roomRoot?.addEventListener('ouro:room-covered', releaseMic);
     win?.addEventListener?.('ouro:panic', onPanic);
     const offSpeech = speech.onChange(sync);
     sync();
@@ -338,7 +346,8 @@ export function bindVoiceControls({ composer, speech = getSpeech(), notice = (te
         observer?.disconnect();
         input.removeEventListener('input', onInput);
         wrap.removeEventListener('keydown', onKey, true);
-        win?.removeEventListener?.('ouro:page-shown', onPageShown);
+        win?.removeEventListener?.('ouro:page-shown', releaseMic);
+        roomRoot?.removeEventListener('ouro:room-covered', releaseMic);
         win?.removeEventListener?.('ouro:panic', onPanic);
         dictation.destroy();
         stopMeter();

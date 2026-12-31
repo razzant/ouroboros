@@ -17,6 +17,7 @@ import pytest
 from ouroboros import dialogue_store
 from tests._dialogue import advance_room_revision
 from tests._room_browser_shared import _nav
+from tests._shell_navigation import rest
 from tests.settings_browser_helpers import open_settings, settings_page
 from tests.test_ui_smoke_playwright import direct_server_with_data as direct_server_with_data
 from tests.ui_chat_viewport_smoke import _CAPTURE_TEST_SOCKET, _SETTLE_RESTORE_FRAMES
@@ -148,8 +149,7 @@ def test_settings_keeps_its_page_a_typed_value_and_its_place_across_other_pages(
             # A page with a value being typed: leaving asks nothing, and the same page with the same field comes back.
             page.locator('#page-settings [data-settings-open="computer"]').scroll_into_view_if_needed()
             assert page.evaluate("() => window.__ouroSettings.open('skill-sources')") is not False
-            # Skill sources is a page of Extensions (its old Settings address leads there).
-            level = page.locator('#page-skills [data-settings-page="skill-sources"]')
+            level = page.locator('#page-settings [data-settings-page="skill-sources"]')
             field = level.locator("#setting-OUROBOROS_CLAWHUB_REGISTRY_URL")
             expect(field).to_be_visible()
             stored = field.input_value()
@@ -158,7 +158,7 @@ def test_settings_keeps_its_page_a_typed_value_and_its_place_across_other_pages(
             _nav(page, "dashboard")
             assert page.get_by_role("button", name="Stay", exact=True).count() == 0, "leaving asks nothing"
             _nav(page, "chat")
-            _nav(page, "skills")
+            _nav(page, "settings")
             expect(level).to_be_visible()
             expect(field).to_have_value("https://clawhub.ai/api/kept-while-away")
             assert field.evaluate("input => input === window.__typedNode"), "the same field"
@@ -280,16 +280,17 @@ def test_hidden_logs_take_a_burst_without_drawing_and_shown_keep_filters_raw_sel
 
 
 @pytest.mark.parametrize("engine", ENGINES)
-def test_logs_sidebar_return_restores_reading_when_one_column_reopens_the_selected_row(direct_server_with_data, engine):
+def test_logs_come_back_at_their_readers_line_when_the_dashboard_is_opened_again(direct_server_with_data, engine):
     from playwright.sync_api import expect, sync_playwright
 
     with sync_playwright() as pw:
         browser = getattr(pw, engine).launch()
         try:
-            page, _logs, errors = _page(browser, direct_server_with_data["url"], {"width": 900, "height": 700})
+            page, _logs, errors = _page(browser, direct_server_with_data["url"], {"width": 742, "height": 700})
             page.evaluate(_BURST, [150, "reading"])
             _nav(page, "dashboard")
             dashboard = page.locator("#page-dashboard")
+            assert dashboard.evaluate("place => place.clientWidth") == 590, "one column in a docked window"
             # The automatic view: one column draws the list alone, and no page has a box until its row is pressed.
             expect(dashboard).to_have_attribute("data-section-view", "auto")
             expect(page.locator("#page-logs")).to_be_hidden()
@@ -303,14 +304,12 @@ def test_logs_sidebar_return_restores_reading_when_one_column_reopens_the_select
             place = body.evaluate("box => box.scrollTop")
             assert place > 100
             for _ in range(2):
-                _nav(page, "skills")
+                _nav(page, "widgets")
                 _nav(page, "dashboard")
-                expect(dashboard).to_have_attribute("data-section-view", "auto")
-                expect(body).to_be_hidden()
-                page.locator('[data-dashboard-tab="logs"]').click()
+                expect(dashboard).to_have_attribute("data-section-view", "page")
                 expect(body).to_be_visible()
                 page.evaluate(_SETTLE_RESTORE_FRAMES)
-                assert abs(body.evaluate("box => box.scrollTop") - place) <= 2, "the selected Logs row restores its reader"
+                assert abs(body.evaluate("box => box.scrollTop") - place) <= 2, "the Dashboard comes back on Logs, at its reader's line"
             centers = page.evaluate("""() => ['[data-shell-back]', '[data-dashboard-lead-name]',
                 '[data-log-kind=""]', '#btn-clear-logs'].map(selector => {
                     const r = document.querySelector('#page-dashboard ' + selector).getBoundingClientRect();
@@ -442,8 +441,11 @@ def test_received_raw_shown_again_keeps_its_page_scroll_and_selection_and_a_page
             }""")
             assert before["top"] == 200 and len(before["selected"]) == 80
             page.wait_for_timeout(200)
-            _nav(page, "settings")
-            _nav(page, "dashboard")
+            # Closed by a key: a mouse press ends marked words wherever it lands, on the window's × as on anything else.
+            for place in ("settings", "dashboard"):
+                page.keyboard.press("Escape")
+                rest(page)
+                _nav(page, place)
             expect(download).to_be_visible()  # its download built again
             after = raw.evaluate("""pre => ({text: pre.textContent, top: pre.scrollTop, sameNode: pre.firstChild === window.rawText,
                 selected: getSelection().toString(), status: pre.closest('.log-fold').querySelector('.log-raw-status').textContent})""")

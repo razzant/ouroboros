@@ -36,6 +36,7 @@ from ouroboros.task_carrier import reader_dispatch
 from ouroboros.project_admission import holds_for_reader
 from ouroboros.work_stop import task_current_stop
 from ouroboros.cost_projection import current_cost, current_costs
+from ouroboros.workspace_copies import copy_binding, untracked_facts
 from ouroboros.tools.tool_result import ToolResult, _publish_tool_result, completed_local_read, publish_no_effect
 
 
@@ -73,13 +74,16 @@ def disclosable_effort_fact(data: Dict[str, Any]) -> Dict[str, str]:
 
 
 def _handoff_disclosures(data: Dict[str, Any]) -> Dict[str, Any]:
-    """The SEMANTIC handoff facts that decide how far to trust a child's answer, for both parent surfaces
-    (``[SUBTASK_OUTCOME]`` and the compact batch row a fan-out parent absorbs its children through), so the
-    batch and the singleton cannot disagree: a capability reduction, a moved effort request and the receipt's
-    repeat of what differed from the request (``helper_receipt.task_result_line``)."""
+    """The SEMANTIC handoff facts that decide how far to trust a child's answer, for every parent surface
+    (``[SUBTASK_OUTCOME]``, the compact batch row a fan-out parent absorbs its children through, the short views), so
+    that no two can disagree: a capability reduction, a moved effort request and the receipt's
+    repeat of what differed from the request (``helper_receipt.task_result_line``). Beside them, what the child's own
+    copy put into the project's Git store: the copy is made after scheduling, so that answer could not tell the parent."""
     from ouroboros.helper_receipt import task_result_line
 
-    facts = {"capability_delta": disclosable_capability_delta(data), "effort": disclosable_effort_fact(data)}
+    own = copy_binding(data) or data.get("workspace_copy") or {}
+    facts = {"capability_delta": disclosable_capability_delta(data), "effort": disclosable_effort_fact(data),
+             "own_copy": untracked_facts(own.get("untracked_files"))}
     return {key: value for key, value in {**facts, "receipt": task_result_line(data)}.items() if value}
 
 
@@ -92,10 +96,13 @@ def _subtask_outcome_summary(data: Dict[str, Any], receipts: list | None = None,
     data = project_task_output_readers(data)
     summary: Dict[str, Any] = {"outcome_axes": normalize_outcome_axes(data)}
     if isinstance(recovery := data.get("finalization_recovery"), dict):
+        from ouroboros.outcome_ending import stopped_by
         from ouroboros.project_dialogue import outcome_phase
 
-        # Preserve historical axes; the same current ending as the card travels beside them.
-        summary.update(finalization_recovery=dict(recovery), outcome_phase=outcome_phase(data, {}))
+        # Preserve historical axes; the same current ending as the card travels beside them, and who ended a Stopped one.
+        who = stopped_by(data)
+        summary.update(finalization_recovery=dict(recovery), outcome_phase=outcome_phase(data, {}),
+                       **({"stopped_by": who} if who else {}))
     if isinstance(data.get("execution_observation"), dict):
         summary["execution_observation"] = dict(data["execution_observation"])
     summary.update(holds_for_reader(data, reader, reader_dispatch=dispatch))
@@ -244,34 +251,33 @@ def _publish_whole_child(ctx: ToolContext, text: str, task_id: str, result_sha25
 
 
 def get_task_result_entry() -> ToolEntry:
-    """The result/source reader schema lives beside its scoped handler."""
+    """The result/source reader schema lives beside its scoped handler. A source an older focus kept still opens by the
+    recipe its row shows, outside the schema."""
+    _get_task_result._hidden_legacy_params = ("include_focus_source", "focus_source_sha256")  # ``tool_resolution``
     return ToolEntry("get_task_result", {
         "name": "get_task_result",
-        "description": "Read a task's selected answer, current outcome and evidence (view=answer/summary/evidence/full), or its exact authority/source ranges. Omitted/full returns the complete response; short views do not count as reading authority or sources.",
+        "description": "Read what a task came to: its answer, how it stands or ended, its evidence, or its record (include_authority: contract, origin, files) and saved sources. Without view it returns the whole handoff. The short views (answer, summary, evidence) carry neither the record nor a source; authority_fields adds named fields of the record to them.",
         "parameters": {"type": "object", "required": ["task_id"], "properties": {
-            "task_id": {"type": "string", "description": "Task ID returned by scheduling or exposed by the host routing manifest."},
-            "call_id": {"type": "string", "description": "With manifest_sha256: read one retained redacted tool call or script dispatch of this task. Uses the source range and presence scope parameters."},
-            "manifest_sha256": {"type": "string", "description": "Exact retained manifest digest for call_id."},
-            "known_result_sha256": {"type": "string", "description": "Conditional child_result_sha256 identity in every view; summary/evidence still refresh dynamic facts."},
-            "view": {"type": "string", "enum": ["answer", "summary", "evidence", "full"], "description": "Omitted/full preserves the legacy response exactly. Short views retain answer identity, terminal origin, outcome, host notice, and capability facts; summary adds current cost/custody/retry; evidence adds only authorized current-projection recipes."},
-            "include_authority": {"type": "boolean", "default": False, "description": "Return the exact selected result with its task_contract, origin fields, artifact references and current plan_review_state; authority_fields=[] lists this record's exact field names."},
-            "authority_fields": {"type": ["array", "null"], "items": {"type": "string"}, "description": "Select exact current-authority top-level keys. [] gives the full field index; absent_fields names missing keys. Selected values are whole. Omitted names, sizes and sha256 share one omitted_fields_source reread for the same task, digest and presence scope. Where present: governing_owner_words (human's words for this tree), held_owner_messages (later arrivals), work_order_room_words (session work-order room rows). Even with include_authority this is a selection. Omit for legacy behavior."},
-            "source_only": {"type": "boolean", "default": False, "description": "Explicitly omit the authority body from a source read. With authority_fields (or include_authority), return selection metadata, then use source_start_char/source_end_char over that selection's exact JSON. Existing source calls without this flag keep their legacy combined response."},
-            "authority_projection_sha256": {"type": "string", "default": "", "description": "Expected current authority-projection digest from this reader's explicit fields/source-only response, NOT the continuation envelope's authority_sha256 or child_result_sha256. Drift returns authority_identity_mismatch without values/text; rereads are immutable=false."},
-            "include_work_order_source": {"type": "boolean", "default": False, "description": "Return the canonical work-order source projection."},
-            "include_completion_source": {"type": "boolean", "default": False,
-                                          "description": "Read the full stored completion observations for this task, including returns omitted from the summary."},
-            "include_focus_source": {"type": "boolean", "default": False, "description": "Read the exact bytes this task's focus source_ref answered when the focus was authored (the retained_source of an [INDEPENDENT_ROOTS] row)."},
-            "focus_source_sha256": {"type": "string", "default": "", "description": "With include_focus_source: select the retained source by the sha256 the roster row quoted, so a later focus of the same author cannot substitute its evidence."},
-            "review_source_sha256": {"type": "string", "default": "", "description": "Root turns: read only the exact acceptance-review source named by a late-evidence digest, pinned to the physical task_id even after a retry. Works across forked/empty drives. Does not include authority."},
-            "delegated_output_sha256": {"type": "string", "default": "", "description": "Read a retained full delegated output that this PHYSICAL task_id's own receipts publish, pinned even after a retry: call exactly the source_read of a staged_output/other_staged_outputs or terminal_observation/other_terminal_observations ref (unordered; each says complete; an observation is the exact engine read-back, not proof of full output) named in public summary delegated_custody.terminal_runs or predecessor_terminal_runs (it names the publishing task; the ref's task_id is only the staging store). Works across forked/empty drives and after drive cleanup. Never marks the run's result as read; does not include authority."},
-            "presence_reentry_sha256": {"type": "string", "default": "", "description": "Read the exact Presence reentry observation checkpoint named in a resumed-conversation note. Includes full observed messages and transport facts plus coverage gaps. Uses the existing task scope."},
-            "presence_reentry_offset": {"type": "integer", "description": "With presence_reentry_sha256, page that conversation's frozen canonical interval beyond its initial scan. Follow history_start then next_offset until interval_exhausted. Small pages keep whole rows and explicit gaps. Oversized pages return complete_chars/hash. Reconstruct their exact JSON at the same offset with source_start_char/source_end_char before advancing."},
-            "source_start_char": {"type": "integer", "description": "Inclusive character offset for the requested canonical source range. With neither bound, a retained call, work-order, completion, focus, review, delegated-output or Presence reentry checkpoint source returns only complete_chars/hash; with both, that exact text."},
-            "source_end_char": {"type": "integer", "description": 'Exclusive character offset (receipt sizes are bytes). Past end reads to end. Report requested and delivered ranges. Start at/past end or end <= start returns an argument error with no text, complete_chars and requested range.'},
-            "presence_scope": {"type": "string", "enum": ["own_binding"], "description": "Presence tasks only: read just independent work started from this Presence binding (any of its conversations), the owner's work begun by answering one of its questions, or this task's own tree."},
-            "view_head_chars": {"type": "integer", "minimum": 0, "description": 'First-view head chars if the complete answer will not fit. Pair with view_tail_chars. Exact answer remains readable and source_start_char/source_end_char selection is independent.'},
-            "view_tail_chars": {"type": "integer", "minimum": 0, "description": "Chars of this answer's tail to show in this turn (see view_head_chars)."},
+            "task_id": {"type": "string", "description": "Id of the task, as its start or a list of works gave it."},
+            "view": {"type": "string", "enum": ["answer", "summary", "evidence", "full"], "description": "Omitted or full: outcome, answer and trace, whole. answer: the whole answer and how the work stands or ended. summary: that without the answer's text, with cost, delegated runs and retries. evidence: summary with the verification receipts and a list of its files."},
+            "known_result_sha256": {"type": "string", "description": "The child_result_sha256 I already have. If the result is still that one, answer and full leave its text out; summary and evidence say whether it matches. How the work stands is current in any case."},
+            "include_authority": {"type": "boolean", "default": False, "description": "true: the task's record (authority is only its name here and grants nothing): contract, origin, answer, files, receipts and plan state."},
+            "authority_fields": {"type": ["array", "null"], "items": {"type": "string"}, "description": "Top-level fields of that record by exact name, each whole; [] lists the names it has. With a short view one call returns both, the fields under authority_selection. Where present: governing_owner_words (my human's words for this tree), held_owner_messages (those that came later), work_order_room_words (the room's rows in a session's work order), and what could not be read: governing_owner_words_gaps, work_order_room_gaps."},
+            "source_only": {"type": "boolean", "default": False, "description": "true: a source without the record beside it. With authority_fields or include_authority the source is the exact JSON of that selection, read by source_start_char/source_end_char."},
+            "authority_projection_sha256": {"type": "string", "default": "", "description": "The hash of the whole record as an earlier answer of this tool gave it, neither child_result_sha256 nor the authority_sha256 of a continued task. If the record has changed since, no values come back, so versions never mix."},
+            "include_work_order_source": {"type": "boolean", "default": False, "description": "true: the task's work order as it was given, as a source."},
+            "include_completion_source": {"type": "boolean", "default": False, "description": "true: everything the host saw this task send and its sending tools return, as a source; the summary shows a part."},
+            "call_id": {"type": "string", "description": "With manifest_sha256: one saved tool call of this task, or a script it ran, with secrets masked, as a source."},
+            "manifest_sha256": {"type": "string", "description": "The manifest hash given beside that call_id."},
+            "review_source_sha256": {"type": "string", "default": "", "description": "In a root task: the saved acceptance review with this hash, as a source, from the very task_id that late evidence names, even after a retry."},
+            "delegated_output_sha256": {"type": "string", "default": "", "description": "The saved output of a delegated run, as a source. The source_read in its receipt is the ready call (in the summary, under delegated_custody.terminal_runs or predecessor_terminal_runs). It names the task that published the receipt, even after a retry; the task_id beside it is only where the bytes lie. complete says whether the output is whole; an observation is what the engine read back, no proof of that. This read does not mark the run's result as read."},
+            "presence_reentry_sha256": {"type": "string", "default": "", "description": "What a resumed place conversation had seen, as a source, by the hash in its note: messages, delivery facts and gaps."},
+            "presence_reentry_offset": {"type": "integer", "description": "With presence_reentry_sha256: a page of that conversation beyond the first scan. Start at history_start and follow next_offset until interval_exhausted. A page too large to show gives complete_chars and its hash: read its JSON by source_start_char/source_end_char at the same offset before going on."},
+            "source_start_char": {"type": "integer", "description": "Offset of the first character of a source to return, from 0, together with source_end_char. With neither, a source gives only complete_chars and its hash, and fields of the record come whole."},
+            "source_end_char": {"type": "integer", "description": "Offset just after the last character to return; past the end it reads to the end. Receipts give sizes in bytes, not characters."},
+            "presence_scope": {"type": "string", "enum": ["own_binding"], "description": "Presence tasks only: read just independent work started from this place (any of its conversations), my human's work begun by answering one of its questions, or this task's own tree."},
+            "view_head_chars": {"type": "integer", "minimum": 0, "description": "If this answer does not fit whole into the turn: how many characters of its beginning to show. The rest stays readable."},
+            "view_tail_chars": {"type": "integer", "minimum": 0, "description": "The same for its end."},
         }},
     }, _get_task_result)
 
@@ -336,13 +342,13 @@ def _get_task_result(
     restricted = _restricted_actor(ctx)
     if restricted:
         if bool(include_focus_source) or bool(review_source_sha256):
-            # Children and Presence turns hold no cross-focus view (recent_tasks
-            # strips focus, live_roots refuses); the retained SOURCE of a focus is
-            # part of that view, not of the ordinary task result.
+            # Children and Presence hold no other work's retained focus SOURCE: a
+            # place reads the live list (``live_roots``), never what a focus was
+            # written from, and recent_tasks strips the line itself.
             # The identifier register records TOOL_FORBIDDEN as a typed policy
             # block (the same spelling project_journal and live_roots publish).
-            return ("⚠️ TOOL_FORBIDDEN (get_task_result): restricted actors have no cross-focus "
-                    "catalogue; focus/review source selectors are not available to them")
+            return ("⚠️ TOOL_FORBIDDEN (get_task_result): focus/review source selectors are not available "
+                    "to a helper or a place")
         if isinstance(data, dict) and "focus" in data:
             # The same ceiling on every projection of the record: the authority
             # view copies top-level fields, so focus leaves before it is built.
@@ -355,12 +361,15 @@ def _get_task_result(
     from ouroboros.promotion_intent import promotion_intent_notice
 
     notice = promotion_intent_notice(task_id, data)
-    if notice:
+    if notice and authority_fields is None:  # exact fields asked for by name are read as they stand (a letter names them)
         return _publish_tool_result(ctx, ToolResult(status="unavailable", code="LEGACY_UNAVAILABLE", text=notice))
+    selection = None
     if authority_fields is not None or source_only and include_authority and not other_source:
         from ouroboros.tools.task_result_views import authority_selection_response
 
-        return authority_selection_response(ctx, data, status_drive_root, locals())
+        text, selection = authority_selection_response(ctx, data, status_drive_root, locals())
+        if selection is None or selected_view in {"", "full"}:
+            return text
     if call_id:
         from ouroboros.evidence_packs import EvidenceUnavailable
         from ouroboros.tools.task_result_views import retained_call_source
@@ -416,7 +425,7 @@ def _get_task_result(
         if source.get("reason") == "source_range_invalid":
             return _publish_tool_result(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR", text=text))
         return text
-    if bool(include_authority) or bool(include_work_order_source) or bool(include_completion_source) or bool(include_focus_source):
+    if selection is None and (include_authority or include_work_order_source or include_completion_source or include_focus_source):
         from ouroboros.agent_startup_checks import task_result_authority_projection
 
         authority = {} if source_only else task_result_authority_projection(data, drive_root=status_drive_root)
@@ -519,9 +528,8 @@ def _get_task_result(
             known_result_sha256=known_result_sha256,
             child_result_sha256=child_result_sha256,
             outcome_summary=outcome_summary,
-            capability_delta=disclosable_capability_delta(data),
-            effort=disclosable_effort_fact(data), presence_scope=str(presence_scope or ""),
-            holds=holds_for_reader(data, reader, reader_dispatch=dispatch),
+            disclosures=_handoff_disclosures(data), presence_scope=str(presence_scope or ""),
+            holds=holds_for_reader(data, reader, reader_dispatch=dispatch), selection=selection,
         )
         if physical_child and selected_view == "answer":
             return _publish_whole_child(ctx, text, physical_child, child_result_sha256)
@@ -580,46 +588,13 @@ def _get_task_result(
 def _wait_attention_poll(
     ctx: ToolContext, after_ts: str, task_ids: List[str], *, mailbox: bool = True,
 ) -> Callable[..., Any]:
-    """on_poll hook: break a sliced wait for the actor's mailbox (unless ``mailbox`` is False: a woken
-    sleep's observation leaves mail to the round-top drain), a waited task held by a current stop
-    this actor has not seen (``model_sleep.unshown_holds``), or a child attention beacon
-    (blocker/question/interface_contract/review_requested/delegation_constraint).
-
-    The cursor is context-local and per child: a beacon written before this
-    particular tool call is still delivered, while a later wait in the same
-    actor context does not replay it.  Equal-timestamp rows use their stable
-    content identity, so the five-row response bound cannot strand the rest.
-    """
-    # tree_note/tree_read live in ouroboros/tools/task_tree.py (extracted for module size).
+    """Return unread mail or a new hold first. A sleeping wait leaves mail to the round-top drain."""
+    from ouroboros.native_task_wait import child_attention
     from ouroboros.tools.task_tree import tree_root_id
     from ouroboros.owner_mailbox import OwnerMailboxPeek
 
     rid = tree_root_id(ctx)
-    mailbox_peek = OwnerMailboxPeek(waking_only=True)  # a False place arrival waits for the drain
-
-    cursor_store = getattr(ctx, "_wait_attention_cursors", None)
-    if not isinstance(cursor_store, dict):
-        cursor_store = {}
-        try:
-            setattr(ctx, "_wait_attention_cursors", cursor_store)
-        except Exception:
-            # An exotic immutable context still gets correct delivery within
-            # this hook instance; ordinary ToolContext objects retain it across
-            # subsequent wait_task/wait_tasks calls.
-            pass
-
-    child_cursors: Dict[str, Dict[str, Any]] = {}
-    for task_id in task_ids:
-        key = f"{rid}:{task_id}"
-        cursor = cursor_store.get(key)
-        if not isinstance(cursor, dict):
-            cursor = {"after_ts": str(after_ts or ""), "seen_ids": set()}
-            cursor_store[key] = cursor
-        if not isinstance(cursor.get("seen_ids"), set):
-            cursor["seen_ids"] = {
-                str(item) for item in (cursor.get("seen_ids") or []) if str(item)
-            }
-        child_cursors[str(task_id)] = cursor
+    mailbox_peek = OwnerMailboxPeek(waking_only=True)
 
     def _hook(_results: Dict[str, Any], _terminal: Dict[str, bool]) -> Any:
         from ouroboros.loop_transport import _owner_signal_pending
@@ -635,31 +610,7 @@ def _wait_attention_poll(
         # A waited task a stop holds, at an identity this actor has not seen: shown once, then waited on.
         if held := unshown_holds(ctx, {tid: _results.get(tid) for tid in task_ids}):
             return {"reason": "dependency_held", "held": held}
-        if not rid:
-            return None
-        try:  # rows past each child's shown cursor: the one predicate a sleeping wait reads too
-            from ouroboros.native_task_wait import unseen_attention
-
-            pending = unseen_attention(rid, task_ids, cursor_store)
-        except Exception:
-            return None
-        if not pending:
-            return None
-
-        delivered = pending[:5]
-        for row, row_id in delivered:
-            cursor = child_cursors[str(row.get("task_id") or "")]
-            ts = str(row.get("ts") or "")
-            cursor_ts = str(cursor.get("after_ts") or "")
-            if ts > cursor_ts:
-                cursor["after_ts"] = ts
-                cursor["seen_ids"] = set()
-            cursor["seen_ids"].add(row_id)
-        return {
-            "reason": "child_attention_beacon",
-            "beacons": [row for row, _row_id in delivered],
-            "beacons_remaining": len(pending) - len(delivered),
-        }
+        return child_attention(ctx, task_ids, tree=rid, rows=_results, consume=True, after_ts=after_ts)
 
     return _hook
 
@@ -686,7 +637,7 @@ def _terminal_probe(ctx: ToolContext, ids: list) -> Callable:
 
 def _wait_for_task(
     ctx: ToolContext, task_id: str, timeout_sec: Any = None, known_result_sha256: str = "",
-    view: str = "", sleep_mode: Any = None, wake_after_sec: Any = None, wake_at: Any = None,
+    view: str = "", sleep_mode: Any = None, wake_after_sec: Any = None, wake_at: Any = None, keep_awake: Any = None,
 ) -> str:
     """Wait for a subtask to reach a terminal status: asleep unless a mode is named (``native_task_wait``:
     released once nothing live keeps it; ``timeout_sec`` is then the wake time), or in_slot for a window."""
@@ -706,7 +657,7 @@ def _wait_for_task(
     if sleep != "in_slot":
         return request(ctx, tool="wait_task", task_ids=[tid], mode="all_terminal", sleep_mode=sleep, view=selected_view,
                        known={tid: known_result_sha256}, wake_after_sec=wake_after_sec, wake_at=wake_at,
-                       timeout_sec=timeout_sec)
+                       timeout_sec=timeout_sec, keep_awake=keep_awake)
     try:
         requested = 180 if timeout_sec is None else int(timeout_sec)
     except (TypeError, ValueError):
@@ -918,10 +869,10 @@ def _wait_window(
 
 def _await_messages(ctx: ToolContext, timeout_sec: Optional[int] = None, mode: Any = None, senders: Any = None,
                     tasks: Any = None, runs: Any = None, wake_at: Any = None, wake_after_sec: Any = None,
-                    services: Any = None) -> str:
+                    services: Any = None, keep_awake: Any = None) -> str:
     """Unless a mode is named, an omitted or positive ``timeout_sec`` (the wake time of any sleep) sleeps
     (``_await_as_sleep``: released once nothing live keeps it, owner Q2=A). A named in_slot, a zero
-    window (a peek) and a task with no continuation owner instead hold this task's worker slot until an
+    window (one-second floor) and a task with no continuation owner instead hold this task's worker slot until an
     unread mailbox entry exists or the window elapses. Delivers nothing: the round-top drain owns delivery and
     acknowledgement, exactly as after a wait_task early return. The mailbox is one Stop rail's carrier: Wrap
     up and a direct turn's Stop end the wait like any message; Stop now of an in-process Presence turn writes
@@ -949,7 +900,7 @@ def _await_messages(ctx: ToolContext, timeout_sec: Optional[int] = None, mode: A
     if named not in ("", "in_slot") or sources:
         wake_after_sec = timeout_sec if timed and not (wake_at or wake_after_sec) else wake_after_sec
         return _await_as_sleep(ctx, named, senders=senders, tasks=tasks, runs=runs, services=services,
-                               wake_at=wake_at, wake_after_sec=wake_after_sec)
+                               wake_at=wake_at, wake_after_sec=wake_after_sec, keep_awake=keep_awake)
     try:
         requested = int(timeout_sec) if timeout_sec is not None else 0
     except (TypeError, ValueError):
@@ -1034,36 +985,39 @@ def await_messages_entry() -> ToolEntry:
     requested time, narrowed by a task bound (``_wait_window``), and an owner Stop ends it (its
     mail, or an in-process turn's open intent), so the entry keeps no outer window of its own (``ToolEntry.timeout_sec=None``):
     the executor's deadline clamp is the only kill timer. An older call's ``senders`` reaches the handler outside the schema."""
+    from ouroboros.native_task_wait import KEEP_AWAKE_PARAM
+
     _await_messages._hidden_legacy_params = ("senders",)  # ``tool_resolution``: read as tasks, named in the result
     return ToolEntry("await_messages", {
         "name": "await_messages",
         "description": (
-            "Wait without model rounds for this task's mail or for what you select. With no mode named it SLEEPS: no "
-            "slot is held and your process is released once nothing live in it keeps it (what does is named and it "
-            "stays). Without selectors any addressed mail wakes you; timeout_sec (or wake_at/wake_after_sec) adds a "
+            "Wait for mail or events without model rounds. By default, sleep frees the slot. A fallback from cold "
+            "to warm names the blockers. Local services and local reviews (even in preparation) need warm. "
+            "Without selectors any addressed mail wakes you; timeout_sec (or wake_at/wake_after_sec) adds a "
             "wake time. Selectors narrow it: the letters and end of readable `tasks` (one already ended is listed under "
             "ended, not awaited) or the host's silence notice about one of them or its subtree, the terminal of delegated "
             "`runs` you own, the exit of "
             "your own `services` (warm only: the start each has now; a replaced, stopped or lost one wakes you as "
-            "unknown, never as success). A place event the host marks as a wake wakes any wait past its selectors; one "
-            "marked as context ends none and stays unread for your next round. The owner's messages, controls and "
-            "typed descendant escalations always wake you; other mail waits unread. A new question from any "
-            "ordinary run you own also wakes you. Selecting a reviewer run refuses the whole wait "
+            "unknown, never as success). Place events marked as wakes override selectors. Context events wake nothing and stay unread "
+            "until your next round. The owner's messages, controls, "
+            "typed descendant escalations and a new question from any ordinary run you own always wake you; other "
+            "mail waits unread. Selecting a reviewer run refuses the whole wait "
             "and points to its review surface. Question "
             "sources are delivered, not answered. mode=warm keeps your process and browser; mode=cold saves your "
             "continuation and releases the process only after the body accepts custody of your bound external runs "
-            f"({COLD_WAKE_WORDS}; local services need warm). Retained "
+            f"({COLD_WAKE_WORDS}). Retained "
             "external runs and live children keep your tree's folder lane. A source already ready answers at once; "
             "so does a named task, unseen by you, held by a stop or a lasting Project "
             "hold (dependency_held, naming it): the same request then sleeps. Sleep is not execution time; an explicit deadline "
-            "still applies. A settled task is not a successful one: read its result when you wake. mode=in_slot (and "
-            "a zero timeout_sec, a peek) keeps your process but yields acting capacity until this task has unread mail or the window "
+            "still applies. Settled is not successful: read a task's result when you wake. mode=in_slot "
+            "(also timeout_sec=0 alone, 1 second minimum) keeps your process but yields acting capacity until "
+            "this task has unread mail or the window "
             "elapses, narrowed only by your deadline or execution budget (the result names the bound), and delivers "
-            "nothing itself: the message reaches you at the next round top, exactly as after a wait_task early return. "
-            "The ordinary in-flight tool lease keeps the supervisor's silence attention (a notice, never a stop) off "
+            "nothing itself: the message reaches you at the next round top. "
+            "The in-flight tool lease keeps the supervisor's silence attention (a notice, never a stop) off "
             f"you until that bound, or for at most {IDLE_LEASE_MAX_SEC // 3600} hours without one (a longer wait keeps "
-            "running and may draw that notice). The result reports time in the wait; round facts report the previous "
-            "response's age and recorded request cache TTL separately."
+            "running and may draw that notice). The result reports the time waited; round facts, the previous "
+            "response's age and recorded request cache TTL."
         ),
         "parameters": {"type": "object", "properties": {
             "timeout_sec": {"type": "integer", "description": "Seconds: a sleep's wake time, or the in_slot window."},
@@ -1073,8 +1027,9 @@ def await_messages_entry() -> ToolEntry:
                      "description": "Sleep: ordinary delegated run ids you own."},
             "services": {"type": "array", "items": {"type": "string"},
                          "description": "Warm sleep: names of your own running services."},
-            "wake_at": {"type": "string", "description": "Sleep: an absolute ISO-8601 wake time (with timezone). A time your human names for this work's return belongs here."},
+            "wake_at": {"type": "string", "description": "Sleep: an absolute ISO-8601 time with timezone. A time your human names for this work's return belongs here."},
             "wake_after_sec": {"type": "integer", "description": "Sleep: wake after this many seconds."},
+            "keep_awake": KEEP_AWAKE_PARAM,
         }},
     }, _await_messages, timeout_sec=None)
 
@@ -1314,7 +1269,7 @@ def _wait_for_tasks(
     timeout_sec: Any = None,
     mode: str = "all_terminal",
     known_result_sha256_by_task: Dict[str, str] | None = None,
-    view: str = "", sleep_mode: Any = None, wake_after_sec: Any = None, wake_at: Any = None,
+    view: str = "", sleep_mode: Any = None, wake_after_sec: Any = None, wake_at: Any = None, keep_awake: Any = None,
 ) -> str:
     """Wait for multiple subtasks and return a compact structural projection per child (settled ones in
     ``view`` when one is chosen); an omitted window is 600 s.
@@ -1369,7 +1324,7 @@ def _wait_for_tasks(
     if sleep != "in_slot":
         return request(ctx, tool="wait_tasks", task_ids=normalized_ids, mode=normalized_mode, sleep_mode=sleep,
                        view=selected_view, known=known_result_sha256_by_task, wake_after_sec=wake_after_sec,
-                       wake_at=wake_at, timeout_sec=timeout_sec)
+                       wake_at=wake_at, timeout_sec=timeout_sec, keep_awake=keep_awake)
     try:
         # The normalized RAW request, kept before the clamp: an expiry that
         # reports the ceiling as the asked-for window hides the very fact the

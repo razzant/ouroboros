@@ -11,14 +11,18 @@ import {
 import { costPresentationDetail, costPresentationMeta, renderLiveCardMeta } from '../modules/chat_activity.js';
 import { TABLES, allowancePresentation, breakdownRowName, costBucketPresentation, costDashboardPresentation, initCosts, totalBudgetHoldLine,
     roomTimeText } from '../modules/costs.js';
+import { monthPresentation } from '../modules/limit_words.js';
 import { normalizeConsciousness } from '../modules/consciousness_api.js';
+import { monthRules } from '../modules/consciousness_words.js';
 import { summarizeLogEvent } from '../modules/log_events.js';
 import { setup } from './dashboard_dom_fixture.js';
+import { ENGLISH, RUSSIAN, overlayPage, speak } from './helpers/overlay_page.js';
 import {
     accountedUpperBound,
     accountedUpperBoundWithChildren,
     formatUsd4,
 } from '../modules/utils.js';
+import { inZone } from './helpers/time_zone.js';
 
 test('header starts loading and fails closed when ledger money is unavailable', () => {
     assert.deepEqual(headerBudgetPresentation(), {
@@ -365,6 +369,95 @@ test('the Total budget note names unpriced usage even without a dollar bound or 
         'For 1,402 usage records without a complete price, only known amounts count. Not counted: up to $2 in tracked unresolved charges');
     assert.equal(view(0, 0).open, '');
     assert.deepEqual(view(null, 0), { state: 'unavailable' });
+});
+
+// `accounting.month` of a state body (usage_days.month_facts): December in Moscow, whose first and last midnights are 21:00 UTC.
+const december = (more = {}) => ({ key: '2026-12', zone: 'Europe/Moscow', limit_usd: 40000, counting: false, spent_usd: 27799.996,
+    left_usd: 12200.004, unpriced: 0, lasts_until: '2026-12-25T21:20:00+00:00', starts_at: '2026-11-30T21:00:00+00:00',
+    resets_at: '2026-12-31T21:00:00+00:00', since: '2026-11', ...more });
+
+// The sentence under the bar, with the ordinary spaces a reader sees; a date's own space does not break.
+const inMoscow = (t) => inZone(t, 'Europe/Moscow');
+const underBar = (facts) => monthPresentation(facts).lead.when.replace(/\u00a0/g, ' ');
+
+test('every date of the month is said in the month\'s own zone, wherever it is read', (t) => {
+    for (const reader of ['America/New_York', 'Asia/Tokyo', 'UTC']) {
+        inZone(t, reader);
+        // In New York the money runs out on the 25th and the month turns on December 31.
+        assert.equal(underBar(december()), 'Lasts until about Dec 26. Starts over on January 1 (Europe/Moscow).', reader);
+        assert.equal(monthPresentation(december({ limit_usd: null })).line, '', `${reader}: a first sum would count from another midnight`);
+        assert.equal(underBar(december({ lasts_until: '2026-12-31T21:00:00+00:00' })),
+            'Enough for all of December. Starts over on January 1 (Europe/Moscow).', reader);
+    }
+    for (const reader of ['Europe/Moscow', 'Asia/Riyadh']) {
+        inZone(t, reader);
+        assert.equal(monthPresentation(december({ limit_usd: null })).line, '$27,800 spent since December 1', `${reader}: the same midnight`);
+    }
+    assert.equal(monthPresentation(december()).lead.when, 'Lasts until about Dec\u00a026. Starts over on January\u00a01 (Europe/Moscow).',
+        'a narrow card never parts a month from its day');
+    // An engine that does not know the zone says no date at all: another zone's could be a day off. The money stays.
+    const unknown = monthPresentation(december({ zone: 'Mars/Olympus' }));
+    assert.deepEqual([unknown.lead.when, unknown.lead.spent], ['', '$27,800']);
+    assert.equal(monthPresentation(december({ zone: 'Mars/Olympus', limit_usd: null })).line, '');
+});
+
+test('the month is said in the money of its limit: what is left, reached, the first day, and what is not counted', (t) => {
+    inMoscow(t);
+    const lead = (more) => monthPresentation(december(more)).lead;
+    const { when, ...room } = lead({});
+    assert.deepEqual(room, { state: 'available', spent: '$27,800', of: 'of $40,000', left: '$12,200 left', reached: false, share: 27799.996 / 400, open: '' });
+    const reached = lead({ spent_usd: 40000.006, left_usd: 0, lasts_until: null, unpriced: 3 });
+    assert.deepEqual([reached.spent, reached.left, reached.reached, reached.share], ['$40,001', 'Limit reached: new paid work is refused', true, 100]);
+    assert.equal(reached.when, 'Starts over on January\u00a01 (Europe/Moscow).', 'nothing left: no forecast');
+    assert.equal(reached.open, 'For 3 usage records without a complete price, only known amounts count.');
+    assert.equal(monthPresentation(december({ limit_usd: 40, spent_usd: 5, left_usd: 35, unpriced: 1 }), 15.2).lead.open,
+        'For 1 usage record without a complete price, only known amounts count. Not counted: up to $16 in tracked unresolved charges');
+    const first = lead({ key: '2027-01', spent_usd: 0, left_usd: 40000, lasts_until: null, starts_at: '2026-12-31T21:00:00+00:00', resets_at: '2027-01-31T21:00:00+00:00' });
+    assert.deepEqual([first.spent, first.left, first.when], ['$0', '$40,000 left', 'Starts over on February\u00a01 (Europe/Moscow).']);
+    assert.deepEqual([lead({ limit_usd: 12.5, spent_usd: 12.1, left_usd: 0.4 }).left, lead({ spent_usd: 39999.6, left_usd: 0.4 }).left], ['$0.40 left', 'Less than $1 left']);
+    assert.equal(monthPresentation(december({ limit_usd: null, spent_usd: 0.2 })).line, 'Less than $1 spent since December 1');
+    assert.equal(monthPresentation(december({ limit_usd: null, spent_usd: 0 })).line, '$0 spent since December 1');
+});
+
+test('the work the month stopped is counted under its dates: what starts it again, while nothing is left, and only that it goes on otherwise', (t) => {
+    inMoscow(t);
+    const out = { spent_usd: 40000, left_usd: 0, lasts_until: null };
+    const resets = 'Starts over on January 1 (Europe/Moscow).';
+    assert.equal(underBar(december({ ...out, waiting: 7 })), `${resets} 7 stopped tasks go on by themselves then, or as soon as you raise the limit above what is spent.`);
+    assert.equal(underBar(december({ ...out, waiting: 1 })), `${resets} 1 stopped task goes on by itself then, or as soon as you raise the limit above what is spent.`);
+    // Room is back (the first of the month, a raise): the queue takes them one by one, so no date and no step is said.
+    assert.equal(underBar(december({ lasts_until: null, waiting: 3 })), `${resets} 3 stopped tasks go on by themselves.`);
+    assert.equal(underBar(december({ lasts_until: null, waiting: 1 })), `${resets} 1 stopped task goes on by itself.`);
+    assert.equal(underBar(december({ ...out, spent_usd: null, waiting: 2 })), `${resets} 2 stopped tasks go on by themselves.`, 'unknown spend is not a spent limit');
+    for (const waiting of [0, undefined, null]) assert.equal(underBar(december({ ...out, waiting })), resets, `nothing waits: ${waiting}`);
+});
+
+test('an amount of the month that is not known is said as not known, never as $0; a server without the month says nothing', () => {
+    assert.equal(monthPresentation(undefined), null);
+    const none = { spent_usd: null, left_usd: null, unpriced: null, lasts_until: null };
+    const resets = 'Starts over on January\u00a01 (Europe/Moscow).';
+    assert.deepEqual(monthPresentation(december(none)), { counting: false, line: '', lead: { state: 'unavailable', when: resets } });
+    assert.deepEqual(monthPresentation(december({ ...none, limit_usd: null })), { counting: false, line: '', lead: null });
+    assert.deepEqual(monthPresentation(december({ ...none, limit_usd: null, counting: true })), { counting: true, line: 'Counting this month…', lead: null });
+    // The card and the sentences of the consciousness ask the same facts whether a month rules.
+    for (const facts of [december(), december(none), december({ limit_usd: null })]) {
+        assert.equal(monthRules({ month: facts }), monthPresentation(facts).lead !== null);
+    }
+});
+
+test('in another language the month\'s sentences are asked for by their templates and their dates by the page\'s words', async (t) => {
+    inMoscow(t);
+    const { pendingMisses, setMissTransport } = await import('../modules/i18n.js');
+    setMissTransport(() => Promise.resolve(null));
+    speak({ ...RUSSIAN, revision: 81, entries: { 'Starts over on {date} ({zone}).': { text: 'Обнулится {date} ({zone}).' }, 'January {n}': { text: '{n} января' } } });
+    try {
+        assert.equal(monthPresentation(december({ lasts_until: null })).lead.when, 'Обнулится\u00a01\u00a0января (Europe/Moscow).');
+        monthPresentation(december({ limit_usd: null }));
+        monthPresentation(december());
+        const asked = pendingMisses();
+        for (const words of ['{amount} spent since {date}', 'December {n}', 'Lasts until about {date}.', 'Dec {n}']) assert.ok(asked.includes(words), words);
+        assert.deepEqual(asked.filter((key) => /27,800|Moscow/.test(key)), [], 'no amount and no zone leaves for the translator');
+    } finally { speak(ENGLISH); }
 });
 
 test('a breakdown cell is its amount in the card\'s words, what it leaves out on the face under it, never a free zero', () => {
@@ -901,12 +994,42 @@ test('a wake held by the total budget is said under that card: raising it alone 
         assert.equal(totalBudgetHoldLine(state(bg)), null, JSON.stringify(bg.live_wake_hold));
     }
     assert.equal(totalBudgetHoldLine(null), null);
+    // While a monthly sum is the limit neither is named: the wake may have stopped at either.
+    const monthly = totalBudgetHoldLine(state({ ...HELD, live_wake_hold: { cause: 'total_budget', ceiling_usd: null } }), { monthly: true });
+    assert.deepEqual([monthly.wake, monthly.text, monthly.note], [HELD.live_wake_task_id, 'The consciousness wake-up stopped when the spending limit was reached.',
+        'Raising the limit alone does not resume it; Resume or Stop now on its card.']);
+    assert.equal(totalBudgetHoldLine(null, { monthly: true }), null);
+    // The month's own money stopped it: it needs nobody's press, and the line says what it waits for.
+    const returning = totalBudgetHoldLine(state({ ...HELD, live_wake_hold: { cause: 'total_budget', returns_on: '2026-12-31T21:00:00+00:00' } }), { monthly: true });
+    assert.deepEqual([returning.tone, returning.text], ['muted', 'The consciousness wake-up stopped when the monthly limit was reached.'], 'no move of a person, so no amber');
+    assert.equal(returning.note, 'It goes on by itself when the month starts over, or as soon as you raise the limit above what is spent.');
+});
+
+test('a wake the month refused is said in the host\'s sentence under the 24 hours, whatever those have left', () => {
+    const detail = 'Rests with the month, until January 1.';
+    const lines = (status) => allowancePresentation(state({ enabled: true, status, detail, spent_24h_usd: 2, daily_usd: 300 })).lines;
+    assert.deepEqual(lines('month_exhausted'), [{ text: detail, tone: 'muted' }]);
+    assert.deepEqual(lines('sleeping'), [], 'the ordinary state is the Consciousness page\'s to say');
+});
+
+test('the day a refused wake rests until is said in the page\'s words, as the date on a card beside it is', async () => {
+    const { applyPayload, setMissTransport } = await import('../modules/i18n.js');
+    setMissTransport(() => Promise.resolve(null));
+    const language = (payload) => { const kept = globalThis.document; globalThis.document = undefined; try { applyPayload(payload); } finally { globalThis.document = kept; } };
+    const snapshot = state({ enabled: true, status: 'month_exhausted', detail: 'Rests with the month, until January 1.',
+        detail_notice: { code: 'month_exhausted', template: 'Rests with the month, until {day}.', values: { day: 'January 1' } }, spent_24h_usd: 2, daily_usd: 300 });
+    language({ language: 'ru', english: false, revision: 81, entries: {
+        'Rests with the month, until {day}.': { text: 'Отдыхает до {day}.' }, 'January 1': { text: '1 января' } } });
+    try {
+        assert.equal(allowancePresentation(snapshot).lines[0].text, 'Отдыхает до 1 января.');
+    } finally { language({ language: '', english: true, revision: 82, entries: {} }); }
+    assert.equal(allowancePresentation(snapshot).lines[0].text, 'Rests with the month, until January 1.');
 });
 
 test('a held wake says what Resume on its card may add only as the host says it', () => {
     const now = Date.UTC(2026, 10, 10, 19, 0);
-    const note = (extra, bg = {}) => allowancePresentation(state({ ...HELD, ...bg,
-        live_wake_hold: { ...HELD.live_wake_hold, ...extra } }), { now }).lines[0].note;
+    const note = (extra, options = {}) => allowancePresentation(state({ ...HELD,
+        live_wake_hold: { ...HELD.live_wake_hold, ...extra } }), { now, ...options }).lines[0].note;
     const stop = ' Stop now on its card ends it and frees the clock for its next check.';
     // The host's field in three states: absent, null (it cannot tell), a number (the room now).
     assert.equal(state(HELD).holdAdditionalUsd, undefined);
@@ -926,6 +1049,9 @@ test('a held wake says what Resume on its card may add only as the host says it'
         `Estimated room on Resume: $7.60 from the allowance, $3.00 available now because the total budget has less left${alone}`);
     assert.equal(note({ resume_additional_usd: null, resume_available_usd: 0 }),
         `Estimated room on Resume: none now, the total budget has nothing left${alone}`);
+    // While a monthly sum is that shared limit, it is the one named.
+    assert.equal(note({ resume_additional_usd: 7.6, resume_available_usd: 3 }, { monthly: true }),
+        `Estimated room on Resume: $7.60 from the allowance, $3.00 available now because the monthly limit has less left${alone}`);
     for (const available of [7.6, 9, -1, 'soon', null]) {  // as much, or unreadable: nothing narrower is claimed
         assert.equal(note({ resume_additional_usd: 7.6, resume_available_usd: available }), `Estimated room on Resume: $7.60${alone}`);
     }
@@ -1114,4 +1240,43 @@ test('a Costs breakdown row keeps its nodes and place when a neighbour passes it
     await settle();
     assert.deepEqual(shown(), ['Neighbor $1.00', 'Reader $1.00'], 'the neighbour whose raw cost rose is put first');
     assert.deepEqual(touched(), [], 'the row whose bucket did not change is neither taken out nor written');
+});
+
+test('Costs never asks the translator for a model, a provider, a route or its author\'s words; the labels beside them are', async (t) => {
+    const { mount, routes, window, document } = setup(t);
+    const page = overlayPage(t, { doc: document });
+    const response = (data, status = 200) => ({ ok: status < 400, status, json: async () => structuredClone(data) });
+    const settle = async () => { for (let turn = 0; turn < 8; turn += 1) await new Promise((resolve) => setImmediate(resolve)); };
+    const row = { cost: 1, calls: 2 };
+    routes.set('/api/cost-breakdown', response({ total_calls: 4, by_model: { 'quill/private-1': row, Settings: row }, by_api_key: { 'quill-host': row },
+        by_model_category: { main: row }, by_task_category: { subagent: row },
+        route_preferences: [{ route: 'openrouter::quill/private-1', by: 'owner_words', why: 'Quill asked for it', updated_at: '2026-12-05T21:00:00Z',
+            options: { only: ['quill-host'] }, observed_refusal: { status: 404, words: 'Settings of Quill refuse it' } }],
+        accounting: { available: true, cost_final: true, non_final_rows: 0, unknown_unmetered: 0, confirmed_usd: 2, estimated_usd: 0,
+            reserved_usd: 0, unresolved_upper_bound_usd: 0, settled_usd: 2, limit_usd: 100 } }));
+    routes.set('/api/settings', response({ TOTAL_BUDGET: 100 }));
+    routes.set('/api/consciousness', response({ enabled: true, status: 'sleeping', spent_24h_usd: 1, daily_usd: 20, allowance_status: 'available',
+        model_route: { value: 'quill/private-1', layer: 'consciousness', local: false } }));
+    routes.set('/api/claudexor/status?view=quota', response({ profiles: [{ harness: 'codex', profile_id: 'work', enabled: true }], quota: [], reads: {} }));
+    initCosts({ mount, state: { activePage: 'dashboard' }, openDashboardTab: async () => {} });
+    window.dispatchEvent(new CustomEvent('ouro:dashboard-subtab-shown', { detail: { tab: 'costs' } }));
+    await settle();
+    page.read(mount);
+    const model = mount.querySelector('#cost-by-model').querySelector('tbody').children[1].children[0];
+    assert.deepEqual([model.textContent, model.getAttribute('title')], ['Settings', 'Settings'], 'a model may be called Settings');
+    assert.equal(mount.querySelector('.costs-pref-refusal').textContent, 'Yielding · HTTP 404 · Settings of Quill refuse it');
+    assert.match(mount.querySelector('#costs-allowance-state').textContent, /Model: quill\/private-1\./);
+    const asked = page.asked();
+    assert.deepEqual(asked.filter((key) => /quill|settings of/i.test(key)), []);
+    for (const label of ['By model', 'Main', 'Subagents', 'From your instruction', 'Yielding', 'HTTP {n}', 'Clear', 'Model: {model}.']) assert.ok(asked.includes(label), label);
+    // A clear the server refuses keeps its words too; the page's own sentence about it is asked for.
+    const clear = mount.querySelector('[data-clear-route]'), error = mount.querySelector('.costs-pref-error');
+    for (const [body, words, keyed] of [[{ error: 'Quill pins this route' }, 'Quill pins this route', false],
+        [{}, 'Could not clear preference (HTTP 409).', true]]) {
+        routes.set(`/api/route-preferences?route=${encodeURIComponent('openrouter::quill/private-1')}`, response(body, 409));
+        await mount.querySelector('#costs-route-prefs').fire('click', { target: clear });
+        page.read(mount);
+        assert.equal(error.textContent, words);
+        assert.equal(page.asked().includes(words.replace('409', '{n}')), keyed, words);
+    }
 });

@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import pytest
 from tests._skills_page_harness import (
-    URL, capture, no_overflow, open_skills, refresh, skills_browser as _skills_browser,
+    URL, capture, no_overflow, open_rows, open_skills, refresh, skills_browser as _skills_browser,
 )
 
 pytestmark = [pytest.mark.ui_browser]
@@ -44,8 +44,9 @@ def test_pending_enable_and_failed_retry_keep_truth_and_removal(skills_browser, 
         facts.answers[target] = enable
         page.goto(URL, wait_until='networkidle')
         card = page.locator('.skills-card[data-skill="setup_demo"]')
-        card.locator('label.ui-switch').click()
+        card.locator('label.ui-switch').click()  # the switch acts from the row itself
         page.wait_for_function("document.querySelector('.skills-card-status').textContent.includes('Installing packages')")
+        open_rows(page)
         assert card.locator('.skills-toggle').is_disabled()
         assert len(facts.posted(target)) == 1
         assert 'setup_demo is on' not in page.locator('body').inner_text()
@@ -97,12 +98,12 @@ def test_old_native_bridge_keeps_confirmation_and_server_owned_enable(skills_bro
         facts.answers['/api/skills/setup_demo/toggle'] = toggle
         page.goto(URL, wait_until='networkidle')
         page.locator('.skills-card[data-skill="setup_demo"] label.ui-switch').click()
-        page.get_by_role('dialog').get_by_role('button', name='Grant access', exact=True).click()
+        page.locator('[role="dialog"]:not(#place-window):visible').get_by_role('button', name='Grant access', exact=True).click()
         text = 'setup_demo is on' if confirmed else 'Skill grant cancelled.'
         page.wait_for_function('(text) => document.body.textContent.includes(text)', arg=text)
         assert page.evaluate('window.__legacyGrants') == [['setup_demo', ['inject_chat']]]
         assert facts.posted('/api/skills/setup_demo/grants') == []
-        assert facts.posted('/api/skills/setup_demo/toggle') == ([{'enabled': True}] if confirmed else [])
+        assert facts.posted('/api/skills/setup_demo/toggle') == ([{'enabled': True, 'expected_content_hash': 'a' * 64}] if confirmed else [])
     finally:
         browser.close()
 
@@ -127,7 +128,7 @@ def test_grant_setup_failure_or_pending_does_not_post_enable(skills_browser, bro
         page.goto(URL, wait_until='networkidle')
         card = page.locator('.skills-card[data-skill="setup_demo"]')
         card.locator('label.ui-switch').click()
-        page.get_by_role('dialog').get_by_role('button', name='Grant access', exact=True).click()
+        page.locator('[role="dialog"]:not(#place-window):visible').get_by_role('button', name='Grant access', exact=True).click()
         message = 'Installing packages' if pending else 'Access granted, but'
         page.wait_for_function('(text) => document.body.textContent.includes(text)', arg=message)
         # A following GET acts as a barrier after the click handler, not a timing sleep.
@@ -175,7 +176,7 @@ def test_project_notice_confirmation_explains_access_but_sends_ids(skills_browse
 
         page.goto(URL, wait_until='networkidle')
         page.locator('.skills-card[data-skill="setup_demo"] label.ui-switch').click()
-        dialog = page.get_by_role('dialog')
+        dialog = page.locator('[role="dialog"]:not(#place-window):visible')
         assert dialog.locator('#confirm-dialog-body').inner_text().splitlines()[2:6] == [
             'OPENROUTER_API_KEY', 'leave notes in your Projects (project_notice)',
             'see chat events (subscribe_event:chat.outbound)', 'see chat events (subscribe_event:chat.typing)',

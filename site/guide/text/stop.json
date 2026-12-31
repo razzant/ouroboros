@@ -1,0 +1,156 @@
+{
+  "id": "stop",
+  "name": ["Остановить или приостановить работу", "Stop or pause work"],
+  "sub": [
+    "Ускорение, пауза, отмена одной задачи, перезапуск и экстренная остановка всей работы.",
+    "Controls to hurry, wrap up, pause, or cancel one task, restart, or halt everything."
+  ],
+  "min": 3,
+  "what": [
+    "Меню `Stop…` на карточке задачи позволяет поторопить, приостановить или отменить одну задачу. `Pause` приостанавливает её до нажатия `Resume`, а `Stop now` отменяет окончательно. `Restart` перезапускает программу и сохраняет задачи, а `Panic` сразу останавливает всю работу.",
+    "The `Stop…` menu on a task card can hurry, pause or cancel one task. `Pause` holds it until you press `Resume`, and `Stop now` cancels it for good. `Restart` reloads the program and keeps your tasks, while `Panic` stops all work at once."
+  ],
+  "need": [],
+  "when": [
+    [
+      "Задача идёт слишком долго, пошла не туда или её нужно поставить на паузу.",
+      "A task runs too long, heads the wrong way, or needs a pause until later."
+    ],
+    [
+      "Нужно срочно остановить все задачи, субагенты и фоновую работу кнопкой `Panic`.",
+      "You need to halt all tasks, subagents, and background work at once with `Panic`."
+    ],
+    [
+      "После смены настроек требуется перезапустить программу кнопкой `Restart`.",
+      "You changed settings that need a restart with the `Restart` button."
+    ]
+  ],
+  "table": {
+    "title": ["Команды остановки и перезапуска", "Stop and restart commands"],
+    "head": [
+      ["Команда", "Command"],
+      ["Что делает", "What it does"],
+      ["Что с работой", "What happens to the work"]
+    ],
+    "rows": [
+      [
+        ["`Wrap up`", "`Wrap up`"],
+        ["Просит задачу завершиться", "Asks the task to finish"],
+        ["Подводит итог и останавливается", "Sums up what is done and stops"]
+      ],
+      [
+        ["`Hurry up`", "`Hurry up`"],
+        ["Просит ускориться без паузы", "Asks the task to finish faster"],
+        ["Заканчивает быстрее, без сообщения в чате", "Finishes faster, without a chat note"]
+      ],
+      [
+        ["`Pause`", "`Pause`"],
+        ["Приостанавливает задачу и её субагентов", "Holds the task and its subagents"],
+        ["Ждёт, пока не нажмёте `Resume`", "Waits until you click `Resume`"]
+      ],
+      [
+        ["`Stop now`", "`Stop now`"],
+        ["Отменяет задачу, не дожидаясь итога", "Cancels the task without waiting for a result"],
+        ["Задача и её субагенты получают команду остановиться", "The task and its subagents are told to stop"]
+      ],
+      [
+        ["`Restart`", "`Restart`"],
+        ["Показывает сводку и перезапускает программу", "Shows a summary and restarts Ouroboros"],
+        [
+          "Задачи продолжатся, приостановленные останутся на паузе",
+          "Tasks continue, paused ones stay paused"
+        ]
+      ],
+      [
+        ["`Panic`", "`Panic`"],
+        ["Сразу останавливает всю работу без подтверждения", "Stops all work at once, without asking"],
+        ["Всё остановлено, фоновая работа выключена", "Everything is stopped, background work is off"]
+      ]
+    ]
+  },
+  "steps": [
+    {
+      "t": ["Остановите одну задачу через `Stop…`", "Stop one task with `Stop…`"],
+      "p": [
+        "Нажмите `Stop…` на карточке задачи в чате или в `Activity` и выберите команду из таблицы выше. `Stop now` в этом меню действует сразу, без вопроса, а на карточке стоит `Cancelling…`, пока остановка не подтверждена.",
+        "Click `Stop…` on a task card in chat or `Activity` and pick an action from the table above. `Stop now` in this menu acts at once, without asking, and the card shows `Cancelling…` until the stop is confirmed."
+      ]
+    },
+    {
+      "t": ["Возобновите задачу после паузы", "Resume a paused task"],
+      "p": [
+        "Задача на паузе замораживается со всеми субагентами. Чтобы продолжить работу, нажмите `Resume` на карточке или в `Activity`, а для полной отмены — `Stop now`.",
+        "A paused task freezes with its subagents until you click `Resume` on its card or `Activity` row. Click `Stop now` to cancel it permanently."
+      ]
+    },
+    {
+      "t": ["Остановите всё кнопкой `Panic`", "Stop everything with `Panic`"],
+      "p": [
+        "Нажмите красную кнопку `Panic` над чатом или в значке приложения у системных часов. Программа без подтверждения остановит все задачи, субагенты, запущенные процессы и [[consciousness|фоновую работу]].",
+        "Click the red `Panic` button above the chat or in the tray or menu bar icon. Without asking, Ouroboros stops all tasks, subagents, running processes, and [[consciousness|background work]]."
+      ]
+    },
+    {
+      "t": ["Выберите, что продолжить после `Panic`", "Choose what to resume after `Panic`"],
+      "p": [
+        "После `Panic` в Main (главном чате) отметьте нужные задачи на карточке `Stopped by Panic` и нажмите `Resume selected`. Неотмеченные останутся остановленными, а фоновая работа включается отдельно.",
+        "After `Panic`, check the tasks on the `Stopped by Panic` card in Main and press `Resume selected`. Unchecked tasks stay stopped, and background work stays off until you turn it on."
+      ]
+    }
+  ],
+  "know": [
+    [
+      "`Pause` действует только на главную задачу целиком вместе со всеми её субагентами. Отдельного субагента на паузу не поставить.",
+      "`Pause` freezes only a main task together with all its subagents. You cannot pause one subagent separately."
+    ],
+    [
+      "Кнопка `Stop earlier attempt` появляется, если после продолжения задачи остались работать субагенты от прошлого запуска.",
+      "`Stop earlier attempt` appears when subagents from a previous run stay active after you continued a task."
+    ],
+    [
+      "`Restart` проверяет текущую работу, продолжает шедшие задачи после перезапуска и оставляет приостановленные на паузе. `Panic` останавливает всё сразу и выключает фоновую работу.",
+      "`Restart` checks active work, keeps paused tasks paused, and resumes running ones after reload. `Panic` halts everything at once and turns background work off."
+    ],
+    [
+      "`Hurry up` передаёт сигнал тихо, не добавляя сообщение в чат. Закрытие меню `Stop…` оставляет задачу работать дальше.",
+      "`Hurry up` sends a quiet signal without adding a message to chat history. Closing `Stop…` leaves the task running."
+    ]
+  ],
+  "fix": [
+    {
+      "q": [
+        "При потере связи не срабатывают `Panic` или `Restart`",
+        "`Panic` or `Restart` does not work while disconnected"
+      ],
+      "a": [
+        "Если вы открыли Ouroboros в браузере, при обрыве сети команды не доходят. Нажмите `Panic` в окне программы на компьютере или остановите [[remote|удалённый сервер]].",
+        "When using Ouroboros in a browser, emergency buttons cannot send when the connection drops. Press `Panic` in the desktop window or tray menu, or stop the [[remote|remote host]] directly."
+      ]
+    },
+    {
+      "q": [
+        "При отмене задачи написано, что с субагентом нет связи",
+        "Canceling warns that a subagent could not be reached"
+      ],
+      "a": [
+        "Субагент запустился прямо перед отменой, и подтверждение ещё не пришло. Откройте `Dashboard` → `Activity` чуть позже и нажмите `Stop now`, если субагент появился в списке.",
+        "The subagent started right before cancel without a confirmed start. Check `Dashboard` → `Activity` shortly and click `Stop now` if it appears."
+      ]
+    },
+    {
+      "q": [
+        "Задачи после `Panic` возобновились, а фоновая работа молчит",
+        "Tasks resumed after `Panic`, but background work stays quiet"
+      ],
+      "a": [
+        "`Panic` специально выключает фоновую работу. Откройте `Dashboard` → `Consciousness` или значок вверху чата и включите её заново.",
+        "`Panic` explicitly switches background work off. Open the header chip or `Dashboard` → `Consciousness` and turn it back on manually."
+      ]
+    }
+  ],
+  "rel": ["work", "consciousness", "costs", "help"],
+  "keys": [
+    "заморозить, рестарт, зависла задача, тормоз, прерывание, экстренно, завершение",
+    "abort, interrupt, kill, emergency stop, unpause, terminate, frozen task"
+  ]
+}

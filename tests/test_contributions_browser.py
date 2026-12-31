@@ -163,7 +163,7 @@ def test_a_saved_reply_offers_the_skill_action_and_a_failing_page_module_costs_o
     # The module that registers its provider runs; the one that throws is off with one notice; the page still works.
     page.wait_for_function("Array.isArray(window.voiceContext)")
     assert page.evaluate("window.voiceContext") == [
-        "api", "draft", "key", "notice", "origin", "providers", "signal", "skill", "theme"]
+        "api", "draft", "key", "notice", "origin", "providers", "signal", "skill", "style", "theme"]
     providers = page.evaluate("""async () => (await import('/static/modules/host_modules.js'))
         .getHostModules().clientProviders('tts').map((entry) => entry.key)""")
     assert providers == ["voice:tts"]

@@ -264,7 +264,7 @@ def test_final_detail_return_after_exit_cannot_post_before_modal_cancellation(mo
 
     async def finish_on_detail(client, method, path, *args, **kwargs):
         result = await call(client, method, path, *args, **kwargs)
-        if (method, path) == ("GET", "/api/tasks/held"):
+        if (method, path) == ("GET", "/api/tasks/held?quiz_id=q"):
             [session] = sessions
             session.special("/exit")
         return result
@@ -316,6 +316,100 @@ def _ready_session(room=None, *, local=False):
     return session
 
 
+@pytest.mark.parametrize("legacy", [False, True], ids=["one-question", "legacy-full-detail"])
+def test_answer_opens_only_the_named_question_even_if_the_server_ignores_the_query(legacy):
+    session = _ready_session()
+    quiz = "q+1 &review_wait=x#?"
+    ref = {"task_id": "asker", "quiz_id": quiz, "chat_id": 1, "native": True, "quiz_state": "open"}
+    session.read_state = AsyncMock(return_value={"current_questions_complete": True, "current_questions": [ref]})
+    home = {"state": "known", "chat_id": 1, "project_id": ""}
+    block = {"quiz_id": quiz, "state": "open", "question": "Which layout?", "options": ["Table"]}
+    detail = {"task_id": "asker", "owner_quiz": {quiz: block}, "question_rooms": {quiz: home}}
+    if legacy:
+        detail["owner_quiz"] = {"other": {**block, "quiz_id": "other", "question": "Which title?"}, quiz: block}
+        detail["question_rooms"] = {"other": home, quiz: home}
+        detail["owner_wait"] = {"quiz_id": "other", "state": "waiting"}
+    session.gateway.call = AsyncMock(return_value=detail)
+    session.term.ask.return_value = None
+
+    asyncio.run(session.answer(""))
+
+    session.gateway.call.assert_awaited_once_with("GET", "/api/tasks/asker?quiz_id=q%2B1+%26review_wait%3Dx%23%3F")
+    session.term.check_form("Which layout?")
+    assert list(session.view.questions) == [("asker", quiz)]
+
+
+@pytest.mark.parametrize("change", [
+    pytest.param({"task_id": "retry"}, id="physical-retry"),
+    pytest.param({"owner_quiz": [{"quiz_id": "q", "state": "open"}]}, id="list-only"),
+    pytest.param({"owner_quiz": {"q": {"quiz_id": "other", "state": "open"}}}, id="wrong-quiz"),
+    pytest.param({"owner_quiz": {"q": {"quiz_id": "q", "state": "replaced"}}}, id="legacy-replaced"),
+    pytest.param({"question_rooms": {"q": {"state": "unknown", "chat_id": 1}}}, id="unknown-room"),
+    pytest.param({"question_rooms": {"other": {"state": "known", "chat_id": 1}}}, id="missing-room"),
+])
+def test_answer_cannot_use_an_unconfirmed_card_from_full_detail(change):
+    fixture = Gateway()
+    fixture.quiz("first", "q", "Which layout?")
+    session = _ready_session()
+    session.apply_history(session.view, {"messages": fixture.history[1]}, newest=True)
+    session.read_state = AsyncMock(return_value=fixture.state)
+    session.gateway.call = AsyncMock(return_value={**fixture.tasks["first"], **change})
+    draft = cli_questions.Draft("/answer 1", session.answer_target())
+    restore = Mock(return_value=True)
+
+    with pytest.raises(cli.wire.WireError, match="no longer confirmed in this room"):
+        asyncio.run(cli_questions.answer(session, "1", draft, restore, "unsent"))
+
+    session.gateway.call.assert_awaited_once_with("GET", "/api/tasks/first?quiz_id=q")
+    session.term.ask.assert_not_awaited()
+    restore.assert_called_once_with(draft.command, draft.target)
+    assert not session.view.answers
+
+
+@pytest.mark.parametrize("lost_at", ["question", "decision"])
+@pytest.mark.parametrize("retry", [False, True], ids=["unsent-draft", "earlier-receipt-lost"])
+def test_profile_change_before_decision_keeps_only_genuine_pending_answers(retry, lost_at):
+    fixture = Gateway()
+    fixture.quiz("held", "q", "Which layout?")
+    session = _ready_session(local=True)
+    view = session.view
+    session.apply_history(view, {"messages": fixture.history[1]}, newest=True)
+    detail = fixture.tasks["held"]
+    target = session.answer_target()
+
+    async def run():
+        if retry:
+            session.gateway.call = AsyncMock(side_effect=[fixture.state, detail, cli.wire.WireError("Lost reply")])
+            session.submit("/answer 1", target, session.term.restore_slot())
+            await session.modal
+            prior = view.answers["held", "q"]
+            session.term.say.reset_mock()
+            session.term.ask.return_value = "y"
+        reads = [fixture.state, detail, detail] if retry else [fixture.state, detail]
+        if lost_at == "question":
+            reads.pop()  # The final question read discovers the changed binding.
+        session.gateway.call = AsyncMock(side_effect=[*reads, cli.wire.WrongProfile("Address changed")])
+        session.submit("/answer" if retry else "/answer 1", target, session.term.restore_slot())
+        await session.modal
+        last = session.gateway.call.await_args.args
+        if lost_at == "question":
+            assert last == ("GET", "/api/tasks/held?quiz_id=q")
+        else:
+            assert last[:2] == ("POST", "/api/decisions")
+        assert not session.ready and not session.online and session.ws is None
+        assert "Answer not confirmed" not in session.term.text()
+        if retry:
+            assert view.answers["held", "q"] is prior
+            if lost_at == "decision":
+                assert last[2] == prior.body
+            assert not session.term.has_draft()
+        else:
+            assert not view.answers and session.term.draft_target == target
+            assert session.term.session.default_buffer.text == "/answer 1"
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("initial", ["pending", "failed"])
 def test_older_displayed_question_cannot_retarget_a_draft_after_it_closes(initial):
     fixture = Gateway()
@@ -324,6 +418,7 @@ def test_older_displayed_question_cannot_retarget_a_draft_after_it_closes(initia
     fixture.quiz("newest", "a", "Newest question")
     current = {**fixture.state, "current_questions_complete": True, "current_questions": [{
         "task_id": "newest", "quiz_id": "a", "chat_id": 1, "native": True, "quiz_state": "open",
+        "question": "Newest question",  # the census's words are the card's own, so a typed answer still binds to it
     }]}
     session = _ready_session()
     view = session.view
@@ -355,7 +450,7 @@ def test_older_displayed_question_cannot_retarget_a_draft_after_it_closes(initia
             if path.startswith("/api/chat/history?"):
                 assert "cursor=older&mode=older" in path
                 return {"messages": earlier, "profile_scope": fixture.profile}
-            assert path == "/api/tasks/newest"  # The successful later census offers A, not B.
+            assert path == "/api/tasks/newest?quiz_id=a"  # The successful later census offers A, not B.
             return fixture.tasks["newest"]
 
         async def fresh_choice(_prompt, *, context, update, target):
@@ -460,7 +555,7 @@ def test_detach_during_checked_answer_reports_unsent_only_before_handoff(monkeyp
             assert session.answer_target()
             session.submit("/answer 1", session.answer_target(), session.term.restore_slot())
             await asyncio.wait_for(entered.wait(), 2)
-            assert gets == ["/api/state", "/api/tasks/held"]
+            assert gets == ["/api/state", "/api/tasks/held?quiz_id=q"]
             assert session.special("/exit")
             assert await asyncio.wait_for(running, 2) == 0 and not worker_closed.is_set()
             assert len(session.view.answers) == (blocked_at == "response")
@@ -504,7 +599,7 @@ def test_closure_winner_reason_and_delivery_are_rendered_once_with_draft_kept(fi
     async def call(method, path, body=None):
         nonlocal reads
         if method == "GET":
-            assert path == "/api/tasks/held"
+            assert path == "/api/tasks/held?quiz_id=q"
             reads += 1
             original = fixture.tasks["held"]
             if first_closure == "initial-get" or (first_closure == "final-get" and reads == 2):
@@ -571,7 +666,7 @@ def test_project_pointer_only_labels_the_main_copy_in_the_question_chooser(main)
 
     async def call(method, path, body=None):
         if method == "GET":
-            assert path == "/api/tasks/asker"
+            assert path == "/api/tasks/asker?quiz_id=q-table"
             return fixture.tasks["asker"]
         assert (method, path, body) == ("POST", "/api/decisions", {
             "decision_id": "quiz:asker:q-table", "request_id": "same-form", "option_index": 1,
@@ -716,6 +811,9 @@ def test_failed_question_read_retains_exact_answer_without_overwriting_new_edito
                 release.set()
 
         asyncio.run(run())
+    assert [path for method, path, _ in gateway.requests if method == "GET" and path.startswith("/api/tasks/")] == [
+        "/api/tasks/editor-task?quiz_id=q-editor",
+    ]
     assert [frame["content"] for frame in gateway.frames] == ["A newer composer draft stays here"]
 
 
@@ -805,6 +903,7 @@ def test_project_census_keeps_the_exact_observed_private_main_question(transport
     gateway = Gateway()
     native, _ = _mirror(gateway, "project-native", "alpha", 53)
     key = ("presence-origin", "q-table")  # deliberately shares the other task's quiz_id
+    path_to_question = f"/api/tasks/{key[0]}?quiz_id={key[1]}"
     origin = {"task_id": key[0], "binding_id": "place-1", "source_event_id": "event-1",
               "url": "https://example.invalid/thread/21", "label": "Work chat"}
     question = "Which storage?"
@@ -836,7 +935,7 @@ def test_project_census_keeps_the_exact_observed_private_main_question(transport
         calls.append((method, path, body))
         if method == "POST":
             return {"ok": True, "decision_id": f"quiz:{key[0]}:{key[1]}", "state": "answered", "answered_index": 1}
-        assert path == f"/api/tasks/{key[0]}"
+        assert path == path_to_question
         return {"task_id": key[0], "question_rooms": {key[1]: home},
                 "owner_quiz": {key[1]: {**private, "question": question}}}
 
@@ -859,18 +958,19 @@ def test_project_census_keeps_the_exact_observed_private_main_question(transport
         with pytest.raises(cli.wire.WireError, match="no longer confirmed in this room"):
             asyncio.run(answer)
         keep.assert_called_once_with("/answer 1", ())
-        assert calls == [("GET", f"/api/tasks/{key[0]}", None)]
+        assert calls == [("GET", path_to_question, None)]
         session.term.ask.assert_not_awaited()
         return
     asyncio.run(answer)
     keep.assert_called_once_with("/answer 1", ())
     session.term.check_form("Which storage?")
-    assert calls == [("GET", f"/api/tasks/{key[0]}", None)] * 2 + [
+    assert calls == [("GET", path_to_question, None)] * 2 + [
         ("POST", "/api/decisions", {"decision_id": f"quiz:{key[0]}:{key[1]}", "request_id": "request-1", "option_index": 1}),
     ]
 
-@pytest.mark.parametrize("older", [True, False], ids=["observed-older-card", "identity-only"])
-def test_secret_can_find_a_native_form_outside_the_newest_history_page(older):
+@pytest.mark.parametrize(("older", "worded"), [(True, False), (False, False), (False, True)],
+                         ids=["observed-older-card", "identity-only", "worded-by-the-census"])
+def test_secret_can_find_a_native_form_outside_the_newest_history_page(older, worded):
     with Gateway() as gateway:
         block = {"quiz_id": "q-secret", "question": "The integration needs a key", "options": [], "state": "open",
                  "secret_request": {"plugin_name": "Example integration",
@@ -881,6 +981,8 @@ def test_secret_can_find_a_native_form_outside_the_newest_history_page(older):
                                          "question_rooms": {"q-secret": {"state": "known", "chat_id": 1}}}
         gateway.state.update(current_questions_complete=True, current_questions=[{
             "task_id": "example-work", "quiz_id": "q-secret", "chat_id": 1, "native": True, "quiz_state": "open",
+            # A host that words Main's own questions says which one is a secret request; an older one says neither.
+            **({key: block[key] for key in ("question", "secret_request")} if worded else {}),
         }])
 
         async def run():
@@ -902,7 +1004,7 @@ def test_secret_can_find_a_native_form_outside_the_newest_history_page(older):
 
         asyncio.run(run())
         assert [path for method, path, _ in gateway.requests if method == "GET" and path.startswith("/api/tasks/")] == [
-            "/api/tasks/example-work",
+            "/api/tasks/example-work?quiz_id=q-secret",
         ]
         assert not _decisions(gateway) and not gateway.frames
 
@@ -988,7 +1090,7 @@ def test_an_explicit_retry_reads_an_unknown_late_answer_without_resending():
         delivery={"kind": "answer", "state": "owed", "reason_code": "late_answer_delivery_unknown", "route": "fresh_head", "attempts": 2})
     session.gateway.call = AsyncMock(return_value=detail)
     asyncio.run(cli_questions.answer(session, "", None, None, "do-not-send"))
-    session.gateway.call.assert_awaited_once_with("GET", "/api/tasks/asker")
+    session.gateway.call.assert_awaited_once_with("GET", "/api/tasks/asker?quiz_id=q-table")
     session.term.ask.assert_not_awaited()
     assert "Answer recorded: Local\nDelivery to the original room is unknown. Do not resend." in session.term.text()
     assert "Remove from pending" in session.term.text() and not view.answers

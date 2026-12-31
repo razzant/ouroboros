@@ -11,7 +11,8 @@ working view through the common context materializer while exact sources and
 observed reads remain in this operation's existing artifacts. Its full required
 source manifest is independent from any one window. There is no round cap;
 the provider window, owner deadline and paid ledger retain their own bounds.
-Every provider call is its own paid row; format repair reuses the final answer.
+Every provider call is its own paid row. A verdict told in other words than the asked form is asked for
+once more in the same conversation; what stays in words the Light model reads.
 Observed source coverage is diagnostic evidence beside that answer, never a
 quorum decision or a reason to buy another review.
 
@@ -42,6 +43,7 @@ import tempfile
 import time
 from typing import Any, Dict, List, Optional
 
+from ouroboros.claudexor_model_source import leaves_argument_types
 from ouroboros.config import get_finalization_grace_sec
 from ouroboros.credit_admission_evidence import captured_create_refusal
 from ouroboros.deadline_utils import caller_deadline_arguments, owner_deadline_exhausted, review_transport_timeout
@@ -50,8 +52,9 @@ from ouroboros._usage_response import usage_reply_unfinished, usage_reply_usabil
 from ouroboros.review_dispatch import bind_api_review_paid_stamp, invoke_late_review_paid_stamp
 from ouroboros.review_verdict_extraction import canonicalize_session_verdict
 from ouroboros.review_native_images import NativeReviewImages, staged_image_registry
-from ouroboros.triad_review import request_output_shape
-from ouroboros.delegate_custody_usage import observe_failed_review_send
+from ouroboros.review_seat_outcome import contract_parts
+from ouroboros.triad_review import parse_seat_answer, request_output_shape
+from ouroboros.delegate_custody_usage import any_send_went, observe_failed_review_send
 from ouroboros.usage_accounting import (
     POSITIVE_PHYSICAL_ATTEMPT_STATES,
     BillingAuthorityUnavailable,
@@ -213,6 +216,14 @@ _FOCUS_GUIDANCE = ("Native review focus uses your own working_note; inspect is o
 _CONTINUE_READING = (". Continue reading the remainder in bounded chunks (read_file supports start_line/max_lines and "
                      "start_char for long lines).")
 
+# Asked once, of a verdict its author told in words. It must invite no approval of an unfinished review, and must not keep
+# a critical finding back because another part is unfinished.
+_SAME_IN_FORM = (
+    "Your host cannot count that answer: it is not, as a whole, the form the output contract asks for. Send the same review "
+    "once more as that form alone: every finding you reported, no words around it, no tool call. Leave out a part you did "
+    "not answer. A form with no critical finding counts as your approval, so if you did not finish the review and have no "
+    "critical finding, send no form but one sentence on what stopped you.")
+
 # Bounded retrieval pages keep exact full sources and continuation cursors.
 # This is a per-result projection, never a cumulative reading or send limit.
 _EPISODE_TOOL_RESULT_CHAR_CAP = 120_000
@@ -283,14 +294,14 @@ def native_paged_prompt(pointer: str, output_contract: str) -> str:
 def native_material(surface: str, output_contract: str) -> list:
     """Review-contract material (``commit_gate.commit_review_contract_fingerprint``): a native episode's opening over
     a placeholder task, inline and paged, with and without a required-source manifest, its tool replies' evidence
-    guidance and its inspection tool set."""
+    guidance, the one request for the form and its inspection tool set."""
     from ouroboros.tools.review_brief_coupling import paged_review_text
     from ouroboros.tools.review_multi_model import TRIAD_ROLE_HINT
 
     pointer = paged_review_text("⟨text⟩", {"path": "⟨path⟩", "sha256": "⟨sha⟩"}, label="review brief", delegated=False)
     return [_NATIVE_REVIEW_INSTRUCTIONS, *(native_first_send_task(prompt, ref) for ref in (None, {"⟨ref⟩": 1}) for prompt in (
         native_episode_prompt(surface, TRIAD_ROLE_HINT, "⟨task⟩", output_contract, "⟨slot⟩"),
-        native_paged_prompt(pointer, output_contract))), _FOCUS_GUIDANCE, _CONTINUE_READING, *_INSPECTION_TOOL_NAMES]
+        native_paged_prompt(pointer, output_contract))), _FOCUS_GUIDANCE, _CONTINUE_READING, _SAME_IN_FORM, *_INSPECTION_TOOL_NAMES]
 
 
 def inspection_registry(root: str, drive_root: Any, task_id: str = "") -> tuple[Any, Any, List[Dict[str, Any]]]:
@@ -376,7 +387,8 @@ class NativeToolRoundReviewExecutor(ReviewSlotExecutor):
     until the reviewer answers or a provider, deadline or paid-ledger outcome
     ends the work; never a transcript-size or round-count policy. Every
     provider call is its own ledger row (the ambient usage scope attributes
-    them); the coordinator's second actor attempt repairs FORMAT locally over
+    them). A verdict told in words is asked for in its form once, inside the
+    episode; the coordinator's second actor attempt repairs FORMAT locally over
     the collected answer, exactly like the session executor — there is no
     automatic resume or a separate per-round paid ledger. Authored view changes
     preserve complete sources and reads in the existing task artifact store.
@@ -397,9 +409,11 @@ class NativeToolRoundReviewExecutor(ReviewSlotExecutor):
         self._sizing_hint = 0
         self._window: dict = {}
         self._previous_request: Optional[dict] = None
+        self._check_types = False  # the reply whose calls run left their JSON types to us (never an earlier round's)
         self._episode_prompt: Optional[str] = None
         self._initial_source: dict = {}
         self._raw_transcript: Optional[str] = None
+        self._both_answers = ""  # a verdict it told in words, then its answer to ``_SAME_IN_FORM``
         self._episode_usage: Dict[str, Any] = {}
         self._tool_receipts: List[Dict[str, Any]] = []
         self._pending_staged_reads: list = []
@@ -452,11 +466,11 @@ class NativeToolRoundReviewExecutor(ReviewSlotExecutor):
             self._round_source_refs.append(ref)
         self._last_persisted_round = self._rounds_used
 
-    def _observe_sent_view(self, messages: list, schemas: list, *, confirmed: bool = True) -> None:
-        from ouroboros.tools.compact_context import record_context_view
+    def _observe_sent_view(self, messages: list, schemas: list, *, confirmed: bool = True, answer_usage: Any = None) -> None:
+        from ouroboros.tools.compact_context import answer_cache_read, record_context_view
         from ouroboros.transcript_prefix import count_accepted_send
         count_accepted_send(self._inspection_ctx, messages, schemas, round_idx=self._rounds_used, usage=self._episode_usage)
-        record_context_view(self._inspection_ctx, messages, schemas)
+        record_context_view(self._inspection_ctx, messages, schemas, cache_read=answer_cache_read(answer_usage, self._rounds_used))
         self._images.observe(self._rounds_used, confirmed=confirmed)
         for receipt in self._tool_receipts:
             receipt["delivered"] = True
@@ -716,19 +730,14 @@ class NativeToolRoundReviewExecutor(ReviewSlotExecutor):
             self._inspection_ctx.task_metadata["native_episode_scratch"] = str(scratch)
         return registry, schemas
 
-    def _reprepare_model_call(self, values: dict, *, messages: list) -> dict:
-        """Continue one frozen episode on a new route, with fresh window facts.
-
-        Only routing and provider-private continuation state change. The same
-        inspection schemas and completed tool results remain on the call.
+    def _reprepare_model_call(self, values: dict, *, messages: list, start=None) -> dict:
+        """Refresh route, tier, window and provider-private continuation state.
+        Keep this episode's inspection schemas and completed tool results.
         """
         from ouroboros.loop_routes import working_messages_on_model_switch
-        from ouroboros.review_records import apply_review_model_override
 
         slot = self.assignment.slot
-        updated = apply_review_model_override(slot, {slot.model_role: {
-            "model": values["model"], "use_local": values.get("use_local", False),
-            "model_account_override": values.get("model_account_override", slot.session_profile)}})
+        updated = self._prepare_api_slot(start or slot, values)
         messages[:] = working_messages_on_model_switch(messages, slot.model, updated.model)
         self.assignment = replace(self.assignment, slot=updated)
         self._refresh_window(values.pop("_model_observed_route", None))
@@ -741,6 +750,7 @@ class NativeToolRoundReviewExecutor(ReviewSlotExecutor):
         from ouroboros.openai_chat_dispatch import custom_validation_by_call_id, pop_custom_validation_receipts
         from ouroboros.remote_recipients import seated_review
         from ouroboros.review_execution_projection import api_reply_model
+        from ouroboros.send_clock import main_send_scope
 
         request, slot = self.assignment.request, self.assignment.slot
         selected_slot = slot
@@ -748,7 +758,7 @@ class NativeToolRoundReviewExecutor(ReviewSlotExecutor):
         chat = getattr(self.llm, "chat", None)
         if not callable(chat):
             raise ReviewRouteUnavailable(
-                "native tool-round episode needs a synchronous chat transport",
+                "native tool-round episode needs a client with an ordinary chat call",
                 code="api_chat_unavailable")
         deadline_at = str(getattr(request, "deadline_at", "") or "")
         max_tokens = int(request.max_tokens or slot.max_tokens)
@@ -765,6 +775,7 @@ class NativeToolRoundReviewExecutor(ReviewSlotExecutor):
         final_answer: Optional[str] = None
         last_content = ""  # the reviewer's latest prose — the product of an exhausted report episode
         answer_model = ""  # the model the reply that wrote ``last_content`` named; never another round's
+        told = ""  # a verdict in words, once its author was asked for the form
         end_reason = "not_started"  # the true reason is set by whichever end the episode takes
         round_idx = 0
         transcript_chars = last_send_chars = 0
@@ -783,13 +794,15 @@ class NativeToolRoundReviewExecutor(ReviewSlotExecutor):
                 owner_spent = owner_deadline_exhausted(deadline_at=deadline_at, reserve_sec=get_finalization_grace_sec())
                 if owner_spent or (logical_deadline is not None and monotonic_now() >= float(logical_deadline)):
                     end_reason = "deadline_exhausted"
-                    if shape == "report" and last_content:
+                    if told or shape == "report" and last_content:
                         break  # a report keeps its draft (marked incomplete below)
                     raise _deadline_exhausted_error("owner deadline exhausted mid native review episode" if owner_spent
                                                     else "slot logical window exhausted mid native review episode")
                 round_idx += 1
                 self._retire_reasoning(messages, schemas, round_idx)
                 chat_kwargs = self._chat_kwargs(messages, schemas, max_tokens)
+                if told:
+                    chat_kwargs["wait_for_resources"] = False  # a told verdict waits for no account
                 transport = review_transport_timeout(
                     slot.model, getattr(slot, "transport_timeout_sec", None), deadline_at, bool(slot.use_local),
                 )
@@ -801,7 +814,7 @@ class NativeToolRoundReviewExecutor(ReviewSlotExecutor):
                     remaining = float(logical_deadline) - monotonic_now()
                     if remaining <= 0:
                         end_reason = "deadline_exhausted"
-                        if shape == "report" and last_content:
+                        if told or shape == "report" and last_content:
                             break
                         raise _deadline_exhausted_error("slot logical window exhausted before the native review send")
                     transport = remaining if transport is None else min(float(transport), remaining)
@@ -809,12 +822,13 @@ class NativeToolRoundReviewExecutor(ReviewSlotExecutor):
                     chat_kwargs["timeout"] = transport
                 chat_kwargs.update(caller_deadline_arguments(deadline_at, logical_deadline,
                                    reserve_sec=get_finalization_grace_sec()))
-                preparation_scope = (self._waiter.register_reprepare(slot.model_role, functools.partial(self._reprepare_model_call, messages=messages))
-                                     if self._waiter else contextlib.nullcontext())
+                prepare = functools.partial(self._reprepare_model_call, messages=messages, start=slot)
+                preparation_scope = self._waiter.register_reprepare(slot.model_role, prepare) if self._waiter else contextlib.nullcontext()
                 with bind_api_review_paid_stamp(self.assignment.dispatch_stamp), preparation_scope, seated_review(selected_slot):
                     self._round_messages = []
                     try:
-                        msg, usage = chat(**chat_kwargs)
+                        with main_send_scope(None, messages, adopt_general_reasoning=False):
+                            msg, usage = chat(**chat_kwargs)
                     except BaseException as exc:
                         # A budget or authority refusal of the NEXT send is not a transport fault.
                         end_reason = ("budget_exhausted" if isinstance(exc, BudgetExceeded) else "billing_authority_unavailable"
@@ -823,32 +837,36 @@ class NativeToolRoundReviewExecutor(ReviewSlotExecutor):
                         capture = getattr(exc, "physical_attempt_capture", None)
                         sent = self._images.sent_messages
                         transcript_chars = _wire_size(sent, schemas)
-                        stamp_failed = False  # a strict stamp that failed after this send ends the episode here
-                        if (not captured_create_refusal(exc)
-                                and getattr(capture, "state", None) in POSITIVE_PHYSICAL_ATTEMPT_STATES):
-                            # A send that was physically dispatched IS a round
-                            # of this episode, even when its response never
-                            # came back: its receipt keys and custody must not
-                            # read as a zero-send refusal.
-                            self._rounds_used, last_send_chars = round_idx, transcript_chars  # a dispatched send IS the last one
+                        last_went = (not captured_create_refusal(exc)
+                                     and getattr(capture, "state", None) in POSITIVE_PHYSICAL_ATTEMPT_STATES)
+                        # A strict stamp that failed after this send ends the episode here; an earlier send had its own.
+                        stamp_failed = last_went and invoke_late_review_paid_stamp(self.assignment.dispatch_stamp, error=exc)
+                        attempts = observe_failed_review_send(self.usage_observer, exc)
+                        if last_went:
+                            self._rounds_used, last_send_chars = round_idx, transcript_chars
                             self._observe_sent_view(messages, schemas, confirmed=False)
-                            stamp_failed = invoke_late_review_paid_stamp(self.assignment.dispatch_stamp, error=exc)
-                        self.attempt_costs.failed(observe_failed_review_send(self.usage_observer, exc))
+                        elif any_send_went(attempts):
+                            # An earlier send counts, but the view prepared after the wait may be for another account.
+                            self._rounds_used, last_send_chars = round_idx, None
+                        self.attempt_costs.failed(attempts)
                         if not stamp_failed and self._images.refuse_send(exc, self.assignment.slot, round_idx, transcript_chars):
                             end_reason = "running"
                             continue  # Same episode, explicit gap; no estimate suppresses an image send.
                         if isinstance(exc, (BudgetExceeded, BillingAuthorityUnavailable, ControlAuthorityUnavailable)) and shape == "report" and last_content:
                             break  # nothing was sent; a report keeps its draft
+                        if told and isinstance(exc, Exception) and getattr(exc, "control_reason", "") in {"", "deadline", "execution_deadline"}:
+                            break  # a failed repeat takes no told verdict away; a Stop or a Pause ends the episode as in any round
                         raise
                 transcript_chars = _wire_size(self._images.sent_messages, schemas)
                 self._rounds_used, last_send_chars = round_idx, transcript_chars  # a returned send is the last physical send
-                self._observe_sent_view(messages, schemas)
+                self._observe_sent_view(messages, schemas, answer_usage=usage)  # this answer's own, never the episode's total
                 slot = self.assignment.slot
                 raw_calls = msg.get("tool_calls") if isinstance(msg, dict) else None
                 # absent = no calls; a list = calls; ANY other value (falsy too) = one malformed entry
                 tool_calls = [] if raw_calls is None else (raw_calls if isinstance(raw_calls, list) else [raw_calls])
                 usage = dict(usage or {})
                 route_fact = (usage.get("claudexor") or {}).get("route") or {}
+                self._check_types = leaves_argument_types(usage.get("provider"), route_fact)
                 if route_fact and route_fact != observed_route:
                     observed_route = route_fact
                     self._refresh_window(route_fact)
@@ -890,13 +908,23 @@ class NativeToolRoundReviewExecutor(ReviewSlotExecutor):
                 if usability in {"unusable", "unfinished"}:  # a provider-stated non-result: no verdict, no call, no draft
                     end_reason = f"{usability}_answer"
                     break
-                if not tool_calls and usability == "intermediate":
+                if not tool_calls and not told and usability == "intermediate":
                     continue  # healthy commentary: this episode continues within its own deadline and budget
-                if not tool_calls:
+                if told or not tool_calls:
                     # The reviewer's answer — or an empty round, which is the
                     # episode's honest end: the empty answer rides the ordinary
                     # empty-response rail upstream (a report keeps its draft).
+                    if content.strip() and not told and canonicalize_session_verdict(
+                            content, conformance_passed=False, allow_extraction=False, shape=shape,
+                            parts=tuple(contract_parts(request, slot)))[1] == "parse_unavailable":
+                        told = content
+                        messages.append({"role": "user", "content": _SAME_IN_FORM})
+                        self._round_messages.append(messages[-1])
+                        self._record_round_source()
+                        continue
                     final_answer = content
+                    if content and (tool_calls or usability == "intermediate"):
+                        final_answer += "\n\n(This was not a final reply.)"  # a repeat's words are read, its form is no vote
                     end_reason = "final_answer" if content else "empty_answer"
                     break
                 well_formed = [
@@ -915,6 +943,8 @@ class NativeToolRoundReviewExecutor(ReviewSlotExecutor):
                     break
                 transcript_chars = self._complete_tool_round(
                     registry, tool_calls, validation_by_id, messages, schemas, round_idx)
+            if told:
+                final_answer = self._read_after_repeat(told, final_answer or "")
             if shape == "report" and not final_answer and last_content:
                 # A report is a product, not a verdict: the collected draft is
                 # delivered marked INCOMPLETE rather than discarded (the budget
@@ -1011,6 +1041,19 @@ class NativeToolRoundReviewExecutor(ReviewSlotExecutor):
             })
         self._raw_transcript = final_answer
 
+    def _read_after_repeat(self, told: str, again: str) -> str:
+        """The text whose verdict counts once a reviewer told it in words and was asked for the form: the form, when the gate
+        counts it and nothing in it stays uncounted; else both texts, so that "I did not finish" is not read over; the told
+        words, when the form names no critical finding although one reads in them. The record keeps both."""
+        request = self.assignment.request
+        parts, policy = tuple(contract_parts(request, self.assignment.slot)), (request.policy or {}).get("severity_policy")
+        self._both_answers = "\n\nAsked once more for the form alone, it answered:\n\n".join(filter(None, (told, again)))
+        first, second = (parse_seat_answer({"text": text}, parts, severity_policy=policy) for text in (told, again))
+        if second.status != "responded" or any(row["status"] != "responded" and row.get("discarded") for row in second.answers.values()):
+            return self._both_answers
+        silent = not any(row["critical"] for row in second.answers.values())
+        return told if silent and any(row.get("discarded") for row in first.answers.values()) else again
+
     def _open_episode(self, root: str, drive_root: Any,
                       scratch: Any = "") -> tuple[Any, List[Dict[str, Any]], List[Dict[str, Any]], int]:
         """Complete the assignment before declaring its stable cache prefix (``scratch``: ``_inspection_registry``)."""
@@ -1056,11 +1099,10 @@ class NativeToolRoundReviewExecutor(ReviewSlotExecutor):
             "model": slot.model,
             "chat_conversation_id": self.assignment.call_id,
             "model_role": slot.model_role,
-            "model_account_override": slot.session_profile,
+            **self._api_binding(),
             "tools": schemas,
             "tool_choice": "auto",
             "reasoning_effort": slot.effort,
-            "processing_preference": slot.processing_preference,
             "max_tokens": max_tokens,
             "no_proxy": bool(request.no_proxy),
             "use_local": bool(slot.use_local),
@@ -1179,6 +1221,10 @@ class NativeToolRoundReviewExecutor(ReviewSlotExecutor):
             except (TypeError, ValueError) as exc:
                 outcome = "refused"
                 args, result = None, f"⚠️ TOOL_ARG_ERROR: {exc}"
+            if args is not None and self._check_types:
+                from ouroboros.tools.arg_feedback import argument_type_refusal
+                if (wrong := argument_type_refusal(registry, name, args)) is not None:
+                    outcome, args, result = "refused", None, wrong.text
             if isinstance(args, dict):
                 # A stamp belongs to ONE call: clear the reader's `last_read_view`
                 # BEFORE dispatch, so a call the registry refuses before the tool
@@ -1193,10 +1239,10 @@ class NativeToolRoundReviewExecutor(ReviewSlotExecutor):
                         # thread's own bookkeeping over the transcript, not a
                         # call that can wedge on anything outside it.
                         from ouroboros.tools.compact_context import _compact_context
-                        if not args.get("inspect") and args.get("working_note") is None:
+                        if not args.get("inspect") and args.get("working_note") is None and not args.get("restore_unit_refs"):
                             result = _FOCUS_GUIDANCE
                         else:
-                            unsupported = [key for key in ("schema_names", "review_notes", "review_transfers")
+                            unsupported = [key for key in ("schema_names", "review_notes", "review_transfers", "view_address")
                                            if key in args and args[key] is not None]
                             supported = {key: value for key, value in args.items() if key not in unsupported}
                             result = _compact_context(self._inspection_ctx, **supported)
@@ -1499,7 +1545,10 @@ class NativeToolRoundReviewExecutor(ReviewSlotExecutor):
             deadline_at=getattr(self.assignment.request, "deadline_at", "") or "",
             transport_timeout_sec=getattr(self.assignment.slot, "transport_timeout_sec", None),
             shape=request_output_shape(self.assignment.request),
+            parts=tuple(contract_parts(self.assignment.request, self.assignment.slot)),
+            severity_policy=(self.assignment.request.policy or {}).get("severity_policy"),
         )
+        text = self._both_answers or text
         usage = dict(self._episode_usage)
         deltas: List[Dict[str, Any]] = list(self._episode_deltas)
         if method == "light_model_extraction":

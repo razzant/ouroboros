@@ -49,6 +49,16 @@ test('a reply quote is one jump button in the QUOTED author\'s voice, words set 
     assert.deepEqual(jumps, ['row:1@a#1']);
 }));
 
+test('a saved quote of a letter\'s part is named for opening it, never as a reply to its writer, and says who is the other Ouroboros', () => withDom(() => {
+    const digest = 'c'.repeat(64), row = `row:1@a#${digest.slice(0, 12)}`;
+    const name = (part, author) => createReplyQuote({ address: `letter:${part}:row:1@a#${digest}`, row_address: row,
+        row_sha256: digest, task_id: 'local-work', letter_part: part,
+        letter_id: 'letter-1', question_id: 'q-1', kind: 'peer_letter', role: 'assistant', author_label: author,
+        snippet: 'Do chairs count?' }).querySelector('.chat-quote-main').getAttribute('aria-label');
+    assert.equal(name('question', 'Velm'), 'Open quote from Velm, the other Ouroboros: Do chairs count?');
+    assert.equal(name('answered', 'Ouroboros'), 'Open quote from Ouroboros: Do chairs count?');
+}));
+
 test('a quoted row in another room names that room and ends its head with the arrow a press follows', () => withDom(() => {
     const jumps = [];
     const raw = { address: 'row:1@q#1', role: 'assistant', kind: 'question', snippet: 'Which report format?', ts: 't' };
@@ -138,6 +148,17 @@ test('a saved tea form without recorded authorship shows submitted data separate
             assert.deepEqual([...panel.querySelectorAll('dd')].map((item) => item.textContent),
                 ['"green"', '"large"', '"  no ice; lemon  "']);
         }
+    }
+}));
+
+test('a relay of a message the owner forwarded names its writer after them, never their own words alone', () => withDom(() => {
+    const words = 'Yes, publish all of it';
+    for (const [forwarded_from, author] of [[undefined, 'You'], ['Vera', 'You · forwarded from Vera'], ['', 'You · forwarded']]) {
+        const panel = createRelayQuote({ text: words, source: { label: 'Main', ts: 't' },
+            ...(forwarded_from === undefined ? {} : { input_source: 'owner_forward', forwarded_from }) }, { formatTime: fixedTime });
+        assert.equal(panel.querySelector('.chat-quote-author').textContent, author);
+        assert.equal(panel.getAttribute('aria-label'), `Quoted message, ${author}, Main, 00:37`);
+        assert.equal(panel.querySelector('.chat-quote-text').textContent, words, 'the exact words either way');
     }
 }));
 

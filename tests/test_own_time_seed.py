@@ -481,6 +481,8 @@ def test_only_an_answered_physical_request_that_carried_the_offer_spends_it(inst
 
 
 def test_a_send_answered_by_nothing_spends_nothing(install, monkeypatch):
+    """Nobody answers: neither the round's own call nor its walk, which asks the acting model once more in Nano where no
+    other one is configured."""
     import ouroboros.loop as loop_mod
 
     def unanswered(ctx):
@@ -491,7 +493,8 @@ def test_a_send_answered_by_nothing_spends_nothing(install, monkeypatch):
     _legacy(install)
     ds.append(install.root, "chat", _owner("Hello.", T0, cmid="w1"))
     monkeypatch.setattr(loop_mod, "_call_round_model", unanswered)
-    monkeypatch.setattr(loop_mod, "_run_cross_model_fallback_chain", lambda **_kw: None)
+    monkeypatch.setattr(loop_mod, "_run_cross_model_fallback_chain", lambda **kw: (
+        None, kw["active_model"], kw["active_use_local"], kw["context_fit_plan"], kw["active_context_mode"]))
     _main_loop(install, monkeypatch)
     assert install.stored() == "absent"
 

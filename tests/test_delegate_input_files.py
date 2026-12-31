@@ -898,9 +898,9 @@ def test_the_root_vocabulary_is_every_ordinary_file_root_and_the_schema_says_so(
     assert ordinary["properties"]["root"]["enum"] == list(INPUT_FILE_ROOTS)
     assert ordinary["required"] == ["path"] and ordinary["additionalProperties"] is False
     assert schedule["items"] == start["items"], "one typed item schema; schedule_subagent's lead pays its budget"
-    for parameter in (start, schedule):
-        assert all(root in parameter["description"] for root in INPUT_FILE_ROOTS)
-        assert "mandatory" in parameter["description"] and "skill_payload and others refuse" in parameter["description"]
+    for parameter in (start, schedule):  # the roots themselves are the enum above
+        assert "if one cannot be taken, nothing starts" in parameter["description"]
+        assert "a list with an entry replaces them, [] does not" in parameter["description"]
     assert input_files_parameter("x")["input_files"]["description"].endswith(" x")
     # knowledge_notes rides the same two schemas with one typed item, as knowledge_read's address takes it.
     named = [next(tool.schema for tool in get_tools() if tool.name == "delegate_start")["parameters"]["properties"][
@@ -1823,9 +1823,9 @@ def _range_fixture(repo, *, large=False, unchanged=(), padded=False):
 def _expected_range(repo, commits, path=""):
     import subprocess
 
-    return subprocess.check_output([
-        "git", "diff", "--binary", "--full-index", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames",
-        "--src-prefix=a/", "--dst-prefix=b/", "--ignore-submodules=none", "--submodule=short",
+    return subprocess.check_output([  # a name as it is written, for the helper who reads the patch
+        "git", "-c", "core.quotePath=false", "diff", "--binary", "--full-index", "--no-color", "--no-ext-diff", "--no-textconv",
+        "--no-renames", "--src-prefix=a/", "--dst-prefix=b/", "--ignore-submodules=none", "--submodule=short",
         commits["base"], commits["head"], "--", *([f":(literal){path}"] if path else [])], cwd=repo)
 
 

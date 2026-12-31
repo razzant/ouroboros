@@ -9,6 +9,7 @@ import time
 from pathlib import Path
 
 import pytest
+from tests._shell_navigation import close_place
 from tests.settings_browser_helpers import open_settings, settings_page, commit_row, press_editor_save
 
 pytest_plugins = ("tests.test_ui_smoke_playwright",)
@@ -103,7 +104,7 @@ def test_skill_keys_save_locally_without_echo_or_changing_running_work(direct_se
 
                 # A skill's key saved while a direct turn genuinely runs: the rule once,
                 # beside the gateway's running-task warning.
-                page.click('[data-nav-page="chat"]')
+                close_place(page)
                 page.fill("#chat-input", "Respond with exactly OK")
                 page.click("#chat-send")
                 deadline = time.monotonic() + 30

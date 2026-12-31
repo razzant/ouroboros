@@ -184,6 +184,10 @@ def test_forwarded_words_keep_their_origin_in_history_and_are_not_owner_speech()
         assert "Original Writer" in rendered and "Not received:" in rendered
         assert rendered.count("Deploy tonight") == 1
     assert quote_words(row) == "Deploy tonight"  # connector facts are never quotable as someone's speech
+    # In Main, where my human's own messages stand, the writer comes first; the same row typed keeps its label.
+    main = {**row, "source": "skill:telegram", "transport": {"kind": "telegram", "message": message}}
+    own = row_author({**main, "transport": {"kind": "telegram"}})["label"]
+    assert row_author(main)["label"] == f'"Original Writer", forwarded by {own}' and own.startswith("Sender")
     plain = {**row, "transport": {**row["transport"], "message": {}}}
     assert recorded_person(row_author(plain))
     assert owner_speech(plain, {**row_author(plain), "owner_confirmed": True})
@@ -204,7 +208,7 @@ def test_quiz_question_renders_option_labels_and_answer_uses_quiz_text(monkeypat
 
     answer = _quiz_answer()
     assert render_row_text(answer) == plan_dialogue._quiz_text(answer)
-    assert render_row_text(answer).startswith("[answer q1] chose (1) five")
+    assert render_row_text(answer).startswith("[answer to my question «Five or six slides?»] chose (1) five")
     # Both reads delegate to the same renderer and preserve the requested mode.
     def quiz_text(row, *, addressed=False):
         mode = "addressed" if addressed else "ordinary"

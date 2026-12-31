@@ -79,7 +79,7 @@ test('amber only for the owner\'s move; a failure is the outcome\'s red dot, an 
         detail: 'Daily allowance spent ($20.00 of $20.00 in the last 24 h); next check at 15:05.' }));
     assert.deepEqual([spent.word, shapeOf(spent)], [clock(15, 5), 'dot/owner'], 'stopped by its spending limit: the time it frees');
     assert.match(spent.said, /next check at 15:05\. · waits for you$/);
-    const expired = chipView(answer({ status: 'allowance_exhausted', allowance_resets_at: at(13, 5),
+    const expired = chipView(answer({ status: 'allowance_exhausted', next_wake_at: at(13, 5),
         detail: 'Daily allowance spent ($20.00 of $20.00 in the last 24 h); next check due since 13:05.' }));
     assert.deepEqual([expired.word, shapeOf(expired)], ['', 'dot/owner']);
     assert.equal(expired.said, 'Consciousness: Daily allowance spent ($20.00 of $20.00 in the last 24 h); next check due since 13:05. · waits for you');
@@ -519,14 +519,17 @@ test('own wakes are doors to their cards in Main, like the wakes in places to th
         assert.equal(doors.length, 1, 'a row whose room is unknown stays words');
         assert.equal(doors[0].getAttribute('aria-label'), `Open in Main: ${clock(13, 5)} · Read the notes · Done`);
         doors[0].click();
-        assert.deepEqual(events, [['ouro:open-task', { task_id: 'own-1', chat_id: 1 }]]);
+        const raised = ([type, { opener, ...task }]) => [type, task, opener];
+        assert.deepEqual(raised(events[0]).slice(0, 2), ['ouro:open-task', { task_id: 'own-1', chat_id: 1 }]);
+        assert.deepEqual([events.length, raised(events[0])[2] === doors[0]], [1, true], 'the pressed door goes along');
         assert.equal(status.isOpen(), false, 'the Shade gives way to Main');
         status.chip.click();
         await new Promise((resolve) => setTimeout(resolve, 0));
         const door = status.shade.querySelector('.cx-held-door');
         const link = door.querySelector('[data-open-task]');
         door.listeners.get('click')[0]({ target: { closest: () => link }, stopPropagation() {} });
-        assert.deepEqual(events.at(-1), ['ouro:open-task', { task_id: WAKE, chat_id: 1 }]);
+        assert.deepEqual(raised(events.at(-1)).slice(0, 2), ['ouro:open-task', { task_id: WAKE, chat_id: 1 }]);
+        assert.equal(raised(events.at(-1))[2] === link, true);
         assert.equal(status.isOpen(), false);
         status.destroy();
     } finally {

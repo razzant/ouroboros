@@ -45,7 +45,11 @@ or a successor occurrence replaced it.
 
 A recurring row that waited keeps ONE overdue occurrence (no catch-up burst) and,
 once admitted, moves to the next FUTURE cron point: a delayed run may land
-between two cron instants. That reading of "the row waits" is the author's.
+between two cron instants. That reading of "the row waits" is the author's. A
+recurring schedule's end (``until``) drops an unstarted claim and stops that
+overdue occurrence; an accepted receipt never meets it (``schedule_time``).
+A claim marks the fork it makes (``_claim_fork``); the table write that discards it unaccepted
+keeps the task ID and token of a fork so marked until rollback removes that drive or it is gone.
 """
 
 from __future__ import annotations
@@ -59,10 +63,12 @@ import logging
 import pathlib
 import re
 import uuid
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Literal, Optional
 
+from ouroboros.confined_files import read_confined_json, root_spellings
+from ouroboros.headless import task_state_dir
 from ouroboros.schedule_contract import PLACE_CAPTURE_SHA, place_capture_sha, task_followup_row
-from ouroboros.utils import utc_now_iso
+from ouroboros.utils import atomic_write_json, utc_now_iso
 from supervisor.task_ownership import TaskOwnershipRead, BUSY, CHANGED
 
 log = logging.getLogger(__name__)
@@ -73,6 +79,9 @@ OCCURRENCE_FIELDS = ("occurrence", "hold", "continuation_of", "delete_requested_
 _FINGERPRINT_FIELDS = ("task", "trigger", "timezone", "cron", "name", "description", "enabled", "manual_override",
                        "followup_origin", "followup_relation", "writer_kind", "writer_origin")
 _SETTLED = "settled"
+_DISCARDED_PREPARATIONS = "discarded_preparations"
+_FORK_CLAIM = ("data", "state", "schedule_claim.json")  # inside a claim's fork: the claim that made it
+_CLAIM_ID = re.compile(r"[0-9a-f]{16}")
 
 
 def _queue():
@@ -121,6 +130,8 @@ def fingerprint(record: Dict[str, Any], *, extra_fields: tuple[str, ...] = ()) -
     body = {key: record.get(key) for key in (*_FINGERPRINT_FIELDS, *extra_fields)}
     if record.get("watch") is not None:
         body["watch"] = record["watch"]  # a watch's bound read: a rebind reconsiders an unstarted claim
+    if record.get("until"):
+        body["until"] = record["until"]  # so does a changed end; rows without one keep their hashes
     if record.get("assignment_writer_recorded") is True:
         body["assignment_writer_recorded"] = True  # legacy fingerprints keep their exact meaning
     if record.get("retarget_recovered_resource") is True:
@@ -146,17 +157,22 @@ def holding(record: Dict[str, Any], now: datetime.datetime) -> bool:
 
 
 def set_hold(record: Dict[str, Any], reason: str, detail: str = "", *, retry_sec: Optional[int] = None) -> None:
-    """A typed wait on the row itself; the first ``since`` survives a repeat."""
+    """A typed wait on the row itself; the first ``since`` survives a repeat. A recurring row's coming end is looked at
+    when it comes, however long the wait."""
+    from supervisor.schedule_time import parse_schedule_time
+
     if retry_sec is None:
         from ouroboros.config import get_bg_wakeup_min_sec
 
         retry_sec = int(get_bg_wakeup_min_sec())
     now = datetime.datetime.now(datetime.timezone.utc)
+    retry = now + datetime.timedelta(seconds=max(0, int(retry_sec)))
+    end = parse_schedule_time(record.get("until"), datetime.timezone.utc)
     prior = record.get("hold") if isinstance(record.get("hold"), dict) else {}
     record["hold"] = {
         "reason": str(reason), "detail": str(detail)[:500],
         "since": str(prior.get("since") or now.isoformat()) if prior.get("reason") == reason else now.isoformat(),
-        "retry_after": (now + datetime.timedelta(seconds=max(0, int(retry_sec)))).isoformat(),
+        "retry_after": (min(retry, end) if end is not None and end > now else retry).isoformat(),
     }
 
 
@@ -203,7 +219,7 @@ def reconcile(record: Dict[str, Any], *, reads: Optional[TaskOwnershipRead] = No
     ``live`` (T pending/running), ``settled`` (occurrence done: T possibly dispatched,
     running or terminal — existing custody owns it), ``prepare`` (claimed, never
     dispatched: prepare the SAME T again), ``reconsider`` (unstarted,
-    changed definition/control: evaluate the new due point), ``republish`` (accepted but not in flight
+    changed definition/control or a passed end: evaluate the new due point), ``republish`` (accepted but not in flight
     and never dispatched: re-enqueue the frozen task), or ``hold`` (unknown or
     missing accepted evidence — never replayed on absence alone), or ``retry``
     (the prepared receipt changed; observe again next pass)."""
@@ -252,10 +268,11 @@ def reconcile(record: Dict[str, Any], *, reads: Optional[TaskOwnershipRead] = No
                 task[key] = copy.deepcopy(result[key])
         return "republish", task
     if _unstarted_claim(occ, result):
+        from supervisor.schedule_time import recurrence_over
         from supervisor.schedule_watch import claim_live  # a watch claim must still carry only what is owed now
-        if (not record.get("enabled", True) or
+        if (not record.get("enabled", True) or recurrence_over(record) or
                 occ.get("fingerprint", fingerprint(record)) != fingerprint(record) or not claim_live(record, occ)):
-            return "reconsider", None  # unstarted work: the NEW definition must be due
+            return "reconsider", None  # unstarted work: the NEW definition must be due, before its end
         return "prepare", None
     set_hold(record, "occurrence_evidence_missing",
              f"occurrence {token} (phase={occ.get('phase') or 'unknown'}) has no usable "
@@ -414,7 +431,7 @@ def repair_followup_binding(record: Dict[str, Any], *, reads: Optional[TaskOwner
         if rebound != frozen or any((stored.get(key) or {}) != (rebound.get(key) or {}) for key in ("metadata", "deadline_at", "task_contract")):
             item = {"task": rebound, "occurrence": {"token": token, "task_id": tid,
                     "due_at": receipt.get("due_at")}, "schedule_id": record["id"]}
-            if not _write_receipt(item, record):
+            if _write_receipt(item, record) is not True:
                 return False
             rewritten = True
         if live is not None:
@@ -432,9 +449,38 @@ def repair_followup_binding(record: Dict[str, Any], *, reads: Optional[TaskOwner
         return rewritten
 
 
-def discard_claim(record: Dict[str, Any]) -> None:
-    """Drop only unaccepted work; the audited retention pass owns row removal."""
-    record.pop("occurrence", None)
+def _fork_claim(root: pathlib.Path, tid: str) -> Optional[str]:
+    """The claim token TID's fork is marked with; "" without a fork or a mark. None: unreadable or malformed, unknown."""
+    try:
+        path = task_state_dir(physical := root_spellings(root)[0], tid).joinpath(*_FORK_CLAIM)
+        mark = read_confined_json(physical, path.relative_to(physical).parts, strict=True)
+    except (OSError, ValueError):
+        return None
+    if mark is not None and not all(_CLAIM_ID.fullmatch(str(mark.get(key))) for key in ("task_id", "token")):
+        return None
+    return "" if mark is None else str(mark["token"]) if mark["task_id"] == tid else "another task"
+
+
+def _claim_fork(root: pathlib.Path, tid: str, token: str) -> None:
+    """Before a fork's first byte: only a folder this very call creates is marked as the claim's own. An unmarked one
+    (a claim older than the mark) is used as before and never rolled back; another's, or a reserved id, refuses."""
+    path = (folder := task_state_dir(root, tid)).joinpath(*_FORK_CLAIM)
+    if tid in _queue().ADMISSION_RESERVATIONS or _fork_claim(root, tid) not in {token, ""}:
+        raise ValueError(f"the working folder of task {tid} is not this occurrence's own")
+    with contextlib.suppress(FileExistsError):
+        folder.mkdir(parents=True)
+        path.parent.mkdir(parents=True)
+        atomic_write_json(path, {"schema_version": 1, "task_id": tid, "token": token}, trailing_newline=True)
+
+
+def discard_claim(record: Dict[str, Any], *, store: Optional[Dict[str, Any]] = None) -> None:
+    """Drop a claim. Pass the table only after proving nonadmission under its transaction: a fork the claim made, or
+    one unreadable now, stays addressed there; a claim that forked nothing owes no write."""
+    occ = record.pop("occurrence", None) or {}
+    tid, token = str(occ.get("task_id")), str(occ.get("token"))
+    if (store is not None and _CLAIM_ID.fullmatch(tid) and _CLAIM_ID.fullmatch(token) and
+            _fork_claim(_queue().DRIVE_ROOT, tid) in {token, None}):
+        store.setdefault(_DISCARDED_PREPARATIONS, {})[tid] = token
     record.pop("hold", None)
 
 
@@ -449,7 +495,7 @@ def settle(record: Dict[str, Any]) -> None:
 
 def _advance(record: Dict[str, Any], occ: Dict[str, Any]) -> None:
     """Account for the accepted claim; consume only its own firing point, never the newly edited trigger."""
-    from supervisor.schedule_time import next_cron_time, parse_schedule_time, timezone_for_schedule
+    from supervisor.schedule_time import advanced, parse_schedule_time, timezone_for_schedule
 
     if isinstance(occ.get("watch"), dict):
         from supervisor.schedule_watch import advance
@@ -475,8 +521,7 @@ def _advance(record: Dict[str, Any], occ: Dict[str, Any]) -> None:
         record.update(enabled=False, completed_at=now.isoformat(), next_run_at="")
         return
     try:
-        base = due if due.timestamp() > now.timestamp() else now
-        record["next_run_at"] = next_cron_time(str(trigger.get("expr") or record.get("cron") or ""), base).isoformat()
+        record.update(advanced(record, due if due.timestamp() > now.timestamp() else now, now))
     except Exception as exc:
         record["last_error"] = f"{type(exc).__name__}: {exc}"
 
@@ -837,6 +882,7 @@ def _bind(task: Dict[str, Any], root: str, *, unavailable: str = "") -> None:
             and str(kept.get("project_id") or "") == str(task.get("project_id") or "")):
         child = pathlib.Path(kept["drive_root"])
     else:
+        _claim_fork(q.DRIVE_ROOT, str(task["id"]), str(occ.get("token") or ""))
         child = prepare_task_drive(q.DRIVE_ROOT, str(task["id"]), "forked", project_id=str(task.get("project_id") or ""))
     if child is not None:
         task.update(drive_root=str(child), budget_drive_root=str(q.DRIVE_ROOT))
@@ -864,20 +910,67 @@ def _admission_closed(stop: Optional[Callable[[], bool]]) -> bool:
     return bool((stop is not None and stop()) or _queue().RETURNS_NAMED or repo_writer_admission_closed())
 
 
-def admit(prepared: List[Dict[str, Any]], *, stop: Optional[Callable[[], bool]] = None) -> None:
-    """Recheck, enqueue, receipt, row, snapshot — each failure leaves the durable facts
-    the next ``reconcile`` needs, and no half-admitted task in the queue.
+def release_discarded_preparations(root: pathlib.Path, snapshot: Dict[str, Any], *, stop=None) -> None:
+    """Settle committed rollback addresses, moving only an affirmatively marked fork and keeping unknowns owed."""
+    pending = snapshot.get(_DISCARDED_PREPARATIONS)
+    if not isinstance(pending, dict) or not pending:
+        return
+    from ouroboros.task_custody import settle_child_drive
+    from ouroboros.tools.kept_service_outputs import owed_declarations
+    from supervisor.queue_schedules import _write_scheduled_tasks, load_schedule_store, schedule_table_transaction
 
-    Root billing and the allowance are read before Q. A closed generation or named
-    return queue (``_admission_closed``) admits nothing more: the claim stays
-    unsubmitted for the same identity. Confirmed contention defers that item with
-    no hold, keeping a fresh claim's preparation for the next pass."""
+    q, settled, owed = _queue(), {}, None
+    for tid, token in pending.items():
+        if stop is not None and stop():
+            return
+        if not (_CLAIM_ID.fullmatch(tid) and isinstance(token, str) and _CLAIM_ID.fullmatch(token)):
+            continue  # malformed locators remain evidence, never filesystem selections
+        try:
+            if _fork_claim(root, tid) not in {token, None}:
+                settled[tid] = token
+                continue
+            if owed is None:  # one initial selection per batch; custody rechecks fresh under its move guard
+                owed = False  # an unreadable inventory holds the rest of this batch
+                owed = owed_declarations(root)
+            if owed is False:
+                continue
+            def live(occupant):  # rechecked under Q before the move
+                if occupant != tid or tid in q.ADMISSION_RESERVATIONS or _read_back(tid, drive_root=root):
+                    return True
+                return q.task_settlement_liveness(tid) if _fork_claim(root, tid) == token else None
+
+            outcome = settle_child_drive(root, tid, task_state_dir(root_spellings(root)[0], tid) / "data", live=live,
+                                         guard=q.task_settlement_interlock, stop=stop, admission_rollback=True, owed=owed)
+            if outcome["status"] == "removed":
+                settled[tid] = token
+        except Exception:
+            log.debug("Schedule rollback of %s is unconfirmed; its address stays", tid, exc_info=True)
+    if not settled or (stop is not None and stop()):
+        return
+    try:
+        with schedule_table_transaction(root):
+            table = load_schedule_store(root)
+            current = table.get(_DISCARDED_PREPARATIONS)
+            done = [tid for tid, token in settled.items() if isinstance(current, dict) and current.get(tid) == token]
+            if done and not (stop is not None and stop()):
+                for tid in done:
+                    del current[tid]
+                if not current:
+                    table.pop(_DISCARDED_PREPARATIONS)
+                _write_scheduled_tasks(table, root)
+    except Exception:
+        log.debug("Schedule rollback acknowledgement did not settle; the address stays", exc_info=True)
+
+
+def admit(prepared: List[Dict[str, Any]], *, stop: Optional[Callable[[], bool]] = None) -> None:
+    """Read billing/allowance off Q; recheck, enqueue, receipt, row, snapshot under Q.
+    Failure leaves no half-admitted task; closure or contention defers the same identity."""
     q = _queue()
     from supervisor.queue_schedules import (
         ScheduleStoreUnreadable, _schedule_phase, _write_scheduled_tasks, automatic, load_schedule_store,
         schedule_transaction,
     )
-    from supervisor.schedule_time import parse_schedule_time, timezone_for_schedule
+    from supervisor.schedule_time import parse_schedule_time, recurrence_over, timezone_for_schedule
 
     if stop is not None and stop():
         return
@@ -894,21 +987,24 @@ def admit(prepared: List[Dict[str, Any]], *, stop: Optional[Callable[[], bool]] 
                     break  # the money store is held: the rest wait a pass too, without another wait each
     reads = prepare_receipts([p["record"] for p in prepared], drive_root=q.DRIVE_ROOT)
 
-    def defer(item: Dict[str, Any]) -> None:
-        # A preparation that forked nothing is not kept; a fork its folder made is lent once, to the same folder and
-        # Project only (``_bind``), so a claim whose room moved never reuses another room's fork.
+    def defer(item: Dict[str, Any]) -> None:  # _bind lends a fork only to the same folder and Project
         if not item.get("stored_task") and not item.get("hold") and (
                 not item.get("owner_room") or item["task"].get("drive_root")):
             _DEFERRED[_occurrence_key(item)] = item
 
-    # A new owner-related claim took its room off every lock (``_owner_work_room``, or its lineage's in
-    # ``resolve_resource``): its admission is ordered with a placement by the lock a move binds under, then reads the
-    # bindings after it, then takes Q. A held lock never stalls an automatic pass, and a room read anew as another
-    # one (or met by contention) sends the claim to be prepared again: either way it waits a pass with no receipt and
-    # no second row, keeping only a fork its folder made (``defer``). Any other failure of that read holds it.
+    def defer_until_due(item, record, due):
+        set_hold(record, "occurrence_not_due", "wall clock is before the claimed firing point")
+        record["hold"]["retry_after"] = due.isoformat()
+        defer(item)
+
+    # Serialize owner-related admission against placement: lock, then fresh bindings, then Q.
+    # A move or busy read defers the claim; other read failures hold it.
     owner_rooms = [p for p in prepared if p.get("owner_room") and p["schedule_id"] in billing]
     again: set = set()
     with contextlib.ExitStack() as locked:
+        # Runs last, after every admission lock; only the committed IDs become eligible.
+        released: Dict[str, str] = {}
+        locked.callback(release_discarded_preparations, q.DRIVE_ROOT, {_DISCARDED_PREPARATIONS: released}, stop=stop)
         if owner_rooms:
             from ouroboros.projects_registry import origin_claim_lock
 
@@ -942,6 +1038,7 @@ def admit(prepared: List[Dict[str, Any]], *, stop: Optional[Callable[[], bool]] 
             log.error("Scheduled task store became unreadable before admission; nothing admitted")
             return
         rows = {str(row.get("id") or ""): row for row in data.get("tasks") or []}
+        earlier = set(data.get(_DISCARDED_PREPARATIONS) or {})
         admitted: List[str] = []
         changed = False
         for item in prepared:
@@ -971,7 +1068,7 @@ def admit(prepared: List[Dict[str, Any]], *, stop: Optional[Callable[[], bool]] 
                 continue
             changed = True
             if verdict == "reconsider":
-                discard_claim(record)
+                discard_claim(record, store=data)
                 continue
             if verdict not in {"prepare", "republish"}:
                 continue
@@ -979,7 +1076,7 @@ def admit(prepared: List[Dict[str, Any]], *, stop: Optional[Callable[[], bool]] 
                 continue  # accepted/held facts changed: prepare their frozen task on the next pass
             fresh_claim = verdict == "prepare"
             if fresh_claim and (not record.get("enabled", True) or fingerprint(record) != item["fingerprint"]):
-                discard_claim(record)  # disabled/edited during prepare: future only
+                discard_claim(record, store=data)  # disabled/edited during prepare: future only
                 continue
             if item.get("hold"):
                 set_hold(record, *item["hold"])
@@ -990,14 +1087,14 @@ def admit(prepared: List[Dict[str, Any]], *, stop: Optional[Callable[[], bool]] 
                 continue  # Retain the exact owed claim; re-prepare next pass, without a future hold.
             from supervisor.followup_policy import control_guard, refresh_policy
             from supervisor.queue_schedules import own_time_waits
-            prepared_task, enqueued = item["task"], False
+            prepared_task, enqueued, due = item["task"], False, None
             try:
                 with control_guard(q.DRIVE_ROOT, record):
                     # A resolved relationship must reach the frozen receipt before
                     # policy checks its binding. This is repair of accepted, unrun
                     # work; current controls still decide whether it may enqueue.
                     if (item.get("stored_task") and prepared_task != item["stored_task"]
-                            and not _write_receipt(item, record)):
+                            and _write_receipt(item, record) is not True):
                         continue
                     policy = refresh_policy(q.DRIVE_ROOT, data, record)
                     if policy.get("busy"):
@@ -1011,7 +1108,7 @@ def admit(prepared: List[Dict[str, Any]], *, stop: Optional[Callable[[], bool]] 
                     if own_time_waits(record, q.DRIVE_ROOT,
                                       accepted_own=_accepted_own(current, frozen) if frozen else None):
                         if fresh_claim:
-                            discard_claim(record)
+                            discard_claim(record, store=data)
                         else:
                             set_hold(record, "own_time_off", "own work waits while own time is off")
                         continue
@@ -1022,13 +1119,12 @@ def admit(prepared: List[Dict[str, Any]], *, stop: Optional[Callable[[], bool]] 
                             defer(item)
                             continue
                         if due is not None and due.timestamp() > now.timestamp():
-                            set_hold(record, "occurrence_not_due", "wall clock is before the claimed firing point")
-                            record["hold"]["retry_after"] = due.isoformat()
-                            defer(item)
+                            defer_until_due(item, record, due)
                             continue
                         from supervisor.schedule_watch import claim_live
-                        if not claim_live(record, current, now):  # a window closed or its answer expired meanwhile
-                            discard_claim(record)  # the row is due again only on what is owed then
+                        # The row's end came, a window closed or its answer expired meanwhile.
+                        if recurrence_over(record, now, due) or not claim_live(record, current, now):
+                            discard_claim(record, store=data)  # the row is due again only on what is owed then
                             continue
                     current.pop("admission", None)  # retire the legacy refusal witness
                     # An accepted receipt is immutable: its republication keeps the scope it froze, absence too.
@@ -1038,6 +1134,7 @@ def admit(prepared: List[Dict[str, Any]], *, stop: Optional[Callable[[], bool]] 
                             else contextlib.nullcontext()):
                         outcome = q.enqueue_task(prepared_task, consciousness_window=windows.get(item["schedule_id"]),
                                                  project_admission=item.get("project_admission"),
+                                                 defer_barrier=True,
                                                  continuation=bool((frozen or {}).get("_consciousness_continuation") if frozen
                                                                    else record.get("continuation_of")))
                     block = str(outcome.get("_admission_blocked") or "") if isinstance(outcome, dict) else ""
@@ -1045,13 +1142,20 @@ def admit(prepared: List[Dict[str, Any]], *, stop: Optional[Callable[[], bool]] 
                         defer(item)
                         continue
                     if block:
-                        _refused(record, block, outcome)
+                        _refused(record, block, outcome, store=data if fresh_claim else None)
                         continue
                     enqueued = True
                     item["task"] = outcome  # preserve host-stamped continuation and admission facts
-                    if not _write_receipt(item, record, admitted_closure=admitted_closure):
+                    landed = _write_receipt(item, record, admitted_closure=admitted_closure, due=due)
+                    if landed is not True:
                         _unqueue([str(occ["task_id"])])
-                        set_hold(record, "receipt_failed", "the admission receipt could not be written and verified")
+                        if landed == "expired":
+                            discard_claim(record, store=data)
+                        elif landed == "not_due" and due is not None:
+                            item["task"] = prepared_task
+                            defer_until_due(item, record, due)
+                        else:
+                            set_hold(record, "receipt_failed", "the admission receipt could not be written and verified")
                         continue
             except Exception as exc:
                 if not contention(exc):
@@ -1075,6 +1179,7 @@ def admit(prepared: List[Dict[str, Any]], *, stop: Optional[Callable[[], bool]] 
             _unqueue(admitted)  # the receipts stand; the rows' claims reconcile next pass
             log.error("Scheduled task store write failed after admission; admitted tasks withdrawn", exc_info=True)
             return
+        released.update((tid, token) for tid, token in data.get(_DISCARDED_PREPARATIONS, {}).items() if tid not in earlier)
         if admitted:
             published = None
             with _schedule_phase("queue_snapshot_publish", failed_return=lambda: published is not True):
@@ -1084,12 +1189,12 @@ def admit(prepared: List[Dict[str, Any]], *, stop: Optional[Callable[[], bool]] 
                 log.error("Queue snapshot failed after scheduled admission; %d task(s) withdrawn", len(admitted))
 
 
-def _refused(record: Dict[str, Any], block: str, outcome: Dict[str, Any]) -> None:
+def _refused(record: Dict[str, Any], block: str, outcome: Dict[str, Any], *, store: Optional[dict] = None) -> None:
     detail = str(outcome.get("_admission_detail") or outcome.get("_worker_pool_disabled_reason") or "")
     trigger = record.get("trigger") if isinstance(record.get("trigger"), dict) else {}
     if block == "project_routing_fence" and outcome.get("_project_lifecycle") == "tombstoned":
         message = f"Scheduled task was not queued: the project {outcome.get('_project_id') or ''} was deleted."
-        discard_claim(record)
+        discard_claim(record, store=store)
         record["last_error"] = message
         if str(trigger.get("type") or "cron") == "once":
             record.update(enabled=False, completed_at=utc_now_iso(), next_run_at="")
@@ -1100,16 +1205,13 @@ def _refused(record: Dict[str, Any], block: str, outcome: Dict[str, Any]) -> Non
     set_hold(record, block, detail)
 
 
-def _write_receipt(item: Dict[str, Any], record: Dict[str, Any], *, admitted_closure: tuple | list = ()) -> bool:
-    """The accepted occurrence's durable receipt, carrying its frozen task and the
-    task's own room address (including an explicitly selected hidden chat 0).
-
-    Monotonic: it lands only over absence or over this token's own still-undispatched
-    ``scheduled`` receipt — never over a row that says ``dispatch=possible``, a later
-    status or another admission. The conditional writer returns the committed
-    document (or the unchanged current one on refusal); verify that result without
-    another full-body read under Q. Its atomic read/modify/write still holds Q."""
+def _write_receipt(item: Dict[str, Any], record: Dict[str, Any], *, admitted_closure: tuple | list = (),
+                   due: Optional[datetime.datetime] = None) -> bool | Literal["expired", "not_due"]:
+    """Commit the frozen task and room over absence or this token's undispatched receipt.
+    The returned document proves the write without another read under Q. Only a proven
+    absent first receipt can be refused by the clock inside its transaction."""
     from ouroboros.task_results import STATUS_SCHEDULED, write_task_result
+    from supervisor.schedule_time import recurrence_over
 
     task, occ = item["task"], item["occurrence"]
     timing = (task.get("metadata") or {}).get("schedule_occurrence") or {}
@@ -1130,9 +1232,21 @@ def _write_receipt(item: Dict[str, Any], record: Dict[str, Any], *, admitted_clo
                 task[key] = copy.deepcopy(current[key])
         return incoming
 
+    cutoff: Optional[Literal["expired", "not_due"]] = None
+
+    def _before_write(_txn: Any, current: Dict[str, Any], document: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        nonlocal cutoff
+        if not current:
+            now = datetime.datetime.now(datetime.timezone.utc)
+            cutoff = "expired" if recurrence_over(record, now, due) else "not_due" if due is not None and due > now else None
+            if cutoff:
+                return None
+        return document
+
     try:
         stored = write_task_result(
             _queue().DRIVE_ROOT, str(task["id"]), STATUS_SCHEDULED, _field_projector=_accept,
+            _last_word=_before_write if record.get("until") and not item.get("stored_task") else None,
             strict_existing_dict=True, _admitted_closure=admitted_closure,
             root_task_id=str(task["id"]), actor_id="scheduler", delegation_role="root",
             chat_id=task.get("chat_id"), project_id=str(task.get("project_id") or ""),
@@ -1156,6 +1270,8 @@ def _write_receipt(item: Dict[str, Any], record: Dict[str, Any], *, admitted_clo
             raise  # rolled back or committed-but-unreturned: ``reconcile`` decides next pass
         log.warning("Scheduled admission receipt failed for %s", task.get("id"), exc_info=True)
         return False
+    if cutoff and not stored:
+        return cutoff
     got = stored.get("schedule_admission") if isinstance(stored.get("schedule_admission"), dict) else {}
     landed = (stored.get("task_id") == task["id"] and str(stored.get("status") or "") == STATUS_SCHEDULED
               and got == receipt)
@@ -1236,7 +1352,7 @@ def _read_back(task_id: str, *, drive_root: Optional[pathlib.Path] = None,
 
     if reads is not None:
         if task_id in reads.errors:
-            raise reads.errors[task_id]
+            reads.load(task_id)  # refused again, in the same words
         if task_id not in reads.rows:
             raise ReceiptChanged(task_id)
         state = reads.recheck((task_id,))
@@ -1370,7 +1486,6 @@ def mark_occurrence_row(task: Dict[str, Any], *, redispatch: bool) -> bool:
                 return False
     occ["dispatch"] = "possible"
     return True
-
 
 
 def restore_allowed(task: Dict[str, Any]) -> bool:

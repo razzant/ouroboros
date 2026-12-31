@@ -44,6 +44,16 @@ def local_dispatch_port() -> int:
     return int(os.environ.get("LOCAL_MODEL_PORT", _LOCAL_MODEL_DEFAULT_PORT))
 
 
+def configured_local_model(settings: dict) -> tuple[str, str, str] | None:
+    """The selectable built-in model's display id, source and file as configured, without loading the model."""
+    source = str(settings.get("LOCAL_MODEL_SOURCE") or "").strip()
+    if not source:
+        return None
+    filename = str(settings.get("LOCAL_MODEL_FILENAME") or "").strip()
+    name = (filename or source).replace("\\", "/").rstrip("/").rsplit("/", 1)[-1] or source
+    return name, source, filename
+
+
 def local_artifact_key(source: str = "", filename: str = "", *, model_path: str = "") -> str:
     """One identity for a configured artifact and the file ``download_model`` serves for it.
 
@@ -165,6 +175,7 @@ class LocalModelManager:
     def __init__(self) -> None:
         self._proc: Optional[subprocess.Popen] = None
         self._service_binding: Optional[dict] = None
+        self._model_launch: Optional[dict] = None
         self._install_proc: Optional[subprocess.Popen] = None
         self._lock = threading.Lock()
         self._status = "offline"
@@ -213,9 +224,16 @@ class LocalModelManager:
             self._record_process_exit(proc)
         return self._status
 
+    def _panicked(self) -> bool:
+        """An accepted Panic, also one that found no manager here to ask."""
+        from ouroboros.server_control import panic_termination_requested
+
+        return self._panic_requested or panic_termination_requested()
+
     def claim_launch(self) -> bool:
-        """Reserve the model through its start. Another launch, installation or running server refuses immediately."""
-        if not self._launch_claim.acquire(blocking=False):
+        """Reserve the model through its start. Another launch, installation, running server or a Panic refuses
+        immediately."""
+        if self._panicked() or not self._launch_claim.acquire(blocking=False):
             return False
         # An install keeps its own state and its one pip: a launch would probe the runtime pip is replacing.
         if self._runtime_status != "installing" and self.get_status() not in ("ready", "downloading", "loading"):
@@ -393,7 +411,7 @@ class LocalModelManager:
                 raise LaunchUnderway("The local model is starting or running. Stop it first.")
             with self._lock:
                 self._install_cancelled.clear()
-                if self._panic_requested:
+                if self._panicked():
                     self._install_cancelled.set()
                     raise RuntimeError("Local runtime install cancelled by Panic")
                 self._model_refused = False
@@ -707,7 +725,7 @@ class LocalModelManager:
     ) -> None:
         """Start the server; rechecks the runtime before Popen unless its caller just did (``runtime_checked``)."""
         with self._lock:
-            if self._panic_requested:
+            if self._panicked():
                 raise RuntimeError("Local model startup cancelled by Panic")
             if self._proc is not None and self._proc.poll() is None:
                 raise RuntimeError("Local model server is already running")
@@ -752,7 +770,7 @@ class LocalModelManager:
             if self._gpu_note:
                 log.warning("Local model runs on the processor: %s", self._gpu_note)
             cmd = [
-                sys.executable, "-m", "ouroboros.local_model_server",
+                sys.executable, local_model_launch.RUN_OWN_MODULE, "ouroboros.local_model_server",
                 "--model", model_path,
                 "--port", str(port),
                 "--n_gpu_layers", str(n_gpu_layers if self._served_gpu_layers is None else self._served_gpu_layers),
@@ -776,6 +794,12 @@ class LocalModelManager:
             argv, launcher_env = direct_python_command(cmd)
             # The memory the built-in model may keep for its saved states (``local_model_checkpoints``; 0 is off).
             kwargs["env"] = local_model_checkpoints.with_cache_limit({**kwargs["env"], **launcher_env})
+            # Bind the owner's selection to the file the downloader actually handed this launch, even when it
+            # resolved an HF subfolder. CONFIG_FILE owns the vendor's model instead of argv and proves no such link.
+            selection = configured_local_model(self._launch_settings)
+            model_path = cmd[4] if len(cmd) > 4 and cmd[2:4] == ["ouroboros.local_model_server", "--model"] else ""
+            self._model_launch = ({"selection": list(selection), "artifact": local_artifact_key(model_path=model_path)}
+                                  if selection and model_path and not kwargs["env"].get("CONFIG_FILE") else None)
             self._proc = proc = subprocess.Popen(argv, **_with_hidden_subprocess(kwargs))
         except OSError as error:  # no interpreter, or no memory or file handles for one more process
             self._proc, self._status = None, "error"
@@ -784,7 +808,7 @@ class LocalModelManager:
                            else f"Could not start the local model server: {error}")
             raise RuntimeError(self._error) from error
         self._starting = proc  # its health wait records its end, and only that end may start it on the processor
-        if self._panic_requested:
+        if self._panicked():
             self.panic_stop(request_only=True)
         try:  # the session's custody row; one that cannot be written never stops the start
             from ouroboros.config import DATA_DIR
@@ -843,7 +867,8 @@ class LocalModelManager:
                             continue  # it ended after it answered: its end is recorded, never a lasting loading (A2)
                         try:
                             self._service_binding = record_service_binding(
-                                DATA_DIR, "local_model", "127.0.0.1", self._port, pid=proc.pid)
+                                DATA_DIR, "local_model", "127.0.0.1", self._port, pid=proc.pid,
+                                model_launch=self._model_launch)
                         except Exception:
                             self._service_binding = None
                             log.warning("Local model service binding unavailable; health remains ready", exc_info=True)
@@ -1067,29 +1092,32 @@ class LocalModelManager:
                 evidence["port"] = int(self._port)  # ready health outlives a failed binding write (``_wait_for_healthy``)
         return evidence
 
-    def serving_artifact(self) -> Dict[str, Any]:
+    def serving_artifact(self, *, for_routing: bool = False) -> Dict[str, Any]:
         """The model file and port the live server was launched with, else ``{}``.
 
         Saved settings stay pending until Stop/Start (``settings_application``), so a fact
         about the serving model binds this launch identity, never the desired settings.
-        A worker reads the published, liveness-checked binding's own arguments."""
+        A worker reads the published, liveness-checked binding's own arguments.
+        A scoped send also needs the launch's recorded selection and resolved file."""
         from ouroboros.utils import in_worker_process
 
         if not in_worker_process():
             process = self._proc
             live = process is not None and process.poll() is None and self._status == "ready"
-            return {"model_path": str(self._model_path), "port": int(self._port)} if live and self._model_path else {}
-        evidence = self._published_serving_evidence()
-        if not evidence.get("confirmed"):
+            path, port, launch = self._model_path, self._port, self._model_launch
+            if not live or not path or process is not self._proc or process is self._stop_pending:
+                return {}
+        else:
+            evidence = self._published_serving_evidence(include_artifact=True)
+            path, port = evidence.get("model_path"), evidence.get("port")
+            if not path:
+                return {}
+            launch = evidence["density_binding"].get("model_launch")
+        if for_routing and (not isinstance(launch, dict) or launch.get("artifact") != local_artifact_key(model_path=path)):
             return {}
-        from ouroboros.platform_layer import process_command
+        return {"model_path": str(path), "port": int(port), **({"selection": launch.get("selection")} if for_routing else {})}
 
-        match = _SERVING_MODEL_ARGV_RE.search(process_command(int(evidence["process_id"])))
-        if not match or int(match.group(2)) != int(evidence.get("port") or 0):
-            return {}
-        return {"model_path": match.group(1).strip('"'), "port": int(match.group(2))}
-
-    def _published_serving_evidence(self) -> Dict[str, Any]:
+    def _published_serving_evidence(self, *, include_artifact: bool = False) -> Dict[str, Any]:
         """A worker's view of the server its server process owns.
 
         Workers never own the server: the owner publishes the ready instance's service binding, which counts
@@ -1110,14 +1138,17 @@ class LocalModelManager:
                 return unknown
             # Read argv before the identity check: a pid that still matches its
             # recorded birth afterwards already belonged to that process here.
-            match = _SERVING_CONTEXT_ARGV_RE.search(process_command(int(binding["pid"])))
+            argv = process_command(int(binding["pid"]))
+            match = _SERVING_CONTEXT_ARGV_RE.search(argv)
             window = int(match.group(1)) if match else 0
             if window <= 0 or not service_binding_is_live(binding):
                 return unknown
+            model = _SERVING_MODEL_ARGV_RE.search(argv) if include_artifact else None
         except Exception:
             return unknown
         return {"context_window": window, "confirmed": True, "source": "published_server_arguments",
-                "process_id": int(binding["pid"]), "port": port, "density_binding": binding}
+                "process_id": int(binding["pid"]), "port": port, "density_binding": binding,
+                **({"model_path": model.group(1).strip('"')} if model and int(model.group(2)) == port else {})}
 
     def measure_prepared_input(self, payload: Dict[str, Any], *, expected_port: Optional[int] = None,
                                loaded_only: bool = False) -> Dict[str, Any]:

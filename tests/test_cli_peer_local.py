@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import errno
 import http.client
 import json
 import os
@@ -32,6 +33,7 @@ import pytest
 
 from ouroboros import cli, platform_layer, platform_tcp_owner, server_entrypoint, server_process
 from ouroboros.platform_tcp_owner import TcpRow
+from ouroboros.process_custody import process_fingerprint
 
 _REPO = pathlib.Path(__file__).resolve().parents[1]
 _WINDOWS = pytest.mark.skipif(sys.platform != "win32", reason="live Winsock options and the Win32 TCP table")
@@ -238,7 +240,7 @@ def test_without_a_live_main_binding_no_link_command_connects_anywhere(recorded,
     owner, state = loopback(_owner), installation.root / "state"
     if recorded == "replaced":  # the recorded identity no longer names a running process
         binding = _record_main(installation.root, owner.port)
-        binding["fingerprint"]["creation_time" if os.name == "nt" else "start_time"] = "1"
+        binding["fingerprint"].update({"creation_time": "1"} if os.name == "nt" else process_fingerprint(os.getppid()))
         (state / "server_port.bindings.json").write_text(json.dumps({"main": binding}), encoding="utf-8")
     if recorded == "launcher_only":
         (state / "server_port").write_text(str(owner.port), encoding="utf-8")
@@ -576,7 +578,7 @@ def test_the_main_port_probe_and_its_bind_use_one_address_rule(windows, tmp_path
     monkeypatch.setattr(platform_layer, "IS_WINDOWS", windows)
     monkeypatch.setattr(server_process, "record_service_binding", lambda *args, **kwargs: None)  # options only
     rule = (socket.SOL_SOCKET, _EXCLUSIVE if windows else socket.SO_REUSEADDR, 1)
-    assert server_entrypoint._can_bind_port("127.0.0.1", 50999) is True
+    assert server_entrypoint._bind_refusal("127.0.0.1", 50999) is None
     with server_entrypoint.bound_service_socket(tmp_path, "main", "127.0.0.1", 0):
         pass
     assert [fake.options for fake in made] == [[rule], [rule]]
@@ -588,12 +590,32 @@ def test_windows_main_listener_holds_its_address_exclusively(tmp_path):
         listener.listen(8)
         port = listener.getsockname()[1]
         assert listener.getsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE) == 1
-        assert server_entrypoint._can_bind_port("127.0.0.1", port) is False  # the probe answers as a bind would
+        assert server_entrypoint._bind_refusal("127.0.0.1", port) is not None  # the probe answers as a bind would
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as second:
             second.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             with pytest.raises(OSError):
                 second.bind(("127.0.0.1", port))
-    assert server_entrypoint._can_bind_port("127.0.0.1", port) is True
+    assert server_entrypoint._bind_refusal("127.0.0.1", port) is None
+
+
+def test_the_main_port_probe_hands_on_the_answer_itself(monkeypatch):
+    """The system's own error, never "busy"; a name no resolver takes and a number no port has are answers too, in the
+    words the real socket says them, never a traceback."""
+    for host, port, code, raised in (("a\0b", 0, errno.EINVAL, (TypeError, ValueError)), ("127.0.0.1", 70000, errno.ERANGE, OverflowError)):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as real, pytest.raises(raised) as said:
+            real.bind((host, port))
+        refusal = server_entrypoint._bind_refusal(host, port)
+        assert (refusal.errno, refusal.strerror) == (code, str(said.value))
+    answer = OSError(errno.EADDRNOTAVAIL, "the system's own words")
+
+    class Refusing(_FakeSocket):
+        def bind(self, address) -> None:
+            raise answer
+
+    monkeypatch.setattr(server_entrypoint, "socket", SimpleNamespace(
+        socket=Refusing, AF_INET=socket.AF_INET, SOCK_STREAM=socket.SOCK_STREAM, SOL_SOCKET=socket.SOL_SOCKET,
+        SO_REUSEADDR=socket.SO_REUSEADDR))
+    assert server_entrypoint._bind_refusal("192.0.2.1", 0) is answer
 
 
 _WILDCARD_LISTENER = ("import socket, sys, time\n"

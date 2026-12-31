@@ -56,7 +56,7 @@ class ClaudexorThreadGateway:
     def start_thread_turn(self, thread_id: str, request: Dict[str, Any], *, idempotency_key: str) -> Dict[str, Any]:
         """Append one turn through the public v3 thread pipeline; its receipt names the admitting store. A turn the
         engine refuses on a limit asks the subscription census for a read (no run exists to settle)."""
-        from ouroboros.gateways.claudexor import ClaudexorUnavailable
+        from ouroboros.gateways.claudexor import ClaudexorUnavailable, tag_unsent_create
         from ouroboros.gateways.claudexor_start_claims import TURN, routed
 
         if (claimed := routed(idempotency_key)) is not None:  # this append creates only through its saved claim (#5147)
@@ -65,6 +65,7 @@ class ClaudexorThreadGateway:
             body = self._request("POST", _thread_path(thread_id, "turns"), json_body=dict(request),
                                  headers={"Idempotency-Key": str(idempotency_key), **STORE_IDENTITY})
         except ClaudexorUnavailable as error:
+            tag_unsent_create(self, error, str(idempotency_key or ""))
             from ouroboros.subscription_census import note_limit_failure
             note_limit_failure(error.code, getattr(error, "problem", None))
             raise

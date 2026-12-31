@@ -10,7 +10,8 @@ import { STATUS_READ_LIFETIME_MS, accountRows } from '../modules/claudexor_statu
 import { normalizeConsciousness } from '../modules/consciousness_api.js';
 import { AUTONOMY_LEVELS } from '../modules/consciousness_autonomy.js';
 import { cardWords, initConsciousnessDashboard, waitWords } from '../modules/consciousness_dashboard.js';
-import { allowancePresentation, costDashboardPresentation, initCosts, subscriptionDoors } from '../modules/costs.js';
+import { allowancePresentation, costDashboardPresentation, initCosts } from '../modules/costs.js';
+import { subscriptionDoors } from '../modules/costs_subscriptions.js';
 import { focusSettingRow, initDashboard, mountTabSettings } from '../modules/dashboard.js';
 import { hostLivePage, mountLivePage, settingsShows } from '../modules/live_pages.js';
 import { SAFETY_LEVELS } from '../modules/consciousness_words.js';
@@ -161,6 +162,8 @@ test('the wake range is one row of two numbers; a first number above the second 
         OUROBOROS_CONSCIOUSNESS_AUTONOMY: AUTONOMY_LEVELS[1].note, OUROBOROS_BG_WAKEUP: 'It picks a moment between 5 minutes and 2 hours.',
         'consciousness-allowance': '$20', 'consciousness-model': '',
         'consciousness-safety': SAFETY_LEVELS.find((level) => level.value === 'light').label, 'consciousness-evolution': 'Every 3 tasks' });
+    assert.equal(cardWords({ OUROBOROS_BG_WAKEUP_MIN: 900, OUROBOROS_BG_WAKEUP_MAX: '' }).OUROBOROS_BG_WAKEUP.caption, 'It picks a moment at least 15 minutes ahead.');
+    assert.equal(cardWords({ OUROBOROS_BG_WAKEUP_MIN: 900 }).OUROBOROS_BG_WAKEUP.caption, '', 'a document without the key says nothing of it');
     assert.deepEqual(words({ OUROBOROS_BG_WAKEUP_MIN: 900, OUROBOROS_BG_WAKEUP_MAX: 900, OUROBOROS_CONSCIOUSNESS_DAILY_USD: '12.5',
         OUROBOROS_MODEL_CONSCIOUSNESS: 'anthropic::claude-test', OUROBOROS_CONSCIOUSNESS_SAFETY_MODE: 'off',
         OUROBOROS_POST_TASK_EVOLUTION: false, OUROBOROS_POST_TASK_EVOLUTION_CADENCE: 'every_n:3' }), {
@@ -231,6 +234,8 @@ test('Consciousness: its cards are drawn once beside the summary; a refresh leav
     assert.equal(rowNode(card, 'consciousness-allowance').querySelector('[data-row-value]').textContent, '$20');
     assert.equal(rowNode(card, 'consciousness-model').querySelector('[data-row-value]').textContent, 'Local model',
         'an empty slot whose box is checked under a cloud Main: the published route, not the slot\'s text');
+    assert.deepEqual(['consciousness-model', 'consciousness-safety'].map((id) => rowNode(card, id).querySelector('[data-row-value]').hasAttribute('data-i18n-authored')),
+        [true, false], 'a model\'s name never reaches the translator; a level\'s name does');
     assert.equal(rowNode(card, 'consciousness-places').querySelector('[data-row-value]'), null, 'a door with nothing to say says nothing');
     assert.deepEqual(['consciousness-safety', 'consciousness-evolution'].map((id) => [rowNode(card, id).querySelector('.ui-row-title').textContent,
         rowNode(card, id).querySelector('[data-row-value]').textContent]),
@@ -375,6 +380,19 @@ test('the wake range reads in minutes while both bounds are whole minutes; secon
     await view.type('301', '7200');
     assert.deepEqual(patch(), { [MAX]: 7200 });
     assert.equal(view.line(), 'Saved · applies from the next wake · was 301 to 3600 s · Undo');
+    // No longest wait is the shipped default: an empty field that says so, in the unit of the shortest; it is typed by
+    // emptying the field, never compared as a zero, and "was" says it in words. The shortest may not be emptied.
+    view = await mount([900, '']);
+    assert.deepEqual([view.seen(), view.fields.map((input) => input.getAttribute('placeholder'))], [['15', '', 'min'], [null, 'No limit']]);
+    await view.type('30', '');
+    assert.deepEqual(patch(), { [MIN]: 1800 }, 'the shortest wait alone, with no longest one to compare');
+    await view.type('30', '240');
+    assert.deepEqual(patch(), { [MAX]: 14400 });
+    assert.equal(view.line(), 'Saved · applies from the next wake · was 30 min to no limit · Undo');
+    await view.type('30', '');
+    assert.deepEqual([patch(), view.line()], [{ [MAX]: '' }, 'Saved · applies from the next wake · was 30 to 240 min · Undo']);
+    await view.type('', '');
+    assert.equal(view.line(), 'Not saved. Enter a number, 1 or more.');
     // A decimal minute goes out as the whole second it names: 1.01 min is 60.6 s, so 61 s.
     view = await mount([300, 3600]);
     await view.type('1.01', '60');
@@ -591,6 +609,55 @@ test('wake bounds keep refused and queued edits, but validate a clean bound agai
     assert.deepEqual(server.posts.slice(count).map(({ if_unchanged, ...body }) => body), [{ [MIN]: 600 }, { [MIN]: 900, [MAX]: 1800 }]);
     assert.equal(server.posts.at(-1).if_unchanged[MIN], `${MIN}@6`, 'the follow-up uses the landed first write’s token');
     assert.deepEqual([server.stored[MIN], server.stored[MAX], shortest.value, longest.value], [900, 1800, '15', '30']);
+    rows.dispose();
+});
+
+test('a wake bound taken back with Escape leaves no draft behind: the row reads again in the unit its saved pair calls for', async (t) => {
+    const [MIN, MAX] = ['OUROBOROS_BG_WAKEUP_MIN', 'OUROBOROS_BG_WAKEUP_MAX'], range = rowById('OUROBOROS_BG_WAKEUP');
+    const server = settingsServer(t, { [MIN]: 300, [MAX]: 600 }), host = new NodeStub();
+    server.mount.appendChild(host);
+    host.innerHTML = settingsRow(range);
+    const rows = bindSettingRows(host);
+    await readSettings();
+    const [shortest, longest] = host.querySelectorAll('[data-setting-control]');
+    const shown = () => [shortest.value, longest.value, host.querySelector('[data-setting-unit]').textContent, result(host, range.id)];
+    shortest.focus();
+    shortest.value = '15';
+    await host.fire('input', { target: shortest });
+    await host.fire('change', { target: shortest });
+    await settle();
+    assert.match(shown().at(-1), /^Not saved\. .*shortest wait is above/);
+    let spent = 0;
+    await host.fire('keydown', { target: shortest, key: 'Escape', preventDefault: () => { spent += 1; } });
+    assert.deepEqual([spent, shown(), server.posts], [1, ['5', '10', 'min', ''], []]);
+    Object.assign(server.stored, { [MIN]: 90 });
+    await readSettings();
+    document.activeElement = document.body;
+    await host.fire('focusout', { target: shortest, relatedTarget: null });
+    await settle();
+    assert.deepEqual([shown(), server.posts], [['90', '600', 's', ''], []]);
+
+    // Both bounds refused, one taken back: the other would be taken by now, but only an edit sends it.
+    Object.assign(server.stored, { [MIN]: 300 });
+    await readSettings();
+    const enter = async (input, text) => {
+        input.focus();
+        input.value = text;
+        await host.fire('input', { target: input });
+        await host.fire('change', { target: input });
+        await settle();
+    };
+    await enter(shortest, '15');
+    await enter(longest, '9');
+    shortest.focus();
+    await host.fire('keydown', { target: shortest, key: 'Escape', preventDefault() {} });
+    document.activeElement = document.body;
+    await host.fire('focusout', { target: shortest, relatedTarget: null });
+    await settle();
+    assert.deepEqual([shown().slice(0, 3), server.posts], [['5', '9', 'min'], []]);
+    assert.match(shown().at(-1), /^Not saved\. /);
+    await enter(longest, '8');
+    assert.deepEqual([server.posts.length, server.stored[MIN], server.stored[MAX]], [1, 300, 480]);
     rows.dispose();
 });
 
@@ -845,6 +912,26 @@ test('Updates: the channel is a card of three choices with their sentences; a pr
     mounted.dispose();
 });
 
+test('an installed package leaves the settings of its own evolution out, and Consciousness says it never runs', async (t) => {
+    const stored = { OUROBOROS_POST_TASK_EVOLUTION: true, OUROBOROS_POST_TASK_EVOLUTION_CADENCE: 'llm',
+        OUROBOROS_POST_TASK_EVOLUTION_BUDGET_USD: 0, OUROBOROS_EVOLUTION_PERSISTENT_OBJECTIVE: '' };
+    const server = settingsServer(t, stored);
+    const host = new NodeStub();
+    server.mount.appendChild(host);
+    const mounted = mountTabSettings(host, 'evolution', { state: { activePage: 'dashboard', dashboardActiveSubtab: 'evolution' }, custom: () => '',
+        cards: [{ label: 'Cycles after your tasks' }, { label: 'What to work on', solo: true, rows: ['OUROBOROS_EVOLUTION_PERSISTENT_OBJECTIVE'] }] });
+    const hidden = () => [...host.querySelectorAll('[data-setting-row]'), ...host.querySelectorAll('section')].map((node) => Boolean(node.hidden));
+    await settle();
+    assert.deepEqual(hidden(), Array(5).fill(false), 'a checkout keeps its three rows and both cards');
+    const packaged = { ...stored, _meta: { policy_state: { packaged_installation: 'how' } } };
+    server.routes.set('/api/settings', () => response(packaged));
+    shown(server.window, 'evolution');
+    await settle();
+    assert.deepEqual(hidden(), Array(5).fill(true));
+    assert.deepEqual([stored, packaged].map((settings) => cardWords(settings)['consciousness-evolution'].value), [[true, 'llm'], [false]].map(whenName));
+    mounted.dispose();
+});
+
 test('a card says what its rows add from the last read, and only then: captions and door values are spans made once', async (t) => {
     const server = settingsServer(t, { OUROBOROS_CONSCIOUSNESS_MAX_TASKS: 2 });
     const host = new NodeStub();
@@ -883,10 +970,8 @@ test('one writer: these tabs post nothing to /api/settings themselves and read n
         const text = code(name);
         assert.doesNotMatch(text, /\/api\/settings/, `${name} reaches settings only through settings_controls.js`);
         assert.doesNotMatch(text, /\b(immediate_changed|next_task_changed|saveSettings|jsonPost)\b/, name);
-        // Updates reads restart_required of the update's own answers, never of a settings save.
-        const restart = [...text.matchAll(/^.*\brestart_required\b.*$/gm)].map(([line]) => line);
-        assert.deepEqual(restart.filter((line) => !/(progress|data|err\?\.body)\??\.restart_required|'restart_required'/.test(line)), [], name);
-        if (name !== 'updates.js') assert.deepEqual(restart, [], name);
+        // Updates also gets restart_required from Apply. Its channel save is checked below on the receipt itself.
+        if (name !== 'updates.js') assert.doesNotMatch(text, /\brestart_required\b/, name);
     }
     // The links into the old Settings tabs are gone.
     assert.doesNotMatch(source('consciousness_dashboard.js'), /openSettingsTab|data-cx-act="settings"|settings-consciousness/);
@@ -910,17 +995,17 @@ test('returning to a Settings level preserves its history entry, including a ref
             sub.after(() => layers.destroy());
             let decide, returning = false;
             const decision = new Promise(resolve => { decide = resolve; });
-            const nav = createPageNavigation({ layers, doc: document, canLeave: () => returning ? decision : true,
+            const nav = createPageNavigation({ layers, doc: document, page: () => 'settings', canLeave: () => returning ? decision : true,
                 capture: () => ({ key: 'settings:tools', label: 'Settings', title: 'Settings › Tools', restore() {
                     order.push('restore');
                     layers.push({ id: 'settings-level-1', page: true, modal: false, focus: false });
                 } }) });
             sub.after(() => nav.destroy());
             const panel = new NodeStub('section'); mount.append(panel);
-            panel.innerHTML = renderPageHeader({ page: 'skills' }) + '<input data-setting-control>';
+            panel.innerHTML = renderPageHeader({ page: 'widgets' }) + '<input data-setting-control>';
             const off = bindPageBack({ layers, currentHeader: () => panel.querySelector('.app-page-header'), doc: document, win: window });
             sub.after(off);
-            await nav.go('skills', () => {});
+            await nav.go('widgets', () => {});
             returning = true;
             const field = panel.querySelector('input');
             field.blur = () => { order.push('blur'); document.activeElement = document.body; };
@@ -947,7 +1032,7 @@ test('returning to a Settings level preserves its history entry, including a ref
     }
 });
 
-test('the automatic Dashboard view keeps its focused rail through both width crossings before any callback', (t) => {
+test('a Dashboard page read beside its list stays when the list gives way, and Back still returns to the list', (t) => {
     const { mount, window } = setup(t);
     const content = new NodeStub(); content.id = 'content'; mount.append(content);
     window.CSS = { supports: () => true };
@@ -965,21 +1050,17 @@ test('the automatic Dashboard view keeps its focused rail through both width cro
     const header = dashboard.page.querySelector('.app-page-header');
     const list = dashboard.page.querySelector('.dashboard-tabs');
     const band = () => ['data-empty', 'data-controls'].map((name) => header.hasAttribute(name));
-    // The stub moves focus only when code calls focus(), so no claim about the focused row is made here: a browser keeps
-    // it while the rail stays drawn, and that is the 'auto' view and the same mounted list asserted below (the sheets
-    // draw the rail in 'auto' at every width: tests/test_shell_layout_static.py
-    // ::test_an_automatic_section_page_keeps_its_list_when_the_container_narrows_before_javascript). Back's return of
-    // the focus to the chosen row is the test 'a page explicitly chosen beside the Dashboard list survives narrowing'.
     try {
         for (const [layout, pixels] of [['stack', 390], ['docked', 1000], ['stack', 390]]) {
             width = pixels;
-            assert.deepEqual([dashboard.page.dataset.sectionView, shell.dataset.sectionView], ['auto', 'auto'],
-                'only an explicit page may hide the rail: the container can narrow before either callback');
+            assert.deepEqual([dashboard.page.dataset.sectionView, shell.dataset.sectionView], ['page', 'page'],
+                'nobody chose it: it is the page the Dashboard opened on, and it stands before either callback');
             window.ouroLayout.layout = layout;
             window.dispatchEvent(new CustomEvent('ouro:layout-changed', { detail: { layout } }));
             assert.equal(dashboard.page.querySelector('.dashboard-tabs'), list, 'the same list stays mounted');
             observers.forEach(fn => fn([{ target: dashboard.page }]));
-            assert.equal(shell.dataset.sectionView, 'auto', 'the later observer keeps the automatic view');
+            assert.equal(shell.dataset.sectionView, 'page', 'the later observer keeps the page');
+            assert.equal(layers.has('dashboard-level'), pixels < 640, 'alone it has the way back to the list');
             assert.deepEqual(band(), [false, false], 'the band carries no measured fact: the two-pane query decides it is empty');
         }
         const controls = new NodeStub(); controls.setAttribute('data-dashboard-controls', 'costs');  // the stub reads attributes
@@ -992,7 +1073,8 @@ test('the automatic Dashboard view keeps its focused rail through both width cro
             assert.equal(shell.dataset.sectionView, 'page', 'an explicit page stays open in either layout');
         }
         layers.get('dashboard-level').onClose();
-        assert.equal(shell.dataset.sectionView, 'auto', 'Back restores the list and its automatic page on a desk');
+        observers.forEach(fn => fn([{ target: dashboard.page }]));
+        assert.equal(shell.dataset.sectionView, 'auto', 'Back restores the list, which stands');
     } finally { dashboard.destroy(); }
 });
 
@@ -1021,7 +1103,8 @@ test('the Dashboard owns only its list level; a jump keeps its return while its 
     saved.restore();
     assert.equal(state.dashboardActiveSubtab, 'logs');
     const panel = dashboard.page.querySelector('#dashboard-panel-costs');
-    panel.innerHTML = '<details><summary>More</summary><div data-setting-row="rounds"><input data-setting-control></div></details>';
+    // An act the row's line holds stands before its control and never takes the landing (Costs' "Remove the monthly limit").
+    panel.innerHTML = '<details><summary>More</summary><div data-setting-row="rounds"><button>Lift it</button><input data-setting-control></div></details>';
     let view;
     panel.querySelector('[data-setting-row]').scrollIntoView = () => { view = dashboard.page.dataset.sectionView; };
     dashboard.activateTab('costs', { row: 'rounds' });
@@ -1029,6 +1112,12 @@ test('the Dashboard owns only its list level; a jump keeps its return while its 
     assert.equal(panel.querySelector('details').open, true);
     assert.equal(document.activeElement, panel.querySelector('input'));
     assert.equal(focusSettingRow(panel, 'missing'), false);
+    const field = new NodeStub('textarea'), control = panel.querySelector('[data-setting-control]');
+    globalThis.document.activeElement = field;
+    assert.equal(focusSettingRow(panel, 'rounds', () => false), true, 'a row that comes late is shown');
+    assert.equal(globalThis.document.activeElement, field, 'and leaves the focus where the person has put it');
+    focusSettingRow(panel, 'rounds');
+    assert.equal(globalThis.document.activeElement, control);
     dashboard.destroy();
 });
 
@@ -1246,6 +1335,61 @@ test('the Updates row keeps a selected version on its words when the words aroun
     assert.deepEqual([writes, selection.anchorOffset, selection.focusOffset], held, 'the same reading again writes nothing');
     dashboard.destroy();
 });
+
+for (const list of ['Dashboard', 'Settings']) {
+    test(`Which updates under ${list} is named by its row and described by the line and the result the row shows: reading, unread, read, saved, refused`, async (t) => {
+        const server = settingsServer(t, { OUROBOROS_UPDATE_CHANNEL: 'stable' });
+        const state = list === 'Dashboard' ? { activePage: 'dashboard', dashboardActiveSubtab: 'updates', settingsPath: '' }
+            : { activePage: 'settings', dashboardActiveSubtab: 'activity', settingsPath: 'updates' };
+        const ordinary = server.routes.get('/api/settings');
+        const first = deferred();
+        server.routes.set('/api/settings', () => first.promise);
+        const panel = new NodeStub(), level = new NodeStub('section');
+        server.mount.append(panel, level);
+        initUpdates({ mount: panel, state, ws: server.ws });
+        if (list === 'Settings') { hostLivePage('updates', level); settingsShows('updates', 'opened'); }
+        await settle();
+        const row = rowNode(list === 'Settings' ? level : panel, 'OUROBOROS_UPDATE_CHANNEL');
+        const group = row.querySelector('[role="group"]');
+        const title = row.querySelector('.ui-row-title'), meta = row.querySelector('[data-setting-meta]'), line = row.querySelector('[data-setting-result]');
+        const reads = (name, parts) => {
+            const nodes = (group.getAttribute(name) || '').split(' ').map((id) => document.getElementById(id));
+            return nodes.length === parts.length && nodes.every((node, i) => node && node === parts[i]);
+        };
+        /** What stands under the choice now, once it is sure that it is read out with it. */
+        const heard = (when) => {
+            assert.deepEqual([reads('aria-labelledby', [title]), reads('aria-describedby', [meta, line])], [true, true], when);
+            return [meta.textContent, line.textContent];
+        };
+        const press = async (value) => {
+            await row.closest('[data-updates-settings]').fire('click', { target: group.querySelectorAll('[data-setting-value]').find((choice) => choice.dataset.settingValue === value) });
+            await settle();
+        };
+        const reading = heard('reading');
+        first.resolve(response({ error: 'offline' }, 500));
+        await settle();
+        const unread = heard('unread');
+        server.routes.set('/api/settings', ordinary);
+        await readSettings();
+        const known = heard('read');
+        assert.equal(new Set([reading, unread, known].map(([words]) => words)).size, 3, 'each state of the read says so');
+        assert.deepEqual([reading, unread, known].map(([, result]) => result), ['', '', '']);
+        // A restart pending for another setting can appear on this save too.
+        const restart = t.mock.fn(() => true);
+        server.routes.set('/api/settings', (url, init) => {
+            const reply = ordinary(url, init);
+            if (init?.method !== 'POST') return reply;
+            return { ...reply, json: async () => Object.defineProperty(await reply.json(), 'restart_required', { get: restart }) };
+        });
+        await press('qa');
+        const saved = heard('saved');
+        assert.equal(restart.mock.callCount(), 0, 'Updates never reads restart_required from a settings save');
+        assert.deepEqual([saved[0] === known[0], Boolean(saved[1])], [true, true], 'the result joins the row\'s own line');
+        server.routes.set('/api/settings', (url, init = {}) => (init.method === 'POST' ? response({ saved: false, error: 'Fixed by this deployment.' }, 403) : ordinary(url, init)));
+        await press('development');
+        assert.match(heard('refused')[1], /Fixed by this deployment\./);
+    });
+}
 
 test('a channel saved while the page and the version row have answers out: nothing of the channel left returns, on the page or its closed row, and the new selection\'s reading follows', async (t) => {
     const { mount, routes, window, ws, calls } = settingsServer(t, { OUROBOROS_UPDATE_CHANNEL: 'stable' });
@@ -1761,7 +1905,6 @@ test('an accepted channel save redraws without losing the local Restart now acti
     shown(window, 'updates');
     await settle();
     dashboard.noteUpdateStatus({ ...stable, checked_at: '2026-12-05T12:01:00Z' });
-    dashboard.activateTab('costs');
     const replace = mount.querySelector('#btn-update-replace');
     const replacing = replace.fire('click');
     await settle();
@@ -1777,10 +1920,11 @@ test('an accepted channel save redraws without losing the local Restart now acti
     const action = () => mount.querySelector('#btn-update-primary').dataset.action;
     const statusReads = () => calls.filter((url) => url === '/api/update/status').length;
     assert.equal(action(), 'restart', 'the Apply reply, before any status receipt, offers Restart');
-    assert.match(tab.querySelector('[data-dashboard-answer]').textContent, /needs a restart/);
     const before = statusReads();
     await saved.fire('click', { target: qa });
+    dashboard.activateTab('costs');
     await settle();
+    assert.match(tab.querySelector('[data-dashboard-answer]').textContent, /needs a restart/);
     const pending = [action(), statusReads() - before, mount.querySelector('#updates-meta').textContent.includes('stable')];
     read.resolve(response({ update_channel: 'qa', check_ok: null, warnings: ['official_status_requires_check'],
         update_progress: { operation_id: 'update-1', result: 'restart_required' } }));
@@ -2072,7 +2216,8 @@ test('Costs › Subscriptions resumes an unfinished read when Dashboard is shown
 
     state.activePage = 'dashboard';
     window.dispatchEvent(new CustomEvent('ouro:page-shown', { detail: { page: 'dashboard' } }));
-    assert.equal(pending.length, 2, 'the page return starts one fresh read without a subtab event');
+    await settle();
+    assert.equal(pending.length, 2, 'the page return starts one fresh read as it ends, without a subtab event');
     pending[1].resolve(passive({ profiles: { profiles: [] }, quota: [] }));
     await settle();
     assert.deepEqual(doors(), ['accounts']);
@@ -2115,9 +2260,9 @@ function costsInDashboard(t, { twoPanes = false, ws = undefined } = {}) {
     return { dashboard, layers, pending, window, state, open, doors, calls, routes, costs };
 }
 
-test('Costs › Subscriptions ends its pending read when one column’s Back or a second press of Dashboard leaves Costs, and reads anew when it is opened', async (t) => {
+test('Costs › Subscriptions ends its pending read when one column’s Back leaves Costs, and reads anew when it is opened', async (t) => {
     const { dashboard, layers, pending, open, doors } = costsInDashboard(t);
-    for (const [leave, how] of [[() => layers.get('dashboard-level').onClose(), 'Back'], [() => dashboard.pressedAgain(), 'Dashboard pressed again']]) {
+    for (const how of ['Back', 'Back again']) {
         const before = pending.length;
         await open();
         await settle();
@@ -2125,7 +2270,7 @@ test('Costs › Subscriptions ends its pending read when one column’s Back or 
         assert.equal(layers.has('dashboard-level'), true, 'Costs is a level of the one column');
         const read = pending.at(-1);
         assert.equal(read.signal.aborted, false);
-        leave();
+        layers.get('dashboard-level').onClose();
         assert.equal(dashboard.page.dataset.sectionView, 'auto', `${how}: the list is back`);
         assert.equal(read.signal.aborted, true, `${how}: Costs is hidden, so its read is released as it is when another tab is chosen`);
     }
@@ -2141,7 +2286,7 @@ test('Costs › Subscriptions ends its pending read when one column’s Back or 
     dashboard.destroy();
 });
 
-test('Costs › Subscriptions reads nothing when Dashboard returns as one column’s list, and reads anew when Costs is opened', async (t) => {
+test('Costs › Subscriptions reads anew when one column’s Dashboard returns with Costs open, and nothing when it returns as its list', async (t) => {
     const { dashboard, layers, pending, window, state, open, doors } = costsInDashboard(t);
     const show = (page) => {
         state.activePage = page;
@@ -2154,11 +2299,9 @@ test('Costs › Subscriptions reads nothing when Dashboard returns as one column
     assert.equal(pending[0].signal.aborted, true, 'Chat in front releases the read');
     show('dashboard');
     await settle();
-    assert.equal(dashboard.page.dataset.sectionView, 'auto', 'one column: the list comes back, not Costs');
-    assert.equal(pending.length, 1, 'no read starts for a page that is not on screen');
-    await open();
-    await settle();
-    assert.equal(pending.length, 2, 'opening Costs reads anew, as a new showing');
+    assert.equal(dashboard.page.dataset.sectionView, 'page', 'one column: the Dashboard stands as it was left, on Costs');
+    assert.equal(layers.has('dashboard-level'), true, 'with the way back to its list');
+    assert.equal(pending.length, 2, 'and Costs reads anew, once, as a new showing');
     layers.get('dashboard-level').onClose();
     assert.equal(pending[1].signal.aborted, true, 'one column’s Back releases the read');
     show('chat');
@@ -2202,7 +2345,8 @@ test('Costs › Subscriptions resumes at once when Dashboard returns with Costs 
     assert.equal(pending[0].signal.aborted, true, 'leaving the Dashboard releases the read');
     state.activePage = 'dashboard';
     window.dispatchEvent(new CustomEvent('ouro:page-shown', { detail: { page: 'dashboard' } }));
-    assert.equal(pending.length, 2, 'the page keeps its box beside the list: the return reads at once');
+    await settle();
+    assert.equal(pending.length, 2, 'the page keeps its box beside the list: the return reads as it ends');
     assert.deepEqual(announced, ['costs'], 'and no tab was announced for it');
     pending[1].resolve(passive({ profiles: { profiles: [] }, quota: [] }));
     pending[0].resolve(passive());
@@ -2215,9 +2359,7 @@ test('Costs › Subscriptions keeps its read while its page is on screen and end
     const two = costsInDashboard(t, { twoPanes: true });
     two.dashboard.activateTab('costs');
     await settle();
-    two.dashboard.pressedAgain();
     assert.equal(two.pending.length, 1);
-    assert.equal(two.pending[0].signal.aborted, false, 'beside its list the page keeps its box: nothing is hidden');
     two.window.dispatchEvent(new CustomEvent('ouro:dashboard-subtab-hidden', { detail: { tab: 'logs' } }));
     assert.equal(two.pending[0].signal.aborted, false, 'another tab’s page hidden is not Costs’ page');
     two.window.dispatchEvent(new CustomEvent('ouro:dashboard-subtab-hidden', { detail: { tab: 'costs' } }));
@@ -2226,24 +2368,19 @@ test('Costs › Subscriptions keeps its read while its page is on screen and end
 });
 
 test('a Dashboard page that loses its box while the Dashboard stays is announced hidden, once, and never when the Dashboard itself is left', async (t) => {
-    const { dashboard, window, state, pending } = costsInDashboard(t, { twoPanes: true });
+    const { dashboard, layers, window, state, pending } = costsInDashboard(t);
     const hidden = [];
     window.addEventListener('ouro:dashboard-subtab-hidden', (event) => hidden.push(event.detail.tab));
-    const pane = dashboard.page.querySelector('.dashboard-panels');
-    let box = true;
-    pane.getClientRects = () => (box ? [{ width: 390 }] : []);
     dashboard.activateTab('costs');
     await settle();
     assert.deepEqual(hidden, [], 'a page with its box is not hidden');
-    box = false;  // the window narrowed to one column: the open page loses the pane beside the list
-    dashboard.pressedAgain();
-    dashboard.pressedAgain();
+    layers.get('dashboard-level').onClose();  // one column's Back: the list takes the page's place
+    dashboard.setControls('logs', new NodeStub());  // any later repaint of the list
     assert.deepEqual(hidden, ['costs'], 'announced once, for the page that was open');
     assert.equal(pending[0].signal.aborted, true);
-    box = true;
-    dashboard.pressedAgain();
+    dashboard.activateTab('costs');
+    dashboard.page.querySelector('.dashboard-panels').getClientRects = () => [];
     state.activePage = 'chat';
-    box = false;
     window.dispatchEvent(new CustomEvent('ouro:page-shown', { detail: { page: 'chat' } }));
     assert.deepEqual(hidden, ['costs'], 'leaving the Dashboard is the page event’s to announce');
     dashboard.destroy();
@@ -2394,6 +2531,28 @@ test('Costs ends its reads when the window narrows to one column and reads anew 
     dashboard.destroy();
 });
 
+test('another place that opens has nothing of the Dashboard measured, which would lay the whole app out inside the press', async (t) => {
+    const { dashboard, state, window, open } = costsInDashboard(t, { twoPanes: true });
+    await open();
+    const measured = [];
+    for (const [name, box] of [['page', dashboard.page], ['panes', dashboard.page.querySelector('.dashboard-panels')]]) {
+        for (const ask of ['getClientRects', 'getBoundingClientRect']) {
+            const own = box[ask];
+            box[ask] = (...args) => { measured.push(`${name}.${ask}`); return own?.apply(box, args) ?? { width: 0 }; };
+        }
+    }
+    const show = (page) => {
+        state.activePage = page;
+        window.dispatchEvent(new CustomEvent('ouro:page-shown', { detail: { page } }));
+    };
+    show('files');
+    assert.deepEqual(measured, [], 'Files opens and the Dashboard asks for no box');
+    show('dashboard');
+    assert.ok(measured.length, 'its own opening asks whether its page stands beside the list');
+    await settle();
+    dashboard.destroy();
+});
+
 test('Costs reads nothing for a setting saved while its page is not drawn, its own rows’ late saves included, and reads what each moves when it is', async (t) => {
     const { dashboard, calls, window, open } = costsInDashboard(t);
     const base = calls.length;
@@ -2521,8 +2680,8 @@ test('Costs gives back what it took when its owner destroys it: its socket, its 
 
 test('the app that mounts Costs destroys it with its other pages when the window goes', () => {
     const app = readFileSync(new URL('../app.js', import.meta.url), 'utf8');
-    assert.ok(/const costs = initCosts\(\{ \.\.\.ctx, mount: document\.getElementById\('dashboard-panel-costs'\), setControls: dashboardControls\.setControls, onTabAnswer: tabAnswer\('costs'\) \}\);/.test(app),
-        'the owner keeps what initCosts answers, and hands it the band as it hands Logs');
+    assert.ok(/const costs = initCostsPage\(\{ \.\.\.ctx, layers, mount: document\.getElementById\('dashboard-panel-costs'\), setControls: dashboardControls\.setControls, onTabAnswer: tabAnswer\('costs'\) \}\);/.test(app),
+        'the owner keeps what initCostsPage answers, and hands it the band as it hands Logs');
     assert.ok(/costs\.destroy\(\);/.test(app.slice(app.indexOf("window.addEventListener('pagehide'"))), 'and gives it back where the other pages are');
 });
 
@@ -3063,7 +3222,7 @@ test('in a wide window the Dashboard holds its list beside a page; an engine wit
         return { dashboard, layers };
     };
     const wide = start(true);
-    assert.equal(wide.dashboard.page.dataset.sectionView, 'auto', 'two panes: a page stands beside the list at once');
+    assert.equal(wide.dashboard.page.dataset.sectionView, 'page', 'two panes: a page stands beside the list at once');
     assert.equal(wide.dashboard.page.querySelector('.app-page-header').hasAttribute('data-controls'), false, 'a pane named by its row puts nothing in the band');
     assert.equal(wide.dashboard.page.querySelector('[data-dashboard-lead-name]').tagName.toLowerCase(), 'h2', 'the pane keeps its accessible heading');
     wide.dashboard.activateTab('costs');
@@ -3094,7 +3253,7 @@ test('the Dashboard lists Activity first and opens on it, and Activity and Logs 
     assert.deepEqual(tabs(fresh).slice(0, 2).map((row) => row.dataset.dashboardTab), ['activity', 'logs']);
     assert.equal(chosen(fresh), 'activity');
     const words = said(fresh);
-    assert.deepEqual([words.activity, words.logs], ['Running, queued and scheduled work', 'Recorded events and errors'],
+    assert.deepEqual([words.activity, words.logs], ['Running, queued and scheduled work', 'Events, model requests and memory'],
         'a page whose row knows no answer says what it holds');
     assert.deepEqual([words.costs, words.storage], ['', ''], 'a page with neither an answer known nor a purpose says nothing');
     assert.deepEqual(marked(fresh), ['activity', 'logs'], 'a purpose is said through tr(): the overlay leaves it alone');
@@ -3134,13 +3293,14 @@ test('reopening the selected Dashboard row announces its page after the one-colu
     const content = new NodeStub(); content.id = 'content'; mount.appendChild(content);
     window.CSS = { supports: () => false };
     const state = { activePage: 'dashboard', dashboardActiveSubtab: 'logs' };
-    const dashboard = initDashboard({ state });
+    const layers = new Map();
+    const dashboard = initDashboard({ state, layers: { push: (layer) => layers.set(layer.id, layer), remove: (id) => layers.delete(id) } });
     const shown = [];
     window.addEventListener('ouro:dashboard-subtab-shown', (event) => shown.push([event.detail.tab, dashboard.page.dataset.sectionView]));
     const list = dashboard.page.querySelector('.dashboard-tabs');
     const row = list.querySelector('[data-dashboard-tab="logs"]');
     await list.fire('click', { target: row, preventDefault() {} });
-    dashboard.pressedAgain();
+    layers.get('dashboard-level').onClose();
     await list.fire('click', { target: row, preventDefault() {} });
     assert.deepEqual(shown, [['logs', 'page'], ['logs', 'page']], 'each reopening restores the same selected reader while visible');
     dashboard.destroy();
@@ -3162,7 +3322,7 @@ test('a root font that moves the two panes\' 40rem repaints the Dashboard: the p
     const stack = new Map();
     const dashboard = initDashboard({ state, layers: { push: layer => stack.set(layer.id, layer), remove: id => stack.delete(id) } });
     const said = () => [dashboard.page.dataset.sectionView, [...stack.keys()], stack.get('dashboard-level')?.back.label];
-    assert.equal(dashboard.page.dataset.sectionView, 'auto', '735 px hold the list beside a page at 16 px');
+    assert.equal(dashboard.page.dataset.sectionView, 'page', '735 px hold the list beside a page at 16 px');
     dashboard.activateTab('costs');
     assert.deepEqual(said(), ['page', [], undefined], 'a page chosen beside the list has no Back: the list is the way to it');
     // The browser's font grows to 20 px: 40rem is 800 px, so the sheets draw one column while the box keeps its width.
@@ -3214,7 +3374,7 @@ test('a page that gains its box as one column widens to two is announced shown, 
     } finally { dashboard.destroy(); }
 });
 
-test('a page explicitly chosen beside the Dashboard list survives narrowing, while the automatic landing returns to the list', async (t) => {
+test('a page beside the Dashboard list survives narrowing, chosen or only opened on; one column\'s Back returns to the list', async (t) => {
     for (const gesture of ['same row', 'another row', 'keyboard']) await t.test(gesture, async (sub) => {
         const { mount, window, document } = setup(sub);
         const content = new NodeStub(); content.id = 'content'; mount.append(content);
@@ -3233,7 +3393,8 @@ test('a page explicitly chosen beside the Dashboard list survives narrowing, whi
             const rows = list.querySelectorAll('[data-dashboard-tab]');
             const resize = value => { width = value; observers.forEach(fn => fn([{ target: dashboard.page }])); };
             resize(390);
-            assert.deepEqual([dashboard.page.dataset.sectionView, layers.size], ['auto', 0], 'automatic landing has not chosen a page');
+            assert.deepEqual([dashboard.page.dataset.sectionView, [...layers.keys()]], ['page', ['dashboard-level']], 'the page it opened on stays');
+            layers.get('dashboard-level').onClose();
             // In one column the arrow keys move along the list; only a press (or the keyboard beside it) chooses a page.
             await list.fire('keydown', { target: rows[0], key: 'ArrowDown', preventDefault() {} });
             assert.deepEqual([state.dashboardActiveSubtab, dashboard.page.dataset.sectionView, layers.size], [rows[1].dataset.dashboardTab, 'auto', 0]);

@@ -1,8 +1,7 @@
-"""Projects gateway handlers (multi-project, v6.32.0).
+"""Project rooms, folder browsing and conversion from a task.
 
-Thin transport over ``ouroboros.projects_registry`` — list/create plus the
-per-project chat id the UI needs to open a project thread. No business logic
-here (Gateway Boundary rule).
+The gateway gathers the task's opening and title evidence for conversion.
+``project_folders`` finds rooms by folder and ``project_sources`` owns the picker boundary.
 """
 
 from __future__ import annotations
@@ -165,19 +164,23 @@ async def api_projects_list(request: Request) -> JSONResponse:
     try:
         from ouroboros.project_facts import explicit_project_id_ok
         from ouroboros.projects_registry import list_sidebar_projects, projects_summary
+        from ouroboros.tools.vision_media_recipient import own_recipient
 
         drive_root = request_drive_root(request)
         query = request.query_params
         scope = request_profile_scope(request)  # the data profile every answer read, as history names it (#3294)
         named = {"profile_scope": scope} if scope else {}
+
+        def addressed(**address):
+            rows = projects_summary(drive_root, by_message=True, **address)
+            return {"projects": rows, **(own_recipient(rows[0].get("model_choice")) if rows else {}), **named}
+
         if "chat_id" in query:
-            projects = await run_in_threadpool(projects_summary, drive_root, chat_id=query["chat_id"], by_message=True)
-            return JSONResponse({"projects": projects, **named})
+            return JSONResponse(await run_in_threadpool(addressed, chat_id=query["chat_id"]))
         if "id" in query:
             if not explicit_project_id_ok(query["id"]):
                 return JSONResponse({"projects": [], **named})
-            projects = await run_in_threadpool(projects_summary, drive_root, project_id=query["id"], by_message=True)
-            return JSONResponse({"projects": projects, **named})
+            return JSONResponse(await run_in_threadpool(addressed, project_id=query["id"]))
         # The plain list stays capped; `all=1` names the complete list (every active and deleting Project) and whether
         # the registry read behind its rows covered every row: a row it could not read is missing, never absent, and a
         # missing registry proves no Project absent unless the root never had one (a client erases saved words by it).
@@ -195,6 +198,110 @@ async def api_projects_list(request: Request) -> JSONResponse:
         return json_exception(exc)
 
 
+async def api_projects_page(request: Request) -> JSONResponse:
+    """Keep decoding, the catalogue read and response encoding off the server loop."""
+    raw = await request.body()
+
+    def read():
+        import json
+
+        from ouroboros.gateway.client_contracts import ProjectPageRequest
+        from ouroboros.gateway.schema import validate_ingress
+        from ouroboros.project_pages import InvalidProjectPage, ProjectCatalogChanged, project_page
+
+        try:
+            body = json.loads(raw)
+        except (ValueError, RecursionError):
+            return json_error("Expected a JSON object.", 400)
+        if errors := validate_ingress(body, ProjectPageRequest):
+            return json_error(errors[0], 400)
+        try:
+            page = project_page(request_drive_root(request), mode=body["mode"], query=body.get("query", ""),
+                                after=body.get("after"), limit=body.get("limit"), keep=body.get("keep", ()))
+            if scope := request_profile_scope(request):
+                page["profile_scope"] = scope
+            return UTF8JSONResponse(page)
+        except InvalidProjectPage as exc:
+            return json_error(str(exc), 400)
+        except ProjectCatalogChanged:
+            return json_error("Projects changed. Start again from the first page.", 409,
+                              error_code="project_catalog_changed")
+        except Exception:
+            log.warning("Project page unavailable", exc_info=True)
+            return json_error("Could not read Projects.", 503)
+
+    return await run_in_threadpool(read)
+
+
+_NO_STORE = {"Cache-Control": "no-store"}
+
+
+async def api_projects_resolve_folder(request: Request) -> JSONResponse:
+    """Look up a local folder without sending its path in a URL or returning the whole registry."""
+    from ouroboros.server_auth import RECALL_PEER, recall_peer_admitted
+    from ouroboros.server_web import TELEGRAM_MINIAPP_HEADER
+
+    scope = request.scope
+    # The Mini App proxy strips forwarding headers and sets its own mark.
+    if (scope.get(RECALL_PEER) is not True or not recall_peer_admitted(scope) or "ouroboros_caller" in scope
+            or TELEGRAM_MINIAPP_HEADER in request.headers or "via" in request.headers):
+        return JSONResponse({"error": "Use a direct connection from this computer."}, 403, headers=_NO_STORE)
+    types = request.headers.getlist("content-type")
+    if (scope.get("query_string") or len(types) != 1
+            or types[0].partition(";")[0].strip().lower() != "application/json"):
+        return JSONResponse({"error": "Send the path in an application/json body only."}, 400, headers=_NO_STORE)
+    root, profile = request_drive_root(request), request_profile_scope(request)
+    return await run_in_threadpool(_resolve_project_folder, root, profile, await request.body())
+
+
+def _folder_lookup_path(raw: bytes) -> str:
+    """One unambiguous path. Do not trim or resolve it on the way to the folder reader."""
+    import json
+    import pathlib
+
+    from ouroboros.gateway.project_folder_contracts import ProjectFolderResolveRequest
+    from ouroboros.gateway.schema import validate_ingress
+
+    def unique_fields(pairs):
+        fields = dict(pairs)
+        if len(fields) != len(pairs):
+            raise ValueError("duplicate request field")
+        return fields
+
+    def invalid_constant(_value):
+        raise ValueError("invalid JSON number")
+
+    body = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_fields, parse_constant=invalid_constant)
+    if validate_ingress(body, ProjectFolderResolveRequest):
+        raise ValueError("missing or invalid path")
+    path = body["path"]
+    if b"\0" in path.encode("utf-8") or not pathlib.PurePath(path).is_absolute():
+        raise ValueError("invalid absolute path")
+    return path
+
+
+def _resolve_project_folder(root, profile: str, raw: bytes) -> JSONResponse:
+    """Keep policy, parsing, file identity checks and even a large tie's JSON off the HTTP loop."""
+    from ouroboros import project_folders, work_domain
+
+    try:
+        path = _folder_lookup_path(raw)
+    except (ValueError, RecursionError):
+        return JSONResponse({"error": "Send one absolute path as a JSON string in the path field."},
+                            400, headers=_NO_STORE)
+    try:
+        result = project_folders.resolve_folder(root, path)
+        return UTF8JSONResponse({**result, **({"profile_scope": profile} if profile else {})}, headers=_NO_STORE)
+    except project_folders.NotAFolder as exc:
+        return JSONResponse({"error": str(exc)}, 400, headers=_NO_STORE)
+    except work_domain.WorkDomainRefused:
+        return JSONResponse({"error": "Use a direct path within the deployment's allowed Project folders."},
+                            403, headers=_NO_STORE)
+    except (OSError, ValueError, RuntimeError, OverflowError):
+        return JSONResponse({"error": "Could not complete the Project folder lookup.",
+                             "reason_code": "projects_unreadable"}, 503, headers=_NO_STORE)
+
+
 async def _new_room_settings() -> dict | JSONResponse:
     """A new room's one settings read, before anything is made or paid for it (a clone, its naming), or the refusal."""
     from ouroboros import config
@@ -206,6 +313,19 @@ async def _new_room_settings() -> dict | JSONResponse:
         return JSONResponse({"error": "Settings exist but could not be read, so this project was not created and nothing "
                                       "else was changed. Repair the settings file, then try again.",
                              "error_code": "settings_unreadable"}, status_code=409)
+
+
+def _answered_row(entry: dict) -> dict:
+    """A registry row as a client reads it: its tier as new work asks it now, without the place it was chosen on."""
+    from ouroboros.composer_cognition import project_processing_fields
+
+    row = {key: value for key, value in entry.items() if not key.startswith("processing_") or key == "processing_choice_cleared"}
+    return {**row, **project_processing_fields(entry)}
+
+
+def _explicit_id(body: dict) -> str:
+    """The ID a request names by either alias; a blank one names none."""
+    return str(body.get("id") or "").strip() or str(body.get("project_id") or "").strip()
 
 
 async def api_projects_create(request: Request) -> JSONResponse:
@@ -220,8 +340,10 @@ async def api_projects_create(request: Request) -> JSONResponse:
     - ``no_folder``   record the choice to keep none (``project_sources``);
     - none of these   a file-less project whose first promoted task provisions one.
 
-    An explicit source conflicts (409) with a reserved id, including a room registered
-    while this request was preparing its folder. A source-less active repeat is a lookup.
+    A name means an active room now so titled at an id derived from it, else a new room; an explicit
+    id means only itself. An explicit source conflicts (409) with an existing room or a reserved id,
+    including a room registered while this request was preparing its folder. A source-less
+    active repeat is a lookup.
     ``provenance`` (attached|cloned|genesis|none) + ``clone_url`` are recorded as
     historical facts; ``trusted_at`` is stamped automatically for attach/clone
     (the notification trust model — attaching IS the owner's explicit grant).
@@ -229,15 +351,11 @@ async def api_projects_create(request: Request) -> JSONResponse:
     try:
         import asyncio
 
-        from ouroboros.project_facts import (
-            explicit_project_id_ok,
-            project_id_from_display_name,
-            sanitize_project_id,
-        )
+        from ouroboros.project_admission import named_project_view
+        from ouroboros.project_facts import explicit_project_id_ok
         from ouroboros.projects_registry import (
             PROJECT_NAME_MAX,
             create_project,
-            get_project,
             project_admission_view,
             update_project,
         )
@@ -264,17 +382,13 @@ async def api_projects_create(request: Request) -> JSONResponse:
                 {"error": f"name must be <= {PROJECT_NAME_MAX} characters"},
                 status_code=400,
             )
-        raw_id = str(body.get("id") or body.get("project_id") or "").strip()
+        raw_id = _explicit_id(body)
         if raw_id and not explicit_project_id_ok(raw_id):
             return JSONResponse(
                 {"error": f"id {raw_id!r} is not filesystem-clean (lowercase alphanumeric/_/-/., <=64 chars)"},
                 status_code=400,
             )
-        if not raw_id:
-            # Name-only creation (the New Project dialog): derive a clean id; a
-            # non-ASCII display name falls back to a deterministic hash id.
-            raw_id = project_id_from_display_name(name)
-        if not raw_id:
+        if not raw_id and not name:
             return JSONResponse({"error": "id or name is required"}, status_code=400)
         attach_path = str(body.get("path") or "")
         init_git = body.get("init_git") is True
@@ -289,30 +403,27 @@ async def api_projects_create(request: Request) -> JSONResponse:
             )
         drive_root = request_drive_root(request)
         repo_dir = request_repo_dir(request)
-        pid = sanitize_project_id(raw_id)
-
-        def _project_exists(prepared: str = "") -> JSONResponse:
-            return JSONResponse(
-                {
-                    "error": (
-                        f"project {pid!r} already exists"
-                        " — pick another name/id (re-sourcing an existing project is not supported)"
-                        + (f". The prepared folder remains at {prepared}." if prepared else "")
-                    ),
-                    "error_code": "project_exists",
-                },
-                status_code=409,
-            )
-
-        creation_basis = None
-        if source_count:
-            # Observe reservations before preparing a source, then compare under the registry writer lock.
-            creation_basis = await run_in_threadpool(project_admission_view, drive_root, pid, allow_unregistered=True)
-            if creation_basis["project"] is not None:  # deleting and tombstoned ids are reserved too
-                return _project_exists()
-            existing = None
+        # Choose the identity before preparing any source.
+        if raw_id:
+            view = await run_in_threadpool(project_admission_view, drive_root, raw_id, allow_unregistered=True)
         else:
-            existing = await run_in_threadpool(get_project, drive_root, pid, strict=True)
+            view = await run_in_threadpool(named_project_view, drive_root, name, include_name=True)
+        pid, existing = view["project_id"], view["project"]
+        existing_name = view.pop("project_name", pid)
+
+        def _project_exists(prepared: str = "", error: str = "", *, actual_name: str = existing_name) -> JSONResponse:
+            error = error or (f"project {pid if raw_id else actual_name!r} already exists"
+                              " — pick another name/id (re-sourcing an existing project is not supported).")
+            return JSONResponse({"error": error + (f" The prepared folder remains at {prepared}." if prepared else ""),
+                                 "error_code": "project_exists"}, status_code=409)
+
+        # Only an explicit id is refused for its lifecycle: a name moves past these rooms.
+        reserved = f"ID {pid!r} stays with a deleting or deleted project. Create the project by name, without an ID."
+        if existing and existing["lifecycle"] != "active":
+            return _project_exists(error=reserved)
+        if existing and source_count:
+            return _project_exists()
+        creation_basis = view if source_count else None  # compare under the registry writer lock
         settings = None if existing else await _new_room_settings()
         if isinstance(settings, JSONResponse):
             return settings
@@ -358,7 +469,7 @@ async def api_projects_create(request: Request) -> JSONResponse:
             from ouroboros.project_sources import clone_project_repo
 
             cloned, code, detail = await asyncio.to_thread(
-                clone_project_repo, git_url, raw_id, drive_root=drive_root, system_repo_dir=repo_dir,
+                clone_project_repo, git_url, pid, drive_root=drive_root, system_repo_dir=repo_dir,
             )
             if code:
                 status = 401 if code == "auth_required" else 400
@@ -389,14 +500,29 @@ async def api_projects_create(request: Request) -> JSONResponse:
                            if source == "cloned" else {})
             try:
                 entry = create_project(drive_root, pid, name=name, working_dir=folder, origin="owner_ui",
-                                       settings=settings, admission_basis=creation_basis, **clone_facts)
-            except ProjectAdmissionError:
-                return _project_exists(prepared)
+                                       settings=settings, admission_basis=creation_basis,
+                                       chosen_from="" if raw_id else name, **clone_facts)
+            except ProjectAdmissionError as exc:
+                if raw_id and exc.lifecycle:
+                    return _project_exists(prepared, reserved)
+                if source_count and exc.reason == "project_routing_fence_changed":
+                    # Only a confirmed active match warrants advice about re-sourcing.
+                    try:
+                        current = project_admission_view(drive_root, pid, allow_unregistered=True,
+                                                         chosen_from="" if raw_id else name, include_name=not raw_id)
+                    except (OSError, RuntimeError, ValueError):
+                        pass  # wording is optional; the prepared folder still needs to be named
+                    else:
+                        if current["project"] and current["project"]["lifecycle"] == "active":
+                            return _project_exists(prepared, actual_name=current.get("project_name", pid))
+                return _project_exists(prepared, f"project {pid if raw_id else name!r} changed while it was "
+                                                  "being created. Try again.")
             if source_count and not entry.get("created"):
-                return _project_exists(prepared)  # another request registered first; its folder stands
+                # Another request registered first; its folder and name stand.
+                return _project_exists(prepared, actual_name=entry.get("name") or pid)
             if not entry["created"]:
                 # A source-less replay returns the existing folder and historical source unchanged.
-                return JSONResponse({"project": entry})
+                return JSONResponse({"project": _answered_row(entry)})
             stamped = entry
             if not clone_facts:
                 # A concurrent folder choice stands: bind a source stamp to this row, or fill only blanks.
@@ -415,7 +541,7 @@ async def api_projects_create(request: Request) -> JSONResponse:
                                                   "See its Working folder…"
                                                   + (f" The prepared folder remains at {prepared}." if prepared else ""),
                                          "reason_code": exc.reason}, status_code=409)
-            payload: dict = {"project": {**(stamped or entry), "created": entry["created"]}}
+            payload: dict = {"project": {**_answered_row(stamped or entry), "created": entry["created"]}}
             if init_git_warnings:
                 from ouroboros.utils import append_jsonl
                 payload["init_git_warnings"] = init_git_warnings
@@ -481,7 +607,7 @@ async def api_project_update(request: Request) -> JSONResponse:
         entry = await run_sync_to_completion(save)
         if entry is None:
             return JSONResponse({"error": "project is no longer active"}, status_code=409)
-        return JSONResponse({"project": entry})
+        return JSONResponse({"project": await run_in_threadpool(_answered_row, entry)})
     except Exception as exc:
         return json_exception(exc)
 
@@ -717,7 +843,7 @@ async def api_project_from_task(request: Request) -> JSONResponse:
         task_id = str(body.get("task_id") or "").strip()
         if not task_id:
             return JSONResponse({"error": "task_id is required"}, status_code=400)
-        raw_id = str(body.get("id") or body.get("project_id") or "").strip()
+        raw_id = _explicit_id(body)
         if raw_id and not explicit_project_id_ok(raw_id):
             return JSONResponse(
                 {"error": f"id {raw_id!r} is not filesystem-clean (lowercase alphanumeric/_/-/., <=64 chars)"},
@@ -754,7 +880,7 @@ async def api_project_from_task(request: Request) -> JSONResponse:
         )
         if outcome["project"].get("created"):
             await run_in_threadpool(_emit_naming_reason, drive_root, task_id, project_name, reason)
-        return JSONResponse(outcome)
+        return JSONResponse({**outcome, "project": await run_in_threadpool(_answered_row, outcome["project"])})
     except ProjectAdmissionError as exc:
         return JSONResponse({"error": str(exc), "reason_code": exc.reason}, status_code=409)
     except Exception as exc:
@@ -769,4 +895,6 @@ __all__ = [
     "api_project_update",
     "api_projects_create",
     "api_projects_list",
+    "api_projects_page",
+    "api_projects_resolve_folder",
 ]

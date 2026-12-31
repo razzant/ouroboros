@@ -55,6 +55,8 @@
             },
             "diagnostic": "",
             "diagnostics": [],
+            "fast": {},
+            "processing_revisions": {},
             "source": "configured"
           },
           "effects": {
@@ -430,6 +432,46 @@
                 "providerCopy": "OpenAI is present, so the next step prefills OpenAI's own model ids."
               },
               "openai-compatible": {
+                "kimiEffort": {
+                  "profiles": {
+                    "kimi-code": {
+                      "adjustable": [
+                        "k3.1-pro",
+                        "k3.1-pro-highspeed",
+                        "k3",
+                        "k3-256k",
+                        "kimi-for-coding"
+                      ],
+                      "default": "adjustable",
+                      "fixed": [
+                        "kimi-for-coding-highspeed"
+                      ]
+                    },
+                    "kimi-payg": {
+                      "adjustable": [
+                        "kimi-k3",
+                        "kimi-k3.1-pro",
+                        "kimi-k3.1-pro-highspeed"
+                      ],
+                      "default": "generic",
+                      "fixed": [
+                        "kimi-k2.6",
+                        "kimi-k2.7-code",
+                        "kimi-k2.7-code-highspeed"
+                      ]
+                    }
+                  },
+                  "tiers": {
+                    "high": "high",
+                    "low": "low",
+                    "max": "max",
+                    "medium": "high",
+                    "minimal": "low",
+                    "none": "low",
+                    "ultra": "max",
+                    "xhigh": "max"
+                  }
+                },
                 "label": "OpenAI-compatible endpoint",
                 "modelCopy": "OpenAI-compatible endpoint detected. Choose the OpenAI-compatible endpoint as the source and enter the model names your server exposes. The model list is whatever your server supports.",
                 "providerCopy": "An OpenAI-compatible base URL is configured. Enter the model names your server exposes in the next step."
@@ -478,67 +520,43 @@
             "scopedModelCatalogs": true,
             "steps": [
               {
-                "copy": "Connect Codex to start without an API key, or add an API key or local model. The same account can serve models and agents.",
-                "footer": "Add more subscriptions or API access later in Settings → Accounts and keys.",
+                "copy": "One plan, one API key or a local model is enough to start.",
+                "footer": "",
                 "id": "accounts",
-                "railCopy": "Subscriptions + API",
-                "railTitle": "Accounts",
-                "title": "Connect your accounts"
+                "railCopy": "",
+                "railTitle": "Sign in",
+                "title": "Sign in"
               },
               {
-                "copy": "Review the visible model defaults derived from your current setup, then edit anything you want before launch.",
-                "footer": "Each slot names its source. OpenRouter stays the source for ids such as openai/gpt-5.6-terra; a provider's own key routes that slot straight to the provider.",
-                "id": "models",
-                "railCopy": "model slots",
-                "railTitle": "Models",
-                "title": "Choose models"
-              },
-              {
-                "copy": "Choose how much access Ouroboros gets.",
-                "footer": "",
-                "id": "review_mode",
-                "railCopy": "Reach",
-                "railTitle": "Access",
-                "title": "Choose access"
-              },
-              {
-                "copy": "",
-                "footer": "",
-                "id": "consciousness",
-                "railCopy": "When it acts",
-                "railTitle": "Consciousness",
-                "title": "Consciousness"
-              },
-              {
-                "copy": "Ouroboros starts with the ticked skills; clear any you do not want.",
+                "copy": "Connect your phone, and untick what you don’t need.",
                 "footer": "Add or remove skills any time in Extensions.",
                 "id": "skills",
-                "railCopy": "What it can do",
+                "railCopy": "",
                 "railTitle": "Skills",
-                "title": "Skills"
+                "title": "What I start with"
               },
               {
-                "copy": "Review subscription quotas and API spending limits.",
+                "copy": "Already set. Change anything, now or later.",
                 "footer": "",
                 "id": "budget",
-                "railCopy": "Quota + API budget",
+                "railCopy": "",
                 "railTitle": "Limits",
-                "title": "Review limits"
+                "title": "How much may I do?"
               },
               {
-                "copy": "Check your choices. Start Ouroboros saves them.",
-                "footer": "The same onboarding values remain editable later in Settings.",
+                "copy": "Change any line, or start.",
+                "footer": "",
                 "id": "summary",
-                "railCopy": "Final check",
+                "railCopy": "",
                 "railTitle": "Review",
-                "title": "Review before launch"
+                "title": "This is how I’ll work."
               }
             ],
             "subscriptionFields": [
               {
                 "id": "subscriptions-connected",
                 "label": "Agent subscription connected",
-                "note": "Set by the wizard when at least one agent account was signed in during onboarding. The server re-reads the live account state before applying anything.",
+                "note": "Set when at least one connected program remains after individual omissions. Setup verifies the included subscriptions unless all agent defaults are skipped.",
                 "payloadKey": "subscriptionsConnected"
               },
               {
@@ -546,6 +564,18 @@
                 "label": "Finish without agent defaults",
                 "note": "Completes onboarding without moving reviewers and subagents onto the connected subscriptions. Everything stays editable in Settings afterwards.",
                 "payloadKey": "skipSubscriptionPresets"
+              },
+              {
+                "id": "skip-subscription-presets-for",
+                "label": "Programs left out",
+                "note": "List the program IDs to omit from suggestions in Preview and Start. Their accounts stay signed in.",
+                "payloadKey": "skipSubscriptionPresetsFor"
+              },
+              {
+                "id": "generated-subagents",
+                "label": "Generated agents",
+                "note": "Set only on Start with an untouched generated list. Setup checks that the included subscription models are still available.",
+                "payloadKey": "generatedSubagents"
               }
             ],
             "version": 1
@@ -555,7 +585,7 @@
             "OUROBOROS_MAX_ACTIVE_SUBAGENTS_PER_ROOT": "f50e91a9869ca40c5085b17e",
             "OUROBOROS_MAX_SUBAGENT_DEPTH": "f50e91a9869ca40c5085b17e",
             "OUROBOROS_RUNTIME_MODE": "f50e91a9869ca40c5085b17e",
-            "OUROBOROS_SUBAGENTS": "d19549fbe00b450ad2376696"
+            "OUROBOROS_SUBAGENTS": "ba8709afb7e62f031c421144.50b15f038b208116692d53b5"
           }
         }
       }
@@ -607,6 +637,8 @@
             },
             "diagnostic": "",
             "diagnostics": [],
+            "fast": {},
+            "processing_revisions": {},
             "source": "configured"
           },
           "effects": {
@@ -982,6 +1014,46 @@
                 "providerCopy": "OpenAI is present, so the next step prefills OpenAI's own model ids."
               },
               "openai-compatible": {
+                "kimiEffort": {
+                  "profiles": {
+                    "kimi-code": {
+                      "adjustable": [
+                        "k3.1-pro",
+                        "k3.1-pro-highspeed",
+                        "k3",
+                        "k3-256k",
+                        "kimi-for-coding"
+                      ],
+                      "default": "adjustable",
+                      "fixed": [
+                        "kimi-for-coding-highspeed"
+                      ]
+                    },
+                    "kimi-payg": {
+                      "adjustable": [
+                        "kimi-k3",
+                        "kimi-k3.1-pro",
+                        "kimi-k3.1-pro-highspeed"
+                      ],
+                      "default": "generic",
+                      "fixed": [
+                        "kimi-k2.6",
+                        "kimi-k2.7-code",
+                        "kimi-k2.7-code-highspeed"
+                      ]
+                    }
+                  },
+                  "tiers": {
+                    "high": "high",
+                    "low": "low",
+                    "max": "max",
+                    "medium": "high",
+                    "minimal": "low",
+                    "none": "low",
+                    "ultra": "max",
+                    "xhigh": "max"
+                  }
+                },
                 "label": "OpenAI-compatible endpoint",
                 "modelCopy": "OpenAI-compatible endpoint detected. Choose the OpenAI-compatible endpoint as the source and enter the model names your server exposes. The model list is whatever your server supports.",
                 "providerCopy": "An OpenAI-compatible base URL is configured. Enter the model names your server exposes in the next step."
@@ -1030,67 +1102,43 @@
             "scopedModelCatalogs": true,
             "steps": [
               {
-                "copy": "Connect Codex to start without an API key, or add an API key or local model. The same account can serve models and agents.",
-                "footer": "Add more subscriptions or API access later in Settings → Accounts and keys.",
+                "copy": "One plan, one API key or a local model is enough to start.",
+                "footer": "",
                 "id": "accounts",
-                "railCopy": "Subscriptions + API",
-                "railTitle": "Accounts",
-                "title": "Connect your accounts"
+                "railCopy": "",
+                "railTitle": "Sign in",
+                "title": "Sign in"
               },
               {
-                "copy": "Review the visible model defaults derived from your current setup, then edit anything you want before launch.",
-                "footer": "Each slot names its source. OpenRouter stays the source for ids such as openai/gpt-5.6-terra; a provider's own key routes that slot straight to the provider.",
-                "id": "models",
-                "railCopy": "model slots",
-                "railTitle": "Models",
-                "title": "Choose models"
-              },
-              {
-                "copy": "Choose how much access Ouroboros gets.",
-                "footer": "",
-                "id": "review_mode",
-                "railCopy": "Reach",
-                "railTitle": "Access",
-                "title": "Choose access"
-              },
-              {
-                "copy": "",
-                "footer": "",
-                "id": "consciousness",
-                "railCopy": "When it acts",
-                "railTitle": "Consciousness",
-                "title": "Consciousness"
-              },
-              {
-                "copy": "Ouroboros starts with the ticked skills; clear any you do not want.",
+                "copy": "Connect your phone, and untick what you don’t need.",
                 "footer": "Add or remove skills any time in Extensions.",
                 "id": "skills",
-                "railCopy": "What it can do",
+                "railCopy": "",
                 "railTitle": "Skills",
-                "title": "Skills"
+                "title": "What I start with"
               },
               {
-                "copy": "Review subscription quotas and API spending limits.",
+                "copy": "Already set. Change anything, now or later.",
                 "footer": "",
                 "id": "budget",
-                "railCopy": "Quota + API budget",
+                "railCopy": "",
                 "railTitle": "Limits",
-                "title": "Review limits"
+                "title": "How much may I do?"
               },
               {
-                "copy": "Check your choices. Start Ouroboros saves them.",
-                "footer": "The same onboarding values remain editable later in Settings.",
+                "copy": "Change any line, or start.",
+                "footer": "",
                 "id": "summary",
-                "railCopy": "Final check",
+                "railCopy": "",
                 "railTitle": "Review",
-                "title": "Review before launch"
+                "title": "This is how I’ll work."
               }
             ],
             "subscriptionFields": [
               {
                 "id": "subscriptions-connected",
                 "label": "Agent subscription connected",
-                "note": "Set by the wizard when at least one agent account was signed in during onboarding. The server re-reads the live account state before applying anything.",
+                "note": "Set when at least one connected program remains after individual omissions. Setup verifies the included subscriptions unless all agent defaults are skipped.",
                 "payloadKey": "subscriptionsConnected"
               },
               {
@@ -1098,6 +1146,18 @@
                 "label": "Finish without agent defaults",
                 "note": "Completes onboarding without moving reviewers and subagents onto the connected subscriptions. Everything stays editable in Settings afterwards.",
                 "payloadKey": "skipSubscriptionPresets"
+              },
+              {
+                "id": "skip-subscription-presets-for",
+                "label": "Programs left out",
+                "note": "List the program IDs to omit from suggestions in Preview and Start. Their accounts stay signed in.",
+                "payloadKey": "skipSubscriptionPresetsFor"
+              },
+              {
+                "id": "generated-subagents",
+                "label": "Generated agents",
+                "note": "Set only on Start with an untouched generated list. Setup checks that the included subscription models are still available.",
+                "payloadKey": "generatedSubagents"
               }
             ],
             "version": 1
@@ -1107,7 +1167,7 @@
             "OUROBOROS_MAX_ACTIVE_SUBAGENTS_PER_ROOT": "f50e91a9869ca40c5085b17e",
             "OUROBOROS_MAX_SUBAGENT_DEPTH": "f50e91a9869ca40c5085b17e",
             "OUROBOROS_RUNTIME_MODE": "f50e91a9869ca40c5085b17e",
-            "OUROBOROS_SUBAGENTS": "5b44d37e6cd7bee7473d9c81"
+            "OUROBOROS_SUBAGENTS": "8794097c88dc6325fc9b3aa5.bff982f991e3f26d7bb60774"
           }
         }
       }
@@ -1490,696 +1550,6 @@
             "state": "waiting_for_input"
           },
           "job_id": "gallery-login"
-        }
-      ]
-    }
-  },
-  "provider_card": {
-    "closed": {
-      "responses": [
-        {
-          "contract": {
-            "budgetFields": [
-              {
-                "default": 200.0,
-                "inputId": "total-budget",
-                "label": "Total Budget (USD)",
-                "min": "0.01",
-                "note": "Spending limits use known spend only: confirmed and estimated prices count toward the applicable limit; known $0 local calls are priced at $0 and do not use the limit. Unpriced calls stay without a price and are not counted as $0: they add nothing to known spend, so unpriced spending alone never triggers a limit. Open reservations and unresolved charges are not counted as spending. The Total Budget covers all work: once known spend reaches it, new paid calls are refused, API calls with an unknown price included (a call that sends an image or other media to a model whose tariff charges media separately among them), while known $0 calls and subscription or local calls on a route that has charged nothing continue; a route whose receipt shows a charge is refused from its next call, so a tariff that turns paid overshoots by one call. The Per-task Cost Cap covers one task's whole tree, subagents included: once that tree's known spend reaches it, every new model call of the tree is refused, known $0 and unpriced calls included. A resumable task pauses with its work saved; without a continuation it ends budget-exhausted. Calls already in flight settle normally and can overshoot the limit. Raising the cap does not resume a paused task; it must be resumed explicitly.",
-                "settingKey": "TOTAL_BUDGET",
-                "stateKey": "totalBudget",
-                "step": "any",
-                "title": "Total budget"
-              },
-              {
-                "default": 50.0,
-                "inputId": "per-task-budget",
-                "label": "Per-task Cost Cap (USD)",
-                "min": "0.01",
-                "note": "Spending limits use known spend only: confirmed and estimated prices count toward the applicable limit; known $0 local calls are priced at $0 and do not use the limit. Unpriced calls stay without a price and are not counted as $0: they add nothing to known spend, so unpriced spending alone never triggers a limit. Open reservations and unresolved charges are not counted as spending. The Total Budget covers all work: once known spend reaches it, new paid calls are refused, API calls with an unknown price included (a call that sends an image or other media to a model whose tariff charges media separately among them), while known $0 calls and subscription or local calls on a route that has charged nothing continue; a route whose receipt shows a charge is refused from its next call, so a tariff that turns paid overshoots by one call. The Per-task Cost Cap covers one task's whole tree, subagents included: once that tree's known spend reaches it, every new model call of the tree is refused, known $0 and unpriced calls included. A resumable task pauses with its work saved; without a continuation it ends budget-exhausted. Calls already in flight settle normally and can overshoot the limit. Raising the cap does not resume a paused task; it must be resumed explicitly.",
-                "settingKey": "OUROBOROS_PER_TASK_COST_USD",
-                "stateKey": "perTaskCostUsd",
-                "step": "any",
-                "title": "Per-task cost cap"
-              }
-            ],
-            "modelSlots": [
-              {
-                "inputId": "main-model",
-                "label": "Main Model",
-                "managed": false,
-                "note": "Primary reasoning and long-form work.",
-                "settingKey": "OUROBOROS_MODEL",
-                "settingsInputId": "s-model",
-                "settingsToggleId": "s-local-main",
-                "slot": "main",
-                "stateKey": "mainModel"
-              },
-              {
-                "inputId": "light-model",
-                "label": "Light Model",
-                "managed": false,
-                "note": "Memory consolidation, Light subagents, review verdicts, duplicate checks, names and translation; Safety when it inherits. Empty uses Main.",
-                "settingKey": "OUROBOROS_MODEL_LIGHT",
-                "settingsInputId": "s-model-light",
-                "settingsToggleId": "s-local-light",
-                "slot": "light",
-                "stateKey": "lightModel"
-              },
-              {
-                "inputId": "safety-model",
-                "label": "Safety Supervisor",
-                "managed": false,
-                "note": "Empty uses the Light model.",
-                "settingKey": "OUROBOROS_MODEL_SAFETY",
-                "settingsInputId": "s-model-safety",
-                "settingsToggleId": "",
-                "slot": "safety",
-                "stateKey": "safetyModel"
-              },
-              {
-                "inputId": "vision-model",
-                "label": "Vision Model",
-                "managed": false,
-                "note": "Reads images for models that cannot; empty uses Main for them. A separate model gets video, audio and PDF files only when one is chosen here; empty sends them to none.",
-                "settingKey": "OUROBOROS_MODEL_VISION",
-                "settingsInputId": "s-model-vision",
-                "settingsToggleId": "",
-                "slot": "vision",
-                "stateKey": "visionModel"
-              },
-              {
-                "inputId": "consciousness-model",
-                "label": "Consciousness Model",
-                "managed": false,
-                "note": "High-horizon background consciousness. Empty uses Main.",
-                "settingKey": "OUROBOROS_MODEL_CONSCIOUSNESS",
-                "settingsInputId": "s-model-consciousness",
-                "settingsToggleId": "s-local-consciousness",
-                "slot": "consciousness",
-                "stateKey": "consciousnessModel"
-              },
-              {
-                "inputId": "fallback-model",
-                "label": "Fallback Model",
-                "managed": false,
-                "note": "Fallback and resilience path.",
-                "settingKey": "OUROBOROS_MODEL_FALLBACKS",
-                "settingsInputId": "s-model-fallback",
-                "settingsToggleId": "s-local-fallback",
-                "slot": "fallback",
-                "stateKey": "fallbackModel"
-              }
-            ],
-            "providerFields": [
-              {
-                "group": "primary",
-                "id": "openrouter-key",
-                "inputType": "password",
-                "label": "OpenRouter API Key",
-                "note": "Best when you want one router for OpenAI, Anthropic, Google, and more.",
-                "placeholder": "sk-or-v1-...",
-                "settingKey": "OPENROUTER_API_KEY",
-                "settingsInputId": "s-openrouter",
-                "stateKey": "openrouterKey"
-              },
-              {
-                "group": "primary",
-                "id": "openai-key",
-                "inputType": "password",
-                "label": "OpenAI API Key",
-                "note": "",
-                "placeholder": "sk-...",
-                "settingKey": "OPENAI_API_KEY",
-                "settingsInputId": "s-openai",
-                "stateKey": "openaiKey"
-              },
-              {
-                "group": "more",
-                "id": "openai-api-surface",
-                "inputType": "text",
-                "label": "OpenAI API",
-                "note": "",
-                "placeholder": "",
-                "settingKey": "OPENAI_API_SURFACE",
-                "settingsInputId": "s-openai-api-surface",
-                "stateKey": "openaiApiSurface"
-              },
-              {
-                "group": "more",
-                "id": "cloudru-key",
-                "inputType": "password",
-                "label": "Cloud.ru Foundation Models API Key",
-                "note": "",
-                "placeholder": "Cloud.ru API key",
-                "settingKey": "CLOUDRU_FOUNDATION_MODELS_API_KEY",
-                "settingsInputId": "s-cloudru-key",
-                "stateKey": "cloudruKey"
-              },
-              {
-                "group": "more",
-                "id": "gigachat-credentials",
-                "inputType": "password",
-                "label": "GigaChat Authorization Key",
-                "note": "",
-                "placeholder": "Base64 client_id:secret",
-                "settingKey": "GIGACHAT_CREDENTIALS",
-                "settingsInputId": "s-gigachat-credentials",
-                "stateKey": "gigachatCredentials"
-              },
-              {
-                "group": "more",
-                "id": "gigachat-user",
-                "inputType": "text",
-                "label": "GigaChat User",
-                "note": "Basic auth instead of an authorization key, with the password below.",
-                "placeholder": "username",
-                "settingKey": "GIGACHAT_USER",
-                "settingsInputId": "s-gigachat-user",
-                "stateKey": "gigachatUser"
-              },
-              {
-                "group": "more",
-                "id": "gigachat-password",
-                "inputType": "password",
-                "label": "GigaChat Password",
-                "note": "Basic auth, with the user above.",
-                "placeholder": "password",
-                "settingKey": "GIGACHAT_PASSWORD",
-                "settingsInputId": "s-gigachat-password",
-                "stateKey": "gigachatPassword"
-              },
-              {
-                "group": "more",
-                "id": "minimax-key",
-                "inputType": "password",
-                "label": "MiniMax API Key",
-                "note": "",
-                "placeholder": "MiniMax API key",
-                "settingKey": "MINIMAX_API_KEY",
-                "settingsInputId": "s-minimax-key",
-                "stateKey": "minimaxKey"
-              },
-              {
-                "group": "more",
-                "id": "minimax-region",
-                "inputType": "text",
-                "label": "MiniMax Region",
-                "note": "Choose global_en for the global endpoint or cn_zh for the China endpoint.",
-                "placeholder": "global_en or cn_zh",
-                "settingKey": "MINIMAX_REGION",
-                "settingsInputId": "s-minimax-region",
-                "stateKey": "minimaxRegion"
-              },
-              {
-                "group": "more",
-                "id": "deepseek-key",
-                "inputType": "password",
-                "label": "DeepSeek API Key",
-                "note": "",
-                "placeholder": "sk-...",
-                "settingKey": "DEEPSEEK_API_KEY",
-                "settingsInputId": "s-deepseek-key",
-                "stateKey": "deepseekKey"
-              },
-              {
-                "group": "more",
-                "id": "aimlapi-key",
-                "inputType": "password",
-                "label": "AI/ML API Key",
-                "note": "AI/ML API chooses the provider for each request. This connection does not request zero data retention.",
-                "placeholder": "...",
-                "settingKey": "AIMLAPI_API_KEY",
-                "settingsInputId": "s-aimlapi-key",
-                "stateKey": "aimlapiKey"
-              },
-              {
-                "group": "more",
-                "id": "zai-key",
-                "inputType": "password",
-                "label": "Z.ai API Key (GLM)",
-                "note": "",
-                "placeholder": "...",
-                "settingKey": "ZAI_API_KEY",
-                "settingsInputId": "s-zai-key",
-                "stateKey": "zaiKey"
-              },
-              {
-                "group": "more",
-                "id": "zai-plan",
-                "inputType": "text",
-                "label": "Z.ai Plan",
-                "note": "Choose payg (pay-as-you-go, default) or coding (Coding Plan endpoint; officially intended for supported coding tools only).",
-                "placeholder": "payg or coding",
-                "settingKey": "ZAI_PLAN",
-                "settingsInputId": "s-zai-plan",
-                "stateKey": "zaiPlan"
-              },
-              {
-                "group": "primary",
-                "id": "anthropic-key",
-                "inputType": "password",
-                "label": "Anthropic API Key",
-                "note": "Saved for models routed straight to Anthropic, and for Claude tooling.",
-                "placeholder": "sk-ant-...",
-                "settingKey": "ANTHROPIC_API_KEY",
-                "settingsInputId": "s-anthropic",
-                "stateKey": "anthropicKey"
-              },
-              {
-                "group": "more",
-                "id": "openai-compatible-url",
-                "inputType": "url",
-                "label": "OpenAI-compatible Base URL",
-                "note": "Base URL for your OpenAI-compatible endpoint (e.g. Ollama, LM Studio, vLLM). Required whenever a slot uses the OpenAI-compatible endpoint as its source.",
-                "placeholder": "http://localhost:11434/v1",
-                "settingKey": "OPENAI_COMPATIBLE_BASE_URL",
-                "settingsInputId": "s-compatible-url",
-                "stateKey": "compatibleBaseUrl"
-              },
-              {
-                "group": "more",
-                "id": "openai-compatible-key",
-                "inputType": "password",
-                "label": "OpenAI-compatible API Key",
-                "note": "API key for the endpoint. Leave empty if your server does not require authentication.",
-                "placeholder": "Leave empty for no auth",
-                "settingKey": "OPENAI_COMPATIBLE_API_KEY",
-                "settingsInputId": "s-compatible-key",
-                "stateKey": "compatibleApiKey"
-              },
-              {
-                "group": "more",
-                "id": "openai-compatible-continue",
-                "inputType": "text",
-                "label": "Continue via the compatible API without confirmation that history is preserved",
-                "note": "The Base URL you let Ouroboros send to although that server names no program, saved as the address's id. Empty withdraws it; it never opens an address where Ollama was seen.",
-                "placeholder": "",
-                "settingKey": "OPENAI_COMPATIBLE_CONTINUE_UNCONFIRMED",
-                "settingsInputId": "s-compatible-continue",
-                "stateKey": "compatibleContinueUnconfirmed"
-              }
-            ]
-          },
-          "deployment": null,
-          "initialState": {
-            "aimlapiKey": "",
-            "anthropicKey": "",
-            "automaticModels": [
-              "mainModel",
-              "lightModel",
-              "safetyModel",
-              "visionModel",
-              "consciousnessModel",
-              "fallbackModel"
-            ],
-            "cloudruKey": "",
-            "compatibleApiKey": "",
-            "compatibleBaseUrl": "",
-            "compatibleContinueUnconfirmed": "",
-            "connections": [],
-            "consciousnessModel": "",
-            "deepseekKey": "",
-            "fallbackModel": "openai/gpt-6.1-terra",
-            "gigachatCredentials": "",
-            "gigachatPassword": "",
-            "gigachatUser": "",
-            "launchBackedConnections": [],
-            "legacyCompatibleBaseUrl": "",
-            "lightModel": "openai/gpt-6-luna",
-            "localChatFormat": "",
-            "localContextLength": 80000,
-            "localFallbackOnly": false,
-            "localFilename": "",
-            "localGpuLayers": -1,
-            "localPort": 8766,
-            "localPreset": "",
-            "localRoutingMode": "cloud",
-            "localSource": "",
-            "mainModel": "google/gemini-4-hydrogen",
-            "minimaxKey": "",
-            "minimaxRegion": "",
-            "modelAccounts": {},
-            "modelContextWindows": {},
-            "modelProcessingPreferences": {},
-            "openaiApiSurface": "",
-            "openaiKey": "",
-            "openrouterKey": "",
-            "perTaskCostUsd": 50.0,
-            "providerProfile": "openrouter",
-            "role_tiers_if_unchanged": "7a8ffe3f52c4d642c6894f97",
-            "runtimeMode": "advanced",
-            "safetyModel": "",
-            "skillsRepoPath": "",
-            "totalBudget": 200.0,
-            "visionModel": "",
-            "zaiKey": "",
-            "zaiPlan": ""
-          }
-        }
-      ]
-    },
-    "saved": {
-      "responses": [
-        {
-          "contract": {
-            "budgetFields": [
-              {
-                "default": 200.0,
-                "inputId": "total-budget",
-                "label": "Total Budget (USD)",
-                "min": "0.01",
-                "note": "Spending limits use known spend only: confirmed and estimated prices count toward the applicable limit; known $0 local calls are priced at $0 and do not use the limit. Unpriced calls stay without a price and are not counted as $0: they add nothing to known spend, so unpriced spending alone never triggers a limit. Open reservations and unresolved charges are not counted as spending. The Total Budget covers all work: once known spend reaches it, new paid calls are refused, API calls with an unknown price included (a call that sends an image or other media to a model whose tariff charges media separately among them), while known $0 calls and subscription or local calls on a route that has charged nothing continue; a route whose receipt shows a charge is refused from its next call, so a tariff that turns paid overshoots by one call. The Per-task Cost Cap covers one task's whole tree, subagents included: once that tree's known spend reaches it, every new model call of the tree is refused, known $0 and unpriced calls included. A resumable task pauses with its work saved; without a continuation it ends budget-exhausted. Calls already in flight settle normally and can overshoot the limit. Raising the cap does not resume a paused task; it must be resumed explicitly.",
-                "settingKey": "TOTAL_BUDGET",
-                "stateKey": "totalBudget",
-                "step": "any",
-                "title": "Total budget"
-              },
-              {
-                "default": 50.0,
-                "inputId": "per-task-budget",
-                "label": "Per-task Cost Cap (USD)",
-                "min": "0.01",
-                "note": "Spending limits use known spend only: confirmed and estimated prices count toward the applicable limit; known $0 local calls are priced at $0 and do not use the limit. Unpriced calls stay without a price and are not counted as $0: they add nothing to known spend, so unpriced spending alone never triggers a limit. Open reservations and unresolved charges are not counted as spending. The Total Budget covers all work: once known spend reaches it, new paid calls are refused, API calls with an unknown price included (a call that sends an image or other media to a model whose tariff charges media separately among them), while known $0 calls and subscription or local calls on a route that has charged nothing continue; a route whose receipt shows a charge is refused from its next call, so a tariff that turns paid overshoots by one call. The Per-task Cost Cap covers one task's whole tree, subagents included: once that tree's known spend reaches it, every new model call of the tree is refused, known $0 and unpriced calls included. A resumable task pauses with its work saved; without a continuation it ends budget-exhausted. Calls already in flight settle normally and can overshoot the limit. Raising the cap does not resume a paused task; it must be resumed explicitly.",
-                "settingKey": "OUROBOROS_PER_TASK_COST_USD",
-                "stateKey": "perTaskCostUsd",
-                "step": "any",
-                "title": "Per-task cost cap"
-              }
-            ],
-            "modelSlots": [
-              {
-                "inputId": "main-model",
-                "label": "Main Model",
-                "managed": false,
-                "note": "Primary reasoning and long-form work.",
-                "settingKey": "OUROBOROS_MODEL",
-                "settingsInputId": "s-model",
-                "settingsToggleId": "s-local-main",
-                "slot": "main",
-                "stateKey": "mainModel"
-              },
-              {
-                "inputId": "light-model",
-                "label": "Light Model",
-                "managed": false,
-                "note": "Memory consolidation, Light subagents, review verdicts, duplicate checks, names and translation; Safety when it inherits. Empty uses Main.",
-                "settingKey": "OUROBOROS_MODEL_LIGHT",
-                "settingsInputId": "s-model-light",
-                "settingsToggleId": "s-local-light",
-                "slot": "light",
-                "stateKey": "lightModel"
-              },
-              {
-                "inputId": "safety-model",
-                "label": "Safety Supervisor",
-                "managed": false,
-                "note": "Empty uses the Light model.",
-                "settingKey": "OUROBOROS_MODEL_SAFETY",
-                "settingsInputId": "s-model-safety",
-                "settingsToggleId": "",
-                "slot": "safety",
-                "stateKey": "safetyModel"
-              },
-              {
-                "inputId": "vision-model",
-                "label": "Vision Model",
-                "managed": false,
-                "note": "Reads images for models that cannot; empty uses Main for them. A separate model gets video, audio and PDF files only when one is chosen here; empty sends them to none.",
-                "settingKey": "OUROBOROS_MODEL_VISION",
-                "settingsInputId": "s-model-vision",
-                "settingsToggleId": "",
-                "slot": "vision",
-                "stateKey": "visionModel"
-              },
-              {
-                "inputId": "consciousness-model",
-                "label": "Consciousness Model",
-                "managed": false,
-                "note": "High-horizon background consciousness. Empty uses Main.",
-                "settingKey": "OUROBOROS_MODEL_CONSCIOUSNESS",
-                "settingsInputId": "s-model-consciousness",
-                "settingsToggleId": "s-local-consciousness",
-                "slot": "consciousness",
-                "stateKey": "consciousnessModel"
-              },
-              {
-                "inputId": "fallback-model",
-                "label": "Fallback Model",
-                "managed": false,
-                "note": "Fallback and resilience path.",
-                "settingKey": "OUROBOROS_MODEL_FALLBACKS",
-                "settingsInputId": "s-model-fallback",
-                "settingsToggleId": "s-local-fallback",
-                "slot": "fallback",
-                "stateKey": "fallbackModel"
-              }
-            ],
-            "providerFields": [
-              {
-                "group": "primary",
-                "id": "openrouter-key",
-                "inputType": "password",
-                "label": "OpenRouter API Key",
-                "note": "Best when you want one router for OpenAI, Anthropic, Google, and more.",
-                "placeholder": "sk-or-v1-...",
-                "settingKey": "OPENROUTER_API_KEY",
-                "settingsInputId": "s-openrouter",
-                "stateKey": "openrouterKey"
-              },
-              {
-                "group": "primary",
-                "id": "openai-key",
-                "inputType": "password",
-                "label": "OpenAI API Key",
-                "note": "",
-                "placeholder": "sk-...",
-                "settingKey": "OPENAI_API_KEY",
-                "settingsInputId": "s-openai",
-                "stateKey": "openaiKey"
-              },
-              {
-                "group": "more",
-                "id": "openai-api-surface",
-                "inputType": "text",
-                "label": "OpenAI API",
-                "note": "",
-                "placeholder": "",
-                "settingKey": "OPENAI_API_SURFACE",
-                "settingsInputId": "s-openai-api-surface",
-                "stateKey": "openaiApiSurface"
-              },
-              {
-                "group": "more",
-                "id": "cloudru-key",
-                "inputType": "password",
-                "label": "Cloud.ru Foundation Models API Key",
-                "note": "",
-                "placeholder": "Cloud.ru API key",
-                "settingKey": "CLOUDRU_FOUNDATION_MODELS_API_KEY",
-                "settingsInputId": "s-cloudru-key",
-                "stateKey": "cloudruKey"
-              },
-              {
-                "group": "more",
-                "id": "gigachat-credentials",
-                "inputType": "password",
-                "label": "GigaChat Authorization Key",
-                "note": "",
-                "placeholder": "Base64 client_id:secret",
-                "settingKey": "GIGACHAT_CREDENTIALS",
-                "settingsInputId": "s-gigachat-credentials",
-                "stateKey": "gigachatCredentials"
-              },
-              {
-                "group": "more",
-                "id": "gigachat-user",
-                "inputType": "text",
-                "label": "GigaChat User",
-                "note": "Basic auth instead of an authorization key, with the password below.",
-                "placeholder": "username",
-                "settingKey": "GIGACHAT_USER",
-                "settingsInputId": "s-gigachat-user",
-                "stateKey": "gigachatUser"
-              },
-              {
-                "group": "more",
-                "id": "gigachat-password",
-                "inputType": "password",
-                "label": "GigaChat Password",
-                "note": "Basic auth, with the user above.",
-                "placeholder": "password",
-                "settingKey": "GIGACHAT_PASSWORD",
-                "settingsInputId": "s-gigachat-password",
-                "stateKey": "gigachatPassword"
-              },
-              {
-                "group": "more",
-                "id": "minimax-key",
-                "inputType": "password",
-                "label": "MiniMax API Key",
-                "note": "",
-                "placeholder": "MiniMax API key",
-                "settingKey": "MINIMAX_API_KEY",
-                "settingsInputId": "s-minimax-key",
-                "stateKey": "minimaxKey"
-              },
-              {
-                "group": "more",
-                "id": "minimax-region",
-                "inputType": "text",
-                "label": "MiniMax Region",
-                "note": "Choose global_en for the global endpoint or cn_zh for the China endpoint.",
-                "placeholder": "global_en or cn_zh",
-                "settingKey": "MINIMAX_REGION",
-                "settingsInputId": "s-minimax-region",
-                "stateKey": "minimaxRegion"
-              },
-              {
-                "group": "more",
-                "id": "deepseek-key",
-                "inputType": "password",
-                "label": "DeepSeek API Key",
-                "note": "",
-                "placeholder": "sk-...",
-                "settingKey": "DEEPSEEK_API_KEY",
-                "settingsInputId": "s-deepseek-key",
-                "stateKey": "deepseekKey"
-              },
-              {
-                "group": "more",
-                "id": "aimlapi-key",
-                "inputType": "password",
-                "label": "AI/ML API Key",
-                "note": "AI/ML API chooses the provider for each request. This connection does not request zero data retention.",
-                "placeholder": "...",
-                "settingKey": "AIMLAPI_API_KEY",
-                "settingsInputId": "s-aimlapi-key",
-                "stateKey": "aimlapiKey"
-              },
-              {
-                "group": "more",
-                "id": "zai-key",
-                "inputType": "password",
-                "label": "Z.ai API Key (GLM)",
-                "note": "",
-                "placeholder": "...",
-                "settingKey": "ZAI_API_KEY",
-                "settingsInputId": "s-zai-key",
-                "stateKey": "zaiKey"
-              },
-              {
-                "group": "more",
-                "id": "zai-plan",
-                "inputType": "text",
-                "label": "Z.ai Plan",
-                "note": "Choose payg (pay-as-you-go, default) or coding (Coding Plan endpoint; officially intended for supported coding tools only).",
-                "placeholder": "payg or coding",
-                "settingKey": "ZAI_PLAN",
-                "settingsInputId": "s-zai-plan",
-                "stateKey": "zaiPlan"
-              },
-              {
-                "group": "primary",
-                "id": "anthropic-key",
-                "inputType": "password",
-                "label": "Anthropic API Key",
-                "note": "Saved for models routed straight to Anthropic, and for Claude tooling.",
-                "placeholder": "sk-ant-...",
-                "settingKey": "ANTHROPIC_API_KEY",
-                "settingsInputId": "s-anthropic",
-                "stateKey": "anthropicKey"
-              },
-              {
-                "group": "more",
-                "id": "openai-compatible-url",
-                "inputType": "url",
-                "label": "OpenAI-compatible Base URL",
-                "note": "Base URL for your OpenAI-compatible endpoint (e.g. Ollama, LM Studio, vLLM). Required whenever a slot uses the OpenAI-compatible endpoint as its source.",
-                "placeholder": "http://localhost:11434/v1",
-                "settingKey": "OPENAI_COMPATIBLE_BASE_URL",
-                "settingsInputId": "s-compatible-url",
-                "stateKey": "compatibleBaseUrl"
-              },
-              {
-                "group": "more",
-                "id": "openai-compatible-key",
-                "inputType": "password",
-                "label": "OpenAI-compatible API Key",
-                "note": "API key for the endpoint. Leave empty if your server does not require authentication.",
-                "placeholder": "Leave empty for no auth",
-                "settingKey": "OPENAI_COMPATIBLE_API_KEY",
-                "settingsInputId": "s-compatible-key",
-                "stateKey": "compatibleApiKey"
-              },
-              {
-                "group": "more",
-                "id": "openai-compatible-continue",
-                "inputType": "text",
-                "label": "Continue via the compatible API without confirmation that history is preserved",
-                "note": "The Base URL you let Ouroboros send to although that server names no program, saved as the address's id. Empty withdraws it; it never opens an address where Ollama was seen.",
-                "placeholder": "",
-                "settingKey": "OPENAI_COMPATIBLE_CONTINUE_UNCONFIRMED",
-                "settingsInputId": "s-compatible-continue",
-                "stateKey": "compatibleContinueUnconfirmed"
-              }
-            ]
-          },
-          "deployment": null,
-          "initialState": {
-            "aimlapiKey": "",
-            "anthropicKey": "",
-            "automaticModels": [
-              "mainModel",
-              "lightModel",
-              "safetyModel",
-              "visionModel",
-              "consciousnessModel",
-              "fallbackModel"
-            ],
-            "cloudruKey": "",
-            "compatibleApiKey": "***set***",
-            "compatibleBaseUrl": "https://llm.example.test/v1",
-            "compatibleContinueUnconfirmed": "",
-            "connections": [],
-            "consciousnessModel": "",
-            "deepseekKey": "",
-            "fallbackModel": "",
-            "gigachatCredentials": "",
-            "gigachatPassword": "",
-            "gigachatUser": "",
-            "launchBackedConnections": [],
-            "legacyCompatibleBaseUrl": "",
-            "lightModel": "",
-            "localChatFormat": "",
-            "localContextLength": 80000,
-            "localFallbackOnly": false,
-            "localFilename": "",
-            "localGpuLayers": -1,
-            "localPort": 8766,
-            "localPreset": "",
-            "localRoutingMode": "cloud",
-            "localSource": "",
-            "mainModel": "google/gemini-4-hydrogen",
-            "minimaxKey": "",
-            "minimaxRegion": "",
-            "modelAccounts": {},
-            "modelContextWindows": {},
-            "modelProcessingPreferences": {},
-            "openaiApiSurface": "",
-            "openaiKey": "",
-            "openrouterKey": "",
-            "perTaskCostUsd": 50.0,
-            "providerProfile": "openai-compatible",
-            "role_tiers_if_unchanged": "7a8ffe3f52c4d642c6894f97",
-            "runtimeMode": "advanced",
-            "safetyModel": "",
-            "skillsRepoPath": "",
-            "totalBudget": 200.0,
-            "visionModel": "",
-            "zaiKey": "",
-            "zaiPlan": ""
-          }
         }
       ]
     }
@@ -3345,7 +2715,7 @@
             "summary_id": "task-terminal:gallery-share-card",
             "summary_kind": "terminal_root_projection",
             "token": "00000000000000000000000000000001",
-            "written_at": "2026-11-20T12:00:30+00:00"
+            "written_at": "2026-11-20T12:00:32+00:00"
           },
           "canonical_terminal_projection_origin": "terminal_transition",
           "canonical_terminal_projection_ready": null,
@@ -3357,7 +2727,7 @@
             "delivery_receipt_coverage": "not_observed_by_tool_trace",
             "delivery_results": [],
             "delivery_results_omitted": 0,
-            "observed_at": "2026-11-20T12:00:15+00:00",
+            "observed_at": "2026-11-20T12:00:16+00:00",
             "skill_history_coverage": {
               "complete": true,
               "gap_reasons": [],
@@ -3506,7 +2876,7 @@
             "schema_version": 1
           },
           "owner_mailbox": {
-            "captured_at": "2026-11-20T12:00:19+00:00",
+            "captured_at": "2026-11-20T12:00:20+00:00",
             "read_complete": true,
             "rows": [],
             "schema": 1,
@@ -3601,7 +2971,14 @@
               "unknown_unmetered": 0,
               "unresolved_upper_bound_usd": 0.0
             },
-            "post_task_synthesis": "completed"
+            "post_task_synthesis": "completed",
+            "project_result": {
+              "bound_chat": null,
+              "chat_id": 1,
+              "direct": false,
+              "from_main": false,
+              "project_id": ""
+            }
           },
           "root_task_id": "gallery-share-card",
           "session_id": null,
@@ -3613,7 +2990,7 @@
             "actor_intervals": [
               {
                 "basis": "host_task_lifetime",
-                "end": "2026-11-20T12:00:20+00:00",
+                "end": "2026-11-20T12:00:21+00:00",
                 "id": "task:gallery-share-card",
                 "kind": "supervisor",
                 "parent_task_id": null,
@@ -3628,7 +3005,8 @@
               "attempts": [],
               "known_final_usd": 0.0,
               "total_usd": null,
-              "unknown_attempts": 0
+              "unknown_attempts": 0,
+              "unpriced_starts": 0
             },
             "coverage": {
               "actors_observed": 1,
@@ -3658,7 +3036,7 @@
               "overlap_sec": 0.0,
               "peak_observed_actors": 0
             },
-            "published_at": "2026-11-20T12:00:21+00:00",
+            "published_at": "2026-11-20T12:00:22+00:00",
             "refused_starts": [],
             "revision": 2,
             "root_task_id": "gallery-share-card",
@@ -3722,7 +3100,7 @@
               "started_at": null,
               "task_attempt": null
             },
-            "occurred_at": "2026-11-20T12:00:20+00:00",
+            "occurred_at": "2026-11-20T12:00:21+00:00",
             "source": "executor_terminal",
             "v": 1
           },
@@ -3731,13 +3109,13 @@
           "total_rounds": 0,
           "trace_refs": {},
           "trace_summary": "## Tool trace (0 calls, 0 errors)\nNo tool calls.",
-          "ts": "2026-11-20T12:00:18+00:00",
+          "ts": "2026-11-20T12:00:19+00:00",
           "unknown_unmetered": 0,
           "unresolved_upper_bound_usd": 0.0,
-          "updated_at": "2026-11-20T12:00:35+00:00",
+          "updated_at": "2026-11-20T12:00:37+00:00",
           "use_local_model": null,
           "verification_ledger": {
-            "created_at": "2026-11-20T12:00:16+00:00",
+            "created_at": "2026-11-20T12:00:17+00:00",
             "entries": [
               {
                 "kind": "objective_outcome",
@@ -3839,7 +3217,7 @@
       "frames": [],
       "history": [
         {
-          "after_cursor": "eyJ2IjoxLCJjaGF0X2lkIjoxLCJ2aWV3IjoiN2NiMWIzOTBjMTZhNzFmYzljYmVlODUxMGUzYzVmNWIwNjQwZTA5ZjdjZTM2OGNmZTQxZjNmMmEzYjkzZTRhNiIsInVwcGVyIjp7ImNoYXQiOjI2NzIsInByb2dyZXNzIjoxMDAyfSwidW5maW5pc2hlZCI6W10sInF1b3RhcyI6eyJodW1hbiI6NTAsInByb2dyZXNzIjo2MH0sImtpbmQiOiJhZnRlciIsImJlZm9yZSI6eyJjaGF0IjoyNjcyLCJwcm9ncmVzcyI6MTAwMn0sInF1aWV0IjpmYWxzZSwibm90ZXMiOiIiLCJ0YXNrcyI6eyJnYWxsZXJ5LXNoYXJlLWNhcmQiOjh9LCJuZXdlc3QiOiIyMDI2LTExLTIwVDEyOjAwOjA5KzAwOjAwIiwibGlmZWN5Y2xlIjpmYWxzZX0",
+          "after_cursor": "eyJ2IjoxLCJjaGF0X2lkIjoxLCJ2aWV3IjoiN2NiMWIzOTBjMTZhNzFmYzljYmVlODUxMGUzYzVmNWIwNjQwZTA5ZjdjZTM2OGNmZTQxZjNmMmEzYjkzZTRhNiIsInVwcGVyIjp7ImNoYXQiOjI2NzIsInByb2dyZXNzIjoxMDAyfSwidW5maW5pc2hlZCI6W10sInF1b3RhcyI6eyJodW1hbiI6NTAsInByb2dyZXNzIjo2MH0sImtpbmQiOiJhZnRlciIsImJlZm9yZSI6eyJjaGF0IjoyNjcyLCJwcm9ncmVzcyI6MTAwMn0sInF1aWV0IjpmYWxzZSwibm90ZXMiOiIiLCJ0YXNrcyI6eyJnYWxsZXJ5LXNoYXJlLWNhcmQiOjl9LCJuZXdlc3QiOiIyMDI2LTExLTIwVDEyOjAwOjA5KzAwOjAwIiwibGlmZWN5Y2xlIjpmYWxzZX0",
           "coverage": {
             "spans": {
               "chat": {
@@ -3978,7 +3356,7 @@
                   "started_at": null,
                   "task_attempt": null
                 },
-                "occurred_at": "2026-11-20T12:00:20+00:00",
+                "occurred_at": "2026-11-20T12:00:21+00:00",
                 "source": "executor_terminal",
                 "v": 1
               },
@@ -4106,7 +3484,7 @@
                   "started_at": null,
                   "task_attempt": null
                 },
-                "occurred_at": "2026-11-20T12:00:20+00:00",
+                "occurred_at": "2026-11-20T12:00:21+00:00",
                 "source": "executor_terminal",
                 "v": 1
               },
@@ -4133,12 +3511,12 @@
                     "started_at": null,
                     "task_attempt": null
                   },
-                  "occurred_at": "2026-11-20T12:00:20+00:00",
+                  "occurred_at": "2026-11-20T12:00:21+00:00",
                   "source": "executor_terminal",
                   "v": 1
                 },
                 "title": "Compare the project summary before and after moving its supporting material into the reader",
-                "ts": "2026-11-20T12:00:30+00:00",
+                "ts": "2026-11-20T12:00:32+00:00",
                 "wake_silent": false
               },
               "history_id": "chat:613",
@@ -4151,7 +3529,7 @@
               "reply_author_default": true,
               "reply_author_label": "System",
               "role": "system",
-              "row_address": "row:1@2026-11-20T12:00:30+00:00#1431825ad67c",
+              "row_address": "row:1@2026-11-20T12:00:32+00:00#c75d3b3e9d7c",
               "suggested_name": "Compare the project summary before and after moving its supporting material into the reader",
               "summary_kind": "terminal_root_projection",
               "system_type": "task_summary",
@@ -4164,13 +3542,13 @@
                   "started_at": null,
                   "task_attempt": null
                 },
-                "occurred_at": "2026-11-20T12:00:20+00:00",
+                "occurred_at": "2026-11-20T12:00:21+00:00",
                 "source": "executor_terminal",
                 "v": 1
               },
               "text": "",
               "title": "Compare the project summary before and after moving its supporting material into the reader",
-              "ts": "2026-11-20T12:00:30+00:00",
+              "ts": "2026-11-20T12:00:32+00:00",
               "wake_silent": false
             }
           ],
@@ -4182,6 +3560,7 @@
               "history_id": "chat:0",
               "out_of_order": false
             },
+            "teams": {},
             "truncated_by": []
           }
         }
@@ -4240,7 +3619,7 @@
             "summary_id": "task-terminal:gallery-share-letter",
             "summary_kind": "terminal_root_projection",
             "token": "00000000000000000000000000000001",
-            "written_at": "2026-11-20T12:00:30+00:00"
+            "written_at": "2026-11-20T12:00:32+00:00"
           },
           "canonical_terminal_projection_origin": "terminal_transition",
           "canonical_terminal_projection_ready": null,
@@ -4252,7 +3631,7 @@
             "delivery_receipt_coverage": "not_observed_by_tool_trace",
             "delivery_results": [],
             "delivery_results_omitted": 0,
-            "observed_at": "2026-11-20T12:00:15+00:00",
+            "observed_at": "2026-11-20T12:00:16+00:00",
             "skill_history_coverage": {
               "complete": true,
               "gap_reasons": [],
@@ -4401,7 +3780,7 @@
             "schema_version": 1
           },
           "owner_mailbox": {
-            "captured_at": "2026-11-20T12:00:19+00:00",
+            "captured_at": "2026-11-20T12:00:20+00:00",
             "read_complete": true,
             "rows": [],
             "schema": 1,
@@ -4496,7 +3875,14 @@
               "unknown_unmetered": 0,
               "unresolved_upper_bound_usd": 0.0
             },
-            "post_task_synthesis": "completed"
+            "post_task_synthesis": "completed",
+            "project_result": {
+              "bound_chat": null,
+              "chat_id": 1,
+              "direct": false,
+              "from_main": false,
+              "project_id": ""
+            }
           },
           "root_task_id": "gallery-share-letter",
           "session_id": null,
@@ -4508,7 +3894,7 @@
             "actor_intervals": [
               {
                 "basis": "host_task_lifetime",
-                "end": "2026-11-20T12:00:20+00:00",
+                "end": "2026-11-20T12:00:21+00:00",
                 "id": "task:gallery-share-letter",
                 "kind": "supervisor",
                 "parent_task_id": null,
@@ -4523,7 +3909,8 @@
               "attempts": [],
               "known_final_usd": 0.0,
               "total_usd": null,
-              "unknown_attempts": 0
+              "unknown_attempts": 0,
+              "unpriced_starts": 0
             },
             "coverage": {
               "actors_observed": 1,
@@ -4553,7 +3940,7 @@
               "overlap_sec": 0.0,
               "peak_observed_actors": 0
             },
-            "published_at": "2026-11-20T12:00:21+00:00",
+            "published_at": "2026-11-20T12:00:22+00:00",
             "refused_starts": [],
             "revision": 2,
             "root_task_id": "gallery-share-letter",
@@ -4617,7 +4004,7 @@
               "started_at": null,
               "task_attempt": null
             },
-            "occurred_at": "2026-11-20T12:00:20+00:00",
+            "occurred_at": "2026-11-20T12:00:21+00:00",
             "source": "executor_terminal",
             "v": 1
           },
@@ -4626,13 +4013,13 @@
           "total_rounds": 0,
           "trace_refs": {},
           "trace_summary": "## Tool trace (0 calls, 0 errors)\nNo tool calls.",
-          "ts": "2026-11-20T12:00:18+00:00",
+          "ts": "2026-11-20T12:00:19+00:00",
           "unknown_unmetered": 0,
           "unresolved_upper_bound_usd": 0.0,
-          "updated_at": "2026-11-20T12:00:35+00:00",
+          "updated_at": "2026-11-20T12:00:37+00:00",
           "use_local_model": null,
           "verification_ledger": {
-            "created_at": "2026-11-20T12:00:16+00:00",
+            "created_at": "2026-11-20T12:00:17+00:00",
             "entries": [
               {
                 "kind": "objective_outcome",
@@ -4734,7 +4121,7 @@
       "frames": [],
       "history": [
         {
-          "after_cursor": "eyJ2IjoxLCJjaGF0X2lkIjoxLCJ2aWV3IjoiN2NiMWIzOTBjMTZhNzFmYzljYmVlODUxMGUzYzVmNWIwNjQwZTA5ZjdjZTM2OGNmZTQxZjNmMmEzYjkzZTRhNiIsInVwcGVyIjp7ImNoYXQiOjI1MDcsInByb2dyZXNzIjoxMDEwfSwidW5maW5pc2hlZCI6W10sInF1b3RhcyI6eyJodW1hbiI6NTAsInByb2dyZXNzIjo2MH0sImtpbmQiOiJhZnRlciIsImJlZm9yZSI6eyJjaGF0IjoyNTA3LCJwcm9ncmVzcyI6MTAxMH0sInF1aWV0IjpmYWxzZSwibm90ZXMiOiIiLCJ0YXNrcyI6eyJnYWxsZXJ5LXNoYXJlLWxldHRlciI6OH0sIm5ld2VzdCI6IjIwMjYtMTEtMjBUMTI6MDA6MDkrMDA6MDAiLCJsaWZlY3ljbGUiOmZhbHNlfQ",
+          "after_cursor": "eyJ2IjoxLCJjaGF0X2lkIjoxLCJ2aWV3IjoiN2NiMWIzOTBjMTZhNzFmYzljYmVlODUxMGUzYzVmNWIwNjQwZTA5ZjdjZTM2OGNmZTQxZjNmMmEzYjkzZTRhNiIsInVwcGVyIjp7ImNoYXQiOjI1MDcsInByb2dyZXNzIjoxMDEwfSwidW5maW5pc2hlZCI6W10sInF1b3RhcyI6eyJodW1hbiI6NTAsInByb2dyZXNzIjo2MH0sImtpbmQiOiJhZnRlciIsImJlZm9yZSI6eyJjaGF0IjoyNTA3LCJwcm9ncmVzcyI6MTAxMH0sInF1aWV0IjpmYWxzZSwibm90ZXMiOiIiLCJ0YXNrcyI6eyJnYWxsZXJ5LXNoYXJlLWxldHRlciI6OX0sIm5ld2VzdCI6IjIwMjYtMTEtMjBUMTI6MDA6MDkrMDA6MDAiLCJsaWZlY3ljbGUiOmZhbHNlfQ",
           "coverage": {
             "spans": {
               "chat": {
@@ -4873,7 +4260,7 @@
                   "started_at": null,
                   "task_attempt": null
                 },
-                "occurred_at": "2026-11-20T12:00:20+00:00",
+                "occurred_at": "2026-11-20T12:00:21+00:00",
                 "source": "executor_terminal",
                 "v": 1
               },
@@ -5001,7 +4388,7 @@
                   "started_at": null,
                   "task_attempt": null
                 },
-                "occurred_at": "2026-11-20T12:00:20+00:00",
+                "occurred_at": "2026-11-20T12:00:21+00:00",
                 "source": "executor_terminal",
                 "v": 1
               },
@@ -5028,12 +4415,12 @@
                     "started_at": null,
                     "task_attempt": null
                   },
-                  "occurred_at": "2026-11-20T12:00:20+00:00",
+                  "occurred_at": "2026-11-20T12:00:21+00:00",
                   "source": "executor_terminal",
                   "v": 1
                 },
                 "title": "Compare the project summary before and after moving its supporting material into the reader",
-                "ts": "2026-11-20T12:00:30+00:00",
+                "ts": "2026-11-20T12:00:32+00:00",
                 "wake_silent": false
               },
               "history_id": "chat:438",
@@ -5046,7 +4433,7 @@
               "reply_author_default": true,
               "reply_author_label": "System",
               "role": "system",
-              "row_address": "row:1@2026-11-20T12:00:30+00:00#2fda927dc31c",
+              "row_address": "row:1@2026-11-20T12:00:32+00:00#240fda6c460a",
               "suggested_name": "Compare the project summary before and after moving its supporting material into the reader",
               "summary_kind": "terminal_root_projection",
               "system_type": "task_summary",
@@ -5059,13 +4446,13 @@
                   "started_at": null,
                   "task_attempt": null
                 },
-                "occurred_at": "2026-11-20T12:00:20+00:00",
+                "occurred_at": "2026-11-20T12:00:21+00:00",
                 "source": "executor_terminal",
                 "v": 1
               },
               "text": "",
               "title": "Compare the project summary before and after moving its supporting material into the reader",
-              "ts": "2026-11-20T12:00:30+00:00",
+              "ts": "2026-11-20T12:00:32+00:00",
               "wake_silent": false
             },
             {
@@ -5251,6 +4638,7 @@
               "history_id": "chat:0",
               "out_of_order": false
             },
+            "teams": {},
             "truncated_by": []
           }
         }
@@ -5312,7 +4700,7 @@
             "summary_id": "task-terminal:gallery-share-table",
             "summary_kind": "terminal_root_projection",
             "token": "00000000000000000000000000000001",
-            "written_at": "2026-11-20T12:00:30+00:00"
+            "written_at": "2026-11-20T12:00:32+00:00"
           },
           "canonical_terminal_projection_origin": "terminal_transition",
           "canonical_terminal_projection_ready": null,
@@ -5324,7 +4712,7 @@
             "delivery_receipt_coverage": "not_observed_by_tool_trace",
             "delivery_results": [],
             "delivery_results_omitted": 0,
-            "observed_at": "2026-11-20T12:00:15+00:00",
+            "observed_at": "2026-11-20T12:00:16+00:00",
             "skill_history_coverage": {
               "complete": true,
               "gap_reasons": [],
@@ -5473,7 +4861,7 @@
             "schema_version": 1
           },
           "owner_mailbox": {
-            "captured_at": "2026-11-20T12:00:19+00:00",
+            "captured_at": "2026-11-20T12:00:20+00:00",
             "read_complete": true,
             "rows": [],
             "schema": 1,
@@ -5568,7 +4956,14 @@
               "unknown_unmetered": 0,
               "unresolved_upper_bound_usd": 0.0
             },
-            "post_task_synthesis": "completed"
+            "post_task_synthesis": "completed",
+            "project_result": {
+              "bound_chat": null,
+              "chat_id": 1,
+              "direct": false,
+              "from_main": false,
+              "project_id": ""
+            }
           },
           "root_task_id": "gallery-share-table",
           "session_id": null,
@@ -5580,7 +4975,7 @@
             "actor_intervals": [
               {
                 "basis": "host_task_lifetime",
-                "end": "2026-11-20T12:00:20+00:00",
+                "end": "2026-11-20T12:00:21+00:00",
                 "id": "task:gallery-share-table",
                 "kind": "supervisor",
                 "parent_task_id": null,
@@ -5595,7 +4990,8 @@
               "attempts": [],
               "known_final_usd": 0.0,
               "total_usd": null,
-              "unknown_attempts": 0
+              "unknown_attempts": 0,
+              "unpriced_starts": 0
             },
             "coverage": {
               "actors_observed": 1,
@@ -5625,7 +5021,7 @@
               "overlap_sec": 0.0,
               "peak_observed_actors": 0
             },
-            "published_at": "2026-11-20T12:00:21+00:00",
+            "published_at": "2026-11-20T12:00:22+00:00",
             "refused_starts": [],
             "revision": 2,
             "root_task_id": "gallery-share-table",
@@ -5689,7 +5085,7 @@
               "started_at": null,
               "task_attempt": null
             },
-            "occurred_at": "2026-11-20T12:00:20+00:00",
+            "occurred_at": "2026-11-20T12:00:21+00:00",
             "source": "executor_terminal",
             "v": 1
           },
@@ -5698,13 +5094,13 @@
           "total_rounds": 0,
           "trace_refs": {},
           "trace_summary": "## Tool trace (0 calls, 0 errors)\nNo tool calls.",
-          "ts": "2026-11-20T12:00:18+00:00",
+          "ts": "2026-11-20T12:00:19+00:00",
           "unknown_unmetered": 0,
           "unresolved_upper_bound_usd": 0.0,
-          "updated_at": "2026-11-20T12:00:35+00:00",
+          "updated_at": "2026-11-20T12:00:37+00:00",
           "use_local_model": null,
           "verification_ledger": {
-            "created_at": "2026-11-20T12:00:16+00:00",
+            "created_at": "2026-11-20T12:00:17+00:00",
             "entries": [
               {
                 "kind": "objective_outcome",
@@ -5806,7 +5202,7 @@
       "frames": [],
       "history": [
         {
-          "after_cursor": "eyJ2IjoxLCJjaGF0X2lkIjoxLCJ2aWV3IjoiN2NiMWIzOTBjMTZhNzFmYzljYmVlODUxMGUzYzVmNWIwNjQwZTA5ZjdjZTM2OGNmZTQxZjNmMmEzYjkzZTRhNiIsInVwcGVyIjp7ImNoYXQiOjI2NDUsInByb2dyZXNzIjoxMDA2fSwidW5maW5pc2hlZCI6W10sInF1b3RhcyI6eyJodW1hbiI6NTAsInByb2dyZXNzIjo2MH0sImtpbmQiOiJhZnRlciIsImJlZm9yZSI6eyJjaGF0IjoyNjQ1LCJwcm9ncmVzcyI6MTAwNn0sInF1aWV0IjpmYWxzZSwibm90ZXMiOiIiLCJ0YXNrcyI6eyJnYWxsZXJ5LXNoYXJlLXRhYmxlIjo4fSwibmV3ZXN0IjoiMjAyNi0xMS0yMFQxMjowMDowOSswMDowMCIsImxpZmVjeWNsZSI6ZmFsc2V9",
+          "after_cursor": "eyJ2IjoxLCJjaGF0X2lkIjoxLCJ2aWV3IjoiN2NiMWIzOTBjMTZhNzFmYzljYmVlODUxMGUzYzVmNWIwNjQwZTA5ZjdjZTM2OGNmZTQxZjNmMmEzYjkzZTRhNiIsInVwcGVyIjp7ImNoYXQiOjI2NDUsInByb2dyZXNzIjoxMDA2fSwidW5maW5pc2hlZCI6W10sInF1b3RhcyI6eyJodW1hbiI6NTAsInByb2dyZXNzIjo2MH0sImtpbmQiOiJhZnRlciIsImJlZm9yZSI6eyJjaGF0IjoyNjQ1LCJwcm9ncmVzcyI6MTAwNn0sInF1aWV0IjpmYWxzZSwibm90ZXMiOiIiLCJ0YXNrcyI6eyJnYWxsZXJ5LXNoYXJlLXRhYmxlIjo5fSwibmV3ZXN0IjoiMjAyNi0xMS0yMFQxMjowMDowOSswMDowMCIsImxpZmVjeWNsZSI6ZmFsc2V9",
           "coverage": {
             "spans": {
               "chat": {
@@ -5945,7 +5341,7 @@
                   "started_at": null,
                   "task_attempt": null
                 },
-                "occurred_at": "2026-11-20T12:00:20+00:00",
+                "occurred_at": "2026-11-20T12:00:21+00:00",
                 "source": "executor_terminal",
                 "v": 1
               },
@@ -6073,7 +5469,7 @@
                   "started_at": null,
                   "task_attempt": null
                 },
-                "occurred_at": "2026-11-20T12:00:20+00:00",
+                "occurred_at": "2026-11-20T12:00:21+00:00",
                 "source": "executor_terminal",
                 "v": 1
               },
@@ -6100,12 +5496,12 @@
                     "started_at": null,
                     "task_attempt": null
                   },
-                  "occurred_at": "2026-11-20T12:00:20+00:00",
+                  "occurred_at": "2026-11-20T12:00:21+00:00",
                   "source": "executor_terminal",
                   "v": 1
                 },
                 "title": "Compare the project summary before and after moving its supporting material into the reader",
-                "ts": "2026-11-20T12:00:30+00:00",
+                "ts": "2026-11-20T12:00:32+00:00",
                 "wake_silent": false
               },
               "history_id": "chat:581",
@@ -6118,7 +5514,7 @@
               "reply_author_default": true,
               "reply_author_label": "System",
               "role": "system",
-              "row_address": "row:1@2026-11-20T12:00:30+00:00#4a242d337698",
+              "row_address": "row:1@2026-11-20T12:00:32+00:00#827a7fdb0e93",
               "suggested_name": "Compare the project summary before and after moving its supporting material into the reader",
               "summary_kind": "terminal_root_projection",
               "system_type": "task_summary",
@@ -6131,13 +5527,13 @@
                   "started_at": null,
                   "task_attempt": null
                 },
-                "occurred_at": "2026-11-20T12:00:20+00:00",
+                "occurred_at": "2026-11-20T12:00:21+00:00",
                 "source": "executor_terminal",
                 "v": 1
               },
               "text": "",
               "title": "Compare the project summary before and after moving its supporting material into the reader",
-              "ts": "2026-11-20T12:00:30+00:00",
+              "ts": "2026-11-20T12:00:32+00:00",
               "wake_silent": false
             }
           ],
@@ -6149,6 +5545,7 @@
               "history_id": "chat:0",
               "out_of_order": false
             },
+            "teams": {},
             "truncated_by": []
           }
         }
@@ -6447,7 +5844,7 @@
             "summary_id": "task-terminal:gallery-task-done",
             "summary_kind": "terminal_root_projection",
             "token": "00000000000000000000000000000001",
-            "written_at": "2026-11-20T12:00:30+00:00"
+            "written_at": "2026-11-20T12:00:32+00:00"
           },
           "canonical_terminal_projection_origin": "terminal_transition",
           "canonical_terminal_projection_ready": null,
@@ -6459,7 +5856,7 @@
             "delivery_receipt_coverage": "not_observed_by_tool_trace",
             "delivery_results": [],
             "delivery_results_omitted": 0,
-            "observed_at": "2026-11-20T12:00:15+00:00",
+            "observed_at": "2026-11-20T12:00:16+00:00",
             "skill_history_coverage": {
               "complete": true,
               "gap_reasons": [],
@@ -6608,7 +6005,7 @@
             "schema_version": 1
           },
           "owner_mailbox": {
-            "captured_at": "2026-11-20T12:00:19+00:00",
+            "captured_at": "2026-11-20T12:00:20+00:00",
             "read_complete": true,
             "rows": [],
             "schema": 1,
@@ -6703,7 +6100,14 @@
               "unknown_unmetered": 0,
               "unresolved_upper_bound_usd": 0.0
             },
-            "post_task_synthesis": "completed"
+            "post_task_synthesis": "completed",
+            "project_result": {
+              "bound_chat": null,
+              "chat_id": 1,
+              "direct": false,
+              "from_main": false,
+              "project_id": ""
+            }
           },
           "root_task_id": "gallery-task-done",
           "session_id": null,
@@ -6715,7 +6119,7 @@
             "actor_intervals": [
               {
                 "basis": "host_task_lifetime",
-                "end": "2026-11-20T12:00:20+00:00",
+                "end": "2026-11-20T12:00:21+00:00",
                 "id": "task:gallery-task-done",
                 "kind": "supervisor",
                 "parent_task_id": null,
@@ -6730,7 +6134,8 @@
               "attempts": [],
               "known_final_usd": 0.0,
               "total_usd": null,
-              "unknown_attempts": 0
+              "unknown_attempts": 0,
+              "unpriced_starts": 0
             },
             "coverage": {
               "actors_observed": 1,
@@ -6760,7 +6165,7 @@
               "overlap_sec": 0.0,
               "peak_observed_actors": 0
             },
-            "published_at": "2026-11-20T12:00:21+00:00",
+            "published_at": "2026-11-20T12:00:22+00:00",
             "refused_starts": [],
             "revision": 2,
             "root_task_id": "gallery-task-done",
@@ -6824,7 +6229,7 @@
               "started_at": null,
               "task_attempt": null
             },
-            "occurred_at": "2026-11-20T12:00:20+00:00",
+            "occurred_at": "2026-11-20T12:00:21+00:00",
             "source": "executor_terminal",
             "v": 1
           },
@@ -6833,13 +6238,13 @@
           "total_rounds": 0,
           "trace_refs": {},
           "trace_summary": "## Tool trace (0 calls, 0 errors)\nNo tool calls.",
-          "ts": "2026-11-20T12:00:18+00:00",
+          "ts": "2026-11-20T12:00:19+00:00",
           "unknown_unmetered": 0,
           "unresolved_upper_bound_usd": 0.0,
-          "updated_at": "2026-11-20T12:00:35+00:00",
+          "updated_at": "2026-11-20T12:00:37+00:00",
           "use_local_model": null,
           "verification_ledger": {
-            "created_at": "2026-11-20T12:00:16+00:00",
+            "created_at": "2026-11-20T12:00:17+00:00",
             "entries": [
               {
                 "kind": "objective_outcome",
@@ -6941,7 +6346,7 @@
       "frames": [],
       "history": [
         {
-          "after_cursor": "eyJ2IjoxLCJjaGF0X2lkIjoxLCJ2aWV3IjoiN2NiMWIzOTBjMTZhNzFmYzljYmVlODUxMGUzYzVmNWIwNjQwZTA5ZjdjZTM2OGNmZTQxZjNmMmEzYjkzZTRhNiIsInVwcGVyIjp7ImNoYXQiOjMxNjAsInByb2dyZXNzIjo5OTh9LCJ1bmZpbmlzaGVkIjpbXSwicXVvdGFzIjp7Imh1bWFuIjo1MCwicHJvZ3Jlc3MiOjYwfSwia2luZCI6ImFmdGVyIiwiYmVmb3JlIjp7ImNoYXQiOjMxNjAsInByb2dyZXNzIjo5OTh9LCJxdWlldCI6ZmFsc2UsIm5vdGVzIjoiIiwidGFza3MiOnsiZ2FsbGVyeS10YXNrLWRvbmUiOjh9LCJuZXdlc3QiOiIyMDI2LTExLTIwVDEyOjAwOjA5KzAwOjAwIiwibGlmZWN5Y2xlIjpmYWxzZX0",
+          "after_cursor": "eyJ2IjoxLCJjaGF0X2lkIjoxLCJ2aWV3IjoiN2NiMWIzOTBjMTZhNzFmYzljYmVlODUxMGUzYzVmNWIwNjQwZTA5ZjdjZTM2OGNmZTQxZjNmMmEzYjkzZTRhNiIsInVwcGVyIjp7ImNoYXQiOjMxNjAsInByb2dyZXNzIjo5OTh9LCJ1bmZpbmlzaGVkIjpbXSwicXVvdGFzIjp7Imh1bWFuIjo1MCwicHJvZ3Jlc3MiOjYwfSwia2luZCI6ImFmdGVyIiwiYmVmb3JlIjp7ImNoYXQiOjMxNjAsInByb2dyZXNzIjo5OTh9LCJxdWlldCI6ZmFsc2UsIm5vdGVzIjoiIiwidGFza3MiOnsiZ2FsbGVyeS10YXNrLWRvbmUiOjl9LCJuZXdlc3QiOiIyMDI2LTExLTIwVDEyOjAwOjA5KzAwOjAwIiwibGlmZWN5Y2xlIjpmYWxzZX0",
           "coverage": {
             "spans": {
               "chat": {
@@ -7080,7 +6485,7 @@
                   "started_at": null,
                   "task_attempt": null
                 },
-                "occurred_at": "2026-11-20T12:00:20+00:00",
+                "occurred_at": "2026-11-20T12:00:21+00:00",
                 "source": "executor_terminal",
                 "v": 1
               },
@@ -7208,7 +6613,7 @@
                   "started_at": null,
                   "task_attempt": null
                 },
-                "occurred_at": "2026-11-20T12:00:20+00:00",
+                "occurred_at": "2026-11-20T12:00:21+00:00",
                 "source": "executor_terminal",
                 "v": 1
               },
@@ -7235,12 +6640,12 @@
                     "started_at": null,
                     "task_attempt": null
                   },
-                  "occurred_at": "2026-11-20T12:00:20+00:00",
+                  "occurred_at": "2026-11-20T12:00:21+00:00",
                   "source": "executor_terminal",
                   "v": 1
                 },
                 "title": "Compare the project summary before and after moving its supporting material into the reader",
-                "ts": "2026-11-20T12:00:30+00:00",
+                "ts": "2026-11-20T12:00:32+00:00",
                 "wake_silent": false
               },
               "history_id": "chat:1106",
@@ -7253,7 +6658,7 @@
               "reply_author_default": true,
               "reply_author_label": "System",
               "role": "system",
-              "row_address": "row:1@2026-11-20T12:00:30+00:00#8e3b104e8437",
+              "row_address": "row:1@2026-11-20T12:00:32+00:00#667da30203d2",
               "suggested_name": "Compare the project summary before and after moving its supporting material into the reader",
               "summary_kind": "terminal_root_projection",
               "system_type": "task_summary",
@@ -7266,13 +6671,13 @@
                   "started_at": null,
                   "task_attempt": null
                 },
-                "occurred_at": "2026-11-20T12:00:20+00:00",
+                "occurred_at": "2026-11-20T12:00:21+00:00",
                 "source": "executor_terminal",
                 "v": 1
               },
               "text": "",
               "title": "Compare the project summary before and after moving its supporting material into the reader",
-              "ts": "2026-11-20T12:00:30+00:00",
+              "ts": "2026-11-20T12:00:32+00:00",
               "wake_silent": false
             }
           ],
@@ -7284,6 +6689,7 @@
               "history_id": "chat:0",
               "out_of_order": false
             },
+            "teams": {},
             "truncated_by": []
           }
         }
@@ -7342,7 +6748,7 @@
             "summary_id": "task-terminal:gallery-task-failed",
             "summary_kind": "terminal_root_projection",
             "token": "00000000000000000000000000000001",
-            "written_at": "2026-11-20T12:00:30+00:00"
+            "written_at": "2026-11-20T12:00:32+00:00"
           },
           "canonical_terminal_projection_origin": "terminal_transition",
           "canonical_terminal_projection_ready": null,
@@ -7354,7 +6760,7 @@
             "delivery_receipt_coverage": "not_observed_by_tool_trace",
             "delivery_results": [],
             "delivery_results_omitted": 0,
-            "observed_at": "2026-11-20T12:00:15+00:00",
+            "observed_at": "2026-11-20T12:00:16+00:00",
             "skill_history_coverage": {
               "complete": true,
               "gap_reasons": [],
@@ -7514,7 +6920,7 @@
             "schema_version": 1
           },
           "owner_mailbox": {
-            "captured_at": "2026-11-20T12:00:19+00:00",
+            "captured_at": "2026-11-20T12:00:20+00:00",
             "read_complete": true,
             "rows": [],
             "schema": 1,
@@ -7610,7 +7016,14 @@
               "unknown_unmetered": 0,
               "unresolved_upper_bound_usd": 0.0
             },
-            "post_task_synthesis": "completed"
+            "post_task_synthesis": "completed",
+            "project_result": {
+              "bound_chat": null,
+              "chat_id": 1,
+              "direct": false,
+              "from_main": false,
+              "project_id": ""
+            }
           },
           "root_task_id": "gallery-task-failed",
           "session_id": null,
@@ -7622,7 +7035,7 @@
             "actor_intervals": [
               {
                 "basis": "host_task_lifetime",
-                "end": "2026-11-20T12:00:20+00:00",
+                "end": "2026-11-20T12:00:21+00:00",
                 "id": "task:gallery-task-failed",
                 "kind": "supervisor",
                 "parent_task_id": null,
@@ -7637,7 +7050,8 @@
               "attempts": [],
               "known_final_usd": 0.0,
               "total_usd": null,
-              "unknown_attempts": 0
+              "unknown_attempts": 0,
+              "unpriced_starts": 0
             },
             "coverage": {
               "actors_observed": 1,
@@ -7667,7 +7081,7 @@
               "overlap_sec": 0.0,
               "peak_observed_actors": 0
             },
-            "published_at": "2026-11-20T12:00:21+00:00",
+            "published_at": "2026-11-20T12:00:22+00:00",
             "refused_starts": [],
             "revision": 2,
             "root_task_id": "gallery-task-failed",
@@ -7731,7 +7145,7 @@
               "started_at": null,
               "task_attempt": null
             },
-            "occurred_at": "2026-11-20T12:00:20+00:00",
+            "occurred_at": "2026-11-20T12:00:21+00:00",
             "source": "executor_terminal",
             "v": 1
           },
@@ -7740,13 +7154,13 @@
           "total_rounds": 0,
           "trace_refs": {},
           "trace_summary": "## Tool trace (0 calls, 0 errors)\nNo tool calls.",
-          "ts": "2026-11-20T12:00:18+00:00",
+          "ts": "2026-11-20T12:00:19+00:00",
           "unknown_unmetered": 0,
           "unresolved_upper_bound_usd": 0.0,
-          "updated_at": "2026-11-20T12:00:35+00:00",
+          "updated_at": "2026-11-20T12:00:37+00:00",
           "use_local_model": null,
           "verification_ledger": {
-            "created_at": "2026-11-20T12:00:16+00:00",
+            "created_at": "2026-11-20T12:00:17+00:00",
             "entries": [
               {
                 "kind": "loop_outcome",
@@ -7857,14 +7271,14 @@
       "frames": [],
       "history": [
         {
-          "after_cursor": "eyJ2IjoxLCJjaGF0X2lkIjoxLCJ2aWV3IjoiN2NiMWIzOTBjMTZhNzFmYzljYmVlODUxMGUzYzVmNWIwNjQwZTA5ZjdjZTM2OGNmZTQxZjNmMmEzYjkzZTRhNiIsInVwcGVyIjp7ImNoYXQiOjI4OTYsInByb2dyZXNzIjoxMDA2fSwidW5maW5pc2hlZCI6W10sInF1b3RhcyI6eyJodW1hbiI6NTAsInByb2dyZXNzIjo2MH0sImtpbmQiOiJhZnRlciIsImJlZm9yZSI6eyJjaGF0IjoyODk2LCJwcm9ncmVzcyI6MTAwNn0sInF1aWV0IjpmYWxzZSwibm90ZXMiOiIiLCJ0YXNrcyI6eyJnYWxsZXJ5LXRhc2stZmFpbGVkIjo4fSwibmV3ZXN0IjoiMjAyNi0xMS0yMFQxMjowMDowOSswMDowMCIsImxpZmVjeWNsZSI6ZmFsc2V9",
+          "after_cursor": "eyJ2IjoxLCJjaGF0X2lkIjoxLCJ2aWV3IjoiN2NiMWIzOTBjMTZhNzFmYzljYmVlODUxMGUzYzVmNWIwNjQwZTA5ZjdjZTM2OGNmZTQxZjNmMmEzYjkzZTRhNiIsInVwcGVyIjp7ImNoYXQiOjI5MDYsInByb2dyZXNzIjoxMDA2fSwidW5maW5pc2hlZCI6W10sInF1b3RhcyI6eyJodW1hbiI6NTAsInByb2dyZXNzIjo2MH0sImtpbmQiOiJhZnRlciIsImJlZm9yZSI6eyJjaGF0IjoyOTA2LCJwcm9ncmVzcyI6MTAwNn0sInF1aWV0IjpmYWxzZSwibm90ZXMiOiIiLCJ0YXNrcyI6eyJnYWxsZXJ5LXRhc2stZmFpbGVkIjo5fSwibmV3ZXN0IjoiMjAyNi0xMS0yMFQxMjowMDowOSswMDowMCIsImxpZmVjeWNsZSI6ZmFsc2V9",
           "coverage": {
             "spans": {
               "chat": {
                 "chain": "dialog",
                 "from": 0,
                 "gaps": [],
-                "to": 2896
+                "to": 2906
               },
               "progress": {
                 "chain": "dialog",
@@ -7874,7 +7288,7 @@
               }
             },
             "upper": {
-              "chat": 2896,
+              "chat": 2906,
               "progress": 1006
             },
             "v": 1,
@@ -7979,7 +7393,7 @@
                 "schema_version": 1
               },
               "outcome_final": true,
-              "outcome_phase": "error",
+              "outcome_phase": "cancelled",
               "reason_code": "provider_unavailable",
               "reply_author_default": true,
               "reply_author_label": "Ouroboros",
@@ -8000,7 +7414,7 @@
                   "started_at": null,
                   "task_attempt": null
                 },
-                "occurred_at": "2026-11-20T12:00:20+00:00",
+                "occurred_at": "2026-11-20T12:00:21+00:00",
                 "source": "executor_terminal",
                 "v": 1
               },
@@ -8108,7 +7522,7 @@
                 "schema_version": 1
               },
               "outcome_final": true,
-              "outcome_phase": "error",
+              "outcome_phase": "cancelled",
               "reason_code": "provider_unavailable",
               "reply_author_default": true,
               "reply_author_label": "Ouroboros",
@@ -8132,7 +7546,7 @@
                   "started_at": null,
                   "task_attempt": null
                 },
-                "occurred_at": "2026-11-20T12:00:20+00:00",
+                "occurred_at": "2026-11-20T12:00:21+00:00",
                 "source": "executor_terminal",
                 "v": 1
               },
@@ -8173,7 +7587,7 @@
               "cost_with_children_partial": false,
               "historical_terminal": {
                 "convertible_to_project": false,
-                "phase": "error",
+                "phase": "cancelled",
                 "provenance": "canonical_task_result_after_finalization",
                 "quiet_effective": false,
                 "status": "failed",
@@ -8186,12 +7600,12 @@
                     "started_at": null,
                     "task_attempt": null
                   },
-                  "occurred_at": "2026-11-20T12:00:20+00:00",
+                  "occurred_at": "2026-11-20T12:00:21+00:00",
                   "source": "executor_terminal",
                   "v": 1
                 },
                 "title": "Compare the project summary before and after moving its supporting material into the reader",
-                "ts": "2026-11-20T12:00:30+00:00",
+                "ts": "2026-11-20T12:00:32+00:00",
                 "wake_silent": false
               },
               "history_id": "chat:494",
@@ -8237,7 +7651,7 @@
                 "schema_version": 1
               },
               "outcome_final": true,
-              "outcome_phase": "error",
+              "outcome_phase": "cancelled",
               "quiet_effective": false,
               "reason_code": "provider_unavailable",
               "reply_author_default": true,
@@ -8245,7 +7659,7 @@
               "reserved_usd": 0.0,
               "role": "system",
               "rounds": 2,
-              "row_address": "row:1@2026-11-20T12:00:30+00:00#b82ba4a560c0",
+              "row_address": "row:1@2026-11-20T12:00:32+00:00#1e723e6189c6",
               "suggested_name": "Compare the project summary before and after moving its supporting material into the reader",
               "summary_kind": "terminal_root_projection",
               "system_type": "task_summary",
@@ -8259,26 +7673,27 @@
                   "started_at": null,
                   "task_attempt": null
                 },
-                "occurred_at": "2026-11-20T12:00:20+00:00",
+                "occurred_at": "2026-11-20T12:00:21+00:00",
                 "source": "executor_terminal",
                 "v": 1
               },
               "text": "",
               "title": "Compare the project summary before and after moving its supporting material into the reader",
-              "ts": "2026-11-20T12:00:30+00:00",
+              "ts": "2026-11-20T12:00:32+00:00",
               "unknown_unmetered": 0,
               "unresolved_upper_bound_usd": 0.0,
               "wake_silent": false
             }
           ],
           "next_cursor": null,
-          "page_cursor": "eyJ2IjoxLCJjaGF0X2lkIjoxLCJ2aWV3IjoiN2NiMWIzOTBjMTZhNzFmYzljYmVlODUxMGUzYzVmNWIwNjQwZTA5ZjdjZTM2OGNmZTQxZjNmMmEzYjkzZTRhNiIsInVwcGVyIjp7ImNoYXQiOjI4OTYsInByb2dyZXNzIjoxMDA2fSwidW5maW5pc2hlZCI6W10sInF1b3RhcyI6eyJodW1hbiI6NTAsInByb2dyZXNzIjo2MH0sImtpbmQiOiJwYWdlIiwiYmVmb3JlIjp7ImNoYXQiOjI4OTYsInByb2dyZXNzIjoxMDA2fSwicXVpZXQiOmZhbHNlLCJsb3dlciI6eyJjaGF0IjowLCJwcm9ncmVzcyI6MH0sInJlY2VudCI6dHJ1ZX0",
+          "page_cursor": "eyJ2IjoxLCJjaGF0X2lkIjoxLCJ2aWV3IjoiN2NiMWIzOTBjMTZhNzFmYzljYmVlODUxMGUzYzVmNWIwNjQwZTA5ZjdjZTM2OGNmZTQxZjNmMmEzYjkzZTRhNiIsInVwcGVyIjp7ImNoYXQiOjI5MDYsInByb2dyZXNzIjoxMDA2fSwidW5maW5pc2hlZCI6W10sInF1b3RhcyI6eyJodW1hbiI6NTAsInByb2dyZXNzIjo2MH0sImtpbmQiOiJwYWdlIiwiYmVmb3JlIjp7ImNoYXQiOjI5MDYsInByb2dyZXNzIjoxMDA2fSwicXVpZXQiOmZhbHNlLCJsb3dlciI6eyJjaGF0IjowLCJwcm9ncmVzcyI6MH0sInJlY2VudCI6dHJ1ZX0",
           "window": {
             "complete": true,
             "latest_message": {
               "history_id": "chat:0",
               "out_of_order": false
             },
+            "teams": {},
             "truncated_by": []
           }
         }
@@ -8422,7 +7837,11 @@
             {
               "_is_direct_chat": false,
               "cancelable": true,
-              "continuation_offer": null,
+              "continuation_offer": {
+                "cause": "",
+                "eligible": false,
+                "refusal": "predecessor_live"
+              },
               "convertible_to_project": false,
               "history_id": "progress:511",
               "history_position": {
@@ -8496,6 +7915,7 @@
           "page_cursor": "eyJ2IjoxLCJjaGF0X2lkIjoxLCJ2aWV3IjoiN2NiMWIzOTBjMTZhNzFmYzljYmVlODUxMGUzYzVmNWIwNjQwZTA5ZjdjZTM2OGNmZTQxZjNmMmEzYjkzZTRhNiIsInVwcGVyIjp7ImNoYXQiOjAsInByb2dyZXNzIjoxMDA2fSwidW5maW5pc2hlZCI6W10sInF1b3RhcyI6eyJodW1hbiI6NTAsInByb2dyZXNzIjo2MH0sImtpbmQiOiJwYWdlIiwiYmVmb3JlIjp7ImNoYXQiOjAsInByb2dyZXNzIjoxMDA2fSwicXVpZXQiOmZhbHNlLCJsb3dlciI6eyJjaGF0IjowLCJwcm9ncmVzcyI6MH0sInJlY2VudCI6dHJ1ZX0",
           "window": {
             "complete": true,
+            "teams": {},
             "truncated_by": []
           }
         }
@@ -8758,12 +8178,12 @@
           "reply_author_label": "Ouroboros",
           "role": "assistant",
           "root_task_id": "gallery-task-running",
-          "row_address": "row:1@2026-11-20T12:00:13+00:00#22f3af8acbff",
+          "row_address": "row:1@2026-11-20T12:00:14+00:00#7a5d7af2fc65",
           "stored_history_id": "progress:1010",
           "system_type": "model_narration",
           "task_id": "gallery-task-running",
           "transport": {},
-          "ts": "2026-11-20T12:00:13+00:00",
+          "ts": "2026-11-20T12:00:14+00:00",
           "type": "chat"
         }
       ],
@@ -8819,7 +8239,11 @@
             {
               "_is_direct_chat": false,
               "cancelable": true,
-              "continuation_offer": null,
+              "continuation_offer": {
+                "cause": "",
+                "eligible": false,
+                "refusal": "predecessor_live"
+              },
               "convertible_to_project": false,
               "history_id": "progress:513",
               "history_position": {
@@ -8893,6 +8317,7 @@
           "page_cursor": "eyJ2IjoxLCJjaGF0X2lkIjoxLCJ2aWV3IjoiN2NiMWIzOTBjMTZhNzFmYzljYmVlODUxMGUzYzVmNWIwNjQwZTA5ZjdjZTM2OGNmZTQxZjNmMmEzYjkzZTRhNiIsInVwcGVyIjp7ImNoYXQiOjAsInByb2dyZXNzIjoxMDEwfSwidW5maW5pc2hlZCI6W10sInF1b3RhcyI6eyJodW1hbiI6NTAsInByb2dyZXNzIjo2MH0sImtpbmQiOiJwYWdlIiwiYmVmb3JlIjp7ImNoYXQiOjAsInByb2dyZXNzIjoxMDEwfSwicXVpZXQiOmZhbHNlLCJsb3dlciI6eyJjaGF0IjowLCJwcm9ncmVzcyI6MH0sInJlY2VudCI6dHJ1ZX0",
           "window": {
             "complete": true,
+            "teams": {},
             "truncated_by": []
           }
         }

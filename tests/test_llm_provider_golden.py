@@ -23,7 +23,6 @@ Regenerating (deliberate re-baselining only — every diff must be explained):
 
 from __future__ import annotations
 
-import asyncio
 import contextlib
 import contextvars
 import copy
@@ -31,6 +30,7 @@ import hashlib
 import json
 import os
 import pathlib
+import ssl
 import sys
 import tempfile
 
@@ -50,8 +50,9 @@ from ouroboros.llm import LLMClient  # noqa: E402
 
 FIXTURE_DIR = REPO / "tests" / "fixtures" / "llm_golden"
 
-# Every environment name any route reads. Cleared before each case so a host
-# export can never leak into a recorded projection.
+# Every environment name any route reads. Cleared before each case in any letter
+# case, as GigaChat's library reads its own, so a host export can never leak into
+# a recorded projection.
 _ROUTE_ENV_NAMES = (
     "OPENROUTER_API_KEY",
     "OPENAI_API_KEY",
@@ -71,9 +72,17 @@ _ROUTE_ENV_NAMES = (
     "GIGACHAT_CREDENTIALS",
     "GIGACHAT_USER",
     "GIGACHAT_PASSWORD",
+    "GIGACHAT_ACCESS_TOKEN",
     "GIGACHAT_BASE_URL",
     "GIGACHAT_SCOPE",
     "GIGACHAT_VERIFY_SSL_CERTS",
+    "GIGACHAT_CERT_FILE",
+    "GIGACHAT_KEY_FILE",
+    "GIGACHAT_KEY_FILE_PASSWORD",
+    "GIGACHAT_CA_BUNDLE_FILE",
+    "OUROBOROS_EXTRA_CA_BUNDLE",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
     "LOCAL_MODEL_PORT",
     "OUROBOROS_OR_PROVIDER",
     "OUROBOROS_RETURN_REASONING",
@@ -92,6 +101,7 @@ _ROUTE_ENV_NAMES = (
     "OUROBOROS_MODEL_CONTEXT_WINDOWS",
     "OUROBOROS_PROCESSING_PREFERENCE",
     "OUROBOROS_MODEL_PROCESSING_PREFERENCES",
+    "OUROBOROS_PROXY_LOOKUP_FORBIDDEN",
 )
 
 # Class-level caches LLMClient uses as process-global memory. Reset per case.
@@ -140,7 +150,14 @@ def _digest(payload: Any) -> str:
 
 
 def _jsonable(value: Any) -> Any:
-    return json.loads(json.dumps(value, default=str))
+    return json.loads(json.dumps(value, default=_projected_object))
+
+
+def _projected_object(value: Any) -> Any:
+    """What the record keeps of an object JSON has no form for: a TLS context by its checks, never by its address."""
+    if isinstance(value, ssl.SSLContext):
+        return {"verify_mode": value.verify_mode.name, "check_hostname": value.check_hostname}
+    return str(value)
 
 
 class _Recorder:
@@ -219,22 +236,8 @@ class _FakeCompletions:
         return _resolve_step(step)
 
 
-class _FakeAsyncCompletions:
-    def __init__(self, client: "_FakeOpenAI") -> None:
-        self._client = client
-
-    async def create(self, **kwargs: Any) -> Any:
-        step = self._client.recorder.record(
-            "async_openai.chat.completions.create",
-            payload=kwargs,
-            client=self._client.observed,
-        )
-        return _resolve_step(step)
-
-
 class _FakeOpenAI:
     recorder: _Recorder
-    is_async = False
 
     def __init__(self, **kwargs: Any) -> None:
         http_client = kwargs.get("http_client")
@@ -250,20 +253,16 @@ class _FakeOpenAI:
         }
         self._options: Dict[str, Any] = {}
         chat = types.SimpleNamespace()
-        chat.completions = _FakeAsyncCompletions(self) if self.is_async else _FakeCompletions(self)
+        chat.completions = _FakeCompletions(self)
         self.chat = chat
 
     def with_options(self, **options: Any) -> "_FakeOpenAI":
         clone = copy.copy(self)
         clone.observed = dict(self.observed, request_options=_jsonable(options))
         chat = types.SimpleNamespace()
-        chat.completions = _FakeAsyncCompletions(clone) if self.is_async else _FakeCompletions(clone)
+        chat.completions = _FakeCompletions(clone)
         clone.chat = chat
         return clone
-
-
-class _FakeAsyncOpenAI(_FakeOpenAI):
-    is_async = True
 
 
 class _FakeHttpxClient:
@@ -284,9 +283,6 @@ class _FakeHttpxClient:
         }
 
     def close(self) -> None:
-        return None
-
-    async def aclose(self) -> None:
         return None
 
 
@@ -313,12 +309,11 @@ def _install_fakes(stack: contextlib.ExitStack, recorder: _Recorder, spec: Dict[
     import requests
 
     openai_cls = type("_CaseOpenAI", (_FakeOpenAI,), {"recorder": recorder})
-    async_cls = type("_CaseAsyncOpenAI", (_FakeAsyncOpenAI,), {"recorder": recorder})
     httpx_cls = type("_CaseHttpx", (_FakeHttpxClient,), {"recorder": recorder})
     stack.enter_context(mock.patch("openai.OpenAI", openai_cls))
-    stack.enter_context(mock.patch("openai.AsyncOpenAI", async_cls))
     stack.enter_context(mock.patch.object(httpx, "Client", httpx_cls))
-    stack.enter_context(mock.patch.object(httpx, "AsyncClient", httpx_cls))
+    for lookup in ("getproxies", "getproxies_environment"):  # no proxy of the host in a recorded route
+        stack.enter_context(mock.patch(f"urllib.request.{lookup}", dict))
     if spec.get("model_operation"):
         _install_model_operation_fake(stack, recorder, spec)
 
@@ -367,13 +362,23 @@ def _install_fakes(stack: contextlib.ExitStack, recorder: _Recorder, spec: Dict[
     stack.enter_context(mock.patch.object(requests, "Session", _FakeSession))
 
     # The gigachat library is optional; a synthetic module keeps the lane
-    # replayable on a host (or CI runner) that never installed it.
+    # replayable on a host (or CI runner) that never installed it. A chat runs the
+    # request hooks the route put on the library's HTTP client, so the recorded
+    # timeout is the one its request carries, beside the client's own.
     class _FakeGigaChat:
         def __init__(self, **kwargs: Any) -> None:
             self.observed = _jsonable(kwargs)
+            self._client = types.SimpleNamespace(event_hooks={"request": [], "response": []})
+            self._auth_client = types.SimpleNamespace(event_hooks={"request": [], "response": []})
 
         def chat(self, payload: Dict[str, Any]) -> Any:
-            step = recorder.record("gigachat.chat", payload=payload, client=self.observed)
+            request = httpx.Request(
+                "POST", "https://gigachat.fixture.invalid/chat/completions", content=_canonical(payload),
+                extensions={"timeout": httpx.Timeout(self.observed["timeout"]).as_dict()})
+            for hook in self._client.event_hooks["request"]:
+                hook(request)
+            step = recorder.record("gigachat.chat", payload=payload, client=self.observed,
+                                   timeout=request.extensions["timeout"])
             if step.get("kind") == "error":
                 _raise_step(step)
             return _gigachat_completion(step.get("body") or {})
@@ -555,11 +560,7 @@ def _call_route(client: LLMClient, call: Dict[str, Any]) -> Any:
             }},
         )
     if kind == "method":
-        bound = getattr(client, call["name"])
-        result = bound(**(call.get("kwargs") or {}))
-        if asyncio.iscoroutine(result):
-            return asyncio.run(result)
-        return result
+        return getattr(client, call["name"])(**(call.get("kwargs") or {}))
     if kind == "function":
         return getattr(llm_module, call["name"])(**(call.get("kwargs") or {}))
     if kind == "sequence":
@@ -577,8 +578,8 @@ def _observe(spec: Dict[str, Any]) -> Dict[str, Any]:
     with contextlib.ExitStack() as stack:
         env = stack.enter_context(mock.patch.dict(os.environ, {}, clear=False))
         del env
-        for name in _ROUTE_ENV_NAMES:
-            os.environ.pop(name, None)
+        for name in [key for key in os.environ if key.upper() in _ROUTE_ENV_NAMES]:
+            del os.environ[name]
         os.environ["OUROBOROS_DATA_DIR"] = str(root)
         os.environ["OUROBOROS_SETTINGS_PATH"] = str(root / "settings.json")
         os.environ["TOTAL_BUDGET"] = str(spec.get("total_budget", 1000))
@@ -710,9 +711,8 @@ _WIRE_CASES = [case for case in _CASES if case['id'] in {
     'openrouter.dispatch.happy_path', 'openai.dispatch.happy_path',
     'compatible.dispatch.happy_path', 'cloudru.dispatch.happy_path',
     'minimax.dispatch.happy_path', 'anthropic.dispatch.happy_path',
-    'gigachat.dispatch.happy_path', 'gigachat.dispatch.async_thread_offload',
-    'anthropic.payload.async_thread_offload', 'fallback.async.preserves_tools',
-    'fallback.async.no_proxy_client',
+    'gigachat.dispatch.happy_path', 'openrouter.dispatch.tool_call_response',
+    'openrouter.dispatch.no_proxy_client',
 }]
 
 
@@ -878,7 +878,8 @@ if __name__ == "__main__":
 
 # Host-only fields never reach a provider (review 8, Fable): each key in ``HOST_ONLY_MESSAGE_KEYS`` is placed where the
 # host carries it, on a message row or inside a content block, and every send path's wire is read for it.
-from ouroboros.context_budget import NATIVE_TOOL_FOLD_HOLD_KEY  # noqa: E402  (beside the test it parametrizes)
+from ouroboros.context_budget import NATIVE_TOOL_FOLD_HOLD_KEY  # noqa: E402
+from ouroboros.llm_messages import HOST_ONLY_MESSAGE_KEYS  # noqa: E402
 
 _HOST_ROW_KEYS = frozenset({
     NATIVE_TOOL_FOLD_HOLD_KEY,
@@ -886,7 +887,6 @@ _HOST_ROW_KEYS = frozenset({
     "_stable_prefix_blocks", "_context_capsule", "acceptance_observation", "_acceptance_observation", "review_feedback",
     "_review_image_id", "_display", "cache_control",
 })
-from ouroboros.llm_messages import HOST_ONLY_MESSAGE_KEYS  # noqa: E402  (beside the test it parametrizes)
 
 _SEND_PATH_CASES = [case for case in _CASES if case["id"] in {
     "openrouter.dispatch.happy_path", "openai.dispatch.happy_path", "compatible.dispatch.happy_path",
@@ -894,52 +894,60 @@ _SEND_PATH_CASES = [case for case in _CASES if case["id"] in {
 }]
 
 
-def _carrying(key: str, base: list) -> list:
-    marker = {"text": "HOST-ONLY-MARK"}
-    if key in _HOST_ROW_KEYS:
-        return [*base, {"role": "assistant", "content": "An earlier answer.", key: marker},
-                {"role": "user", "content": "Go on."}]
-    return [*base, {"role": "user", "content": [{"type": "text", "text": "An earlier block.", key: marker}]}]
+def _carrying(keys: list[str], ordinary: str) -> list:
+    """Alternate roles so no adapter merges away a marked row or block."""
+    rows = [{"role": "user", "content": ordinary}]
+    for key in keys:
+        marker = {"text": f"HOST-ONLY-MARK[{key}]"}
+        visible = f"VISIBLE[{key}]"
+        if key in _HOST_ROW_KEYS:
+            rows.append({"role": "assistant", "content": visible, key: marker})
+            rows.append({"role": "user", "content": "Go on."})
+        else:
+            rows.append({"role": "assistant", "content": "An earlier answer."})
+            rows.append({"role": "user", "content": [{"type": "text", "text": visible, key: marker}]})
+    return rows
 
 
-@pytest.mark.parametrize("key", sorted(HOST_ONLY_MESSAGE_KEYS | {NATIVE_TOOL_FOLD_HOLD_KEY}))
-def test_no_send_path_carries_a_host_only_field(key, monkeypatch, install_http):
+def test_no_send_path_carries_a_host_only_field(subtests, monkeypatch, install_http):
     from ouroboros import llm_claudexor
     from tests.test_openai_responses import MODEL, _body, _install, _message
 
     assert len(_SEND_PATH_CASES) == 6
-    ordinary = json.dumps({"nested": [{key: "USER-DATA-MARK"}]})
-    user_data = [{"role": "user", "content": ordinary}]
+    keys = sorted(HOST_ONLY_MESSAGE_KEYS | {NATIVE_TOOL_FOLD_HOLD_KEY})
+    ordinary = json.dumps({"nested": [{key: "USER-DATA-MARK"} for key in keys]})
+    history = _carrying(keys, ordinary)
     wires = {}
     for case in _SEND_PATH_CASES:
         spec = copy.deepcopy(case["spec"])
-        spec["call"]["kwargs"]["messages"] = _carrying(key, spec["call"]["kwargs"]["messages"] + user_data)
+        spec["call"]["kwargs"]["messages"].extend(history)
         observed = _observe(spec)
-        assert observed.get("sends") and "raised" not in observed, case["id"]
+        assert "raised" not in observed and len(observed["sends"]) == 1, case["id"]
         wires[case["id"]] = json.dumps(observed["sends"], ensure_ascii=False)
-    claudexor = _carrying(key, [{"role": "user", "content": "Hi."}] + user_data)
+    native_history = [{"role": "user", "content": "Hi."}, *history]
     wires["claudexor"] = json.dumps(llm_claudexor._request(
-        {"source": "codex", "resolved_model": "fixture"}, claudexor, None, {}))
+        {"source": "codex", "resolved_model": "fixture"}, copy.deepcopy(native_history), None, {}))
     client = LLMClient(api_key="openai-fixture-key")
     sent = _install(monkeypatch, client, [_body(_message("Done.", "final_answer"))])
-    messages = _carrying(key, user_data)
-    original = copy.deepcopy(messages)
+    messages = copy.deepcopy(history)
     client.chat(messages=messages, model=MODEL, tools=[])
     assert len(sent) == 1 and sent[0]["input"]  # the actual responses.create input, past the shared dispatch
-    assert messages == original
+    assert messages == history
     wires["openai.responses"] = json.dumps(sent[0]["input"], ensure_ascii=False)
     from tests._ollama import OllamaHTTP, chat
 
-    for asynchronous in (False, True):
-        for stream in (False, True):
-            native = _carrying(key, [{"role": "user", "content": "Hi."}] + user_data)
-            before = copy.deepcopy(native)
-            server = install_http(OllamaHTTP())
-            chat(messages=native, asynchronous=asynchronous, stream=stream)
-            assert native == before
-            assert len(server.posts) == 1
-            wires[f"ollama/{asynchronous}/{stream}"] = json.dumps(server.posts)
+    for stream in (False, True):
+        native = copy.deepcopy(native_history)
+        server = install_http(OllamaHTTP())
+        chat(messages=native, stream=stream)
+        assert native == native_history
+        assert len(server.posts) == 1
+        wires[f"ollama/{stream}"] = json.dumps(server.posts)
     for path, wire in wires.items():
-        assert "HOST-ONLY-MARK" not in wire, (key, path)
-        assert key == "cache_control" or f'"{key}"' not in wire, (key, path)  # a cache mark is translated, not carried
-        assert json.dumps(ordinary)[1:-1] in wire, (key, path)  # same names in opaque user JSON stay byte-identical
+        with subtests.test(path=path, check="opaque user JSON"):
+            assert json.dumps(ordinary)[1:-1] in wire  # same names in opaque user JSON stay byte-identical
+        for key in keys:
+            with subtests.test(path=path, key=key):
+                assert f"VISIBLE[{key}]" in wire  # dropping the carrier would hide a leak
+                assert f"HOST-ONLY-MARK[{key}]" not in wire
+                assert key == "cache_control" or f'"{key}"' not in wire  # a cache mark is translated, not carried

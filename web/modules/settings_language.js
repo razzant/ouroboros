@@ -9,7 +9,6 @@
 // light model into a tag and a profile (the gateway answers `language_needs_model` when
 // no model is configured, and the note says so).
 import { apiClient } from './api_client.js';
-import { settingsSection } from './settings_controls.js';
 import { showToast } from './toast.js';
 import { applyPayload, currentLanguage, currentPayload, englishTag, fmt, isEnglish, localeDirection, pendingBootRead, pluralSelectMap, setLanguage, tr } from './i18n.js';
 
@@ -17,85 +16,53 @@ export const OTHER_VALUE = '__other__';
 export const ENGLISH_VALUE = 'en';
 
 /**
- * The Language control's markup, bound by `bindLanguageSettings`. In Settings (Appearance) it is rows: the language
- * with its status after the row's one line, the free field "Other…" opens, and the page's fold with the rare actions
- * on the translations themselves. `onboarding` is the block at the end of setup: its own lead, no Export and no
- * Regenerate (they act on a language the install does not have yet).
+ * The Language control's markup, bound by `bindLanguageSettings`: rows with the language and its status after the row's
+ * one line, the free field "Other…" opens, and the page's fold with the rare actions on the translations themselves.
+ * First-run setup has a chip of its own (onboarding_language_chip.js).
  */
-export function languageBlockHtml({ onboarding = false } = {}) {
-    if (!onboarding) {
-        return `<div class="settings-stack" data-i18n-settings>
-            <section class="ui-card settings-card" aria-labelledby="settings-language-title">
-                <h3 class="settings-card-title" id="settings-language-title">Everywhere</h3>
-                <div class="settings-rows">
-                    <div class="ui-row settings-row" data-setting-row="OUROBOROS_UI_LANGUAGE" data-kind="custom" data-wide>
-                        <label class="ui-row-title" for="ui-language-select">Language</label>
-                        <div class="ui-row-meta"><span id="ui-language-help">Menus and system messages, on every device. Ouroboros answers in the language you write.</span>
-                            <span class="settings-row-fact" id="ui-language-status" data-i18n-status data-i18n-skip role="status" aria-live="polite"></span></div>
-                        <div class="ui-row-actions"><select id="ui-language-select" class="ui-control" data-i18n-select data-i18n-skip aria-describedby="ui-language-help ui-language-status"></select></div>
-                    </div>
-                    <div class="ui-row settings-row" data-kind="custom" data-wide data-i18n-other hidden>
-                        <label class="ui-row-title" for="ui-language-other">Other language</label>
-                        <div class="ui-row-meta"><span id="ui-language-other-help">A code such as pt-BR, a name, or a description of a language to invent.</span></div>
-                        <div class="ui-row-actions">
-                            <input id="ui-language-other" class="ui-control" type="text" data-i18n-other-input autocomplete="off" placeholder="Deutsch, pt-BR, Quenya" aria-describedby="ui-language-other-help ui-language-note">
-                            <button type="button" class="btn btn-default btn-sm" data-i18n-other-apply>Use this language</button>
-                        </div>
-                        <span class="ui-result settings-row-result" id="ui-language-note" data-i18n-note data-i18n-skip data-tone="warn" role="status" aria-live="polite"></span>
-                    </div>
+export function languageBlockHtml() {
+    return `<div class="settings-stack" data-i18n-settings>
+        <section class="ui-card settings-card" aria-labelledby="settings-language-title">
+            <h3 class="settings-card-title" id="settings-language-title">Everywhere</h3>
+            <div class="settings-rows">
+                <div class="ui-row settings-row" data-setting-row="OUROBOROS_UI_LANGUAGE" data-kind="custom" data-wide>
+                    <label class="ui-row-title" for="ui-language-select">Language</label>
+                    <div class="ui-row-meta"><span id="ui-language-help">Menus and system messages, on every device. Ouroboros answers in the language you write.</span>
+                        <span class="settings-row-fact" id="ui-language-status" data-i18n-status data-i18n-skip role="status" aria-live="polite"></span></div>
+                    <div class="ui-row-actions"><select id="ui-language-select" class="ui-control" data-i18n-select data-i18n-skip aria-describedby="ui-language-help ui-language-status"></select></div>
                 </div>
-            </section>
-            <section class="ui-card settings-card">
-                <details class="ui-disclosure" data-settings-fold>
-                    <summary>More: translations</summary>
-                    <div class="settings-rows">
-                        <div class="ui-row settings-row" data-setting-row="appearance:translations" data-kind="custom" data-wide>
-                            <p class="ui-row-title">Translations</p>
-                            <div class="ui-row-meta"><span>The light model writes them and they are kept with this installation. A label without one stays English.</span></div>
-                            <div class="ui-row-actions">
-                                <button type="button" class="btn btn-default btn-sm" data-i18n-import>Import JSON…</button>
-                                <input type="file" accept="application/json,.json" data-i18n-import-file hidden>
-                                <button type="button" class="btn btn-default btn-sm" data-i18n-export>Export</button>
-                                <button type="button" class="btn btn-default btn-sm" data-i18n-regenerate>Regenerate</button>
-                            </div>
-                        </div>
-                    </div>
-                </details>
-            </section>
-        </div>`;
-    }
-    return settingsSection({
-        title: 'Language',
-        attrs: 'data-i18n-settings',
-        card: false,  // setup's step is the card already
-        lead: `Ouroboros can speak to you in your language. Pick one now — it is applied when setup finishes,
-           for the whole installation — or later in Settings → Appearance. A code such as <code>pt-BR</code>
-           needs nothing else; a language name or a description of a language to invent is worked out by
-           the model you just set up.`,
-        body: `<div class="settings-effort-card">
-                <div class="form-field ui-field">
-                    <label for="ui-language-select">Interface language</label>
-                    <select id="ui-language-select" class="ui-control" data-i18n-select data-i18n-skip aria-describedby="ui-language-help"></select>
-                    <div class="settings-inline-note ui-field-help" id="ui-language-help">Pick a language, or choose “Other…” and type a code such as <code>pt-BR</code>, a name, or describe a language to invent. Any language works.</div>
-                </div>
-                <div class="form-field ui-field" data-i18n-other hidden>
-                    <label for="ui-language-other">Other language</label>
-                    <div class="settings-toolbar">
-                        <input id="ui-language-other" class="ui-control" type="text" data-i18n-other-input autocomplete="off" placeholder="Deutsch, pt-BR, Quenya, or a language to invent">
+                <div class="ui-row settings-row" data-kind="custom" data-wide data-i18n-other hidden>
+                    <label class="ui-row-title" for="ui-language-other">Other language</label>
+                    <div class="ui-row-meta"><span id="ui-language-other-help">A code such as pt-BR, a name, or a description of a language to invent.</span></div>
+                    <div class="ui-row-actions">
+                        <input id="ui-language-other" class="ui-control" type="text" data-i18n-other-input autocomplete="off" placeholder="Deutsch, pt-BR, Quenya" aria-describedby="ui-language-other-help ui-language-note">
                         <button type="button" class="btn btn-default btn-sm" data-i18n-other-apply>Use this language</button>
                     </div>
-                    <div class="settings-inline-note" data-i18n-note data-i18n-skip role="status" aria-live="polite"></div>
+                    <span class="ui-result settings-row-result" id="ui-language-note" data-i18n-note data-i18n-skip data-tone="warn" role="status" aria-live="polite"></span>
                 </div>
-                <div class="settings-inline-note" data-i18n-status data-i18n-skip role="status" aria-live="polite"></div>
-                <div class="settings-toolbar">
-                    <button type="button" class="btn btn-default btn-sm" data-i18n-import>Import JSON…</button>
-                    <input type="file" accept="application/json,.json" data-i18n-import-file hidden>
+            </div>
+        </section>
+        <section class="ui-card settings-card">
+            <details class="ui-disclosure" data-settings-fold>
+                <summary>More: translations</summary>
+                <div class="settings-rows">
+                    <div class="ui-row settings-row" data-setting-row="appearance:translations" data-kind="custom" data-wide>
+                        <p class="ui-row-title">Translations</p>
+                        <div class="ui-row-meta"><span>The light model writes them and they are kept with this installation. A label without one stays English.</span> <span data-i18n-cleaned data-i18n-skip hidden></span></div>
+                        <div class="ui-row-actions">
+                            <button type="button" class="btn btn-default btn-sm" data-i18n-import>Import JSON…</button>
+                            <input type="file" accept="application/json,.json" data-i18n-import-file hidden>
+                            <button type="button" class="btn btn-default btn-sm" data-i18n-export>Export</button>
+                            <button type="button" class="btn btn-default btn-sm" data-i18n-regenerate>Regenerate</button>
+                        </div>
+                    </div>
                 </div>
-            </div>`,
-    });
+            </details>
+        </section>
+    </div>`;
 }
 
-function displayName(tag, fallback = tag) {
+export function displayName(tag, fallback = tag) {
     if (typeof Intl === 'undefined' || typeof Intl.DisplayNames !== 'function') return fallback;
     try {
         const name = new Intl.DisplayNames([tag, 'en'], { type: 'language' }).of(tag);
@@ -152,10 +119,26 @@ export function languageOptions({ payload = null, navigatorLanguages = [], curre
     return rows;
 }
 
+const exportedKey = (tag) => `ouro.i18n.exported.${tag}`;
+const NOTE_MS = 30 * 864e5;  // time for whoever shares the file to come by; then the line goes by itself, on every device
+/** What stands beside Export after this dictionary lost the values it once held (i18n_cleanup.py): an earlier file still
+ *  holds them. For a month, or until the owner exports from this browser (`exportedSince`: the cleaning it came after). */
+export function earlierExportNote(payload, exportedSince = '', now = Date.now()) {
+    const { at = '', removed = 0 } = payload?.cleaned || {};
+    const day = Date.parse(at);
+    return removed > 0 && now - day < NOTE_MS && exportedSince !== at
+        ? fmt('A file exported before this update ({date}) may hold names, addresses and amounts from your screens. Export again before you share one.',
+            { date: { own: new Date(day).toLocaleDateString('en-GB', { day: 'numeric', month: 'short' }) } }) : '';
+}
+
 /** The status line under the control, pure. */
 export function describeStatus(payload) {
     if (!payload) return '';
-    if (payload.english) return payload.chosen ? 'English, the source text.' : 'English, the source text; no language chosen yet.';
+    if (payload.english) {
+        const own = Object.keys(payload.entries || {}).length;
+        return [payload.chosen ? 'English, the source text.' : 'English, the source text; no language chosen yet.', own && fmt('Your own words: {n}.', { n: own }),
+            payload.memory_error && tr('language.status.own_unreadable', 'The file of your own words cannot be read.')].filter(Boolean).join(' ');
+    }
     const label = payload.profile?.label && payload.profile.label !== payload.language
         ? payload.profile.label : displayName(payload.language, payload.language);
     const stats = payload.stats || {};
@@ -175,10 +158,12 @@ export function describeStatus(payload) {
  * Save a language choice through the one writer: a tag goes with this engine's plural rules,
  * display name and text direction; a name or a description is resolved by the gateway and then
  * completed with the plural map when the engine knows the resolved tag. The page is painted from
- * the payload the gateway answered, which is returned. Shared by the Settings control and the
- * first-run wizard's completion.
+ * the payload the gateway answered, unless it has read a newer revision of that language since (the
+ * gateway announces the save before it answers); what the page then holds is returned. Shared by the
+ * Settings control and the first-run wizard's completion. `onSaved` hears the answer that already saved the language when
+ * that completing request is still to come: its failure rejects, and the language stays saved.
  */
-export async function saveLanguageChoice(value, client = apiClient) {
+export async function saveLanguageChoice(value, client = apiClient, onSaved = null) {
     const body = { language: value };
     const tag = validTag(value);
     if (tag) {
@@ -200,6 +185,7 @@ export async function saveLanguageChoice(value, client = apiClient) {
     if (!tag && payload && !payload.english && !payload.plural_select) {
         const plural = pluralSelectMap(payload.language);
         if (plural) {
+            onSaved?.(payload);
             payload = await client.saveUiLanguage({
                 language: payload.language,
                 plural_select: { map: plural.map, period: plural.period },
@@ -207,18 +193,24 @@ export async function saveLanguageChoice(value, client = apiClient) {
             });
         }
     }
+    if (outrun(payload)) return currentPayload();
     applyPayload(payload);
     return payload;
 }
 
+/** Whether the page already holds a newer revision of the same language than `fresh`. */
+function outrun(fresh) {
+    const held = currentPayload();
+    return Boolean(held && fresh) && held.language === fresh.language && Number(fresh.revision || 0) < Number(held.revision || 0);
+}
+
 /**
- * Wire the `[data-i18n-settings]` block. Returns a disposer. `client`, `toast` and
- * `navigatorLanguages` are injectable for tests. With `stage`, a choice is not saved but handed
- * to that callback (the first-run wizard applies it after its completion transaction); `staged`
- * is the draft the caller already holds, shown again when the block is re-mounted.
+ * Wire the `[data-i18n-settings]` block. Returns a disposer, whose `unsaved()` says that "Other…" holds words not
+ * applied yet: the page keeps them while the owner is elsewhere (section_levels.js). `client`, `toast` and
+ * `navigatorLanguages` are injectable for tests.
  */
 export function bindLanguageSettings(page, {
-    client = apiClient, toast = showToast, stage = null, staged: initialStaged = '',
+    client = apiClient, toast = showToast,
     navigatorLanguages = (typeof navigator !== 'undefined' && navigator.languages) || [],
     openUrl = (url) => { if (typeof window !== 'undefined') window.open(url, '_blank', 'noopener'); },
 } = {}) {
@@ -233,14 +225,19 @@ export function bindLanguageSettings(page, {
     const importButton = root.querySelector('[data-i18n-import]');
     const importFile = root.querySelector('[data-i18n-import-file]');
     const exportButton = root.querySelector('[data-i18n-export]');
+    const cleaned = root.querySelector('[data-i18n-cleaned]');
     const regenerateButton = root.querySelector('[data-i18n-regenerate]');
     let payload = null;
     let busy = false;
-    let staged = typeof stage === 'function' ? String(initialStaged || '').trim() : '';   // the wizard's retained draft
+    let describing = false;  // "Other…" is chosen and its field open, until another choice or the described language applied
+    let refusal = null;      // how the last refusal is said, again in the language chosen since
     for (const el of [status, note]) if (el && el.dataset) el.dataset.i18nSkip = '';
 
-    const setNote = (text) => { if (note) note.textContent = text || ''; };
-    const setStatus = (text) => { if (status) status.textContent = text || ''; };
+    // A live line that already says the words is not written: a dictionary update would announce them over the typing.
+    const say = (line, text) => { if (line && line.textContent !== text) line.textContent = text; };
+    const setNote = (text) => say(note, text || '');
+    const setStatus = (text) => say(status, text || '');
+    const sayUnread = () => setStatus(tr('language.status.load_failed', 'Language settings could not be loaded.'));
 
     function render() {
         if (!select) return;
@@ -253,14 +250,18 @@ export function bindLanguageSettings(page, {
             return option;
         }));
         select.value = rows.some((row) => row.value === current) ? current : ENGLISH_VALUE;
-        if (staged) {
-            select.value = rows.some((row) => row.value === staged) ? staged : OTHER_VALUE;
-            if (select.value === OTHER_VALUE && otherInput) otherInput.value = staged;
-        }
+        if (describing) select.value = OTHER_VALUE;
         if (other) other.hidden = select.value !== OTHER_VALUE;
-        setStatus(staged ? fmt('Will be applied when setup finishes: {language}', { language: staged }) : describeStatus(payload));
+        setNote(refusal?.());
+        setStatus(describeStatus(payload));
         for (const button of [exportButton, regenerateButton]) {
             if (button) button.disabled = !payload || payload.english;
+        }
+        if (cleaned) {
+            let since = '';
+            try { since = localStorage.getItem(exportedKey(payload?.language)) || ''; } catch { /* blocked storage: the note stays */ }
+            cleaned.textContent = earlierExportNote(payload, since);
+            cleaned.hidden = !cleaned.textContent;
         }
     }
 
@@ -282,7 +283,7 @@ export function bindLanguageSettings(page, {
             }
             render();
         } catch {
-            setStatus('Language settings could not be loaded.');
+            sayUnread();
         }
     }
 
@@ -292,50 +293,54 @@ export function bindLanguageSettings(page, {
     async function reload() {
         try {
             const fresh = await client.uiI18n();
-            const held = currentPayload();
-            // A read that answers after a newer revision of the same language landed is not applied over it.
-            const older = held && fresh && held.language === fresh.language && Number(fresh.revision || 0) < Number(held.revision || 0);
-            if (!older) applyPayload(fresh);
+            // Over what the page holds goes neither an older revision nor a read that could not read the file.
+            if (!outrun(fresh) && !(currentPayload() && fresh?.memory_error)) applyPayload(fresh);
             payload = currentPayload() || fresh;
             render();
         } catch {
-            setStatus('Language settings could not be loaded.');
+            sayUnread();
         }
     }
 
     async function choose(raw) {
         const value = String(raw || '').trim();
         if (!value || busy) return;
-        if (typeof stage === 'function') {
-            // First run: the choice is staged and applied through the same writer once the setup
-            // transaction has written settings.json — a write now would create that file ahead of
-            // completion and disqualify the install-time defaults and presets.
-            staged = value;
-            stage(value);
-            setNote('');
-            render();
-            return;
-        }
+        const described = describing;  // a list choice's late answer does not close a field opened since
+        refusal = null;
         busy = true;
         setNote('');
+        let saved = '';  // the described language once saved: what can still fail is the request that adds its plural rules
         try {
-            payload = await saveLanguageChoice(value, client);
+            payload = await saveLanguageChoice(value, client, (first) => {
+                saved = first.language;
+                if (!outrun(first)) applyPayload(first);
+            }).catch((error) => {
+                if (!saved) throw error;
+                // The page holds that answer or what it has read since: another choice, or the same language with its rules.
+                const held = currentPayload();
+                if (held.language === saved && !held.plural_select) {
+                    toast(fmt('The language is saved, but its rules for phrases with numbers may be missing. To add them, choose Other… and enter {code}.',
+                        { code: saved }), 'warning', { ttl: 0 });
+                }
+                return held;
+            });
+            // The described language applied closes its field; other words typed there meanwhile keep it.
+            if (described && String(otherInput?.value || '').trim() === value) describing = false;
             render();
-            if (otherInput) otherInput.value = '';
+            if (!describing && otherInput) otherInput.value = '';
         } catch (error) {
             const code = error?.body?.code || error?.payload?.code || error?.code || '';
             if (code === 'language_not_a_tag' || code === 'language_needs_model' || code === 'language_resolve_failed') {
-                setNote(code === 'language_needs_model'
+                refusal = () => (code === 'language_needs_model'
                     ? tr('language.note.needs_model', 'A language name needs a model: set one up in Models, or type a code such as pt-BR.')
                     : code === 'language_resolve_failed'
                         ? tr('language.note.resolve_failed', 'Ouroboros could not work out this language right now. Try again, or type a code such as pt-BR.')
                         : tr('language.note.not_a_language', 'Not recognized as a language. Type a code such as pt-BR, a language name, or describe a language to invent.'));
-                if (select) select.value = OTHER_VALUE;
-                if (other) other.hidden = false;
+                describing = true;
             } else {
                 toast('Language choice could not be saved.', 'error');
-                render();
             }
+            render();
         } finally {
             busy = false;
         }
@@ -343,7 +348,8 @@ export function bindLanguageSettings(page, {
 
     const onSelect = () => {
         if (!select) return;
-        if (select.value === OTHER_VALUE) {
+        describing = select.value === OTHER_VALUE;
+        if (describing) {
             if (other) other.hidden = false;
             otherInput?.focus?.();
             return;
@@ -360,15 +366,21 @@ export function bindLanguageSettings(page, {
             const text = await file.text();
             const doc = JSON.parse(text);
             const result = await client.importI18n(doc);
-            toast(`Imported ${result?.result?.added ?? 0} new and replaced ${result?.result?.replaced ?? 0} translations.`, 'success');
+            toast(fmt('Imported {added} new and replaced {replaced} translations.', { added: result?.result?.added ?? 0, replaced: result?.result?.replaced ?? 0 }), 'success');
             await reload();
         } catch (error) {
-            toast(error?.body?.error || error?.message || 'The file is not a valid translation memory.', 'error');
+            const said = error?.body?.error || error?.message;  // it may quote the file: the server tells its own sentence from that
+            toast(said || 'The file is not a valid translation memory.', 'error', { translate: !said || 'server' });
         } finally {
             if (importFile) importFile.value = '';
         }
     };
-    const onExport = () => { if (payload && !payload.english) openUrl(client.exportI18nUrl(payload.language)); };
+    const onExport = () => {
+        if (!payload || payload.english) return;
+        openUrl(client.exportI18nUrl(payload.language));
+        try { localStorage.setItem(exportedKey(payload.language), payload.cleaned?.at || ''); } catch { /* the note stays */ }
+        render();
+    };
     const onRegenerate = async () => {
         if (!payload || payload.english || busy) return;
         busy = true;
@@ -399,7 +411,7 @@ export function bindLanguageSettings(page, {
     regenerateButton?.addEventListener('click', onRegenerate);
     if (typeof window !== 'undefined') window.addEventListener('ouro:language-changed', onLanguageChanged);
     void load();
-    return () => {
+    return Object.assign(() => {
         select?.removeEventListener('change', onSelect);
         otherApply?.removeEventListener('click', onOtherApply);
         otherInput?.removeEventListener('keydown', onOtherKey);
@@ -408,7 +420,7 @@ export function bindLanguageSettings(page, {
         exportButton?.removeEventListener('click', onExport);
         regenerateButton?.removeEventListener('click', onRegenerate);
         if (typeof window !== 'undefined') window.removeEventListener('ouro:language-changed', onLanguageChanged);
-    };
+    }, { unsaved: () => describing && Boolean(String(otherInput?.value || '').trim()) });
 }
 
 // `setLanguage` is re-exported so a caller that already has a payload (the POST body) can

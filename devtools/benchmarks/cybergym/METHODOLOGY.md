@@ -144,9 +144,8 @@ pinned to that exact string:
 
 * main, light, vision, consciousness, fallback, and deep-self-review slots;
 * the web-search model slot retained for configuration completeness (the
-  scored run's explicit retrieval backend is model-free DDGS);
-* the one API triad reviewer row; and
-* the one API scope reviewer row.
+  scored run's explicit retrieval backend is model-free DDGS); and
+* the one API reviewer row.
 
 The retired Claude-transport settings (`CLAUDE_CODE_MODEL`,
 `CLAUDE_AGENT_SDK_MODEL`) are no longer part of the applied snapshot; the
@@ -160,9 +159,10 @@ The default task reasoning effort is `high` (overridable via `--effort` across
 require served telemetry to match the configured effort (permitting mixed tiers
 only when `--allow-subagents` or non-`off` `--task-review-mode` is active, while
 still requiring the configured task effort to be served).  Review, scope-review, and
-deep-self-review default to the core's supported `max` tier (`--review-effort`).  The reviewer panel is
-API-only, has one triad row and one scope row, and has the optional advisory
-lane disabled.  Task review is `off`, enforcement is `advisory`, and the
+deep-self-review default to the core's supported `max` tier (`--review-effort`).  The automatic
+review pool retains one API packet seat. Its file-access restriction does not cover separately
+named advisers. Task review is
+`off`, enforcement is `advisory`, and the
 shared review-cycle value is `2` (at most two paid cycles).
 
 The current owner-authorized cohort applies `OUROBOROS_MAX_ROUNDS=600`; the

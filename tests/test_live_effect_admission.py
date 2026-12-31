@@ -429,9 +429,9 @@ def test_a_control_taken_during_an_ordinary_effect_starts_no_call_tool_after_it(
 
 
 def test_a_parallel_batch_refused_before_it_begins_says_so_for_every_call(host_world, monkeypatch):
-    from ouroboros.tool_capabilities import PARALLEL_SAFE_ENQUEUE_TOOLS, READ_ONLY_PARALLEL_TOOLS, legacy_pool_response
+    from ouroboros.tool_capabilities import LEGACY_POOL_TOOLS, legacy_pool_response
     host = host_world.host
-    names = sorted((READ_ONLY_PARALLEL_TOOLS | PARALLEL_SAFE_ENQUEUE_TOOLS) & set(host.tools._entries))[:2]
+    names = sorted(LEGACY_POOL_TOOLS & set(host.tools._entries))[:2]
     calls = [invocation(f'parallel-{name}', name) for name in names]
     assert legacy_pool_response(names), 'the response runs as the legacy pool'
     entered = []
@@ -470,7 +470,8 @@ def test_the_gate_reads_a_calls_end_only_during_its_own_batch(host_world, ending
                                                      invocation('second', 'send_user_message', text='later')]))
         assert await asyncio.to_thread(held.wait, 30)
         assert getattr(host.ctx, '_recorded_call_end', None) is None, 'the shared context never holds the reader'
-        (source, reader), = bound
+        (source, reader, key), = bound
+        assert key is not None, 'a nested job can match this call without holding its reader'
         assert source is host.ctx and reader() is None, "the running handler's own context reads this open call"
         job = next(iter(host.tool_jobs))
         if ending == 'control':

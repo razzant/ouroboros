@@ -133,10 +133,11 @@ def test_mains_row_counts_its_new_messages_while_a_project_is_open(shell_ui, tmp
         page.wait_for_timeout(800)  # a read offered now would have been written by here
         facts['arrived_under_project'] = seen()
         facts['back_on_main'] = back_on_main(1)
-        # A Project opened from another page while Main has news: the number stays without a new snapshot.
+        # News while a place lies over Main puts no number on its row; a Project opened from there does, without a new snapshot.
         page.locator('#primary-sidebar [data-nav-page="files"]').click()
         page.locator('#page-files.active').wait_for()
         sync(snapshot(main_revision=2))
+        page.wait_for_timeout(800)
         facts['on_files'] = seen()
         open_project(page)
         page.wait_for_function("() => document.getElementById('project-panel')?.classList.contains('open')")
@@ -151,6 +152,6 @@ def test_mains_row_counts_its_new_messages_while_a_project_is_open(shell_ui, tmp
     assert facts['main_on_screen'] == ('', []), facts
     assert facts['arrived_under_project'] == ('1', []), facts
     assert facts['back_on_main'] == ('', [1]), facts
-    assert facts['on_files'] == ('1', [1]), facts
+    assert facts['on_files'] == ('', [1]), facts
     assert facts['opened_from_files'] == ('1', [1]), facts
     assert facts['back_again'] == ('', [1, 2]), facts

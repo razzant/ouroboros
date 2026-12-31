@@ -9,6 +9,8 @@ import {
     harnessMaintenanceInventory, startHarnessMaintenance,
     harnessMaintenanceOperation, cancelHarnessMaintenance,
 } from '../modules/api_client.js';
+import { pendingMisses } from '../modules/i18n.js';
+import { ENGLISH, RUSSIAN, overlaid, speak } from './helpers/overlay_page.js';
 
 const allowed = { available: true, reason: null, commands: [{kind: 'exec', command: '/vendor/program', args: ['update']}] };
 const entry = (extra = {}) => ({
@@ -807,6 +809,48 @@ test('details carry actual commands once, script evidence, limitations and no in
     assert.match(latest, /action="latest"/);
 });
 
+test('paths, commands and the engine\'s own words are shown as written and never asked of the translator; the labels are', () => {
+    const command = { binary: '/opt/quill/bin', args: ['update'], env: { QUILL: '1' } };
+    const receipt = operation({ state: 'failed', problem: { message: 'Settings' }, commands: [{ ...command, script: { url: 'quill.test/i', size: 1, sha256: 'q' } }],
+        requester: { source: 'quill-cli' }, installationHome: 'quill home', limitations: ['Quill kept the old one.'], progress: ['quill step'] });
+    const { page, asked } = overlaid(() => harnessMaintenanceMarkup(entry({ operation: receipt,
+        selection: { path: 'Settings', realPath: 'quill/real', version: '2.0.0', overrideEnv: 'QUILL_BIN', overrideValue: 'quill' },
+        actions: { update: { available: false, reason: 'Quill refuses it.', commands: [{ ...command, args: ['other'] }] } } })));
+    assert.deepEqual(asked.filter((key) => /quill/i.test(key)), []);
+    assert.equal(page.querySelector('.harness-maintenance-exact').textContent, 'Exact message: Settings');
+    assert.equal(page.querySelectorAll('dd')[0].textContent, 'Settings', 'a folder may be called Settings');
+    for (const key of ['Program {n}', 'Exact message: <1></1>', 'Program path', 'Override', 'Command', 'Ran', 'Requested by', 'Installation home',
+        'Installer script', 'Update failed', 'Installed files may have changed', 'Details']) assert.ok(asked.includes(key), `${key} is asked for`);
+});
+
+test('a refusal keeps the engine\'s words as a value of one sentence, the only one asked for', async () => {
+    const refuse = async () => { throw new Error('Quill at /Users/quill said no'); };
+    const said = async (api, act) => {
+        const { controller } = setup(api);
+        speak(RUSSIAN);
+        try {
+            await controller.refresh({ harness: 'fixture' });
+            await act(controller);
+            const view = controller.view('fixture');
+            return [view.operationError || view.inspectionError, pendingMisses()];
+        } finally { speak(ENGLISH); }
+    };
+    const start = (controller) => controller.start('fixture', { kind: 'latest' });
+    for (const [api, act, template] of [
+        [{ harnessMaintenanceInventory: refuse }, async () => {}, 'Program inspection unavailable: {reason}'],
+        [{ startHarnessMaintenance: refuse }, start, 'Update acceptance unconfirmed: {error}'],
+        [{ harnessMaintenanceOperation: refuse }, async (controller) => { await start(controller); await controller.readOperation('fixture'); },
+            'Operation status unconfirmed: {error}. Check the same operation before starting another update.'],
+        [{ cancelHarnessMaintenance: refuse }, async (controller) => { await start(controller); await controller.cancel('fixture'); },
+            'Cancellation unconfirmed: {error}. Check the operation for its result.'],
+    ]) {
+        const [sentence, asked] = await said(api, act);
+        assert.equal(sentence, template.replace(/\{\w+\}/, 'Quill at /Users/quill said no'));
+        assert.deepEqual(asked, [template]);
+        assert.deepEqual(overlaid(() => `<p>${sentence}</p>`).asked, [template], 'on the page too');
+    }
+});
+
 // ---- A current inspection whose reported executable is gone (#2461) ----
 const MISSING = '/Applications/Moved.app/Contents/Frameworks/node-standalone/bin/node';
 const spawnError = (extra = {}) => Object.assign(new Error(`spawn ${MISSING} ENOENT`), { status: 500, body: { error: {
@@ -1019,7 +1063,7 @@ test('a retained failed operation after a healthy replacement advises nothing an
     assert.equal(view.operation.termination, 'unconfirmed');
     const html = harnessMaintenanceMarkup(row, view);
     assert.match(html, /Update failed · Installer may still be running/);
-    assert.match(html, /Exact message: <code>spawn .* ENOENT<\/code>/);
+    assert.match(html, /Exact message: <code data-i18n-authored>spawn .* ENOENT<\/code>/);
     assert.doesNotMatch(html, /Restart|no longer present/);
     assert.doesNotMatch(serviceBannerLine(readyStore(), { programProblem: controller.inspectionProblem }).text, /Restart/);
 });
@@ -1878,4 +1922,46 @@ test('a lost Install whose row no longer reads absent sends nothing and does not
     const html = harnessMaintenanceMarkup(view.entry, view);
     assert.doesNotMatch(html, /Retry same request/, 'no enabled Retry stands in its place');
     assert.match(html, /action="inspect"[^>]*>Check again</, 'the read-only Check again stands instead');
+});
+
+test('programs a recovering engine refuses to list are read once it serves, with no failure said meanwhile', async () => {
+    let asked = 0;
+    const sent = [], intents = new Map(), store = { error: '', snapshot: { daemon: { state: 'running' } } };
+    let answer = async () => { throw Object.assign(new Error('stopped'), { status: 503, body: { error: { code: 'daemon_unreachable', message: 'stopped' } } }); };
+    const controller = createHarnessMaintenanceController({ store, intents, api: {
+        harnessMaintenanceOperation: async () => { asked += 1; return operation(); },
+        harnessMaintenanceInventory: async (query) => { sent.push(query); return answer(); } } });
+    const phase = (servingMode) => { store.snapshot = { daemon: { state: 'running', servingMode } }; controller.poll(); };
+    await controller.refresh({ fresh: true });
+    assert.match(controller.inventoryError(), /Program inspection unavailable: stopped/, 'a real refusal keeps its words');
+    phase('recovery_only');
+    assert.deepEqual([controller.inventoryError(), controller.view('fixture').inspectionError], ['', ''], 'and is no news of the recovering engine');
+    assert.equal(await controller.refresh({ fresh: true, checkLatest: true }), null);
+    assert.equal(sent.length, 1, 'nothing is asked that the engine must refuse');
+    // The status is older than the recovery: the engine's own refusal is the recovery too.
+    answer = async () => { throw Object.assign(new Error('recovery only'), { status: 503, body: { error: { code: 'daemon_recovery_only', message: 'recovery only' } } }); };
+    phase('normal');
+    await flush();
+    assert.deepEqual(sent[1], { harness: '', fresh: true, checkLatest: true }, 'the read that waited is made as it was asked');
+    phase('recovery_only');
+    answer = async () => ({ harnesses: [entry()] });
+    phase('normal');
+    await flush();
+    assert.equal(sent.length, 3);
+    assert.equal(controller.inventoryError(), '');
+    assert.equal(controller.view('fixture').entry.selection.version, '2.0.0');
+    phase('normal');
+    await flush();
+    assert.equal(sent.length, 3, 'one read follows a recovery');
+    // An operation under way waits the same way: its state is asked again only when the engine can tell it.
+    intents.get('fixture').operation = operation();
+    phase('recovery_only');
+    await flush();
+    assert.deepEqual([asked, controller.view('fixture').operationError || ''], [0, '']);
+    phase('normal');
+    await flush();
+    assert.equal(asked, 1);
+    const held = harnessMaintenanceMarkup(entry(), { held: true });
+    assert.doesNotMatch(held, /data-maintenance-action="[^"]+">/, 'no press stands enabled that would answer nothing');
+    controller.dispose();
 });

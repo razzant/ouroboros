@@ -19,8 +19,7 @@ CLI (run with a Python that imports Playwright; Playwright's own browsers unless
   python live_stand.py capture --out DIR [--places all|chat,dashboard,...] [--themes dark,light] [--widths 1440,390]
                                [--web-root PATH/web] [--mutations ok|abort] [--rooms N] [--url URL]
       -> DIR/<theme>-<width>/<place>[-<tab>].png, __pNN.png scroll frames, .measure.json (uneven rows of controls, long texts, measure.js findings) ;
-         places are the registry's (web/modules/pages.js) plus the page's [data-nav-page] rows (those rows alone when the registry cannot be read), a
-         door place opening through its host; tabs are its [role="tab"] and the rows of its section list.
+         places are the page's [data-nav-page] rows; tabs are its [role="tab"], the rows of its section list and the pages one of these lists itself.
   python live_stand.py diff --base PATH/web --cand PATH/web --out DIR [--themes dark] [--widths 1440] [--places ...]
       -> DIR/<theme>-<width>/<place>.json computed-style differences, DIR/SUMMARY.md. One page and one moment of data: on every screen the stylesheets
          are swapped from --base to --cand and back while live updates are held, so a difference is caused by the stylesheets alone. It measures CSS
@@ -73,24 +72,17 @@ def live_url() -> str:
     return f"http://127.0.0.1:{int(os.environ.get('OUROBOROS_SERVER_PORT', '8765'))}"
 
 
-def _sibling_text(name: str) -> str:
-    try:
-        return Path(__file__).resolve().with_name(name).read_text(encoding="utf-8")
-    except OSError:
-        return ""
+REFERENCES = Path(__file__).resolve().parent
+try:
+    MEASURE_JS = (REFERENCES / "measure.js").read_text(encoding="utf-8")
+except OSError:
+    MEASURE_JS = ""
 
-
-MEASURE_JS = _sibling_text("measure.js")  # the ui_design snippet beside this file; measure() calls it on every screen
-
-def _sibling_module(name: str):
-    """A Python file beside this one, loaded by its path, never by a search of sys.path."""
-    spec = importlib.util.spec_from_file_location(f"ui_design_{name}", Path(__file__).resolve().with_name(f"{name}.py"))
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-place_plan = _sibling_module("place_plan").place_plan   # the places a change touches: place_plan.py beside this file
+# The place plan beside this file, never one found by searching sys.path.
+_spec = importlib.util.spec_from_file_location("ui_design_place_plan", REFERENCES / "place_plan.py")
+_plan = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(_plan)
+place_plan = _plan.place_plan
 
 
 _JS = r"""
@@ -98,7 +90,7 @@ _JS = r"""
   if (window.__look) return;
   const vis = (n) => { if (!(n instanceof Element)) return false; const r = n.getBoundingClientRect();
     if (r.width < 1 || r.height < 1) return false; const cs = getComputedStyle(n);
-    return cs.visibility !== 'hidden' && cs.display !== 'none' && Number(cs.opacity) !== 0 && !n.closest('[hidden]'); };
+    return cs.visibility !== 'hidden' && cs.display !== 'none' && Number(cs.opacity) !== 0 && !n.closest('[hidden], [inert]'); };  // inert: drawn, but an open window covers it
   const label = (n) => { const cls = (typeof n.className === 'string' ? n.className : '').split(/\s+/).filter(Boolean).slice(0, 3).join('.');
     const t = (n.innerText || n.getAttribute('aria-label') || '').trim().replace(/\s+/g, ' ').slice(0, 32);
     return `${n.tagName.toLowerCase()}${n.id ? '#' + n.id : ''}${cls ? '.' + cls : ''}${t ? ' "' + t + '"' : ''}`; };
@@ -136,46 +128,47 @@ _JS = r"""
       if (path === want) return res(); const nl = l.cloneNode(); nl.href = want; nl.onload = () => { l.remove(); res(); };
       nl.onerror = () => res(); l.after(nl); })));
     await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))); };
-  let regP = null; const registry = () => (/^https?:$/.test(location.protocol) ? (regP ||= import('/static/modules/pages.js').catch(() => null)) : Promise.resolve(null));
-  const doorHost = (p) => (p && p.zone === 'door' && p.door) || '';
   const placeRow = (id) => [...document.querySelectorAll('[data-nav-page]')].find((n) => n.getAttribute('data-nav-page') === id);
-  // Registered places from pages.js (including door-backed places when their host exists), else DOM [data-nav-page].
-  const places = async () => { const nav = [...new Set([...document.querySelectorAll('[data-nav-page]')].map((n) => n.getAttribute('data-nav-page')))], reg = await registry();
-    return !reg || !Array.isArray(reg.PAGES) ? nav : [...new Set([...reg.PAGES.filter((p) => placeRow(p.id) || (doorHost(p) && placeRow(doorHost(p)))).map((p) => p.id), ...nav])]; };
-  const go = async (id) => { const b = placeRow(id); if (b) { b.click(); return true; }
-    const reg = await registry(), hostId = doorHost((reg && Array.isArray(reg.PAGES) ? reg.PAGES : []).find((p) => p.id === id)), hostBtn = hostId && placeRow(hostId);
-    if (!hostBtn) return false; hostBtn.click();
-    for (let i = 0, idle = 0; i < 40; i++) { const hp = document.getElementById(`page-${hostId}`);
-      if (hp && vis(hp)) { const door = hp.querySelector(`[data-settings-open="page:${id}"]`), back = [...hp.querySelectorAll('.app-page-header [data-shell-back]')].find(vis);
-        if (door && vis(door)) { door.click(); return true; } if (back) { back.click(); idle = 0; } else if (++idle >= 10) return false; }
-      await new Promise((r) => setTimeout(r, 40)); } return false; };
+  const places = () => [...new Set([...document.querySelectorAll('[data-nav-page]')].map((n) => n.getAttribute('data-nav-page')))];
+  // A page of Settings that no list leads to (MCP servers, Sources) is opened by its address: "settings/tools".
+  const go = (id) => { const b = placeRow(id), page = id.startsWith('settings/') && window.__ouroSettings ? id.slice(9) : '';
+    if (page) void window.__ouroSettings.open(page); else if (b) b.click();
+    return Boolean(page || b); };
+  const pageShown = (path) => ([...document.querySelectorAll('[data-settings-page]')].some((n) => n.dataset.settingsPage === path && vis(n)) ? '' : 'its page is not shown');
   // "" when the place a press asked for is the one shown: its page-<id> section, else its row chosen.
   const placeShown = (id) => { const page = document.getElementById(`page-${id}`);
+    if (id.includes('/')) return pageShown(id.slice(id.indexOf('/') + 1));
     if (page) return vis(page) ? '' : 'did not open';
     return (placeRow(id) || document.body).getAttribute('aria-current') === 'page' ? '' : 'did not open'; };
-  const shownPage = () => [...document.querySelectorAll('.page.active, .page:not([hidden])')].find(vis) || document;
-  // A page's views: its tabs and the rows of its section list (a Dashboard view, a Settings or Extensions page). Each
-  // is marked once with data-look-tab, named by its title and keyed by what it opens (its panel or page), so a list a
-  // phone hides after the first press, a row whose answer line changes or a renamed tab still reaches the same view.
-  const tabName = (t) => { const title = t.querySelector('.section-row-title');
+  const shownPage = () => ['.page.active', '.page:not([hidden])'].flatMap((s) => [...document.querySelectorAll(s)]).find(vis) || document;   // Main shows under a place's window
+  // A place's views: its tabs and the rows of its section list (a Dashboard view, a page of Settings). Each has a number,
+  // named by its title and keyed by what it opens (its panel or page), so a list a phone hides after the first press, a row
+  // the live page draws again or a renamed tab still reaches the same view.
+  const held = window.__lookViews = window.__lookViews || new Map();
+  const tabName = (t) => { const title = t.querySelector('.section-row-title, .connection-name');
     return ((title && title.textContent) || t.getAttribute('aria-label') || ownText(t) || t.innerText || '').trim().replace(/\s+/g, ' ').slice(0, 32); };
   const opens = (t) => t.getAttribute('aria-controls') || t.dataset.settingsOpen || t.dataset.extensionsOpen || '';
-  const tabs = () => { const page = shownPage();
-    document.querySelectorAll('[data-look-tab]').forEach((n) => n.removeAttribute('data-look-tab'));   // a page left before
-    return [...page.querySelectorAll('[role="tab"], .section-rail .section-row:not([data-section-out])')].filter((t) => vis(t) && !t.disabled)
-      .map((t, i) => { t.setAttribute('data-look-tab', String(i)); return { i, name: tabName(t) || String(i), target: opens(t) }; }); };
-  // The list a place stands on before any of its pages is chosen (a phone's Settings, Extensions or Dashboard list).
+  const numbered = (nodes) => [...nodes].filter((t) => vis(t) && !t.disabled).map((t) => { const i = held.size;
+    held.set(i, { node: t, target: opens(t) }); return { i, name: tabName(t) || String(i), target: opens(t) }; });
+  const control = (i) => { const { node, target } = held.get(i) || {};
+    return !node || node.isConnected ? node : target && [...document.querySelectorAll('[aria-controls], [data-settings-open], [data-extensions-open]')].find((t) => opens(t) === target); };
+  const tabs = () => { held.clear();   // a page left before
+    return numbered(shownPage().querySelectorAll('[role="tab"], .section-rail .section-row:not([data-section-out])')); };
+  const inner = (kinds = new Set()) => numbered([...shownPage().querySelectorAll('.section-pane [data-extensions-open]')].filter((t) => vis(t)
+    && kinds.size < kinds.add(opens(t).split('/').slice(0, 2).join('/')).size));
+  // The list a place stands on before any of its pages is chosen (a phone's Settings or Dashboard list).
   const landing = () => [...shownPage().querySelectorAll('.section-shell')].some((s) => {
     const rail = s.querySelector(':scope > .section-rail'), pane = s.querySelector(':scope > .section-pane');
     return Boolean(rail && vis(rail) && !(pane && vis(pane))); });
-  const press = (i) => { const t = document.querySelector(`[data-look-tab="${i}"]`); if (t) t.click(); return Boolean(t); };
+  const press = (i) => { const t = control(i); if (t) t.click(); return Boolean(t); };
   // "" when the view a press asked for is on screen: the panel it declares shown (a panel that does not exist is not),
   // else its row chosen beside (or over) its page.
-  const shown = (i) => { const t = document.querySelector(`[data-look-tab="${i}"]`); if (!t) return 'its control is gone';
+  const shown = (i) => { const t = control(i); if (!t) return 'its control is gone';
     const id = t.getAttribute('aria-controls');
     if (id) { const panel = document.getElementById(id); return !panel ? `its panel ${id} does not exist` : vis(panel) ? '' : 'its panel is not shown'; }
     if (t.getAttribute('role') === 'tab') return t.getAttribute('aria-selected') === 'true' ? '' : 'it is not selected';
     const pane = t.closest('.section-shell') && t.closest('.section-shell').querySelector(':scope > .section-pane');
+    if (pane && pane.contains(t)) return pageShown(opens(t));
     return t.getAttribute('aria-current') === 'page' && pane && vis(pane) ? '' : 'its page is not shown'; };
   // Project rooms a press can open (a room being deleted cannot), and whether a room is the open one.
   const rooms = () => [...document.querySelectorAll('.nav-project-row[data-project-id]')].filter((b) => !b.disabled)
@@ -192,7 +185,7 @@ _JS = r"""
     return { saved_sidebar: inline.getPropertyValue('--sidebar-width').trim() || null,
              saved_project_panel: inline.getPropertyValue('--project-panel-width').trim() || null,
              sidebar: width('primary-sidebar'), project_panel: width('project-panel') }; };
-  window.__look = { vis, visualRows, texts, scroller, places, go, placeShown, tabs, landing, press, shown, rooms, openRoom,
+  window.__look = { vis, visualRows, texts, scroller, places, go, placeShown, tabs, inner, landing, press, shown, rooms, openRoom,
                     roomShown, snap, swap, probe, panels };
 })();
 """
@@ -221,7 +214,8 @@ class Stand:
         self.url = url or live_url()
         self.executable_path = str(executable_path or "")   # an exact Chromium build: launched alone, never replaced
         self.engine = "chromium" if self.executable_path else engine
-        self.launch_args = [str(arg) for arg in launch_args or ()]   # browse_page's own, for that build
+        self.launch_args = [str(arg) for arg in launch_args or ()]
+        self.launch_args.extend(flag for flag in ("--disable-audio-output", "--mute-audio") if flag not in self.launch_args)
         self.sandbox, self.fallback, self.keep_intercepted = bool(sandbox), bool(fallback), bool(keep_intercepted)
         self.touch = self.width < 700 if touch is None else bool(touch)
         self.want_twin, self.twin, self.twin_error = bool(twin and self.web_root), None, ""
@@ -245,19 +239,22 @@ class Stand:
             self.version = str(getattr(self._browser, "version", "") or "")
             self.ctx = self._context(draft=True)
             self.page = self.ctx.new_page()
-            self.page.set_default_timeout(30000)
             if self.want_twin:
                 self.twin_ctx = self._context(draft=False)
                 self.twin = self.twin_ctx.new_page()
-                self.twin.set_default_timeout(30000)
         except BaseException:
             self._close()
             raise
         return self
 
     def _context(self, draft):
+        quiet = (REFERENCES / "browser_quiet.js").read_text(encoding="utf-8").strip()
+        if not quiet:
+            raise RuntimeError("Empty browser_quiet.js")
         ctx = self._browser.new_context(viewport={"width": self.width, "height": self.height}, device_scale_factor=self.scale,
                                         color_scheme=self.theme, service_workers="block", has_touch=self.touch)
+        ctx.add_init_script(f"{quiet}({json.dumps(self.engine)})")
+        ctx.set_default_timeout(30000)
         ctx.route("**/*", lambda route: self._http(route, draft))
         ctx.route_web_socket(re.compile(r".*"), self._ws)
         return ctx
@@ -265,6 +262,8 @@ class Stand:
     def _launch(self):
         if self.executable_path:   # Ouroboros's pinned headless shell, sandboxed and with browse_page's arguments
             return self._pw.chromium.launch(headless=True, executable_path=self.executable_path, chromium_sandbox=self.sandbox, args=self.launch_args)
+        if self.engine == "chromium":
+            return self._pw.chromium.launch(args=self.launch_args)
         try:
             engine, carried = getattr(self._pw, self.engine), None
             if self.engine == "webkit" and not (os.environ.get("PLAYWRIGHT_BROWSERS_PATH") or (wanted := Path(engine.executable_path)).is_file()):
@@ -272,11 +271,11 @@ class Stand:
                 carried = Path(importlib.util.find_spec("playwright").origin).parent.joinpath("driver/package/.local-browsers", *wanted.parts[-2:])
             return engine.launch(executable_path=carried if carried and carried.is_file() else None)
         except Exception as exc:   # the engine is not installed in this browsers root
-            if self.engine == "chromium" or not self.fallback:
+            if not self.fallback:
                 raise
             print(f"[live_stand] {self.engine} unavailable ({str(exc).splitlines()[0][:120]}); using chromium", flush=True)
             self.engine = "chromium"
-            return self._pw.chromium.launch()
+            return self._pw.chromium.launch(args=self.launch_args)
 
     def _close(self):
         try:
@@ -371,6 +370,9 @@ class Stand:
     def tabs(self, page=None):
         """The views of the page shown: [{i, name, target}], each marked on that page so a press finds it again."""
         return (page or self.page).evaluate("() => window.__look.tabs()")
+
+    def inner(self, page=None):   # the pages the view shown lists itself (Settings' Extensions), the first of each kind
+        return (page or self.page).evaluate("() => window.__look.inner()")
 
     def landing(self):
         """Whether the place shown stands on its list before any of its pages is chosen (a phone's section list)."""
@@ -499,24 +501,15 @@ def _slug(text) -> str:
     return re.sub(r"[^A-Za-z0-9]+", "_", str(text)).strip("_").lower()
 
 
-def _walk(stand, places, frames, collect):
+def _walk(stand, places, collect):
     """Visit every place and view; collect(name) is called on each screen (a place's list before its pages too), a
     place or view that does not show is skipped."""
     stand.open()
-    for place in (places or stand.places()):
-        why, _ = stand.nav(place)
-        if why:
-            print(f"[live_stand] the place '{place}' {why}; skipped", flush=True)
-            continue
-        tabs = stand.tabs()
-        if not tabs or stand.landing():
-            collect(place)
-        for t in tabs:
-            why, _ = stand.tab(t["i"])
-            if why:
-                print(f"[live_stand] {place}: the view '{t['name']}' {why}; skipped", flush=True)
-                continue
-            collect(f"{place}-{_slug(t['name']) or t['i']}")
+    skipped: list = []
+    for *_, name, _served in _screens(stand, {"all": not places, "named": True, "pages": places}, {}, False, 0, skipped, "skipped", skipped):
+        collect(name)
+    for line in skipped:
+        print(f"[live_stand] {line}", flush=True)
 
 
 def cmd_capture(a):
@@ -530,7 +523,7 @@ def cmd_capture(a):
                     s.shot_scroll(name, a.frames)
                     (out / f"{name}.measure.json").write_text(json.dumps(s.measure(), ensure_ascii=False, indent=1),
                                                               encoding="utf-8")
-                _walk(s, a.places.split(",") if a.places != "all" else None, a.frames, collect)
+                _walk(s, a.places.split(",") if a.places != "all" else None, collect)
                 for i, room in enumerate(s.rooms()[:a.rooms]):
                     s.nav("chat")
                     why, _ = s.open_room(room["id"])
@@ -583,7 +576,7 @@ def cmd_diff(a):
                     moved = len(before.keys() ^ after.keys())
                     lines.append(f"- {theme}-{w} {name}: {len(diffs)} differences on {len({d['el'] for d in diffs})} elements"
                                  + (f" ({moved} elements re-rendered between the snapshots, not compared)" if moved else ""))
-                _walk(s, a.places.split(",") if a.places != "all" else None, 0, collect)
+                _walk(s, a.places.split(",") if a.places != "all" else None, collect)
             (Path(a.out) / "SUMMARY.md").write_text("\n".join(lines), encoding="utf-8")
     print("\n".join(lines))
 
@@ -687,31 +680,48 @@ def _screens(stand, plan, known, discover, rooms, notes, combo, missed):
     """(place, view, screen, served) for each screen this pass visits, after going there: ``view`` is the view or
     room pressed; ``served`` is "" when the twin shows the same screen, why it does not, or None without a twin. A
     place, view or room that does not show when pressed is never measured under its name: it goes to ``missed``."""
-    present = stand.places()
+    present, asked = stand.places(), []
     if plan.get("named") and not plan["all"]:
-        wanted = [place for place in plan["pages"] if place in present]
-        for place in sorted(set(plan["pages"]) - set(present)):
+        asked = [name.partition("/")[::2] for name in plan["pages"]]   # "settings/extensions" is one page of a place's list
+        wanted = [place for place in dict(asked) if place in present]
+        for place in sorted(set(dict(asked)) - set(present)):
             _note(notes, f"no place '{place}' on the page (its places: {', '.join(present)})")
     elif plan["all"] or discover:
         wanted = present
     else:
         wanted = [place for place in present if place in plan["pages"] or any(seen["place"] == place for seen in known.values())]
-    for place in wanted:
-        why, served = stand.nav(place)
-        if why:
-            missed.append(f"{combo}: the place '{place}' {why}, so it was not measured")
-            continue
-        views = stand.tabs()
-        if not views or stand.landing():   # the place's own screen, or the list it stands on before its pages
-            yield place, None, place, served
-        twin_views = stand.on_twin(stand.tabs) if views and served == "" else None
+
+    def visit(views, twin_views, above):   # each view, then the pages it lists itself, one level down
         counterpart = _counterparts(views, twin_views) if twin_views is not None else {}
         for view in views:
             why, twin = stand.tab(view["i"], counterpart.get(view["i"]))
             if why:
                 missed.append(f"{combo}: the {place} view '{view['name']}' {why}, so it was not measured")
                 continue
-            yield place, dict(view, shows=view.get("target") or ""), f"{place}-{_slug(view['name']) or view['i']}", served or twin
+            name = f"{above}-{_slug(view['name']) or view['i']}"
+            yield place, dict(view, shows=view.get("target") or ""), name, served or twin
+            if above == place and (pages := stand.inner()):
+                yield from visit(pages, stand.on_twin(stand.inner) if not (served or twin) else None, name)
+
+    for place in wanted:
+        why, served = stand.nav(place)
+        if why:
+            missed.append(f"{combo}: the place '{place}' {why}, so it was not measured")
+            continue
+        views, pages = stand.tabs(), [page for name, page in asked if name == place] or [""]
+        twin_views = stand.on_twin(stand.tabs) if views and served == "" else None
+        if "" in pages:
+            if not views or stand.landing():   # the place's own screen, or the list it stands on before its pages
+                yield place, None, place, served
+        else:
+            for page in sorted(set(pages) - {view.get("target") for view in views}):
+                why, twin = stand.nav(f"{place}/{page}")   # one no list leads to: by its address
+                if why:
+                    _note(notes, f"{place} has no page '{page}'")
+                else:
+                    yield place, {"name": page, "shows": page}, f"{place}-{_slug(page)}", served or twin
+            views = [view for view in views if view.get("target") in pages]
+        yield from visit(views, twin_views, place)
     listed = stand.rooms() if rooms else []
     if len(listed) < rooms:
         _note(notes, f"{len(listed)} Project room(s) can be opened on the page, fewer than the {rooms} asked for")
@@ -929,6 +939,7 @@ def look(spec: dict, report_path) -> dict:
     known: dict = {}
     outcomes = []
     if plan["all"] or plan["pages"] or plan["classes"] or rooms:
+        report["notes"].append("Speech is blocked; Chromium output is disabled. WebKit forces media mute in the page, which can change controls and autoplay.")
         for engine in spec["engines"]:
             report["engines"].append({"engine": engine["engine"], "status": "not started"})
             for viewport in spec["viewports"]:
@@ -950,7 +961,7 @@ def look(spec: dict, report_path) -> dict:
             "so where it stands was not looked at" + ("; a call with frames 'first' also looks at the served interface "
                                                       "beside the draft, which shows where it was" if web_root and not look_spec["twin"] else ""))
     named = plan["pages"] if plan.get("named") and not plan["all"] else []
-    seen = {screen["place"] for screen in report["screens"]}
+    seen = {name for screen in report["screens"] for name in (screen["place"], f"{screen['place']}/{screen['shows']}")}
     report["not_looked"] += [f"the place '{place}' was asked for, yet no screen of it was measured" for place in named if place not in seen]
     tried = [outcome for outcome in outcomes if outcome != "unavailable"]
     if tried and all(outcome == "failed" for outcome in tried):

@@ -94,7 +94,7 @@ def copy_child(w, task_id="child", parent="pred", edit=b"base\nchild\n"):
     (Path(folder) / "a.txt").write_bytes(edit)
     artifacts = task_artifact_dir_path(w.data, task_id, create=True)
     _, manifest = write_workspace_patch_artifacts(Path(folder), artifacts, task=task)
-    assert manifest["status"] == "ready_with_changes", manifest
+    assert manifest["status"] == ("ready_no_changes" if edit == b"base\n" else "ready_with_changes"), manifest
     write_task_result(w.data, task_id, "completed", result="helper finished", artifact_status="ready",
                       **{key: value for key, value in task.items() if key != "id"})
     current = load_effective_task_result(w.data, task_id)
@@ -345,10 +345,20 @@ def test_tool_description_and_continue_work_order_name_the_narrow_capability():
     assert "a decision already recorded on that exact result stands" in schema["description"]
     assert "A cancelled child stays cancelled, but its retained capture" in schema["description"]
     assert "for applying a cancelled child's capture" in schema["parameters"]["properties"]["reason"]["description"]
-    text = work_order_text("pred", "owner_restart", {})
-    assert "its helpers are not yours to steer" in text
+    text = work_order_text("pred", "owner_restart", {}, tree_note="Its helper tree: child (completed).")
+    assert "Its helper tree: child (completed). No helper of the earlier tasks is yours to steer." in text
     assert "a cancelled helper stays cancelled, but its ready retained capture is decided" in text
     assert "integrate_subagent_patch(task_id=...)" in text and "continue_from=<run_id>" in text
+
+
+def test_the_words_of_the_work_come_before_what_the_old_task_left():
+    """A work without helpers is told nothing about deciding theirs; the host's block never reads as the owner's words."""
+    words = {"original": {"content": "Write the guide."}, "later": [{"content": "Three pages, not five.", "source": "initial_user"}]}
+    for tree_note in ("", "Its helper tree: child (completed)."):
+        text = work_order_text("pred", "owner_restart", words, tree_note=tree_note)
+        left = text.index("\n\nWhat that task may have left (host facts, not owner words):\n")
+        assert text.index("Write the guide.") < text.index("Three pages, not five.") < left < text.index("continue_from=<run_id>")
+        assert ("helper" in text) is ("integrate_subagent_patch" in text) is bool(tree_note), text
 
 
 @pytest.mark.parametrize("prior, refusal", [
@@ -405,17 +415,19 @@ def test_truly_legacy_hashless_decision_still_covers_every_revision(world, store
     ("shared", "apply", "verified_shared_workspace"),
     ("shared", "reject", "rejected"),
     ("copy", "apply", "applied"),
+    ("empty copy", "apply", "no_changes"),
 ])
 def test_one_decision_stands_for_the_same_successor_and_along_the_chain(world, kind, decision, recorded):
     interrupted_root(world.data)
     if kind == "shared":
         shared_child(world, repo(world.tmp / "shared", {"a.txt": b"base\n"}), task_id="child")
     else:
-        copy_child(world)
+        copy_child(world, **({"edit": b"base\n"} if kind == "empty copy" else {}))
     first = continue_from(world.data)
     out = _integrate_subagent_patch(successor_ctx(world, task_id=first), task_id="child",
                                     decision=decision, reason="the first successor decides")
     assert "owner-Continue successor of pred" in out and "INTEGRATE_DISPOSITION_FAILED" not in out, out
+    assert "Decision recorded" not in out, out  # its own sentence: that task's tree ledger is unchanged
     receipt = verdict(world, first, "child")
     project = (world.project / "a.txt").read_bytes(), git(world.project, "diff", "--cached", "--name-only")
     for again in ("apply", "reject"):  # the same successor repeating either decision changes nothing

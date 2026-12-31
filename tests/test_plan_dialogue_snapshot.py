@@ -25,6 +25,238 @@ harness = _plan_task_harness
 _ASK = "plan-ask-task-1-a1"  # the request id plan_ask.prepare_ask gives a task's first ask
 
 
+def _moving_work(root):
+    from ouroboros.owner_relay import owner_row_source
+    from ouroboros.projects_registry import bind_task_to_project, create_project
+
+    chat = create_project(root, "garden")["chat_id"]
+    ref, words = owner_row_source({"direction": "in", "chat_id": 1, "ts": "2026-09-01T10:00:00Z",
+                                   "client_message_id": "first", "text": "Retained opening"})
+    for room, name in ((1, "Main"), (chat, "Project")):
+        dialogue_store.append(root, "chat", {"chat_id": room, "ts": "2026-09-01T10:01:00Z",
+                                             "direction": "in", "text": f"Direct {name}"})
+        dialogue_store.append(root, "progress", {"chat_id": room, "ts": "2026-09-01T10:02:00Z",
+                                                 "content": f"{name} progress"})
+    work = {"chat_id": 1, "direction": "out", "task_id": "moving", "ts": "2026-09-01T10:03:00Z"}
+    dialogue_store.append(root, "chat", {**work, "text": "Moved answer"})
+    dialogue_store.append(root, "progress", {**work, "content": "Moved progress"})
+
+    def move():
+        bind_task_to_project(root, "moving", "garden", origin={"ref": ref, "text": words, "snapshot": {"projectable": True}})
+
+    return chat, move
+
+
+@pytest.mark.parametrize("room", ["Main", "Project"])
+def test_live_plan_attachment_keeps_only_confirmed_rows_when_bindings_are_busy(harness, monkeypatch, room):
+    from ouroboros import store, store_bindings
+    from ouroboros.tools.plan_ask import attachment_manifest
+
+    ctx, root = harness.make_ctx(), harness.drive
+    chat, move = _moving_work(root)
+    move()
+    # The work also wrote a notice expressly to Main. Its task needs no lookup to prove that appearance.
+    dialogue_store.append(root, "chat", {"chat_id": 1, "ts": "2026-09-01T10:04:00Z", "direction": "out",
+                                         "task_id": "moving", "type": "main_notice", "text": "For Main"})
+    store_bindings.forget(root)
+    locator = f"chat:{1 if room == 'Main' else chat}"
+    current, calls = store_bindings._current, []
+
+    def busy_once(*args):
+        calls.append(1)
+        if len(calls) == 1:
+            raise store.StoreBusy("private store detail", reason="contention")
+        return current(*args)
+
+    monkeypatch.setattr(store_bindings, "_current", busy_once)
+    manifest = attachment_manifest(ctx, [locator], state_root=root, task_id=ctx.task_id,
+                                   system_root=harness.system, active_root=harness.workspace)
+    [attached] = manifest["attached"]
+    header, *rows = map(json.loads, attached["text"].splitlines())
+    expected = [f"Direct {room}", f"{room} progress"] + (["For Main"] if room == "Main" else [])
+    assert [row["text"] for row in rows] == expected
+    assert len(calls) == 1 and "private store detail" not in str(manifest)
+    for stream in ("chat", "progress"):
+        assert "rooms_unreadable_bindings" in {gap["kind"] for gap in header["coverage"][stream]["gaps"]}
+    assert {"locator": locator, "reason": "chat_history_gap:rooms_unreadable_bindings"} in manifest["omissions"]
+
+
+@pytest.mark.parametrize("missing", ["chat", "progress"])
+def test_plan_keeps_direct_rows_and_replays_a_gap_in_the_descendant_search(harness, monkeypatch, missing):
+    from ouroboros import chat_chain, store
+    from ouroboros.projects_registry import bind_task_to_project
+    from tests._plan_harness import _record
+    from tests._store_shared import seed_result
+
+    ctx, root = harness.make_ctx(), harness.drive
+    chat, move = _moving_work(root)
+    move()
+    bind_task_to_project(root, ctx.task_id, "garden", origin={"absent": "system"})
+    seed_result(root, "leaf", {"status": "running", "parent_task_id": "moving"})
+    for stream in ("chat", "progress"):
+        dialogue_store.append(root, stream, {"chat_id": 1, "direction": "out", "task_id": "leaf",
+                                             "ts": "2026-09-01T10:04:00Z", "text": f"Descendant {stream}"})
+    substrate = harness.install({})
+    reached = chat_chain._reached
+    probes = iter(("chat", "progress"))
+
+    def busy_once(*args):
+        if next(probes) != missing:
+            return reached(*args)
+        monkeypatch.setattr(chat_chain, "_reached", reached)
+        raise store.StoreBusy("private store detail", reason="contention")
+
+    monkeypatch.setattr(chat_chain, "_reached", busy_once)
+    _write(ctx, ask="council")
+    sent = user_text(substrate.calls[0]["request"].slot_messages["s1"][-1]["content"])
+    assert "Direct Project" in sent and "Moved answer" in sent and "Retained opening" in sent
+    assert chat_chain.ROOM_RULE_GAPS["rooms_unreadable_lineage"] in sent and "private store detail" not in sent
+    carrier = _record(harness)["asks"][0]["dialogue_ref"]
+    read = plan_chat_reader(root, ctx.task_id, ctx=ctx)
+    fresh = read(str(chat))
+    saved = read(f"{chat}@{carrier['sha256']}")
+    assert saved["text"].encode() == read_actor_source_bytes(root, ctx.task_id, carrier["ref"])
+    assert "Direct Main" not in saved["text"] and "Moved answer" in saved["text"]
+    assert "Moved progress" in saved["text"] and "Project progress" in saved["text"]
+    for stream in ("chat", "progress"):
+        assert f"Descendant {stream}" in fresh["text"] and not fresh["coverage"][stream]["gaps"]
+        assert (f"Descendant {stream}" in saved["text"]) == (stream != missing)
+        assert ("rooms_unreadable_lineage" in {g["kind"] for g in saved["coverage"][stream]["gaps"]}) == (stream == missing)
+
+
+def test_one_plan_capture_places_opening_answer_and_progress_together(harness, monkeypatch):
+    from ouroboros import store_bindings
+    from ouroboros.projects_registry import bind_task_to_project
+    from ouroboros.tools.plan_dialogue import attach_own_dialogue
+
+    ctx, root = harness.make_ctx(), harness.drive
+    chat, move = _moving_work(root)
+    bind_task_to_project(root, ctx.task_id, "garden", origin={"absent": "system"})
+    copies = store_bindings.room_rows
+
+    def after_selection(*args, **kwargs):
+        selected = copies(*args, **kwargs)
+        monkeypatch.setattr(store_bindings, "room_rows", copies)
+        move()
+        return selected
+
+    monkeypatch.setattr(store_bindings, "room_rows", after_selection)
+    before = attach_own_dialogue(ctx, root, {}, _ASK)
+    after = attach_own_dialogue(ctx, root, {}, "later")
+    for plan in (before, after):
+        own = plan["own_dialogue"]
+        assert own["chat_id"] == chat and "Direct Project" in own["text"] and "Project progress" in own["text"]
+        assert ("Retained opening" in plan["owner_words"]) == (plan is after)
+        for text in ("Retained opening", "Moved answer", "Moved progress"):
+            assert (text in own["text"]) == (plan is after)
+
+
+def test_an_unplaced_input_cannot_reappear_in_the_plans_owner_words(harness, monkeypatch):
+    from ouroboros import chat_chain, projects_registry, store
+    from ouroboros.tools.plan_dialogue import attach_own_dialogue
+    from tests._store_shared import seed_result
+
+    ctx, root = harness.make_ctx(), harness.drive
+    chat, move = _moving_work(root)
+    move()
+    projects_registry.bind_task_to_project(root, ctx.task_id, "garden", origin={"absent": "system"})
+    projects_registry.bind_task_to_project(root, "parent", "elsewhere", origin={"absent": "system"})
+    dialogue_store.append(root, "chat", {"direction": "in", "chat_id": chat, "text": "Unconfirmed instruction",
+                                         "ts": "2026-09-01T10:04:00Z", "task_id": "child"})
+    seed_result(root, "child", {"status": "running", "parent_task_id": "parent"})
+    read = projects_registry.capture_lineage
+
+    def busy(txn, tasks):
+        if "child" in tasks:
+            raise store.StoreBusy("private detail", reason="contention")
+        return read(txn, tasks)
+
+    monkeypatch.setattr(projects_registry, "capture_lineage", busy)
+    plan = attach_own_dialogue(ctx, root, {}, _ASK)
+    assert "Moved answer" in plan["own_dialogue"]["text"]
+    for text in (plan["own_dialogue"]["text"], plan["owner_words"]):
+        assert "Unconfirmed instruction" not in text and "private detail" not in text
+        assert "Direct Project" in text and "Retained opening" in text
+        assert chat_chain.ROOM_RULE_GAPS["rooms_unreadable_lineage"] in text
+
+
+def test_plan_uses_captured_positions_without_reopening_the_room(tmp_path, monkeypatch):
+    from ouroboros import chat_chain, dialogue_positions, store, store_bindings
+    from ouroboros.chat_references import LINEAGE_UNREAD_AUTHOR
+    from ouroboros.chronicle_store import ChronicleStore
+    from ouroboros.dialogue_evidence import read_room_source
+
+    row = {"chat_id": 1, "direction": "out", "text": "Early answer", "ts": "2026-09-01T10:00:00Z"}
+    dialogue_store.append(tmp_path, "chat", row)
+    assert ChronicleStore(tmp_path).ensure_activated()["metadata"]["lineage_epoch"]["pos"] == 1
+    dialogue_store.append(tmp_path, "chat", {**row, "text": "Later answer", "ts": "2026-09-01T10:01:00Z"})
+    monkeypatch.setattr(store_bindings, "_current", lambda *a: pytest.fail("no task to place"))
+    monkeypatch.setattr(chat_chain, "iter_room_rows", lambda *a: pytest.fail("second room selection"))
+    fresh = read_room_source(tmp_path, 1)
+    assert [r["author"] for r in fresh["rows"]] == ["outgoing, author not recorded", "Ouroboros"]
+
+    def busy(*args):
+        raise store.StoreBusy("positions busy", reason="contention")
+
+    monkeypatch.setattr(dialogue_positions, "ordinals_of", busy)
+    partial = read_room_source(tmp_path, 1)
+    assert [r["text"] for r in partial["rows"]] == ["Early answer", "Later answer"]
+    assert all(r["author"] == LINEAGE_UNREAD_AUTHOR for r in partial["rows"])
+    assert "lineage_positions_unknown" in {gap["kind"] for gap in partial["coverage"]["chat"]["gaps"]}
+
+
+def test_main_ask_still_reaches_the_council_when_reservations_fail(harness, monkeypatch):
+    from ouroboros.tools import plan_dialogue
+
+    ctx = harness.make_ctx()
+    ctx.current_chat_id = 1
+    ctx._owner_directives = [{"source": "initial_user", "content": "Keep the original outline"}]
+    substrate = harness.install({})
+
+    def unavailable(root):
+        raise OSError("private path to the registry")
+
+    monkeypatch.setattr(plan_dialogue, "_project_maps", unavailable)
+    _write(ctx, ask="council")
+    sent = user_text(substrate.calls[0]["request"].slot_messages["s1"][-1]["content"])
+    assert "Keep the original outline" in sent and "own room source unavailable" in sent
+    assert "related rooms could not be checked" in sent and "private path" not in sent
+    assert "chat:1@" not in sent
+
+
+@pytest.mark.parametrize("failed", ["read_room_source", "related_rooms"])
+def test_a_plan_keeps_the_independent_source_and_replays_the_gap(harness, monkeypatch, failed):
+    from ouroboros.tools import plan_dialogue as plan, plan_review_artifacts
+
+    ctx = harness.make_ctx()
+    ctx.current_chat_id = 0
+    dialogue_store.append(harness.drive, "chat", {"chat_id": 0, "direction": "in", "text": "Held dialogue",
+                                                  "ts": "2026-09-01T10:00:00Z"})
+
+    def unavailable(*args, **kwargs):
+        raise ValueError("room read failed")
+
+    monkeypatch.setattr(plan, failed, unavailable)
+    captured = plan.attach_own_dialogue(ctx, harness.drive, {}, _ASK, persist=True)
+    own = captured["own_dialogue"]
+    assert own["chat_id"] == 0
+    wave = {"author_request_fingerprint": _ASK, "evidence_manifest_full": captured}
+    if failed == "read_room_source":
+        assert own["gap"] and not own.get("source_ref")
+        assert [p["locator"] for p in captured["related_rooms"]] == ["chat:1"]
+        assert not captured.get("related_rooms_gap")
+    else:
+        assert "Held dialogue" in own["text"] and captured["related_rooms_gap"]
+        wave["dialogue_source_ref"] = own["source_ref"]
+        assert read_actor_source_bytes(harness.drive, ctx.task_id, own["source_ref"]) == own["text"].encode()
+
+    monkeypatch.setattr(plan, "load_plan_review_state", lambda *a: {"waves": [wave]})
+    monkeypatch.setattr(plan_review_artifacts, "authority_wave", lambda root, task_id, record: record)
+    for reader in ("work_room", "_project_maps", "owner_words_text", "read_room_source", "related_rooms"):
+        monkeypatch.setattr(plan, reader, lambda *a, **kw: pytest.fail("replay read live evidence"))
+    assert plan.attach_own_dialogue(ctx, harness.drive, {}, _ASK, persist=True) == captured
+
+
 def test_inline_view_is_the_numbered_conversation(harness):
     """D1: the inline OWN ROOM DIALOGUE is the conversation as numbered readable lines
     (owner rows with attachment names, Ouroboros rows, quiz cards with the chosen answer),
@@ -135,12 +367,63 @@ def test_a_button_reaches_the_council_as_its_card_showed_it(harness):
     assert "Run once — On this computer" in shown and "the option's words are the host's" in shown
 
 
-def test_the_council_names_files_sent_alone_and_who_wrote_a_question_while_a_room_view_keeps_its_bytes():
+def test_an_answers_letter_reaches_the_council_as_the_hosts_word_about_the_task_that_asked(harness):
+    """A Continue asks its council while it holds the answer to its predecessor's card. That letter told its one reader
+    "You continued under the assumption…", and the council read the whole frame as my human's words to it. It reads
+    whose question this was and which task went on. Where the room keeps the answer's own row, the decision is read there
+    once, with the asking task, its question and what it went on under beside it and nothing of the letter's envelope; a
+    snapshot captured before letters were joined to that row keeps its view."""
+    from ouroboros.owner_mailbox import KIND_QUIZ_ANSWER, write_owner_message
+    from ouroboros.owner_quiz import recorded_answer_frame
+    from ouroboros.tools.plan_dialogue import _quiz_text, attach_own_dialogue, dialogue_view
+
+    ctx = harness.make_ctx()
+    ctx.current_chat_id = 1
+
+    def council():
+        return dialogue_view(attach_own_dialogue(ctx, harness.drive, {}, _ASK)["own_dialogue"])[0]
+
+    answer = {"quiz_id": "q1", "question": "Five or six slides?", "options": ["five", "six"], "assumption": "Keep to five",
+              "asked_at": "2026-12-01T10:00:00Z", "request_id": "slides", "state": "answered",
+              "answered_at": "2026-12-01T10:05:00Z", "answered_index": 1, "comment": ""}
+    assert write_owner_message(
+        harness.drive, recorded_answer_frame(answer, asker="discussion", reader=ctx.task_id), ctx.task_id,
+        msg_id="quiz_answer:discussion:q1", kind=KIND_QUIZ_ANSWER,
+        quiz_delivery={"task_id": "discussion", "quiz_id": "q1", "canonical_root": str(harness.drive),
+                       "answer_snapshot": answer})
+    view = council()
+    assert (f" · host · [Host letter to task {ctx.task_id} about quiz q1 of task discussion]\n"
+            "  [Owner quiz answer] quiz q1 of task discussion — ") in view and " · Owner · " not in view
+    assert "Task discussion did not wait for this answer" in view and "You continued" not in view
+    dialogue_store.append(harness.drive, "chat", {"direction": "system", "chat_id": 1, "ts": answer["answered_at"],
+                          "type": "quiz_answer", "source": "owner_quiz_answer", "task_id": "discussion",
+                          "client_message_id": "quiz_answer:discussion:q1", "quiz": answer,
+                          "text": recorded_answer_frame(answer, asker="discussion")})
+    own = attach_own_dialogue(ctx, harness.drive, {}, _ASK)["own_dialogue"]
+    view = dialogue_view(own)[0]
+    assert view.count("[answer q1] chose (2) six") == 1 and "[Owner quiz answer]" not in view
+    assert view.count("Five or six slides?") == view.count("Keep to five") == 1
+    [question] = [line for line in view.splitlines() if "Five or six slides?" in line]
+    [went_on] = [line for line in view.splitlines() if "Keep to five" in line]
+    assert "task discussion" in question and "Task discussion" in went_on and "You continued" not in view
+    assert "Host letter" not in view and str(harness.drive) not in view and "quiz_answer:discussion" not in view
+    rows = [json.loads(line) for line in own["text"].split("\n")[1:] if line]
+    [kept] = [row for row in rows if row.get("type") == "quiz_answer"]
+    assert [sent["msg_id"] for sent in kept["mailbox_deliveries"]] == ["quiz_answer:discussion:q1"]
+    before = {key: value for key, value in kept.items() if key != "mailbox_deliveries"}
+    assert _quiz_text(before, provenance=True) == (
+        "[answer q1] chose (2) six (the choice is my human's; the option's words are the asking task's)")
+    # A room's own view adds the question it answered, and nothing of the letter.
+    assert _quiz_text(kept) == _quiz_text(before) == "[answer to my question «Five or six slides?»] chose (2) six"
+
+
+def test_every_view_names_files_sent_alone_and_the_council_who_wrote_a_question():
     """Files sent alone carry no words of my human: the answer row's text is then the host's frame, which the council
     read as their own answer, naming the files itself — a file this work received by its name, a declaration whose
     file never arrived by the transport's reason, so no reception is claimed the recorded facts do not state. The same
     facts ride a press or written words; a card the host writes under the asking task (here a computer offer) said so
-    on its answer only. An ordinary room view, an answer with words and an answer without attachments keep their text."""
+    on its answer only. An ordinary room view names files sent alone too: the stored frame holds the whole card, which
+    stood there as my human's own words. An answer with words and an answer without attachments keep their text."""
     from ouroboros.answer_facts import question_text
     from ouroboros.chat_uploads import delivery_ref
     from ouroboros.tools.plan_dialogue import _quiz_text
@@ -152,7 +435,13 @@ def test_the_council_names_files_sent_alone_and_who_wrote_a_question_while_a_roo
     council = _quiz_text(answer, provenance=True)
     assert council == "[answer q3] answered with files only, no words and no offered option: deck.pdf, notes.md"
     assert "uploads/" not in council  # a host path never rides the council's view
-    assert _quiz_text(answer) == f'[answer q3] own answer: "{frame}"'
+    assert _quiz_text(answer) == council
+    # The stored row by its address: the same fact, then the host's whole record, never as my human's words: whose
+    # record it is and the task it was written to stand before its bytes.
+    for asked, reader in (({"task_id": "deck-maker"}, "task deck-maker"), ({}, "the task that asked")):
+        fact, _, record = _quiz_text({**answer, **asked}, addressed=True).partition("\n")
+        label = record.removesuffix(frame)
+        assert (fact, record) == (council, label + frame) and "host" in label and reader in label, record
     worded = {**answer, "quiz": {**files, "comment": "See the deck."}}
     assert _quiz_text(worded) == '[answer q3] own answer: "See the deck."'
     assert _quiz_text(worded, provenance=True) == ('[answer q3] own answer: "See the deck."\n'
@@ -170,7 +459,7 @@ def test_the_council_names_files_sent_alone_and_who_wrote_a_question_while_a_roo
         "- clip.mp4: not received (reason=too_large, mime=application/octet-stream, size=30000000, "
         "limit_bytes=26214400, ordinal=0)\n"
         "- notes.md: not received (reason=download_failed, mime=application/octet-stream, ordinal=1)")
-    assert _quiz_text(never) == f'[answer q5] own answer: "{frame}"'
+    assert _quiz_text(never) == _quiz_text(never, provenance=True)
     # Mixed beside no words: the received file is named, the never-received one keeps its reason and place.
     mixed = {"type": "quiz_answer", "text": frame, "quiz": {
         "quiz_id": "q6", "state": "answered", "options": ["Ship", "Wait"],
@@ -179,7 +468,7 @@ def test_the_council_names_files_sent_alone_and_who_wrote_a_question_while_a_roo
     assert _quiz_text(mixed, provenance=True) == (
         "[answer q6] answered with files only, no words and no offered option: deck.pdf\n"
         "- notes.md: not received (reason=download_failed, mime=application/octet-stream, ordinal=7)")
-    assert _quiz_text(mixed) == f'[answer q6] own answer: "{frame}"'
+    assert _quiz_text(mixed) == _quiz_text(mixed, provenance=True)
     # A press beside mixed files: the choice, its words, the received file and the never-received one.
     pressed = {"type": "quiz_answer", "text": "host frame", "quiz": {
         "quiz_id": "q7", "state": "answered", "options": ["Ship", "Wait"],
@@ -435,6 +724,66 @@ def test_same_root_sibling_rooms_are_pointers_and_unrelated_rooms_stay_private(h
     assert all(p['delivery'] == 'pointer_only' and 'text' not in p for p in pointers)
 
 
+@pytest.mark.parametrize("failed,problem", [
+    ("parent", "binding"), ("sibling", "binding"), ("sibling", "store"), ("unrelated", "store"),
+])
+def test_a_partial_related_room_read_keeps_verified_pointers_and_replays_them(harness, monkeypatch, failed, problem):
+    from unittest.mock import patch
+
+    from ouroboros import task_store
+    from ouroboros.contracts.chat_id_policy import project_chat_id
+    from ouroboros.project_registry_recovery import registry_path
+    from ouroboros.tools.plan_dialogue import attach_own_dialogue, render_dialogue
+    from tests._bindings import save_bindings
+    from tests._legacy_plan_shared import seed_plan_review_state, v2_state, wave
+    from tests._store_shared import seed_result, unreadable_result
+
+    ctx, root = harness.make_ctx(), harness.drive
+    ctx.task_metadata = {"parent_task_id": "parent", "root_task_id": "root"}
+    chats = {ctx.task_id: 2, "parent": 3, "sibling": 4, "unrelated": 5}
+    bindings = {tid: {"task_id": tid, "project_id": tid, "project_chat_id": chat, "origin_absent": "system"}
+                for tid, chat in chats.items()}
+    # The root independently names this room. A broken second binding cannot leave a gap there.
+    bindings["covered"] = {"project_id": "old", "project_chat_id": str(project_chat_id("old"))}
+    seed_result(root, "root", {"status": "running", "chat_id": project_chat_id("old")})
+    for tid in ("sibling", "unrelated"):
+        seed_result(root, tid, {"status": "running", "root_task_id": "root" if tid == "sibling" else "different"})
+    rows = [{"id": tid, "chat_id": chat, "name": f"Room {tid}"} for tid, chat in chats.items()]
+    # The older room has a derived address. Its broken launch settings do not affect its history.
+    rows.append({"id": "old", "name": "Earlier  room", "working_dir": False, "lifecycle": "tombstoned"})
+    registry_path(root).write_text(json.dumps({"projects": rows}), encoding="utf-8")
+    save_bindings(root, {"bindings": bindings})
+    dialogue_store.append(root, "chat", {"chat_id": 2, "direction": "in", "text": "Own discussion"})
+
+    with monkeypatch.context() as fault:
+        if problem == "binding":
+            damaged = {**bindings[failed], "project_chat_id": str(chats[failed])}
+            save_bindings(root, {"bindings": {**bindings, failed: damaged}})
+        else:
+            unreadable_result(fault, failed, root=root)
+        with patch.object(task_store, "read_document", wraps=task_store.read_document) as read:
+            captured = attach_own_dialogue(ctx, root, {}, _ASK, persist=True)
+        opened = {call.args[1] for call in read.call_args_list}
+        assert "covered" not in opened and (problem != "binding" or failed not in opened)
+
+    own = captured["own_dialogue"]
+    assert own["label"] == f"Room {ctx.task_id}" and "Own discussion" in own["text"]
+    expected = {"Main", "Earlier  room", "Room parent", "Room sibling"} - {f"Room {failed}"}
+    assert {p["label"] for p in captured["related_rooms"]} == expected
+    conversation, pointers = render_dialogue(captured)
+    assert "Own discussion" in conversation and all(label in pointers for label in expected)
+    assert "Room unrelated" not in pointers and "simulated unreadable" not in pointers
+    if failed != "unrelated":
+        assert captured["related_rooms_gap"] and "related rooms could not be checked" in pointers
+
+    save_bindings(root, {"bindings": bindings})
+    recorded = wave(author_request_fingerprint=_ASK, dialogue_source_ref=own["source_ref"], evidence_manifest_full=captured)
+    seed_plan_review_state(root, ctx.task_id, v2_state(recorded))
+    assert attach_own_dialogue(ctx, root, {}, _ASK, persist=True) == captured
+    fresh = attach_own_dialogue(ctx, root, {}, "next")
+    assert not fresh.get("related_rooms_gap") and len(fresh["related_rooms"]) == 4
+
+
 def test_budget_prices_the_actual_window_fitted_inputs(harness, monkeypatch):
     from ouroboros import usage_accounting as ua
     from ouroboros.tools import review_synthesis
@@ -465,6 +814,46 @@ def test_budget_prices_the_actual_window_fitted_inputs(harness, monkeypatch):
     # byte tail that filled the window.
     assert admission['fits'] is True and 0 < admission['estimated_wave_usd'] < 0.3
     assert len(substrate.calls) == 1
+
+
+@pytest.mark.parametrize("failure", ["lost", "store"])
+def test_a_plan_still_delivers_saved_lines_when_live_chat_attachments_fail(harness, monkeypatch, failure):
+    from ouroboros.project_registry_recovery import witness_path
+    from ouroboros.store import StoreError
+    from ouroboros.tools import plan_dialogue
+    from tests._plan_harness import _record
+    from tests._plan_tool_calls import _call
+
+    ctx, root = harness.make_ctx(), harness.drive
+    ctx.current_chat_id = 1
+    dialogue_store.append(root, "chat", {"chat_id": 1, "direction": "in", "ts": "2026-12-01T10:00:00Z",
+                                         "text": "Original instruction"})
+    live = ["chat:1", "chat:1::lines=2-2"]
+    substrate = harness.install({})
+    _write(ctx, ask="council", attach=live)
+    first = _record(harness)["asks"][0]
+    assert [row["locator"] for row in first["attached"]] == live
+    exact = f"chat:1@{first['dialogue_ref']['sha256']}::lines=2-2"
+    dialogue_store.append(root, "chat", {"chat_id": 7, "direction": "in", "ts": "2026-12-01T09:00:00Z",
+                                         "text": "Earlier private project row"})
+    if failure == "lost":
+        witness_path(root).touch()
+    else:
+        def unreadable(*args, **kwargs):
+            raise StoreError("private storage detail")
+
+        monkeypatch.setattr(plan_dialogue, "read_room_source", unreadable)
+    _, result = _call(ctx, ask="council", attach=[*live, exact])
+    assert result.status == "ok", result.text
+    second = _record(harness)["asks"][1]
+    assert [row["locator"] for row in second["attached"]] == [exact]
+    reason = "chat_unreadable:" + ("FileNotFoundError" if failure == "lost" else "StoreError")
+    assert second["omissions"] == [{"locator": locator, "reason": reason} for locator in live]
+    sent = user_text(substrate.calls[1]["request"].slot_messages["s1"][-1]["content"])
+    assert "Earlier private project row" not in sent and "private storage detail" not in sent
+    saved = sent.split(f"----- BEGIN {exact} -----\n")[1].split(f"\n----- END {exact} -----")[0]
+    assert json.loads(saved)["text"] == "Original instruction"
+    assert all(f"| {locator} | {reason} |" in sent for locator in live)
 
 
 def test_snapshot_qualified_room_keeps_original_gap_disclosure(harness):

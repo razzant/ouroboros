@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import copy
 import hashlib
-import inspect
 import json
 import math
 import re
@@ -28,7 +27,9 @@ from ouroboros._usage_response import (
     _plain, processing_refusal_reason, provider_answer, provider_failure_payload, refusal_conflicts, typed_values,
 )
 from ouroboros.context_budget import HOST_CONTEXT_KIND_KEY, HOST_TEXT_SHA_KEY, ROW_ONLY_HOST_KEYS, size_refusal
+from ouroboros.hopscotch import is_hopscotch_target, zai_dialect
 from ouroboros.llm_helper_window import _helper_attempt_context, helper_context_for, priced_for, recipient_scope
+from ouroboros.loopback_http import is_loopback_base_url
 from ouroboros.opencode_go import is_go_chat_route
 from ouroboros.transport_custody import (  # noqa: F401 -- shared with the catalog and native send builders
     apply_processing_preference, attempt_pricing_fields, processing_transport_modes, provider_reported_cost_only,
@@ -38,9 +39,8 @@ from ouroboros.request_wire_contract import physical_candidate_bytes as _canonic
 from ouroboros.request_wire_google import google_chat_endpoint
 from ouroboros.request_wire_recovery import prepare_wire_payload_for_send
 from ouroboros.transport_custody import (  # noqa: F401 -- consumers import these two scopes through this module
-    ProcessingNotStarted, ProviderNotDispatched, YieldedToOwnerTurn, attempt_end_known, is_loopback_base_url,
-    is_processing_refusal, physical_attempt_tracker, single_physical_send,
-    single_physical_send_active, track_physical_attempts)
+    ProcessingNotStarted, ProviderNotDispatched, YieldedToOwnerTurn, attempt_end_known, is_processing_refusal,
+    physical_attempt_tracker, single_physical_send, single_physical_send_active, track_physical_attempts)
 from ouroboros.tool_result_record import TOOL_RESULT_RECORD_KEY
 from ouroboros.transcript_prefix import sent_tools
 from ouroboros.review_history_view import REVIEW_HISTORY_MESSAGE_KEY, REVIEW_CONTEXT_INDEX_KEY
@@ -55,7 +55,6 @@ from ouroboros.usage_accounting import (
     current_physical_attempt_predicate,
     current_usage_scope,
     execute_physical_attempt,
-    execute_physical_attempt_async,
     last_physical_attempt_capture,
 )
 
@@ -103,7 +102,7 @@ def grant_host_repair_send() -> None:
     server's ``none`` with its template switch, ``request_wire_recovery``; a strict template's turn order,
     ``local_role_order``) is the host's send, never one of the caller's, so a one-send rail (verdict extraction, a
     conversion's name) still reaches the server's supported form. The grant is the bound's own, kept on its shared
-    state under its lock: the coroutines that share one bound widen it once between them, not once each."""
+    state under its lock: the calls that share one bound widen it once between them, not once each."""
     from ouroboros.usage_accounting import _PHYSICAL_LIMIT
 
     state = _PHYSICAL_LIMIT.get()
@@ -114,22 +113,30 @@ def grant_host_repair_send() -> None:
             state.host_repair_granted, state.maximum = True, state.maximum + 1
 
 
-def require_physical_dispatch_window() -> Optional[float]:
-    """The model family's launch handoff: the reservation row already exists.
+def require_physical_dispatch_window(*, raise_busy: bool = True) -> Optional[float]:
+    """Check the physical send window from preparation through handoff.
 
     Before executor handoff, Pause refuses this attempt as NOT STARTED. After
     confirmed handoff only this exact attempt may proceed through later SDK
     checks. Stop and execution deadlines remain effective; packet timing is opaque.
     """
-    from ouroboros.model_wait import current_model_wait, dispatch_control_reason, dispatch_deadline_remaining_sec
+    from ouroboros.model_wait import (
+        current_model_wait, dispatch_control_reason, dispatch_deadline_remaining_sec, pre_dispatch_control_reason,
+    )
     from ouroboros.owner_pause import model_handed_off
 
-    reason = dispatch_control_reason(current_model_wait(), handed_off=model_handed_off())
+    owner = current_model_wait()
+    reason = (dispatch_control_reason(owner, handed_off=True) if model_handed_off() else
+              pre_dispatch_control_reason(owner, raise_busy=raise_busy))
     if reason:
         raise _PhysicalSendNotStarted(reason)
     remaining = dispatch_deadline_remaining_sec()
     if remaining is not None and remaining <= 0:
         raise _PhysicalSendNotStarted("deadline")
+    if owner is not None:
+        from ouroboros.llm_route_options import returning_primary_moved
+        if returning_primary_moved(owner):
+            raise _PhysicalSendNotStarted("route_moved")
     return remaining
 
 
@@ -206,6 +213,53 @@ class ConnectionUnavailable(ProviderPolicyRefusal):
                          "it is not sent on another connection's key")
 
 
+def recipient_refused(exc: BaseException, *roles: str) -> bool:
+    """A typed recipient refusal of this pinned send, on the error or its explicit transport cause."""
+    from ouroboros.remote_recipients import SEND_REFUSAL
+
+    seen: set[int] = set()
+    while isinstance(exc, BaseException) and id(exc) not in seen:
+        seen.add(id(exc))
+        if not roles or getattr(exc, "model_role", roles[0]) in roles:
+            if ((isinstance(exc, ConnectionUnavailable) and exc.reason == "changed")
+                    or getattr(exc, "code", "") in ("recipient_unconfirmed", SEND_REFUSAL)):
+                return True
+        exc = exc.__cause__
+    return False
+
+
+ROUTING_WITHHELD = "model_routing_withheld"  # the routing rules' consent is lost: this round asks no other model
+ROUTING_REFUSED = "model_routing_refused"  # the routing rules refuse this route alone
+
+
+class RoutingRefusal(ProviderPolicyRefusal, ProviderNotDispatched):
+    """A send the routing rules of its work do not admit (``route_rules.lead_send``), or whose saved provider
+    preferences could not be read (``sent_openrouter_routing``), refused before any provider is
+    asked ($0). ``code``: ``ROUTING_WITHHELD`` when a recipient they need is unconfirmed, they are unreadable, or the
+    consent the lead they chose stood on is gone (the host's veto: no other model is asked), else ``ROUTING_REFUSED``
+    (this route alone); ``presend_guidance`` is what my human reads. A server engine states the same codes on its own
+    not-dispatched error (``llm_claudexor``)."""
+
+    def __init__(self, code: str, words: str) -> None:
+        super().__init__(f"{code}: {words}")
+        self.code, self.presend_guidance = code, words
+
+
+def sent_openrouter_routing(target: Dict[str, Any], messages: Optional[list], **composition: Any) -> Dict[str, Any]:
+    """``llm_route_options.openrouter_chat_routing`` for a request about to leave. Where nobody could read what is saved for
+    its route it does not leave: my human may have said where it must never go. Refused unsent and on this route alone, so a
+    fallback through another provider still answers."""
+    from ouroboros.llm_route_options import openrouter_chat_routing
+    from ouroboros.serving_preferences import UNREADABLE
+
+    routing = openrouter_chat_routing(target, messages, **composition)
+    composed = target.get("_routing_provenance") or {}
+    if composed.get("_drop_code") == UNREADABLE:
+        model = str(target.get("usage_model") or target.get("resolved_model") or "").strip() or "This model"
+        raise RoutingRefusal(ROUTING_REFUSED, f"{model} was not asked. {composed['_drop_message']}")
+    return routing
+
+
 def _is_provider_policy_refusal(exc: BaseException) -> bool:
     """Structural test: a typed refusal, by class or by the declared ``code``."""
     return isinstance(exc, ProviderPolicyRefusal) or (
@@ -240,15 +294,18 @@ def body_error_facts(error: Dict[str, Any], transient: bool, *, body: Optional[d
     from ouroboros.context_budget import SIZE_REFUSAL_STATUSES
     from ouroboros.size_refusal import cited_size_refusal
     from ouroboros.qwencloud import is_qwencloud_target
-    from ouroboros.route_health import API_KEY_AUTH, api_key_refusal_reason, provider_content_refusal
+    from ouroboros.route_health import API_KEY_AUTH, api_key_refusal_reason, openrouter_key_limit, provider_content_refusal
     from ouroboros.transport_custody import returned_refusal_conflicts
 
-    answer = provider_answer({"error": error})
+    answer = provider_answer(body if body is not None else {"error": error})
     if provider_content_refusal(answer, answer.status):
         return {"code": answer.status, "kind": "content_filter"}
     unproven_access = (api_key_refusal_reason(answer.status, answer.own_codes(), provider=str((target or {}).get("provider") or ""),
                                              qwencloud=is_qwencloud_target(target), answer=answer)
                        if answer.walk_complete and returned_refusal_conflicts(last_physical_attempt_capture(), body, answer.status) else "")
+    if openrouter_key_limit((target or {}).get("provider"), answer.status, error):
+        return {"code": answer.status, "kind": "quota_exhausted", "message": "OpenRouter reported a key spending limit.", "answer": {},
+                **({"unproven_access_kind": "quota_exhausted"} if unproven_access else {})}
     size = size_refusal(answer, answer.status)
     transient = transient and not size
     cited_param = cited_size_refusal(answer)
@@ -336,7 +393,7 @@ def plan_reply_reserve_retry(target: Dict[str, Any], sent: Any, error: BaseExcep
 
 
 def reply_reserve_send(target, send, last_candidate, *, enabled=True):
-    """Insert one length-only retry beneath a sync recovery ladder's other actions.
+    """Insert one length-only retry beneath a recovery ladder's other actions.
 
     Each driver owns its mutable candidate dict. It carries the reduced copy up the ladder,
     including on failure; the prepared physical dict from the previous attempt stays intact.
@@ -411,12 +468,35 @@ def openai_family_route(target: Dict[str, Any]) -> bool:
     return openai_family_model(str(target.get("usage_model") or target.get("resolved_model") or ""))
 
 
+def gemini_family_route(target: Dict[str, Any]) -> bool:
+    """The send-copy predicate for Google's Gemini on OpenRouter, whose implicit cache serves another request reliably
+    only up to the end of a completed turn (a user row and the answer after it). Its copy therefore ends the stable
+    system text with one the host writes (``llm_messages.close_declared_system_prefix``).
+
+    Dated external fact (paid probes 2026-12-23, ``google/gemini-4-hydrogen``, flex and standard): a later work's first
+    request read 0 of 35 times from the cache with the changing context inside the system message, 1 of 154 with it in
+    a user row after that message (one session or many, marked or not; 2 of 8 at 440K tokens), 59 of 59 behind a closing
+    turn; at 440K tokens on flex 291K came from the cache and the request cost 0.122 USD instead of 0.330. Gemini 3.8,
+    3.6, 3.1 and 2.5 cost the same either way while they cache by our marks, and 3.8 and 3.6 read the closed start
+    without marks. Gemini 4 Neon, Carbon and Helium were refused on the probe's account and rest on Google's pages,
+    which describe one implicit cache for them all.
+    Entries end by idle time (flex: a 17K start within two minutes; one of 440K was read again after three). Google's
+    pages (read 2026-12-23) bill Gemini 4 cache writes at 1.25 of the input rate from 2027-01-12, reads at 0.05 as now.
+    Before narrowing or widening, re-probe two works' first requests a minute apart. If stale: a false positive adds the
+    two host rows and moves the changing context's rest to a notice for nothing; a false negative risks a cold first
+    request in every work.
+    """
+    return (str(target.get("provider") or "").strip().lower() == "openrouter"
+            and str(target.get("resolved_model") or "").strip().lstrip("~").lower().startswith("google/gemini-"))
+
+
 def _route_normalizes_cache_breakpoints(target: Dict[str, Any]) -> bool:
     """Whether the send-time finalizer may normalize cache breakpoints: direct Anthropic,
     OpenRouter ``anthropic/`` and the generic compatible lane, which sends this family's
-    markers and drops a refused one by request-wire recovery on that exact route."""
+    markers and drops a refused one by request-wire recovery on that exact route
+    (none to the Z.ai models of a Hopscotch key, ``ouroboros.hopscotch``)."""
     if str(target.get("provider") or "") in {"anthropic", "openai-compatible"}:
-        return True
+        return not zai_dialect(target)
     model = str(target.get("resolved_model") or "").strip().lstrip("~")
     return bool(
         target.get("supports_openrouter_extensions")
@@ -463,8 +543,8 @@ def _applied_payload_cache_ttl(payload: Dict[str, Any]) -> Optional[str]:
 # What the sealed manifest keeps of how a send placed its system blocks, from the sender's ``target["wire_layout"]``: the
 # local projection's insertion fact, each block's range in a system message sent as one string, and the sent blocks that
 # hold each one where the send cut or moved some. Every reader of the sent copy locates a block by these alone, save
-# one cut that records nothing: an item-end send's two items of resident memory (``llm_messages._item_blocks``) are
-# found by place, a block's head in its own item and its rest in the next, bound by the block's digest.
+# an item-end send, which records nothing: resident memory's two items (``llm_messages._item_blocks``) and the notice
+# after them, itself a system item in Claude Code's split start, are found by place and bound by the block's digest.
 _SEALED_LAYOUT = {"notice": "local_notice", "system_spans": "system_spans", "system_parts": "system_parts"}
 # A serving choice this send's routing set aside, and why (``openrouter_routing.compose_openrouter_routing_for_dispatch``).
 _ROUTE_DROP = ("_dropped_layer", "_drop_code", "_drop_message", "_dropped_keys")
@@ -543,6 +623,22 @@ def processing_contract_headers(target: Dict[str, Any], payload: Dict[str, Any])
     return headers
 
 
+def _uncoded_flex_refusal(target: Dict[str, Any], error: BaseException, body: Any) -> bool:
+    """OpenAI Responses can refuse Flex with ``code`` null: a live web_search on gpt-6.2-sol got HTTP 400, type
+    invalid_request_error, param service_tier (2026-12-27), and developers.openai.com/api/docs/guides/flex-processing
+    says the model has no Flex. Only that HTTP answer counts: the same error inside a reply or a stream may follow
+    paid work. Recheck with one Flex search on the model. If stale: a Flex preference fails such a call where
+    Standard would have answered."""
+    from ouroboros.openai_responses import responses_route
+    from ouroboros.transport_custody import _http_answer
+
+    response = getattr(error, "response", None)
+    native = body.get("error", body) if isinstance(body, dict) else None
+    return (responses_route(target) and _http_answer(response) is True and response.status_code == 400
+            and isinstance(native, dict) and native.get("code", "") is None
+            and (native.get("type"), native.get("param")) == ("invalid_request_error", "service_tier"))
+
+
 def processing_refusal(target: Dict[str, Any], payload: Dict[str, Any],
                        error: BaseException) -> BaseException:
     """Only an uncontradicted native refusal proves generation never started."""
@@ -566,6 +662,8 @@ def processing_refusal(target: Dict[str, Any], payload: Dict[str, Any],
             reason = processing_refusal_reason(target.get("provider"), mode, body_status, body)
             if reason:
                 error.status_code = body_status
+    if not reason and (mode, status) == ("flex", 400) and _uncoded_flex_refusal(target, error, body):
+        reason = "unsupported"
     if reason:
         if refusal_conflicts(error):
             error.processing_refusal_conflict = True
@@ -789,9 +887,9 @@ def _attempt_request(
         note_paged(raw_sha256)
     if image_context is None:
         note_candidate_images(raw_sha256, payload)
-    from ouroboros.provider_connections import PROVIDER_KINDS
+    from ouroboros.provider_connections import PROVIDER_KINDS, connection_id, processing_account
     from ouroboros.density_identity import target_scope
-    from ouroboros.route_health import connection_revision_key
+    from ouroboros.route_health import connection_revision_for_id
 
     measured = _exact_local_measurement(target, payload)
     reply_cap = int(payload.get("max_completion_tokens") or payload.get("max_tokens") or payload.get("max_output_tokens") or 0)
@@ -800,13 +898,15 @@ def _attempt_request(
     raw_conn = str(target.get("connection") or "").strip()
     attempt_conn = raw_conn or ("default" if provider in PROVIDER_KINDS else "")
     skip_health_rev = (
-        target.get("settings_test")
+        provider not in PROVIDER_KINDS
+        or target.get("settings_test")
         or str(request_source or "") == "provider_test"
         or (target.get("_explicit_settings") and not target.get("dispatch_account"))
     )
-    conn_rev = ("" if skip_health_rev else connection_revision_key(
-        usage_model, dispatch_account=str(target.get("dispatch_account") or ""),
-        connection_document=str(target.get("connection_document") or ""), use_local=(provider == "local")))
+    # A billing label such as openai/vision also names a model on OpenRouter.
+    conn_rev = "" if skip_health_rev else connection_revision_for_id(
+        connection_id(provider, raw_conn), dispatch_account=str(target.get("dispatch_account") or ""),
+        connection_document=str(target.get("connection_document") or ""))
     priced, catalog, reseal = target.pop("_openrouter_priced_candidate", (None, None, False))
     return AttemptRequest(
         model=usage_model,
@@ -832,7 +932,7 @@ def _attempt_request(
         physical_context=with_media_departure(with_sent_start(with_dispatch_account(  # the account it names and the binding of the target it resolved
             signed_first_contact(current_physical_attempt_context(), target, payload, reply_cap)
             or helper_context_for(target, image_context or payload), str(target.get("dispatch_account") or ""),
-            recipient_scope(target)),
+            recipient_scope(target), processing_account(target)),
             _sent_start(payload, layout.get("system_parts"))), target.get(DEPARTED_TARGET_KEY)),  # noted at dispatch
         route_is_loopback=is_loopback_base_url(target.get("base_url")),
         density_scope=target_scope(target, model=payload.get("model") or ""),
@@ -857,9 +957,13 @@ def _attempt_request(
 
 def _joined_turns(target: Dict[str, Any], payload: Dict[str, Any], clock_free: Any) -> Optional[list]:
     """The rows of this copy no transcript row stands in whole, where a strict template's copy joined turns or put a
-    bridge (``wire_layout``'s ``alternating_turns``) and where its clock line joined or follows the last turn: the
-    sealed manifest locates no row there (``context_assembly_trace.verified_contributions``)."""
-    fact = (target.get("wire_layout") or {}).get("alternating_turns")
+    bridge (``wire_layout``'s ``alternating_turns``) and where its clock line joined or follows the last turn, or the
+    host's closing turn before its notice (``closed_stable_prefix``): the sealed manifest locates no row there
+    (``context_assembly_trace.verified_contributions``)."""
+    layout = target.get("wire_layout") or {}
+    if layout.get("closed_stable_prefix"):
+        return list(range(1, layout["notice"]["message"]))
+    fact = layout.get("alternating_turns")
     rows, free = payload.get("messages"), (clock_free or {}).get("messages") if isinstance(clock_free, dict) else None
     if not isinstance(fact, dict) or not isinstance(rows, list):
         return None
@@ -915,7 +1019,6 @@ def _finalized_physical_candidate(
     if (parameters := target.pop("_raised_openrouter_parameters", None)) is not None:
         from functools import cache
         from ouroboros.llm_helper_window import wire_input_counts
-        from ouroboros.llm_route_options import openrouter_chat_routing
         from ouroboros.openrouter_attribution import seal_openrouter_session_id
         from ouroboros.openrouter_serving_fit import request_parameters
         from ouroboros.pricing import _read_endpoint_catalog
@@ -925,7 +1028,7 @@ def _finalized_physical_candidate(
             fit_catalog = _read_endpoint_catalog(str(target.get("usage_model") or physical["model"]), allow_live_fetch=False)
 
         def compare(route_target, body, counted, fields):
-            return openrouter_chat_routing(route_target, body["messages"], tools=body.get("tools"),
+            return sent_openrouter_routing(route_target, body["messages"], tools=body.get("tools"),
                 reply_tokens=body["max_tokens"], parameters=fields, input_counts=counted, catalog=fit_catalog,
                 processing_mode=submitted_processing_mode(route_target, body))
 
@@ -1005,21 +1108,12 @@ def _wire_surface(target: Dict[str, Any]) -> str:
 
 
 def _finalized_chat_candidate(target, payload, api_surface, *, openrouter_catalog=None):
-    from ouroboros.openrouter_serving_fit import dispatch_tariff_reader
+    from ouroboros.openrouter_serving_fit import dispatch_tariff
 
-    read = dispatch_tariff_reader(target, payload) if openrouter_catalog is None else None
+    if openrouter_catalog is None:
+        openrouter_catalog = dispatch_tariff(target, payload)
     return _finalized_physical_candidate(target, payload, api_surface, fresh_clock=True,
-                                        openrouter_catalog=read() if read else openrouter_catalog, reseal_ordinary_chat=True)
-
-
-async def _finalized_chat_candidate_async(target, payload, api_surface, *, openrouter_catalog=None):
-    from ouroboros._usage_wait import presend_off_loop
-    from ouroboros.openrouter_serving_fit import dispatch_tariff_reader
-
-    read = dispatch_tariff_reader(target, payload) if openrouter_catalog is None else None
-    catalog = await presend_off_loop(read) if read else openrouter_catalog
-    return _finalized_physical_candidate(target, payload, api_surface, fresh_clock=True,
-                                        openrouter_catalog=catalog, reseal_ordinary_chat=True)
+                                        openrouter_catalog=openrouter_catalog, reseal_ordinary_chat=True)
 
 
 def reseal_ordinary_chat_before_reservation(target):
@@ -1027,26 +1121,14 @@ def reseal_ordinary_chat_before_reservation(target):
     from ouroboros.pricing import OrdinaryCatalogReseal
 
     def wrap(send):
-        def reprepare(payload, parameters, handoff):
-            if parameters is not None:
-                target["_raised_openrouter_parameters"] = parameters
-            return send(payload, openrouter_catalog=handoff.rows)
-
-        if inspect.iscoroutinefunction(send):
-            async def run_async(payload):
-                parameters = target.get("_raised_openrouter_parameters")
-                try:
-                    return await send(payload)
-                except OrdinaryCatalogReseal as handoff:
-                    return await reprepare(payload, parameters, handoff)
-            return run_async
-
         def run(payload):
             parameters = target.get("_raised_openrouter_parameters")
             try:
                 return send(payload)
             except OrdinaryCatalogReseal as handoff:
-                return reprepare(payload, parameters, handoff)
+                if parameters is not None:
+                    target["_raised_openrouter_parameters"] = parameters
+                return send(payload, openrouter_catalog=handoff.rows)
         return run
     return wrap
 
@@ -1238,55 +1320,43 @@ def _candidate_before_dispatch(candidate: Dict[str, Any], request: AttemptReques
         host_step("physical_candidate")
         # One frozen send copy and one durable pre-send record. Disk read-back
         # comparison is the explicit historical audit's work, not dispatch IO.
-        if predicate is not None:
-            try:
-                accepted = predicate(request)
-            except BaseException as exc:
-                # Persistence already succeeded. Preserve the only durable link
-                # even when the host predicate itself raises before returning.
-                try:
-                    exc.candidate_manifest_ref = persisted["manifest_ref"]
-                except Exception:
-                    pass
-                raise
-            if accepted is False:
+        from ouroboros.physical_attempt_context import check_wire_admission
+
+        try:
+            if predicate is not None and predicate(request) is False:
                 failure = PhysicalAttemptPreconditionFailed(
                     "physical candidate precondition rejected dispatch",
                     attempt_id=reservation.attempt_id,
                 )
                 failure.local_max_predicate_refused = getattr(request.physical_context, "rendered_mode", None) == "max"
-                failure.candidate_manifest_ref = persisted["manifest_ref"]
                 raise failure
-        from ouroboros.physical_attempt_context import check_wire_admission
-
-        try:
             check_wire_admission(request, candidate, reservation)
-        except PhysicalAttemptPreconditionFailed as exc:
-            exc.candidate_manifest_ref = persisted["manifest_ref"]
-            raise
-        if prepare is not None:
-            prepare(reservation, canonical_bytes=raw, sha256=request.candidate_raw_sha256,
-                    size_bytes=request.candidate_raw_size_bytes)
-        tracker = physical_attempt_tracker()  # after admission; durable before mark_dispatched/send
-        if tracker is not None:
-            try:
+            if prepare is not None:
+                prepare(reservation, canonical_bytes=raw, sha256=request.candidate_raw_sha256,
+                        size_bytes=request.candidate_raw_size_bytes)
+            tracker = physical_attempt_tracker()  # after admission; durable before mark_dispatched/send
+            if tracker is not None:
                 tracker(reservation)
-            except BaseException as exc:
+        except BaseException as exc:
+            # The candidate is already kept: whatever stops the send from here on carries the only durable link to it.
+            try:
                 exc.candidate_manifest_ref = persisted["manifest_ref"]
-                raise
+            except Exception:
+                pass
+            raise
         return persisted["manifest_ref"]
 
     return _persist
 
 
 def _execute_candidate(request: AttemptRequest, send: Any, before_dispatch: Any, *, extractor=None) -> Any:
-    """Keep existing two-argument injected executors usable. A send that gave a local engine to a turn the owner
-    awaits (``YieldedToOwnerTurn``, settled with no answer) goes again: the same prepared request as a new physical
-    attempt behind that turn in the model's queue, past the same controls and its admission after a wait, spending no
-    retry, backoff, cooldown or fallback. Never a strict send (``single_physical_send``), a yield the ledger did not
-    settle (``attempt_end_known``: it stays open) or one whose worker's caller left (``caller_left``). A local one
-    notice its server got holds its turn's form on that route (``local_request_pages.reached_form``)."""
-    from ouroboros._usage_wait import caller_left, retry_presend
+    """One accounted send. A send that gave a local engine to a turn the owner awaits (``YieldedToOwnerTurn``, settled
+    with no answer) goes again: the same prepared request as a new physical attempt behind that turn in the model's
+    queue, past the same controls and its admission after a wait, spending no retry, backoff, cooldown or fallback.
+    Never a strict send (``single_physical_send``) or a yield the ledger did not settle (``attempt_end_known``: it
+    stays open). A local one notice its server got holds its turn's form on that route
+    (``local_request_pages.reached_form``)."""
+    from ouroboros._usage_wait import retry_presend
     from ouroboros.local_request_pages import reached_form
     sent, prepared = _deadline_checked_send(send, before_dispatch)
     while True:
@@ -1294,29 +1364,8 @@ def _execute_candidate(request: AttemptRequest, send: Any, before_dispatch: Any,
         retry_presend(require_physical_dispatch_window, check=False)
         with reached_form(request):
             try:
-                if "before_dispatch" not in inspect.signature(execute_physical_attempt).parameters:
-                    return execute_physical_attempt(request, sent)
                 return execute_physical_attempt(request, sent, before_dispatch=prepared,
                                                 **({"extractor": extractor} if extractor is not None else {}))
-            except YieldedToOwnerTurn as yielded:
-                capture = vars(yielded).get("physical_attempt_capture")  # its own settlement, as the ledger recorded it
-                if single_physical_send_active() or not attempt_end_known(capture, yielded) or caller_left():
-                    raise
-
-
-async def _execute_candidate_async(request: AttemptRequest, send: Any, before_dispatch: Any) -> Any:
-    """``_execute_candidate`` for an async sender, the same repeat of a yielded send and the same form note."""
-    from ouroboros._usage_wait import presend_off_loop, retry_presend
-    from ouroboros.local_request_pages import reached_form
-    sent, prepared = _deadline_checked_send(send, before_dispatch)
-    while True:
-        adopt_physical_attempt_capture(None)
-        await presend_off_loop(retry_presend, require_physical_dispatch_window, check=False)
-        with reached_form(request):
-            try:
-                if "before_dispatch" not in inspect.signature(execute_physical_attempt_async).parameters:
-                    return await execute_physical_attempt_async(request, sent)
-                return await execute_physical_attempt_async(request, sent, before_dispatch=prepared)
             except YieldedToOwnerTurn as yielded:
                 capture = vars(yielded).get("physical_attempt_capture")  # its own settlement, as the ledger recorded it
                 if single_physical_send_active() or not attempt_end_known(capture, yielded):
@@ -1483,6 +1532,10 @@ class _PayloadCachePolicyMixin:
                     holder["cache_control"]["ttl"] = "1h"
             from ouroboros.qwencloud import qwencloud_drops_cache_ttl
 
+            if is_hopscotch_target(target):
+                for holder in breakpoints:  # its platform keys refuse an hour (``ouroboros.hopscotch``)
+                    if holder["cache_control"].get("ttl") == "1h":
+                        holder["cache_control"]["ttl"] = "5m"
             if qwencloud_drops_cache_ttl(target):
                 for holder in breakpoints:  # QwenCloud lists ``ttl`` for a few models; the rest get its bare 5-minute marker
                     holder["cache_control"].pop("ttl", None)

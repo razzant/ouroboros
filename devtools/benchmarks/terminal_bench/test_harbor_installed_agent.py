@@ -15,6 +15,7 @@ import pytest
 
 import devtools.benchmarks.terminal_bench.harbor_installed_agent as tb_agent
 from devtools.benchmarks.terminal_bench import harbor_vcpu_cpuset, run_tb
+from ouroboros.configured_subagents import REVIEW_DELIVERY_NATIVE as DEFAULT_DELIVERY
 
 REPO = pathlib.Path(__file__).resolve().parents[3]
 RUNNER_PY = REPO / "devtools" / "benchmarks" / "terminal_bench" / "container_task_runner.py"
@@ -92,7 +93,7 @@ def test_frontierharness_deadline_reaches_the_agent_from_task_dir_and_trial_reco
         "name": "terminal-bench/fix-ocaml-gc", "ref": f"sha256:{DIGEST}"})
 
     agent = tb_agent.OuroborosTerminalBenchAgent(
-        logs_dir=trial / "agent", dataset=FH_DATASET, disable_agent_web="false",
+        logs_dir=trial / "agent", dataset=FH_DATASET, disable_agent_web="false", ouroboros_model="openai/gpt-5.5",
         websearch_backend="ddgs", context_mode="low", host_settings_path=str(tmp_path / "none.json"),
     )
 
@@ -123,6 +124,9 @@ def test_frontierharness_deadline_reaches_the_agent_from_task_dir_and_trial_reco
     assert agent.task_timeout_sec == 3600
     assert context.metadata["task_timeout_sec"] == 3600
     assert context.metadata["task_timeout_source"] == "task_dir"
+    # Who reviewed this trial, and how: a host without a reviewer gets the review an ordinary install runs.
+    assert [(seat["route"]["target_id"], seat["delivery"]) for seat in context.metadata["review_pool"]] == [
+        ("openai/gpt-5.5", DEFAULT_DELIVERY)]
     # Verify instruction carries both the single-model Keenable/ddgs guidance and anti-cheat rules
     written_instruction = (trial / "agent" / "instruction.txt").read_text(encoding="utf-8")
     assert "ext_10_r_keenable_search_web_pages" in written_instruction

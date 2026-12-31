@@ -1,0 +1,262 @@
+{
+  "state": {"bg_consciousness_state": {"enabled": true, "level": "act", "status": "waiting", "detail": "Waiting"}, "accounting": {"available": true}},
+  "answers": {
+    "/api/consciousness": {
+      "enabled": true,
+      "level": "act",
+      "next_wake_at": "2026-12-16T08:46:00Z",
+      "last_wake_at": "2026-12-16T06:31:00Z",
+      "last_wake_outcome": "completed",
+      "spent_24h_usd": 1.9,
+      "daily_usd": 15.0,
+      "tasks_running": 0,
+      "max_tasks": 2,
+      "live_wake_task_id": "",
+      "unknown_unmetered": 0,
+      "integrity_degraded": false,
+      "spend_by_cause": [{"cause": "own", "label": "own thoughts", "usd": 1.9, "unmetered_calls": 0}],
+      "counted_roots": [],
+      "appointment_at": "2026-12-16T08:46:00Z",
+      "live_wake_held": false,
+      "live_wake_hold": null,
+      "allowance_status": "available",
+      "allowance_open_rows": 0,
+      "allowance_room_after": "",
+      "model_route": {"value": "gpt-6.3-astra", "layer": "main", "local": false},
+      "places_brief": [],
+      "status": "waiting",
+      "detail": "Waiting",
+      "position": "Also on its own and in places",
+      "position_short": "Also on its own",
+      "gloss": "When Ouroboros acts",
+      "recent_wakes": [
+        {
+          "task_id": "w3",
+          "cause": "own",
+          "as": {"label": ""},
+          "chat_id": 1,
+          "conversation": "",
+          "place_label": "",
+          "place_id": "",
+          "started_at": "2026-12-16T06:31:00Z",
+          "first_reply_at": "2026-12-16T06:31:40Z",
+          "ended_at": "2026-12-16T06:35:00Z",
+          "live": false,
+          "phase": "done",
+          "quiet": true,
+          "tool_calls": 9,
+          "rounds": 3,
+          "checks": [],
+          "note": "",
+          "summary": {
+            "ru": "Проверил цены на рейсы в Лиссабон. Лучше того, что держу, нет.",
+            "en": "Checked flight prices for Lisbon. Nothing better than what I am holding."
+          },
+          "accounted_upper_bound_usd": 0.42,
+          "accounted_upper_bound_usd_with_children": 0.42,
+          "cost_presentation": {"tracked_amount": 0.42, "has_unpriced": false, "tracked_final": true, "accounting_open": false, "has_rows": true},
+          "cost_custody": {},
+          "cost_accounting_status": "available",
+          "cost_final": true,
+          "cost_with_children_partial": false,
+          "unknown_unmetered": 0,
+          "non_final_rows": 0,
+          "reserved_usd": 0.0,
+          "unresolved_upper_bound_usd": 0.0,
+          "ledger_integrity_degraded": false
+        },
+        {
+          "task_id": "w2",
+          "cause": "own",
+          "as": {"label": ""},
+          "chat_id": 1,
+          "conversation": "",
+          "place_label": "",
+          "place_id": "",
+          "started_at": "2026-12-16T05:02:00Z",
+          "first_reply_at": "2026-12-16T05:02:40Z",
+          "ended_at": "2026-12-16T05:06:00Z",
+          "live": false,
+          "phase": "done",
+          "quiet": true,
+          "tool_calls": 8,
+          "rounds": 3,
+          "checks": [],
+          "note": "",
+          "summary": {
+            "ru": "Прочитал три новые статьи про ИИ-агентов и добавил в список чтения.",
+            "en": "Read three new papers on AI agents and added them to the reading list."
+          },
+          "accounted_upper_bound_usd": 0.62,
+          "accounted_upper_bound_usd_with_children": 0.62,
+          "cost_presentation": {"tracked_amount": 0.62, "has_unpriced": false, "tracked_final": true, "accounting_open": false, "has_rows": true},
+          "cost_custody": {},
+          "cost_accounting_status": "available",
+          "cost_final": true,
+          "cost_with_children_partial": false,
+          "unknown_unmetered": 0,
+          "non_final_rows": 0,
+          "reserved_usd": 0.0,
+          "unresolved_upper_bound_usd": 0.0,
+          "ledger_integrity_degraded": false
+        },
+        {
+          "task_id": "w1",
+          "cause": "own",
+          "as": {"label": ""},
+          "chat_id": 1,
+          "conversation": "",
+          "place_label": "",
+          "place_id": "",
+          "started_at": "2026-12-16T03:14:00Z",
+          "first_reply_at": "2026-12-16T03:14:40Z",
+          "ended_at": "2026-12-16T03:18:00Z",
+          "live": false,
+          "phase": "done",
+          "quiet": false,
+          "tool_calls": 7,
+          "rounds": 3,
+          "checks": [],
+          "note": "",
+          "summary": {
+            "ru": "Убрал старые копии на домашнем сервере и запустил бэкап ещё раз. Всё сошлось.",
+            "en": "Cleared old backups on the home server and ran the backup again. Everything matches."
+          },
+          "accounted_upper_bound_usd": 0.8200000000000001,
+          "accounted_upper_bound_usd_with_children": 0.8200000000000001,
+          "cost_presentation": {"tracked_amount": 0.8200000000000001, "has_unpriced": false, "tracked_final": true, "accounting_open": false, "has_rows": true},
+          "cost_custody": {},
+          "cost_accounting_status": "available",
+          "cost_final": true,
+          "cost_with_children_partial": false,
+          "unknown_unmetered": 0,
+          "non_final_rows": 0,
+          "reserved_usd": 0.0,
+          "unresolved_upper_bound_usd": 0.0,
+          "ledger_integrity_degraded": false
+        }
+      ],
+      "recent_wakes_coverage": "",
+      "recent_wakes_coverage_notice": null
+    },
+    "/api/settings": {
+      "OUROBOROS_CONSCIOUSNESS_AUTONOMY": "act",
+      "OUROBOROS_BG_WAKEUP_MIN": 900,
+      "OUROBOROS_BG_WAKEUP_MAX": 3600,
+      "OUROBOROS_CONSCIOUSNESS_MAX_TASKS": 2,
+      "OUROBOROS_CONSCIOUSNESS_DAILY_USD": 15,
+      "TOTAL_BUDGET": 200,
+      "OUROBOROS_PER_TASK_COST_USD": 50,
+      "OUROBOROS_MODEL": "gpt-6.3-astra",
+      "_meta": {}
+    }
+  },
+  "screens": {
+    "activity": {"do": [["nav"], ["tap", "[data-nav-page=\"dashboard\"]"], ["tap", "[data-dashboard-tab=\"activity\"]"], ["top", ":text-is(\"Scheduled\")"]]},
+    "consciousness": {"do": [["nav"], ["tap", "[data-nav-page=\"dashboard\"]"], ["tap", "[data-dashboard-tab=\"consciousness\"]"]]},
+    "costs": {
+      "answers": {
+        "/api/cost-breakdown": {
+          "accounting": {
+            "available": true,
+            "settled_usd": 38,
+            "confirmed_usd": 38,
+            "estimated_usd": 0,
+            "reserved_usd": 0,
+            "unresolved_upper_bound_usd": 0,
+            "limit_usd": 200,
+            "remaining_known_usd": 162,
+            "unknown_unmetered": 0,
+            "accounting_open_rows": 0,
+            "cost_final": true
+          },
+          "total_calls": 412,
+          "by_model": [],
+          "period": {
+            "available": true,
+            "models": [
+              {
+                "model": "openrouter::anthropic/claude-opus-5-6",
+                "calls": 14,
+                "cost": 2.31,
+                "by_class": {"cache_write": 0.81, "cache_read": 0.62, "output": 0.7, "uncached_input": 0.18},
+                "tokens": {"cache_write": 130000, "cache_read": 1240000, "output": 28000, "uncached_input": 36000},
+                "tokens_shared": {"cache_write": 130000, "cache_read": 1240000, "output": 28000, "uncached_input": 36000}
+              },
+              {
+                "model": "openrouter::google/gemini-4-neon",
+                "calls": 22,
+                "cost": 0.79,
+                "by_class": {"cache_write": 0.16, "cache_read": 0.21, "output": 0.33, "uncached_input": 0.09},
+                "tokens": {"cache_write": 70000, "cache_read": 860000, "output": 33000, "uncached_input": 45000},
+                "tokens_shared": {"cache_write": 70000, "cache_read": 860000, "output": 33000, "uncached_input": 45000}
+              }
+            ],
+            "cache_writes": [],
+            "uncached_input": [],
+            "account_credits": []
+          },
+          "project_days": {
+            "available": true,
+            "selector": "main",
+            "since": "2026-12-10T00:00:00Z",
+            "until": "2026-12-16T08:20:00Z",
+            "rows": [
+              {
+                "day": "2026-12-16",
+                "settled_usd": 0.62,
+                "confirmed_usd": 0.62,
+                "estimated_usd": 0,
+                "price_basis": "confirmed",
+                "subscription_sessions": 2
+              },
+              {
+                "day": "2026-12-15",
+                "settled_usd": 2.48,
+                "confirmed_usd": 2.48,
+                "estimated_usd": 0,
+                "price_basis": "confirmed",
+                "subscription_sessions": 6
+              },
+              {
+                "day": "2026-12-14",
+                "settled_usd": 1.9,
+                "confirmed_usd": 1.9,
+                "estimated_usd": 0,
+                "price_basis": "confirmed",
+                "subscription_sessions": 4
+              },
+              {
+                "day": "2026-12-12",
+                "settled_usd": 3.35,
+                "confirmed_usd": 3.35,
+                "estimated_usd": 0,
+                "price_basis": "confirmed",
+                "subscription_sessions": 5
+              },
+              {
+                "day": "2026-12-11",
+                "settled_usd": 2.05,
+                "confirmed_usd": 2.05,
+                "estimated_usd": 0,
+                "price_basis": "confirmed",
+                "subscription_sessions": 3
+              }
+            ],
+            "total": {
+              "settled_usd": 10.4,
+              "confirmed_usd": 10.4,
+              "estimated_usd": 0,
+              "price_basis": "confirmed",
+              "physical_calls": 137,
+              "subscription_sessions": 20
+            },
+            "integrity_degraded": false
+          }
+        },
+        "/api/widgets": {"ui_tabs": []}
+      },
+      "do": [["nav"], ["tap", "[data-nav-page=\"dashboard\"]"], ["tap", "[data-dashboard-tab=\"costs\"]"], ["top", ".costs-budget"]]
+    }
+  }
+}

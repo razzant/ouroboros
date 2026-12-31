@@ -25,7 +25,7 @@ class WakeBinding:
 
 
 class TickFlight:
-    """One process-wide clock pass owns its I/O across supervisor generations, with one finish bound per pass."""
+    """One process-wide clock pass (a check, a display's read) owns its I/O across generations, one finish bound a pass."""
 
     def __init__(self) -> None:
         self._changed = threading.Condition()
@@ -88,6 +88,14 @@ def _money_skip_basis(skip: Any, next_wake_at: float) -> Optional[Tuple[float, f
     if not chose_this_wake or type(limit) not in (int, float) or skipped is None:
         return None
     return float(next_wake_at), float(limit), skipped.timestamp()
+
+
+def refused_limit(skip: Any, next_wake_at: float) -> Optional[tuple]:
+    """The limit of all works (``limit_identity``) whose refusal set this attempt, None for any other."""
+    if (isinstance(skip, dict) and skip.get("reason") == "budget_exhausted" and isinstance(skip.get("limit"), (list, tuple))
+            and next_wake_at > 0 and skip.get("next_wake_at") == _iso(next_wake_at)):
+        return tuple(skip["limit"])
+    return None
 
 
 class _PassChanged(Exception):

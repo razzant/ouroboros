@@ -9,7 +9,7 @@
 // runs and older desktop shells without that bridge method ask as usual and send the plain `/bg start`, which hands over
 // no choice (owner 27.11: as in 7.12.1); the handover alone they explain in an alert. Manual Resume stays everywhere.
 import { fmt, tr } from './i18n.js';
-import { openConfirmDialog } from './confirm_dialog.js';
+import { captureQuestionTurn, openConfirmDialog } from './confirm_dialog.js';
 import { readSwitchPreview } from './consciousness_api.js';
 import { shellBridgeApi } from './ui_helpers.js';
 
@@ -53,7 +53,7 @@ export function switchDialog(to, preview) {
         value: [place.label || place.id, place.state === 'silent' ? tr('places.state.silent', 'Silent') : ''].filter(Boolean).join(' · ') }));
     return {
         title: tr(`consciousness.switch.title.${to}`, words.title),
-        body,
+        body, composed: Boolean(preview?.places?.length),  // its sentences name those places: said whole, never a key
         details: rows.length ? { summary: fmt(rows.length === 1 ? 'The place' : 'All {n} places', { n: rows.length }), rows } : null,
         confirmLabel: tr(`consciousness.switch.${to}`, words.act),
         cancelLabel: tr(`consciousness.switch.keep.${to}`, words.keep),
@@ -64,9 +64,11 @@ export function switchDialog(to, preview) {
  *  Main's reply and the next state read report the outcome). `onRead` is called once the preview is read (or failed),
  *  before any question: the caller's button stops saying «Reading…». */
 export async function turnConsciousness(to, { ws, read = readSwitchPreview, ask = openConfirmDialog, onRead, win = globalThis.window } = {}) {
+    const newest = captureQuestionTurn();  // the preview may answer late: what is opened or typed meanwhile is kept
     let preview = null;
     let note = '';
     try { preview = await read(to); } catch { preview = null; }
+    const asks = newest();  // before the caller draws its button again and may give it the keyboard back
     onRead?.();
     if (to === 'on' && preview?.afterPanic) {
         const held = preview.afterPanic.why === 'held';
@@ -75,6 +77,8 @@ export async function turnConsciousness(to, { ws, read = readSwitchPreview, ask 
             : tr('consciousness.switch.title.on', SWITCH_ACTIONS.on.title);
         const api = shellBridgeApi(win);
         if (typeof api?.request_panic_consciousness_start === 'function') {
+            // The app's own question comes over every window of the page: a turn that may ask nothing by now opens none, as below.
+            if (!asks) return false;
             let result = null;
             try {
                 result = await api.request_panic_consciousness_start();
@@ -111,7 +115,7 @@ export async function turnConsciousness(to, { ws, read = readSwitchPreview, ask 
     }
     const dialog = switchDialog(to, preview);
     if (dialog && note) dialog.body = `${dialog.body}\n${note}`;
-    if (dialog && !(await ask(dialog))) return false;
+    if (dialog && !(asks && await ask({ ...dialog, ...asks }))) return false;
     if (!ws?.send) return false;
     ws.send({ type: 'command', cmd: `/bg ${to === 'off' ? 'stop' : 'start'}`, ui_control: { name: 'consciousness_toggle' } });
     return true;

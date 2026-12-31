@@ -14,10 +14,10 @@ from ouroboros.llm_attempt import ConnectionUnavailable, ProviderPolicyRefusal
 from ouroboros.llm_routing import OPENROUTER_METADATA_HEADERS, resolve_target
 from ouroboros.openrouter_attribution import OPENROUTER_APP_HEADERS
 from ouroboros.provider_connections import (
-    configured_connections, connection_references, connections_meta, normalize_connections,
+    configured_connections, connection_references, connections_meta, model_routes, normalize_connections,
 )
 from ouroboros.provider_models import (
-    CONNECTIONS_KEY, DEEPSEEK_BASE_URL, capability_base_url,
+    CONNECTIONS_KEY, DEEPSEEK_BASE_URL, PROVIDER_KINDS, capability_base_url,
     compatible_only_main_model, exclusive_direct_kind, model_has_credentials, model_has_credentials_in_settings,
     provider_credential_plan,
 )
@@ -86,6 +86,33 @@ def test_the_ambient_resolver_reads_the_runtime_view(monkeypatch):
     assert resolve_target("x/y")["api_key"] == "env-or"
 
 
+@pytest.mark.parametrize("kind", list(PROVIDER_KINDS))
+def test_a_key_kept_with_outer_whitespace_is_sent_clean(kind, monkeypatch):
+    """Saved, given at launch or on an added row. A password goes as it is: its spaces may be its own."""
+    import json
+
+    spec, padded, clean = PROVIDER_KINDS[kind], "\t fixture-key-0123456789 \r\n", "fixture-key-0123456789"
+    key_field, flat = spec.fields[0][:2]
+    fields = {key_field: padded, **({"password": padded, "user": "u"} if kind == "gigachat" else {}),
+              **({"base_url": "https://models.example/v1"} if kind == "openai-compatible" else {})}
+    built_in = {spec.flat_key(field): value for field, value in fields.items()}
+    rows = [{"kind": kind, "name": "added", **fields}]
+    routes = (f"{kind}::model", f"{kind}@added::model")
+    saved = [resolve_target(route, {**built_in, CONNECTIONS_KEY: rows}) for route in routes]
+    for key, value in {**built_in, CONNECTIONS_KEY: json.dumps(rows)}.items():
+        monkeypatch.setenv(key, value)
+    launched = [resolve_target(route) for route in routes]
+    assert [target["api_key"] for target in (*saved, *launched)] == [clean] * 4
+    if kind == "gigachat":
+        assert [target["password"] for target in (*saved, *launched)] == [padded] * 4
+    if kind != "openai-compatible":  # there blanks are the endpoint's no-auth setting
+        assert resolve_target(routes[0], {flat: "   "})["api_key"] == "   "
+
+
+def test_a_key_passed_for_one_request_is_sent_clean():
+    assert resolve_target("x/y", api_key_override=" fixture-override\n")["api_key"] == "fixture-override"
+
+
 @pytest.mark.parametrize("route,rows,reason", [
     ("openrouter@gone::x/y", ROWS, "missing"),
     ("openrouter@byok::x/y", [{**ROWS[0], "enabled": False}], "disabled"),
@@ -136,7 +163,12 @@ def test_exclusivity_and_compatible_only_count_named_connections():
     assert exclusive_direct_kind(only) == "anthropic"
     assert exclusive_direct_kind({**only, CONNECTIONS_KEY: only[CONNECTIONS_KEY] + [ROWS[0]]}) == ""
     assert exclusive_direct_kind({"OPENAI_API_KEY": "k"}) == "openai"
-    assert exclusive_direct_kind({"OPENAI_API_KEY": "k", "OPENAI_BASE_URL": "https://legacy/v1"}) == ""
+    legacy = {"OPENAI_API_KEY": "k", "OPENAI_BASE_URL": "https://legacy/v1"}
+    assert exclusive_direct_kind(legacy) == ""
+    # Switched off, that connection still leaves its key no official one; the address without the key is nobody's access.
+    assert exclusive_direct_kind({**legacy, CONNECTIONS_KEY: [{"kind": "openai-compatible", "name": "default", "enabled": False}]}) == ""
+    assert exclusive_direct_kind({**only, "OPENAI_BASE_URL": "https://forgotten/v1"}) == "anthropic"
+    assert exclusive_direct_kind({"OPENAI_BASE_URL": "https://forgotten/v1"}) == ""
     compat = {CONNECTIONS_KEY: [ROWS[-1]], "OUROBOROS_MODEL": "openai-compatible@ollama::m"}
     assert compatible_only_main_model(compat) == "openai-compatible@ollama::m"
     assert compatible_only_main_model({**compat, "OPENROUTER_API_KEY": "k"}) == ""
@@ -172,6 +204,37 @@ def test_meta_lists_every_connection_as_the_picker_shows_it(monkeypatch):
     assert {row["source"] for row in unset} == {"none"} and len(unset) == 10
 
 
+def test_a_launch_token_makes_only_the_built_in_gigachat_serve_and_is_never_shown_as_saved(monkeypatch):
+    """``GIGACHAT_ACCESS_TOKEN`` is no setting: the built-in connection serves on it and Settings says it comes from the
+    environment; a named row without its own auth, and a built-in one switched off, stay as they were."""
+    monkeypatch.setenv("GIGACHAT_ACCESS_TOKEN", "launch-token")
+    settings = {CONNECTIONS_KEY: [{"kind": "gigachat", "name": "corp", "user": "only-a-user"}]}
+    assert configured_connections(settings) == [("gigachat", "")]
+    # Beside a key or a lane on this computer it recruits nobody, and a model that names GigaChat still runs on it.
+    assert configured_connections({**settings, "ANTHROPIC_API_KEY": "k"}) == [("anthropic", "")]
+    assert configured_connections({**settings, "USE_LOCAL_MAIN": True}) == []
+    for beside in ({}, {"ANTHROPIC_API_KEY": "k"}, {"USE_LOCAL_MAIN": True}):
+        target = resolve_target("gigachat::GigaChat-2-Max", {**settings, **beside}, require_configured=True)
+        assert target["api_key"] == ""
+    with pytest.raises(ConnectionUnavailable):
+        resolve_target("gigachat@corp::GigaChat-2-Max", settings)
+
+    def shown(settings):
+        meta = connections_meta(settings, settings)
+        assert "launch-token" not in str(meta)
+        return {row["id"]: (row["enabled"], row["configured"], row["source"]) for row in meta if row["kind"] == "gigachat"}
+
+    assert shown(settings) == {"gigachat": (True, True, "environment"), "gigachat@corp": (True, False, "none")}
+    assert shown({"GIGACHAT_CREDENTIALS": "saved-key"}) == {"gigachat": (True, True, "settings")}
+    off = {CONNECTIONS_KEY: [{"kind": "gigachat", "name": "default", "enabled": False}]}
+    assert configured_connections(off) == [] and shown(off) == {"gigachat": (False, True, "environment")}
+    # The environment's key of a connection this document switched off serves nobody, so the token still does.
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "k")
+    assert configured_connections({}) == []
+    off = {CONNECTIONS_KEY: [{"kind": "anthropic", "name": "default", "enabled": False}]}
+    assert configured_connections(off) == [("gigachat", "")]
+
+
 def test_references_name_rows_whose_connection_cannot_serve():
     settings = _settings([ROWS[0]], OUROBOROS_MODEL="openrouter@gone::x/y",
                          OUROBOROS_MODEL_FALLBACKS="openrouter@byok::x/y, anthropic@byok::claude",
@@ -193,11 +256,44 @@ def test_references_name_rows_whose_connection_cannot_serve():
          "reason": "missing"}]
 
 
+def test_removal_references_include_main_chat_and_second_check_without_widening_model_routes():
+    main_chat, second_check = "openai-compatible@studio::kimi-k3.1-pro", "openai-compatible@member::k3.1-pro"
+    settings = _settings([], OUROBOROS_MAIN_CHAT_MODEL=main_chat, OUROBOROS_MODEL_SAFETY_RECHECK=second_check)
+
+    assert {row["setting"]: (row["route"], row["connection"], row["reason"])
+            for row in connection_references(settings)} == {
+        "OUROBOROS_MAIN_CHAT_MODEL": (main_chat, "openai-compatible@studio", "missing"),
+        "OUROBOROS_MODEL_SAFETY_RECHECK": (second_check, "openai-compatible@member", "missing"),
+    }
+    assert model_routes(settings) == [second_check]
+    assert connection_references({**settings, "OUROBOROS_MAIN_CHAT_MODEL": f"{main_chat} (local)",
+                                  "OUROBOROS_MODEL_SAFETY_RECHECK": f"{second_check} (local)"}) == []
+
+
+@pytest.mark.parametrize("setting,box", [
+    ("OUROBOROS_MODEL", "USE_LOCAL_MAIN"),
+    ("OUROBOROS_MODEL_LIGHT", "USE_LOCAL_LIGHT"),
+    ("OUROBOROS_MODEL_CONSCIOUSNESS", "USE_LOCAL_CONSCIOUSNESS"),
+    ("OUROBOROS_MODEL_FALLBACKS", "USE_LOCAL_FALLBACK"),
+    ("OUROBOROS_MODEL_FALLBACK", "USE_LOCAL_FALLBACK"),
+])
+def test_removal_references_read_the_roles_local_box_instead_of_model_text(setting, box):
+    model = "anthropic@retired::model"
+    assert connection_references(_settings([], **{setting: model, box: "on"})) == []
+
+    # This network model ID ends in the same words used to label a local route. The separate box still owns the lane.
+    network = f"{model} (local)"
+    assert connection_references(_settings([], **{setting: network, box: False})) == [
+        {"setting": setting, **({"entry": "1"} if "FALLBACK" in setting else {}), "route": network,
+         "connection": "anthropic@retired", "reason": "missing"}]
+
+
 @pytest.mark.parametrize("raw,fragment", [
     ("[not json", "JSON list"),
     ([{"kind": "bedrock", "name": "x"}], "unknown kind"),
     ([{"kind": "minimax", "name": "m", "region": "mars"}], "region must be global_en or cn_zh"),
     ([{"kind": "openrouter", "name": "byok", "provider_routing": "fastest"}], "provider_routing must be"),
+    ([{"kind": "openrouter", "name": "byok", "provider_routing": []}], "provider_routing must be"),
     ([{"kind": "openrouter", "name": "byok", "enabled": "yes"}], "enabled must be"),
 ])
 def test_save_validation_refuses_a_malformed_row(raw, fragment):
@@ -225,8 +321,25 @@ def test_masking_round_trip_keeps_secrets_by_row_identity():
     assert rehydrate_connections(renamed, long_rows)[0]["api_key"] == ""  # a new identity gets no saved key
     with pytest.raises(ConnectionSecretIdentityAmbiguous):
         rehydrate_connections(shown[:1], [long_rows[0], dict(long_rows[0])])
+    padded = {**long_rows[0], "api_key": " Bonjour-original"}
+    echo = [{**padded, "api_key": " Bonjour..."}]
+    with pytest.raises(ConnectionSecretIdentityAmbiguous):
+        rehydrate_connections(echo, [long_rows[0], padded])
+    assert rehydrate_connections(echo, long_rows)[0]["api_key"] == "Bonjour..."
     typed = [{**shown[0], "api_key": "sk-typed-new-key"}]
     assert rehydrate_connections(typed, long_rows)[0]["api_key"] == "sk-typed-new-key"
+
+
+def test_a_kept_key_returns_byte_for_byte_on_a_row_of_a_kind_this_version_does_not_know():
+    """Many kinds name that field: it is judged once, by what the client sent, never again by the key put back."""
+    from ouroboros.gateway.secret_rows import mask_connections, rehydrate_connections
+
+    padded, clean = " \tsynthetic-key-0123456789\r\n", "synthetic-key-0123456789"
+    row = {"kind": "later", "name": "added", "api_key": padded, "credentials": padded, "password": padded}
+    shown = mask_connections([row])
+    assert shown == [{**row, "api_key": "syntheti...", "credentials": "***set***", "password": "***set***"}]
+    assert rehydrate_connections(shown, [row]) == [row]
+    assert rehydrate_connections([row], []) == [{**row, "api_key": clean, "credentials": clean}]  # entered now
 
 
 # --- Built-in fingerprints stay byte-identical (golden recorded on base 135965a2f) ----------------

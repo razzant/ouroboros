@@ -1,9 +1,9 @@
-"""Structural contracts for the semantic-no-op shell tool extraction.
+"""Structural contracts for the shell facade and its five leaves.
 
-The output-audit helpers live in ``ouroboros.tools.shell_audit``. The owner
-map names that module alongside the process, output and effects leaves;
-the facade identity clause covers every moved helper. The leaves remain
-non-catalog owners without backedges into the facade.
+``shell`` supplies the catalog entries for ``run_command`` and ``run_script``.
+It re-exports the same objects held by ``shell_process``, ``shell_outputs``,
+``shell_effects``, ``shell_audit`` and ``process_facts``. No leaf defines
+or exposes ``get_tools`` or imports the facade directly.
 """
 
 from __future__ import annotations
@@ -12,7 +12,12 @@ import ast
 import hashlib
 import json
 import pathlib
+import re
 
+from ouroboros import config
+from ouroboros.settings_defaults import SETTINGS_DEFAULTS
+from ouroboros.test_selection import direct_imports
+from ouroboros.tool_capabilities import RESULT_VIEW_PARAMS
 from ouroboros.tools import (
     process_facts,
     shell,
@@ -21,12 +26,10 @@ from ouroboros.tools import (
     shell_outputs,
     shell_process,
 )
+from ouroboros.tools.registry_core import ToolRegistry
 
 
-REPO = pathlib.Path(__file__).parents[1]
-TOOLS = REPO / "ouroboros" / "tools"
-
-_LEAVES = (shell_process, shell_outputs, shell_effects)
+_LEAVES = (shell_process, shell_outputs, shell_effects, shell_audit, process_facts)
 
 _MOVED_OWNERS = {
     "_RUN_SHELL_DEFAULT_TIMEOUT_SEC": shell_process,
@@ -75,35 +78,65 @@ _MOVED_OWNERS = {
 
 
 def test_shell_leaves_are_non_catalog_owners_without_shell_backedges():
+    # The modules are read by the reader that also selects tests. Statements written by hand come first: if it stopped
+    # seeing one of these forms, a leaf could import its facade that way and pass below.
+    leaf = "ouroboros/tools/shell_effects.py"
+    for source in (
+        "import ouroboros.tools.shell",
+        "import json, ouroboros.tools.shell as facade, os",
+        "from ouroboros.tools.shell import get_tools",
+        "from ouroboros.tools import shell_audit, shell as facade, registry",
+        "from ..tools import shell",
+        "from ..tools.shell import get_tools",
+        "def late():\n    from .shell import _pre_spawn_refusal",
+        "def late():\n    from . import shell_audit, shell as facade, registry",
+        "if TYPE_CHECKING:\n    from .shell import ToolEntry as Entry",
+    ):
+        assert shell.__name__ in direct_imports(source, leaf), source
+    neighbour = "from . import shell_effects as shell"
+    assert shell.__name__ not in direct_imports(neighbour, leaf), neighbour
+    # ``process_facts`` serves the verifier too; it and the audit leaf keep the same boundary.
     for module in _LEAVES:
         source_path = pathlib.Path(module.__file__)
-        tree = ast.parse(source_path.read_text(encoding="utf-8"))
+        text = source_path.read_text(encoding="utf-8")
+        tree = ast.parse(text)
         assert not any(
             isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
             and node.name == "get_tools"
             for node in tree.body
-        )
-        assert not any(
-            isinstance(node, ast.ImportFrom)
-            and node.module == "ouroboros.tools.shell"
-            for node in ast.walk(tree)
-        )
-        assert not any(
-            isinstance(node, ast.Import)
-            and any(alias.name == "ouroboros.tools.shell" for alias in node.names)
-            for node in ast.walk(tree)
-        )
+        ), f"{module.__name__} defines get_tools"
+        # A leaf can delete a definition. Discovery also sees aliases and module-level __getattr__.
+        assert not hasattr(module, "get_tools"), f"{module.__name__} exposes get_tools"
+        assert shell.__name__ not in direct_imports(text, module.__name__.replace(".", "/") + ".py"), (
+            f"{module.__name__} imports its facade")
 
 
-def test_shell_catalog_schema_bytes_and_handler_owners_are_stable():
+def _canonical(value):
+    """``value`` as compact canonical JSON: schemas equal in Python can still differ there (``0 == False``)."""
+    return json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+
+
+def test_shell_catalog_schema_bytes_and_handler_owners_are_stable(tmp_path):
     entries = shell.get_tools()
     assert tuple(entry.name for entry in entries) == ("run_command", "run_script")
-    schema_bytes = json.dumps(
-        [entry.schema for entry in entries],
-        sort_keys=True,
-        ensure_ascii=False,
-        separators=(",", ":"),
-    ).encode()
+    # What other modules supply stands in both schemas as its supplier holds it now. A copy kept in the facade would
+    # leave the digest below green while the supplier moves on.
+    supplied = {
+        process_facts.SETTINGS_FILE_FIELD: process_facts.SETTINGS_FILE_TOOL_SCHEMA,
+        "view_head_chars": RESULT_VIEW_PARAMS["view_head_chars"],
+        "view_tail_chars": RESULT_VIEW_PARAMS["view_tail_chars"],
+    }
+    for entry in entries:
+        fields = entry.schema["parameters"]["properties"]
+        assert _canonical({name: fields.get(name) for name in supplied}) == _canonical(supplied), entry.name
+    # run_command names the limit that Settings ship with. The one an entry declares is another number, checked below.
+    limit = entries[0].schema["parameters"]["properties"]["timeout_sec"]["description"]
+    key = "OUROBOROS_TOOL_TIMEOUT_SEC"
+    shipped = SETTINGS_DEFAULTS[key]
+    assert type(shipped) is int and shipped > 0
+    assert _canonical(config.SETTINGS_DEFAULTS[key]) == _canonical(shipped)
+    assert str(shipped) in re.findall(r"\d+", limit), limit
+    schema_bytes = _canonical([entry.schema for entry in entries]).encode()
     # run_script accepts any installed file interpreter; its temporary file
     # lives in an ignored workspace directory or the existing task drive.
     # Workflow scope: explicit saved-setting references and lazy-output guidance.
@@ -140,8 +173,12 @@ def test_shell_catalog_schema_bytes_and_handler_owners_are_stable():
     # Rolled for repeat-only deduplication on run_script (points shared outputs/scratch/timeout_sec/env_from_settings/
     # bucket/skill_name to co-resident run_command and removes top-level module_format repeat while preserving the
     # override trigger) and RESULT_VIEW_PARAMS tightening (0 structure drift; 72b81900... before).
+    # Rolled for run_command alone: cmd says that no shell reads it (the builtin rule moved there), outputs and scratch
+    # say facts instead of orders, timeout_sec names the limit when omitted; 0 structure drift (b8004568... before).
+    # Rolled for run_command.cmd and .scratch: three clauses that decided nothing left, to pay for a fact that came back to
+    # write_file (3cc6ae80... before).
     assert hashlib.sha256(schema_bytes).hexdigest() == (
-        "b8004568bd66be107a96b872a242c2f7896b93b35ae69baa10cb33ebc2216c32"
+        "4ba6599e3d6a4e1290ff0042233db73d07f7178c44bf216f20b135d2d1722857"
     )
     original = json.loads(schema_bytes)
     for schema in original:
@@ -162,7 +199,7 @@ def test_shell_catalog_schema_bytes_and_handler_owners_are_stable():
     # derived digest rolled with the one above.
     assert hashlib.sha256(json.dumps(original, sort_keys=True, ensure_ascii=False,
                                     separators=(",", ":")).encode()).hexdigest() == (
-        "f861e920f8e8c7e0a9ba1c565c1d56b6a0052f087ad3979db4ff0a3eac9d48f7"
+        "84dc3f089277322253bd704424284f40bb86ad258a1318dd7e26f12c30a5b9e7"
     )
     assert {
         entry.name: (entry.handler.__module__, entry.handler.__name__)
@@ -171,6 +208,24 @@ def test_shell_catalog_schema_bytes_and_handler_owners_are_stable():
         "run_command": ("ouroboros.tools.shell", "_run_shell"),
         "run_script": ("ouroboros.tools.shell", "_run_script"),
     }
+    # Each handler is the very object of the facade. ``functools.wraps`` copies both names of the map, so a handler
+    # reduced to its ``__wrapped__`` would pass it and lose the masking that the wrapper does.
+    for entry in entries:
+        assert vars(shell).get(entry.handler.__name__) is entry.handler, entry.name
+    # The registry holds for dispatch that handler, the schema pinned above and three facts that no schema carries.
+    # A name must be built in first: the search for an absent one goes on to extensions and MCP. No handler is called.
+    registry = ToolRegistry(repo_dir=tmp_path, drive_root=tmp_path)
+    for entry, pinned in zip(entries, json.loads(schema_bytes)):
+        assert registry.is_builtin(entry.name), entry.name
+        registered, published = registry._entries[entry.name], registry.get_schema_by_name(entry.name)
+        assert registered.handler is entry.handler, entry.name
+        assert _canonical(registered.schema) == _canonical(pinned), entry.name
+        assert published and _canonical(published["function"]) == _canonical(pinned), entry.name
+        assert registered.is_code_tool is True and registered.mutates_worktree is True, entry.name
+        assert entry.name in registry.CODE_TOOLS, entry.name
+        timeout = registry.get_timeout(entry.name)
+        assert type(timeout) is int and timeout > 0, entry.name
+        assert timeout == registered.timeout_sec == shell_process._RUN_SHELL_DEFAULT_TIMEOUT_SEC, entry.name
 
 
 def test_shell_facade_reexports_every_moved_identity():
@@ -179,7 +234,9 @@ def test_shell_facade_reexports_every_moved_identity():
     identity change."""
     for name, owner in _MOVED_OWNERS.items():
         assert hasattr(shell, name), name
+        assert name in vars(owner), f"{owner.__name__} does not hold {name} itself"
         assert getattr(shell, name) is getattr(owner, name), name
-    owned = {name for module in _LEAVES for name in vars(module)}
-    owned |= set(vars(shell_audit))
-    assert set(_MOVED_OWNERS) <= owned
+    # The process leaf refuses through this function too. The effects leaf owns it, so no leaf imports the facade back.
+    assert shell._pre_spawn_refusal is vars(shell_effects)["_pre_spawn_refusal"]
+    # tests/test_safety_call_masking.py takes this function from the process leaf, so it stays reachable there.
+    assert vars(shell_process)["_format_process_output"] is process_facts._format_process_output

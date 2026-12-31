@@ -2,7 +2,7 @@
 
 task_map_layout.js is pure, so these run it in node on real-shaped trees: which members of a team stand as the fork's
 rows, the curve from the centre token to a row, whose fork a member is read in, and what the Team list names, which is
-what its door counts. task_map_facts.js's fact readers run on records shaped like chat.js's.
+what its door counts. task_map_facts.js's fact readers and task_map_rows.js's line run on records shaped like chat.js's.
 """
 from __future__ import annotations
 
@@ -32,18 +32,21 @@ def _node(body: str):
     return json.loads(result.stdout)
 
 
-def test_a_wide_team_stands_four_rows_and_its_list_names_every_member_once():
-    """1, 4, 5, 38 and 300 helpers under the root: the fork stands every member while four fit and four after, the
-    working ones first, each row in the team's own order; the root's list names every member exactly once, in the
-    tree's order and with no way down (each is the root's own), and the door's count is the number it names."""
+def test_a_team_of_four_stands_whole_and_a_larger_one_names_three_and_leaves_the_last_row_to_the_rest():
+    """1, 4, 5, 38 and 300 helpers under the root: the fork names every member while four fit, and three of a larger team,
+    the working ones first, each row in the team's own order, so its fourth row can stand for everyone else; a lead's buds
+    are four either way. The root's list names every member exactly once, in the tree's order and with no way down (each
+    is the root's own), and the door's count is the number it names."""
     out = _node("""
+        import { rowsFor } from './web/modules/task_map_layout.js';
         const out = [];
         for (const n of [1, 4, 5, 38, 300]) {
-            const T = mapTree([root, ...team(n)]), group = T.kids('r'), shown = front(T, group);
+            const T = mapTree([root, ...team(n)]), group = T.kids('r'), shown = front(T, group, '', null, rowsFor(T.count('r')));
             const all = rosterOf(T, 'r', { whole: true });
             out.push({ n, rows: ids(shown), order: shown.every((m, i) => !i || group.indexOf(m) > group.indexOf(shown[i - 1])),
+                buds: front(T, group).length,
                 listed: ids(all.rows.map((r) => r.n)), ways: all.rows.filter((r) => r.path.length).length,
-                door: T.nodes.length - 1, members: all.members.length, own: rosterOf(T, 'r').members.length });
+                door: T.count('r', true), members: all.members.length, own: rosterOf(T, 'r').members.length });
         }
         console.log(JSON.stringify({ rows: ROWS, out }));
     """)
@@ -52,10 +55,38 @@ def test_a_wide_team_stands_four_rows_and_its_list_names_every_member_once():
         n = row["n"]
         assert row["listed"] == [f"r-{i}" for i in range(n)] and row["ways"] == 0, row
         assert row["door"] == row["members"] == row["own"] == n, row
-        assert row["order"] and len(row["rows"]) == min(n, 4), row
+        assert row["order"] and len(row["rows"]) == (n if n <= 4 else 3) and row["buds"] == min(n, 4), row
     rows = {row["n"]: row["rows"] for row in out["out"]}
-    assert rows[4] == rows[5] == ["r-0", "r-1", "r-2", "r-3"]
-    assert rows[38] == rows[300] == ["r-0", "r-3", "r-6", "r-9"]       # every third works: they stand first
+    assert rows[4] == ["r-0", "r-1", "r-2", "r-3"] and rows[5] == ["r-0", "r-1", "r-3"]
+    assert rows[38] == rows[300] == ["r-0", "r-3", "r-6"]                 # every third works: they stand first
+
+
+def test_a_team_counts_and_orders_everyone_named_for_it_a_card_here_or_not():
+    """The server names a team's members in their order (`teamOf`): a card stands in that order however the page got it,
+    one the server did not name after them as it came, so a reload that brings the cards in another order changes no
+    namesake's number and no row. The count takes in the members with no card on the page, once each and with their own
+    teams, and a card counts where it stands; with no list from the server it is the cards alone."""
+    out = _node("""
+        import { inTeamOrder } from './web/modules/task_map_layout.js';
+        const at = (id, parent, name) => ({ id, parent, name, live: true, view: { shape: 'moving', hue: 'ink' } });
+        const cards = { a: at('a', 'r', 'Scout'), b: at('b', 'r', 'Scout'), c: at('c', 'r', 'Clerk'), late: at('late', 'r', 'Scout'), g: at('g', 'c', 'Probe') };
+        const named = { r: ['a', 'b', 'c', 'quiet'], c: ['g'], quiet: ['q1', 'q2'] }, teamOf = (id) => named[id] || [];
+        const seen = (order, of = teamOf) => {
+            const line = inTeamOrder(order, of('r'), (id) => id);
+            const T = mapTree([root, ...line.flatMap((id) => (id === 'c' ? [cards.c, cards.g] : [cards[id]]))], 'Root', of);
+            return { line, twins: Object.fromEntries(['a', 'b', 'late'].map((id) => [id, T.twin(id)])),
+                own: T.count('r'), whole: T.count('r', true), lead: T.count('c'), leaf: T.count('a'), away: T.count('quiet') };
+        };
+        // A card that stands under another parent than the list names for it.
+        const moved = mapTree([root, cards.a, at('b', 'a', 'Scout'), cards.c], 'Root', teamOf);
+        console.log(JSON.stringify({ first: seen(['a', 'b', 'c', 'late']), again: seen(['late', 'c', 'b', 'a']), alone: seen(['c', 'a'], () => []),
+            moved: [moved.count('r'), moved.count('a'), moved.count('r', true)] }));
+    """)
+    assert out["first"] == out["again"], out
+    assert out["first"] == {"line": ["a", "b", "c", "late"], "twins": {"a": 0, "b": 2, "late": 3},
+                            "own": 5, "whole": 8, "lead": 1, "leaf": 0, "away": 2}, out
+    assert out["alone"]["line"] == ["c", "a"] and (out["alone"]["own"], out["alone"]["whole"], out["alone"]["away"]) == (2, 3, 0), out
+    assert out["moved"] == [3, 1, 7], out          # a, c and the cardless one; b under a; g, q1 and q2 with them
 
 
 def test_the_chosen_member_and_the_owners_move_stand_and_rows_keep_their_places():
@@ -86,9 +117,9 @@ def test_the_chosen_member_and_the_owners_move_stand_and_rows_keep_their_places(
     assert out["below"] == ["r-0", "r-1", "r-4", "r-5"]                   # r-5 finished, its worker works
 
 
-def test_a_member_is_read_in_its_own_teams_fork_and_the_list_says_its_way_down():
-    """Twelve coordinators with 25 workers each and a grandchild: a leaf is read in its parent's fork and a lead in its
-    own; the root's list names all 313 once in the tree's order, the grandchild after its lead and saying its way down
+def test_a_member_is_read_in_the_fork_it_stands_in_and_the_list_says_its_way_down():
+    """Twelve coordinators with 25 workers each and a grandchild: a leaf and a lead alike are read in their parent's
+    fork; the root's list names all 313 once in the tree's order, the grandchild after its lead and saying its way down
     from the root's own team; a lead's list names its own team with no way down, a lead of one included; a lead whose
     own work is done stays busy while its grandchild works. A tree with no helper and members the root cannot reach
     stand as nothing; one whose parent is unknown hangs under the root."""
@@ -115,7 +146,7 @@ def test_a_member_is_read_in_its_own_teams_fork_and_the_list_says_its_way_down()
             stray: [ids(S.kids('r')), ids(S.nodes), rosterOf(S, 'r', { whole: true }).rows.length],
         }));
     """)
-    assert out["owners"] == ["c3-7", "c3-7", "c3", "c3", "r"]
+    assert out["owners"] == ["c3-7", "c3", "r", "c3", "r"]
     assert out["path"] == ["r", "c3", "c3-7", "g"] and out["way"] == ["c3", "c3-7"] and out["after"] == 1
     assert out["listed"] == out["unique"] == out["door"] == 12 + 12 * 25 + 1
     assert out["lead"] == [25, True, 25] and out["one"] == [["g"], 0, 1] and out["leaf"] == 0
@@ -154,7 +185,7 @@ def test_ten_generations_say_their_whole_way_down_and_read_their_own_team():
     """)
     assert out["n"] == out["door"] == out["unique"] == 60
     assert out["deep"] == [f"g{g}-5" for g in range(1, 10)] and out["first"] == 0
-    assert out["owners"] == ["g9-5", "g9-5", "g5-5", "g4-5"]
+    assert out["owners"] == ["g9-5", "g8-5", "g4-5", "g4-5"]
     assert out["team"] == [[f"g10-{i}" for i in range(6)], False]
     assert out["found"] == [[f"g10-{i}", 9] for i in range(6)]
     assert out["busy"] == [3, 3, 0]
@@ -221,9 +252,9 @@ def test_a_tokens_facts_come_from_its_own_record_and_say_a_request_as_requested(
     requested; an observed executor its own model; a record naming no model says so in words, never a guessed one. The
     model is said in the card line's own words (one source, harness_presentation), its variant kept and a route's
     spelling dropped, so two variants of one family never read alike; a fork row says it beside its executor's mark less
-    the word the mark says (`opus-5-5` by Claude Code's, whole by Cursor's), never cut, a request as one (`req. …`) and
-    no spend, which the list's words keep. The team's counts read the marks in order of urgency, and a still mark
-    (queued, rejoining, asleep, waiting for access) is counted as waiting."""
+    the word the mark says (`opus-5-5` by Claude Code's, whole by Cursor's), its name alone: that it was only asked for,
+    and its spend, are in the words of the list and the accessible name (`requested …`). The team's counts read the marks
+    in order of urgency, and a still mark (queued, rejoining, asleep, waiting for access) is counted as waiting."""
     out = _node("""
         import { factsOf, stateOf, teamCounts } from './web/modules/task_map_facts.js';
         import { liveCardModel } from './web/modules/chat_activity.js';
@@ -262,17 +293,67 @@ def test_a_tokens_facts_come_from_its_own_record_and_say_a_request_as_requested(
             counts: teamCounts(views).map((c) => [c.key, c.n, c.words]),
         }));
     """)
-    assert out["asked"] == ["requested", "requested claude-opus-5-5", "Claude Code", "requested Claude Code", "req. opus-5-5"]
+    assert out["asked"] == ["requested", "requested claude-opus-5-5", "Claude Code", "requested Claude Code", "opus-5-5"]
     assert out["ran"] == ["known", "gpt-6.2-astra", "Codex", "gpt-6.2-astra", "gpt-6.2-astra"]   # the card line's words
-    assert out["route"] == ["requested", "requested gpt-6.2-sol", "req. gpt-6.2-sol"]             # Details keep the route
+    assert out["route"] == ["requested", "requested gpt-6.2-sol", "gpt-6.2-sol"]                  # Details keep the route
     assert out["cursor"] == ["Cursor", "claude-opus-5-5"]                     # its mark says another word: whole
     assert out["lead"][0] == "claude-opus-5.5" and out["lead"][1] != "Codex", out["lead"]
     assert out["variants"] == [["deepseek-v4-flash"] * 2, ["deepseek-v4-pro"] * 2, ["minimax-m3.1-flash"] * 2] and out["sigs"]
     assert out["paid"] == ["deepseek-v4.1-flash-1017 · $0.42", "deepseek-v4.1-flash-1017",
-                           "requested claude-opus-5-5", "req. opus-5-5"]       # spend never pairs with a request
+                           "requested claude-opus-5-5", "opus-5-5"]            # spend never pairs with a request
     assert out["marked"] == ["opus-5-5", "opus-5-5[1m]", "claude-opus-5-5", "gpt-6.2-astra", "mini-latest",
                              "glm-5.3 (local)", "gemini-4-carbon-high"]
     assert out["none"] == ["unknown", "model not confirmed yet", "", None] and out["done"] == ["model not recorded", ""]
     assert out["states"] == ["paused", "", "waiting"]
     assert out["counts"] == [["owner", 1, "1 waiting for you"], ["working", 2, "2 working"], ["waiting", 1, "1 waiting"],
                              ["unconfirmed", 1, "1 unconfirmed"], ["failed", 1, "1 failed"], ["done", 1, "1 done"]]
+
+
+def test_a_rows_line_says_the_words_and_a_member_that_stands_or_ended_badly_its_state_first():
+    """What stands under a member's name. While its mark alone says it works, or that it is plainly Done, its last words,
+    whole from its card (the line drawn there is cut); any other state says itself first, then why the member stands
+    (its work's reason, else the second fact its card's chip says), then the words, no part twice. With no words the
+    state's word stands alone. A card whose chip is put away says the words that stand in its place. The words are no
+    part of what a token, the list or the choice of rows is drawn from."""
+    out = _node("""
+        import { factsOf } from './web/modules/task_map_facts.js';
+        import { rowLine } from './web/modules/task_map_rows.js';
+        const chip = (text, shape, hue, phase, extra = {}) => ({ hidden: false, textContent: text, dataset: { phase, ...extra },
+            getAttribute: () => `Subagent status: ${text}`, querySelector: () => ({ hidden: false, dataset: { shape, hue } }) });
+        const rec = (phaseEl, said, extra = {}) => ({ isSubagent: true, groupId: 'x', subagentRole: 'Scout', root: { dataset: {} }, phaseEl,
+            activityEl: { textContent: said }, ...extra });
+        const ended = { root: { dataset: { finished: '1' } } }, put = { hidden: true, textContent: 'Working', dataset: {} };
+        const working = chip('Working', 'moving', 'ink', 'working'), done = chip('Done', 'dot', 'ok', 'done');
+        const beside = (text, hidden = false) => ({ phaseSecondaryEl: { hidden, textContent: text } });
+        const line = (record) => rowLine(factsOf(record));
+        const a = rec(working, 'Reading the ledger.'), b = rec(working, 'Reading the second ledger.', { standingCause: 'x' });
+        console.log(JSON.stringify({
+            works: line(a), silent: line(rec(working, '')), asks: line(rec(chip('Working', 'moving', 'owner', 'working'), 'Reading.')),
+            paused: line(rec(chip('Paused', 'pause', 'ink', 'paused'), 'Reading.', { standingCause: 'Spending limit reached', ...beside('Not this one') })),
+            chipped: line(rec(chip('Waiting', 'still', 'ink', 'waiting'), 'Reading.', beside('Sleeping until it is woken'))),
+            hushed: line(rec(chip('Waiting', 'still', 'ink', 'waiting'), 'Reading.', beside('Sleeping until it is woken', true))),
+            bare: line(rec(chip('Queued', 'still', 'ink', 'queued'), '')),
+            twice: line(rec(chip('Waiting for your answer', 'dot', 'owner', 'waiting'), 'Reading.', { standingCause: 'Waiting for your answer' })),
+            pausing: line(rec(chip('Pausing…', 'moving', 'ink', 'working', { transition: 'pausing' }), 'Reading.')),
+            stopping: line(rec(chip('Cancelling…', 'moving', 'ink', 'working'), 'Reading.', { cancelPendingPolicy: 'immediate' })),
+            wrapping: line(rec(chip('Finalizing…', 'moving', 'ink', 'working'), 'Reading.', { finalizingHold: true })),
+            wrapped: line(rec(chip('Finalizing…', 'moving', 'ink', 'working'), 'Reading.', { workView: { finalizing: true } })),
+            closing: line(rec(done, 'Six labels to mend.', beside('Finalizing…'))),
+            done: line(rec(done, 'Six labels to mend.', ended)), wordless: line(rec(done, '', ended)),
+            warned: line(rec(chip('Done with warnings', 'dot', 'ok', 'warn'), 'A run is still open.', ended)),
+            failed: line(rec(chip('Failed', 'dot', 'failed', 'error'), 'The check did not pass.', ended)),
+            gone: line(rec(chip('Stopped', 'dot', 'neutral', 'cancelled'), '', { ...ended, ...beside('Not said of an ended one') })),
+            unsure: line(rec(put, 'Reading.', { historicalUnconfirmed: true })),
+            unknown: line(rec(put, '', { historicalUnavailable: true })),
+            sigs: factsOf(a).sig === factsOf(b).sig,
+        }));
+    """)
+    assert out == {
+        "works": "Reading the ledger.", "silent": "Working", "asks": "Reading.",
+        "paused": "Paused · Spending limit reached · Reading.", "chipped": "Waiting · Sleeping until it is woken · Reading.",
+        "hushed": "Waiting · Reading.", "bare": "Queued", "twice": "Waiting for your answer · Reading.",
+        "pausing": "Pausing… · Reading.", "stopping": "Cancelling… · Reading.", "wrapping": "Finalizing… · Reading.",
+        "wrapped": "Finalizing… · Reading.", "closing": "Done · Finalizing… · Six labels to mend.",
+        "done": "Six labels to mend.", "wordless": "Done", "warned": "Done with warnings · A run is still open.",
+        "failed": "Failed · The check did not pass.", "gone": "Stopped", "unsure": "Activity unconfirmed · Reading.",
+        "unknown": "Outcome unavailable", "sigs": True}, out

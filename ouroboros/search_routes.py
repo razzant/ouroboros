@@ -1,7 +1,8 @@
 """Built-in web_search Source/Model resolution, shared by dispatch and projections.
 
-This setting selects only the built-in transport. Skills, MCP and browser tools
-remain independent choices. Resolution reads settings; it performs no provider I/O.
+This setting selects who answers built-in web_search: a built-in transport, or a skill the owner chose and confirmed
+(``plugin:<skill>``, ``search_sources``). A skill's own tools, MCP and browser tools remain independent choices.
+Resolution reads settings and, for a skill, its published release; it performs no provider I/O.
 """
 from __future__ import annotations
 
@@ -10,19 +11,22 @@ import re
 import sys
 
 from ouroboros.gateways.search_api import QUERY_MAX_CHARS
-from ouroboros.provider_models import legacy_openai_base
+from ouroboros.provider_models import connection_id, legacy_openai_base
+from ouroboros.search_sources import SOURCE_KEY, apply_to_route, describe, is_skill_source
 
 # The model Ouroboros recommends for each source Auto tries, in Auto's order: the one home of that choice and of
 # Auto's sources, curated, never a ranking of model names or catalogs. A blank saved Model follows it; a saved
 # model stays as saved.
-# Checked 2026-11-01; re-check the source's own guide before changing its row:
-# OpenAI recommends gpt-5.5 with Responses web_search (developers.openai.com/api/docs/guides/tools-web-search);
-# OpenRouter lists openrouter:web_search on the openai/gpt-5.5 endpoints
-# (openrouter.ai/docs/guides/features/server-tools/web-search; GET /api/v1/models/openai/gpt-5.5/endpoints);
-# Anthropic lists claude-sonnet-5-5 (platform.claude.com/docs/en/about-claude/models/overview), and its
-# web_search_20250305 tool (llm_anthropic.py) serves every model. If stale: a retired id fails its own
+# Re-check the source's own guide before changing its row:
+# OpenAI lists web_search among the Responses tools of gpt-6.2-sol (developers.openai.com/api/docs/models/gpt-6.2-sol,
+# read 2026-12-27) and offers no Flex on it (llm_attempt reads that refusal);
+# OpenRouter answered a live openrouter:web_search on openai/gpt-6.2-sol (2026-12-27;
+# openrouter.ai/docs/guides/features/server-tools/web-search);
+# Anthropic lists claude-sonnet-5-5 (platform.claude.com/docs/en/about-claude/models/overview, read 2026-11-01), and
+# its web_search_20250305 tool (llm_anthropic.py) serves every model. If stale: a retired id fails its own
 # leg loudly (Auto then tries the next source); a superseded one keeps answering until a release moves it.
-SEARCH_MODELS = {"openai": "gpt-5.5", "openrouter": "openai/gpt-5.5", "anthropic": "claude-sonnet-5-5", "ddgs": ""}
+SEARCH_MODELS = {"openai": "gpt-6.2-sol", "openrouter": "openai/gpt-6.2-sol", "anthropic": "claude-sonnet-5-5",
+                 "ddgs": ""}
 # Every source a Source setting may name, with its transport. DeepSeek's own Search API is only an explicit choice
 # (owner decision, 11 Nov 2026): Auto never tries it, and its saved Model can only name its connection.
 SEARCH_BACKENDS = {"openai": "openai_responses", "openrouter": "openrouter_server_tool", "anthropic": "anthropic_server_tool",
@@ -36,28 +40,41 @@ _DEEPSEEK_HEAD_LIKE = re.compile(r"deepseek\s*[@:]", re.IGNORECASE)
 _CHOOSE_KEY = "choose its key under Web search in Settings"
 
 
-def resolve_web_search_route(*, backend=None, model=None, settings=None, per_call=False) -> dict:
+def resolve_web_search_route(*, backend=None, model=None, settings=None, per_call=False, preview=False,
+                             primary_only=False) -> dict:
     """Resolve from an explicit settings document, else from what this process's dispatch reads.
 
-    ``model`` stands in for the saved selection (a Settings draft keeps the saved meaning). With
-    ``per_call`` a nonblank ``model`` is the one a ``web_search`` call named, and it is mandatory:
-    only legs that send that model are candidates, so a model no built-in transport serves is an
-    error, never Auto's other models or ddgs. The Anthropic Source keeps a saved bare id's legacy
-    reading: not applied (``ignored_legacy_model``), its recommended model sent instead."""
+    Under the Anthropic Source a saved bare id is ignored. Supplying ``model`` explicitly selects
+    that native id even with the same spelling. With ``per_call`` only legs sending the named model
+    are candidates. A skill Source uses the settings the skill reads. Only the owner's ``preview``
+    carries the token their Save repeats to confirm it.
+
+    ``primary`` names the selected model route even if it cannot serve. Only blank Auto takes
+    the first available model route. ``primary_only`` skips building the lists and reading skills."""
     from ouroboros.config import runtime_setting
 
     setting = settings.get if settings is not None else runtime_setting
-    source = str(setting("OUROBOROS_WEBSEARCH_BACKEND") or "auto") if backend is None else str(backend or "auto")
-    source = source.strip().lower()
+    source = str(setting(SOURCE_KEY) or "auto") if backend is None else str(backend or "auto")
+    source = source.strip()
+    source = source if (by_skill := is_skill_source(source)) else source.lower()
     selected = str(setting("OUROBOROS_WEBSEARCH_MODEL") or "") if model is None else str(model or "")
     selected = selected.strip()
     strict = per_call and bool(selected)
-    result = {"scope": "builtin_web_search", "source": source, "model": selected, "legs": [], "unavailable": [],
-              "note": "Applies only to built-in web_search; skills, MCP and browser tools remain independent choices."
+    result = {"scope": "builtin_web_search", "source": source, "model": selected, "primary": "", "legs": [], "unavailable": [],
+              "note": "No effect on skill, MCP or browser tools."
                       + (" This call named its model: only these legs send it (a routed model or named connection has one),"
                          " and no other model or ddgs substitutes." if strict else "")}
-    if source not in {"auto", *SEARCH_BACKENDS}:
+    if source not in {"auto", *SEARCH_BACKENDS} and not by_skill:
         return {**result, "error": "Unknown web search source"}
+    if strict and (by_skill or source in MODELLESS_SOURCES):  # a named model is never silently dropped
+        return {**result, "error": f"The {source} source takes no model; omit model to search with {source}"}
+    if by_skill:
+        if primary_only:
+            return result
+        if selected:
+            result["unapplied_model"] = selected
+            result["note"] += " A skill's search takes no model, so the saved model is not applied."
+        return apply_to_route(result, describe(source), preview=preview)
     from ouroboros.provider_models import parse_model_route
 
     sep, parsed = "::" in selected, parse_model_route(selected)
@@ -70,8 +87,6 @@ def resolve_web_search_route(*, backend=None, model=None, settings=None, per_cal
                    if sep and (prefix not in {"openai", "anthropic", "openrouter"} or not native or not parsed.valid) else
                    "Direct search sources require a native model id"
                    if sep and prefix in {"openai", "anthropic"} and "/" in native else "")
-    if source in MODELLESS_SOURCES and strict:  # a named model is never silently dropped
-        return {**result, "error": f"The {source} source takes no model; omit model to search with {source}"}
     if source == "ddgs":
         candidates = [("ddgs", "")]  # ddgs takes no model: a saved model of any route is irrelevant here
     elif source == "deepseek":
@@ -103,8 +118,9 @@ def resolve_web_search_route(*, backend=None, model=None, settings=None, per_cal
             if sep:
                 if prefix == "openrouter" and "/" not in native:
                     native = f"openai/{native}"
+                # Saved Auto may try built-in OpenRouter even after named OpenAI. A routed call stays pinned.
                 own = ([("openai", native), ("openrouter", f"openai/{native}")] if prefix == "openai" and not strict
-                       else [(prefix, native)])  # a named route or connection is the call's whole choice
+                       else [(prefix, native)])
                 rest = [("ddgs", "")]
             elif "/" in selected:
                 # A legacy anthropic/<model> keeps the owner's model on the direct Anthropic leg too.
@@ -134,14 +150,18 @@ def resolve_web_search_route(*, backend=None, model=None, settings=None, per_cal
             if "/" in chosen:
                 return {**result, "error": "Anthropic search requires its native model id"}
         candidates = [(source, chosen or SEARCH_MODELS[source])]
+    by_availability = source == "auto" and not selected
     for name, wire_model in candidates:
-        reason, leg_connection = "", connection if name == prefix else ""
-        if name != "ddgs" and not _leg_configured(name, leg_connection, settings):
-            reason = "no_credentials"
-        elif name == "openai" and not leg_connection and legacy_openai_base(settings):
-            reason = "legacy_openai_base_url"  # Legacy compatible credentials are not official Responses access.
-        elif name in _SDK_PACKAGES and not _package_discoverable(_SDK_PACKAGES[name]):
-            reason = "package_missing"  # discoverable is not proof of a working import; dispatch still reports that
+        leg_connection = connection if name == prefix else ""
+        reason = (_unavailable_reason(name, leg_connection, settings)
+                  if not primary_only or (by_availability and wire_model) else "")
+        if (wire_model and not result["primary"] and not result.get("unapplied_model")
+                and not (by_availability and reason)):
+            result["primary"] = f"{connection_id(name, leg_connection)}::{wire_model}"
+        if primary_only:
+            if result["primary"] or not by_availability:
+                break
+            continue
         explicit_model = (bool(selected) and name not in MODELLESS_SOURCES and not result.get("ignored_legacy_model")
                           and not result.get("unapplied_model"))
         if source == "auto" and name == "anthropic" and prefix != "anthropic" and not legacy_anthropic:
@@ -153,23 +173,80 @@ def resolve_web_search_route(*, backend=None, model=None, settings=None, per_cal
     return result
 
 
+def _search_choice(primary: str | None, options: dict) -> tuple[str, str]:
+    """Bind even the retired launch tier once. A per-call model changes where we send, never where Fast was chosen."""
+    from ouroboros.model_slots import resolve_processing_preference
+    from ouroboros.route_choice import live_route_scope
+
+    with live_route_scope():
+        if primary is None:
+            primary = resolve_web_search_route(primary_only=True)["primary"]
+        tier = resolve_processing_preference("websearch", model=primary, use_local=False, options=options)
+    return primary, tier
+
+
+def _leg_tier(choice: tuple[str, str], provider: str, connection: str, model: str) -> str:
+    from ouroboros.model_slots import tier_on_route
+
+    primary, tier = choice
+    route = f"{connection_id(provider, connection)}::{model}" if provider else ""
+    return tier_on_route(tier, (primary, False), (route, False))
+
+
+def search_processing_preference(target: dict, model: str, override: str | None = None, *,
+                                 options: dict | None = None) -> str:
+    """Check a captured tier against the actual target. Direct calls may set a tier for their own key."""
+    from ouroboros.model_slots import normalize_call_tier, processing_on_target
+
+    binding = options if options is not None else {}
+    if override is None:
+        tier = _leg_tier(_search_choice(None, binding), target.get("provider") or "", target.get("connection", ""),
+                         target.get("resolved_model") or model)
+    else:
+        tier = normalize_call_tier(override)
+    return processing_on_target(target, tier, binding.get("processing_connection"))
+
+
+def search_attempts(route: dict, *, per_call: bool = False) -> list[tuple[dict, str | None, dict]]:
+    """Capture each leg's own tier alongside route selection. Losing a key during this search
+    must not turn a substitute into Auto's primary. Credentials stay with the physical send."""
+    # A pinned source reports its own missing credential or accounting refusal.
+    legs = route["legs"] + ([] if route["source"] == "auto" else route["unavailable"])
+    if not any(leg["model"] for leg in legs):
+        return [(leg, None, {}) for leg in legs]
+    options = {}
+    choice = _search_choice(None if per_call else route.get("primary"), options)
+    attempts = []
+    for leg in legs:
+        tier = _leg_tier(choice, leg["source"], leg.get("connection", ""), leg["model"]) if leg["model"] else None
+        attempts.append((leg, tier, options if tier else {}))
+    return attempts
+
+
 def named_connection_routes() -> list[dict]:
     """The resolver's own verdict on a call naming each configured named connection under the configured
     Source: the legs it may use and those it cannot, with their cause. For availability and diagnostics only:
     an omitted call never tries a named connection, and only a selection or a call that names one sends on it."""
     from ouroboros.provider_connections import configured_connections
-    from ouroboros.provider_models import connection_id
 
     return [resolve_web_search_route(model=f"{connection_id(kind, name)}::{SEARCH_MODELS[kind]}", per_call=True)
             for kind, name in configured_connections() if name and kind in SEARCH_MODELS]
 
 
-def _leg_configured(source: str, connection: str, settings) -> bool:
-    """Whether the search leg's connection (built-in unless the selection named one) can serve."""
-    from ouroboros.provider_models import connection_id, model_has_credentials, model_has_credentials_in_settings
+def _unavailable_reason(source: str, connection: str, settings) -> str:
+    """The same local availability checks for dispatch and Auto's processing preference."""
+    from ouroboros.provider_models import model_has_credentials, model_has_credentials_in_settings
 
-    route = f"{connection_id(source, connection)}::search"
-    return model_has_credentials(route) if settings is None else model_has_credentials_in_settings(route, settings)
+    if source != "ddgs":
+        route = f"{connection_id(source, connection)}::search"
+        configured = model_has_credentials(route) if settings is None else model_has_credentials_in_settings(route, settings)
+        if not configured:
+            return "no_credentials"
+    if source == "openai" and not connection and legacy_openai_base(settings):
+        return "legacy_openai_base_url"  # Legacy compatible credentials are not official Responses access.
+    if source in _SDK_PACKAGES and not _package_discoverable(_SDK_PACKAGES[source]):
+        return "package_missing"  # discoverable is not proof of a working import
+    return ""
 
 
 # The optional SDKs a leg imports itself; openai and openrouter use installed dependencies.

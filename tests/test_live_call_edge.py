@@ -114,7 +114,9 @@ def test_a_grok_call_serves_its_whole_length_on_one_connection(host_world, monke
     identity = Memory(host_world.env.drive_root, host_world.env.repo_dir).identity_path()
     identity.parent.mkdir(parents=True, exist_ok=True)
     before = identity.read_text(encoding='utf-8') if identity.exists() else ''
-    identity.write_text(before + '\nSynthetic fixture padding.\n' + 'P' * 209000, encoding='utf-8')
+    # The padding (four letters a token) opens the call midway between the bounds asserted below. When the call's own
+    # words drift out of them, move this number and not the bounds: the growth that follows has to cross 70,000.
+    identity.write_text(before + '\nSynthetic fixture padding.\n' + 'P' * 214500, encoding='utf-8')
     read_lines = [f'Source line {i:04d}: complete native result in the fixture.' for i in range(700)]
     (host_world.env.repo_dir / 'em5-whole.txt').write_text('\n'.join(read_lines) + '\n', encoding='utf-8')
     crossing = "crossed this engine's declared window of 80,000"
@@ -782,7 +784,7 @@ def test_an_offer_waiting_for_quiet_is_answered_before_the_fact_is_written(host_
             wire.put({'type': 'response.output_audio.delta', 'response_id': wire.active, 'item_id': item,
                       'delta': base64.b64encode(b'\x01\x00' * 480).decode()})
             await run.wait(lambda: run.call.response_open)
-            # What share_fact queues when the owner starts sharing, on the call's own loop (its locks live there).
+            # What the call queues when the owner starts sharing, on its own loop (its locks live there).
             await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(run.call.offer_fact(offer), run.call.writer.get_loop()))
             wire.put({'type': 'response.output_audio_transcript.done', 'item_id': item, 'transcript': 'Answer R.'})
             wire.complete()  # R's receipt, the first past the window

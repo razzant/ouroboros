@@ -8,7 +8,6 @@ from tests.worker_pool_support import affirm_ready
 import pytest
 
 from ouroboros.contracts.task_contract import build_task_contract
-from ouroboros.depth_evidence import build_depth_summary
 from ouroboros.task_results import (
     STATUS_FAILED,
     STATUS_RUNNING,
@@ -98,110 +97,6 @@ def test_explicit_rights_are_typed_and_legacy_omission_stays_permissive():
     )
     assert narrowed["may_delegate"] is False
     assert narrowed["may_fan_out"] is False
-
-
-def test_depth_summary_reports_lower_cap_as_typed_reduction(monkeypatch):
-    monkeypatch.setenv("OUROBOROS_MAX_SUBAGENT_DEPTH", "7")
-    root_contract = build_task_contract({"delegation_budget": {"depth_remaining": 3}})
-    statuses = [
-        {
-            "task_id": f"child-{depth}",
-            "depth_provenance": {
-                "requested_depth": 3, "permitted_depth": 2,
-                "attempted_depth": depth, "achieved_depth": depth,
-            },
-        }
-        for depth in (1, 2)
-    ]
-    assert build_depth_summary(root_contract, statuses) == {
-        "requested_depth": 3, "permitted_depth": 2,
-        "attempted_depth": 2, "achieved_depth": 2,
-        "status": "capability_reduced", "host_visible_only": True
-    }
-
-
-def test_depth_summary_is_order_independent_and_allows_chosen_shallower():
-    root_contract = build_task_contract({
-        "delegation_budget": {
-            "depth_remaining": 3,
-            "depth_provenance": {
-                "requested_depth": 3, "permitted_depth": 3,
-                "attempted_depth": 0, "achieved_depth": None,
-            },
-        },
-    })
-    mixed = [
-        {"depth_provenance": {
-            "requested_depth": 3, "permitted_depth": 3,
-            "attempted_depth": 1, "achieved_depth": 1,
-        }},
-        {"depth_provenance": {
-            "requested_depth": 3, "permitted_depth": 2,
-            "attempted_depth": 2, "achieved_depth": 2,
-        }},
-    ]
-    expected = {
-        "requested_depth": 3, "permitted_depth": 2,
-        "attempted_depth": 2, "achieved_depth": 2,
-        "status": "capability_reduced", "host_visible_only": True
-    }
-    assert build_depth_summary(root_contract, mixed) == expected
-    assert build_depth_summary(root_contract, reversed(mixed)) == expected
-    assert build_depth_summary(root_contract, [mixed[0]]) == {
-        "requested_depth": 3, "permitted_depth": 3,
-        "attempted_depth": 1, "achieved_depth": 1,
-        "status": "chosen_shallower", "host_visible_only": True
-    }
-
-
-def test_depth_summary_mixed_requests_uses_strongest_ask_and_branch_status():
-    mixed = [
-        {"depth_provenance": {
-            "requested_depth": 2, "permitted_depth": 2,
-            "attempted_depth": 2, "achieved_depth": 2,
-        }},
-        {"depth_provenance": {
-            "requested_depth": 4, "permitted_depth": 4,
-            "attempted_depth": 3, "achieved_depth": 3,
-        }},
-    ]
-    expected = {
-        "requested_depth": 4, "permitted_depth": 4,
-        "attempted_depth": 3, "achieved_depth": 3,
-        "status": "chosen_shallower", "host_visible_only": True
-    }
-    assert build_depth_summary({}, mixed) == expected
-    assert build_depth_summary({}, reversed(mixed)) == expected
-
-
-def test_depth_summary_reduced_chain_decides_over_deeper_achieved_chain():
-    mixed = [
-        {"depth_provenance": {
-            "requested_depth": 5, "permitted_depth": 5,
-            "attempted_depth": 5, "achieved_depth": 5,
-        }},
-        {"depth_provenance": {
-            "requested_depth": 3, "permitted_depth": 2,
-            "attempted_depth": 2, "achieved_depth": 2,
-        }},
-    ]
-    expected = {
-        "requested_depth": 3, "permitted_depth": 2,
-        "attempted_depth": 2, "achieved_depth": 2,
-        "status": "capability_reduced", "host_visible_only": True,
-    }
-    assert build_depth_summary({}, mixed) == expected
-    assert build_depth_summary({}, reversed(mixed)) == expected
-
-
-def test_depth_summary_never_recomputes_missing_history_from_live_settings(monkeypatch):
-    root_contract = build_task_contract({"delegation_budget": {"depth_remaining": 3}})
-    monkeypatch.setenv("OUROBOROS_MAX_SUBAGENT_DEPTH", "7")
-    assert build_depth_summary(root_contract, []) == {
-        "requested_depth": 3, "permitted_depth": None,
-        "attempted_depth": 0, "achieved_depth": 0,
-        "status": "evidence_unknown", "host_visible_only": True
-    }
 
 
 def test_depth_provenance_follows_explicit_request_through_three_levels():
@@ -361,6 +256,7 @@ def test_schedule_path_preserves_admitted_cap_after_live_depth_decrease(tmp_path
 def test_schedule_path_honors_global_zero_depth_switch_for_admitted_lineage(
     tmp_path, monkeypatch,
 ):
+    from ouroboros.task_status import find_child_tasks
     from ouroboros.tools.control import _schedule_task
     from ouroboros.tools.registry import ToolContext
     from tests._shared import configure_test_subagent
@@ -401,6 +297,10 @@ def test_schedule_path_honors_global_zero_depth_switch_for_admitted_lineage(
 
     assert "depth limit (0) exceeded" in result
     assert not ctx.pending_events
+    # The refusal names one allowance, the zero that decided it, not the three the lineage was admitted under.
+    [refused] = [row for row in find_child_tasks(data, parent_task_id="parent", materialize_artifacts=False)]
+    assert refused["delegation_admission"]["permitted_depth"] == refused["depth_provenance"]["permitted_depth"] == 0
+    assert '"permitted_depth": 0' in result
 
 
 def test_supervisor_schedule_path_preserves_admitted_cap_after_live_depth_decrease(

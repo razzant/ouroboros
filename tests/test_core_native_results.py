@@ -13,7 +13,7 @@ The second assertion is computed, not restated: a site that drifts away from the
 adapter fails here rather than in a differential run over a regenerated golden.
 
 v7next F3.1 adaptation, disclosed: the reference also typed the four IN-PLACE
-core.py producers (_data_write/_write_file/_edit_text/_forward_to_worker,
+core.py producers (_write_file/_edit_text/_forward_to_worker,
 MIGRATION rows 2083-2086 — same-file rows outside the D05/D10 relocation
 sets this lane was sanctioned to cut over). Their pins are NOT carried here;
 they return with those rows (ledger correction entry for this lane).
@@ -239,16 +239,16 @@ def _mp4(tmp_path: pathlib.Path) -> pathlib.Path:
     ("label", "tool", "code", "text"),
     [
         ("photo_no_chat", "send_photo", "LEGACY_UNAVAILABLE", "⚠️ No active chat — cannot send photo."),
-        ("photo_no_source", "send_photo", "LEGACY_TOOL_ERROR", "⚠️ Provide either file_path or image_base64."),
-        ("photo_short", "send_photo", "LEGACY_TOOL_ERROR", "⚠️ Image data is empty or too short."),
-        ("photo_no_screenshot", "send_photo", "LEGACY_TOOL_ERROR",
+        ("photo_no_source", "send_photo", "TOOL_ARG_ERROR", "⚠️ Provide either file_path or image_base64."),
+        ("photo_short", "send_photo", "TOOL_ARG_ERROR", "⚠️ Image data is empty or too short."),
+        ("photo_no_screenshot", "send_photo", "TOOL_ARG_ERROR",
          "⚠️ No screenshot stored. Take one first with browse_page(output='screenshot')."),
         ("video_no_chat", "send_video", "LEGACY_UNAVAILABLE", "⚠️ No active chat — cannot send video."),
-        ("video_no_path", "send_video", "LEGACY_TOOL_ERROR", "⚠️ Provide a file_path."),
-        ("video_missing", "send_video", "LEGACY_TOOL_ERROR", "⚠️ File not found: {missing_video}"),
+        ("video_no_path", "send_video", "TOOL_ARG_ERROR", "⚠️ Provide a file_path."),
+        ("video_missing", "send_video", "TOOL_ARG_ERROR", "⚠️ File not found: {missing_video}"),
         ("file_no_chat", "send_file", "LEGACY_UNAVAILABLE", "⚠️ No active chat — cannot send file."),
-        ("file_no_path", "send_file", "LEGACY_TOOL_ERROR", "⚠️ Provide a file_path."),
-        ("file_missing", "send_file", "LEGACY_TOOL_ERROR", "⚠️ File not found: {missing_file}"),
+        ("file_no_path", "send_file", "TOOL_ARG_ERROR", "⚠️ Provide a file_path."),
+        ("file_missing", "send_file", "TOOL_ARG_ERROR", "⚠️ File not found: {missing_file}"),
         ("photo_ok", "send_photo", "OK", "OK: photo queued for delivery to owner."),
         ("video_ok", "send_video", "OK", "OK: video queued for delivery to owner."),
         ("file_ok", "send_file", "OK", "OK: file 'shot.png' queued for delivery to owner."),
@@ -311,13 +311,13 @@ def test_owner_chat_delivery_terminals_are_native(tmp_path, label, tool, code, t
             "edit_text",
             {"path": "gone.txt", "root": "runtime_data", "old_str": "a", "new_str": "b"},
             "EDIT_TEXT_BLOCKED",
-            "⚠️ EDIT_TEXT_ERROR: file not found: runtime_data:gone.txt",
+            "⚠️ EDIT_TEXT_ERROR: runtime_data:gone.txt: file not found. Nothing was written.",
         ),
         (
             "edit_text",
             {"path": "notes.txt", "root": "runtime_data", "old_str": "zeta", "new_str": "q"},
             "EDIT_TEXT_BLOCKED",
-            "⚠️ EDIT_TEXT_ERROR: old_str not found in runtime_data:notes.txt.\n"
+            "⚠️ EDIT_TEXT_ERROR: runtime_data:notes.txt: old_str not found. Nothing was written.\n"
             "Nearest region: line 2 (0 of 1 old_str line(s) match ignoring whitespace):\n"
             "     2\tbeta\n"
             "first difference at line 2:\n"

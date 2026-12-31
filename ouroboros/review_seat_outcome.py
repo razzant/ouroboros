@@ -1,9 +1,7 @@
-"""Contract-aware producer outcomes shared by review gates, records and cards.
+"""Review gates, records and cards share the outcome finalized once before response CAS publication.
 
-The response CAS remains the durable owner. This module finalizes its interpretation
-once, before publication; legacy collection uses the same saved request and parser.
-A seat with no producer outcome to read takes its typed row actor here too (``row_gap_actor``,
-``unread_outcome_actor``).
+Legacy collection uses the same saved request and parser. Seats without a readable producer outcome
+take their typed row actor here too (``row_gap_actor``, ``unread_outcome_actor``).
 """
 from __future__ import annotations
 
@@ -12,10 +10,11 @@ import hashlib
 import json
 import logging
 from dataclasses import asdict
-from typing import Any, List, Mapping, Optional
+from typing import Any, Callable, List, Mapping, Optional
 
+from ouroboros.review_execution_projection import seat_marks
 from ouroboros.triad_review import (
-    default_output_contract, parse_review_findings, parse_seat_answer, request_output_shape,
+    default_output_contract, parse_review_findings, parse_seat_answer, request_output_shape, uncounted_row,
 )
 
 log = logging.getLogger(__name__)
@@ -76,9 +75,9 @@ def finalize_seat_outcome(request: Any, slot: Any, actor: Any) -> dict:
         actor.reason = next((str(item.get("reason") or "") for item in items if item.get("reason")), actor.reason)
         actor.parse_status = "valid" if usable else "awaiting" if status == "pending" else "malformed"
     else:
-        # Plan's own parser reads the retained text. The verdict parser would copy decoded
-        # Plan fields into the producer receipt (an escaped lone surrogate can break that write).
-        if shape != "plan_reply":
+        # No question was asked for a verdict: a report is its own text, and Plan's own parser reads the
+        # retained reply (its decoded fields here could break the producer receipt on a lone surrogate).
+        if shape not in {"report", "plan_reply"}:
             actor.parsed, findings, actor.signal = parse_review_findings(actor.raw_text)
         status = "responded" if actor.signal in {"PASS", "FAIL"} else "parse_failure"
         if shape in {"report", "plan_reply"} and actor.raw_text.strip():
@@ -124,6 +123,7 @@ def finalize_seat_outcome(request: Any, slot: Any, actor: Any) -> dict:
 
 UNREAD_OUTCOME = "review_outcome_unread"  # saved review bytes that exist but did not read now: a gap, never a loss
 SESSION_ANSWER_CHECKPOINT = "review_session_answer"
+STOPPED_OUTPUT_CHECKPOINT = "review_stopped_output"
 
 
 def call_read(read, root, **args):
@@ -139,6 +139,19 @@ def call_read(read, root, **args):
         gap = OSError(f"The review call {args.get('call_id', '')} did not read now ({exc})")
         gap._evidence_read_contended = busy(exc, exact=True)
         raise gap from exc
+
+
+def saved_call(root, task_id, call_id):
+    """One retained review call whole (its manifest, payload and refs), or None where nothing was saved at that address.
+    A manifest whose body is gone is a gap (``OSError``), never an absence."""
+    from ouroboros.observability import read_call_payload
+
+    try:
+        return call_read(read_call_payload, root, task_id=task_id or "review", call_id=call_id)
+    except FileNotFoundError as exc:
+        if getattr(exc, "call_manifest_present", False):
+            raise OSError(f"The saved review call {call_id} has no readable body") from exc
+        return None
 
 
 def read_review_producer_receipt(root: Any, task_id: str, operation_id: str, *, wait=None) -> tuple[str, tuple] | None:
@@ -174,7 +187,7 @@ def in_flight_progress(failure_code, usage) -> bool:
             or review_lookup_only(SimpleNamespace(failure_code=failure_code, usage=usage)))
 
 
-def keep_wait_producer(wait, suffix, refs, outcome, actor, invocation):
+def keep_wait_producer(wait, suffix, refs, outcome, actor, invocation, payload):
     """Retain only the non-voting state of verified in-flight progress (``in_flight_progress``), never a response:
     an already-bound run's few facts, or the whole actor of a start fenced to lookup only, which a pass may return as
     its seat's own. A completed receipt keeps only its identity, for a liveness check (``settled_receipt_unchanged``);
@@ -194,15 +207,15 @@ def keep_wait_producer(wait, suffix, refs, outcome, actor, invocation):
               and actor.usage.get("delegated_run_id") == invocation["run_id"]):
             facts = ("slot_id", "model", "status", "operation_id", "operation_state", "failure_code", "http_status",
                      "recovery_binding", "error_event_logged")
-            usage = ("delegated_run_id", "pending_invocation_id", "earlier_answer_read_pending", "physical_attempt_state",
-                     "stream_incomplete", "provider_status_code")
+            usage = ("delegated_run_id", "pending_invocation_id", "physical_attempt_state",
+                     "stream_incomplete", "provider_status_code", "earlier_answer_read_pending")
             projection = {"producer_outcome": {k: outcome[k] for k in facts if k in outcome},
                           "usage": {k: actor.usage[k] for k in usage if k in actor.usage}}
     if projection is None:
         wait.pop("producer", None)
     else:
         wait["producer"] = {"suffix": suffix, "manifest_sha256": refs["manifest_ref"]["sha256"],
-                            "projection": copy.deepcopy(projection)}
+                            "projection": copy.deepcopy(projection), "sources": _producer_sources(payload)}
 
 
 def settled_receipt_unchanged(root, task_id, operation_id, wait) -> bool:
@@ -221,18 +234,19 @@ def settled_receipt_unchanged(root, task_id, operation_id, wait) -> bool:
 
 
 def owed_session_read(root, request, slot, operation_id, run_id, invocation, wait):
-    """``(binding, digest, owed)`` of one attach-only read: the operation's binding, the digest of its checkpoint pinned
-    before the body opens (only under a ``wait``), and which one read of that checkpoint's pair this wait already found
+    """``(binding, digest, owed, witness)`` of one attach-only read: the operation's binding, the digest of its checkpoint
+    pinned before the body opens (only under a ``wait``), which one read of that checkpoint's pair this wait already found
     owed for this run and invocation (``owe_session_read``): ``"earlier"`` beside a whole final, ``"final"`` beside a
-    whole earlier answer, else "". An unchanged pass retries that read alone; the body opens again once the pair can
-    settle or the manifest changes."""
+    whole earlier answer, else "", and the terminal that checkpoint was read from (``terminal_answer_identity``). An
+    unchanged pass retries that read alone; the body opens again once the pair can settle or the manifest changes."""
     from ouroboros.review_dispatch import review_operation_binding
 
     binding = review_operation_binding(request, slot, operation_id)
     pinned = read_session_answer_checkpoint(root, binding, manifest_only=True) if wait is not None else None
     digest = (pinned or {}).get("manifest_sha256", "")
     bound = [digest, run_id, invocation.get("invocation_id")]
-    return binding, digest, next((kind for kind in ("earlier", "final") if digest and wait.get(f"{kind}_owed") == bound), "")
+    return binding, digest, next((kind for kind in ("earlier", "final") if digest and wait.get(f"{kind}_owed") == bound), ""), (
+        pinned or {}).get("terminal_answer_identity", "")
 
 
 def owe_session_read(wait, kind, digest, run_id, invocation):
@@ -407,7 +421,8 @@ def read_session_answer_checkpoint(root: Any, binding: dict, *, manifest_only=Fa
         raise ValueError("original session answer binding or manifest mismatch")
     if manifest_only:
         whole = manifest.get("verified_answer") or (not require_final and manifest.get("verified_earlier"))
-        return {"manifest_sha256": ref["manifest_ref"]["sha256"]} if whole else None
+        return {"manifest_sha256": ref["manifest_ref"]["sha256"],
+                "terminal_answer_identity": manifest.get("terminal_answer_identity", "")} if whole else None
     earlier = answer.get("earlier_assistant_output") if isinstance(answer, dict) else None
     gap = earlier.get("official_final_unavailable") if isinstance(earlier, dict) else None
     if (not isinstance(answer, dict) or not all(isinstance(answer.get(k), str) and answer[k].strip()
@@ -419,7 +434,8 @@ def read_session_answer_checkpoint(root: Any, binding: dict, *, manifest_only=Fa
         earlier = earlier_answer_words(earlier, manifest.get("verified_earlier"), rules)
     words = answer_words(manifest.get("verified_answer"), answer["text"], _text_masks(rules)) if answer["text"].strip() else {
         "provenance": "unavailable", "reason": f"the final answer could not be read whole ({gap}), so none of its words are shown"}
-    return {**answer, **({"earlier_assistant_output": earlier} if earlier is not None else {}), "words": words}
+    return {**answer, **({"earlier_assistant_output": earlier} if earlier is not None else {}), "words": words,
+            "delivery_identity": manifest.get("verified_answer"), "terminal_answer_identity": manifest.get("terminal_answer_identity", "")}
 
 
 def session_earlier_evidence(primary: Any) -> dict:
@@ -649,7 +665,6 @@ def publish_seat_execution(request: Any, slot: Any, actor: Any, usage_ctx: Any, 
     """A seat publishes its actual execution when it settles, even after its drain left. ``last_execution`` False (an
     unattended collection of an old wave): Settings' last execution of the catalog seat is not overwritten by it."""
     from ouroboros.reviewer_slot_config import record_reviewer_slot_executions
-
     from ouroboros.subagent_metric_events import review_execution
     try:
         review_execution(request, slot, actor, usage_ctx, fallback_root=fallback_root)
@@ -657,6 +672,8 @@ def publish_seat_execution(request: Any, slot: Any, actor: Any, usage_ctx: Any, 
         log.debug("review measurement unavailable", exc_info=True)
     try:
         if last_execution:
+            if request.surface == "plan_review":
+                record_id = (request.reconciliation_identity or {}).get("plan_record_id", "")
             record_reviewer_slot_executions(request.surface, [actor], {slot.slot_id: slot},
                                             keep_on=usage_ctx, record_id=record_id)
     except Exception:
@@ -703,6 +720,74 @@ def outcome_identity(record: Mapping[str, Any]) -> List[str]:
     return sorted(identity)
 
 
+def retry_producer_earlier(root, payload, invocation, gateway, detail, *, wait, store, timeout_sec, halt=lambda: None):
+    """Rejoin the exact producer's already verified full answer without asking its engine for those bytes again. None
+    where it kept no whole final (its text not in yet, or that final's proven gap): ``collected_session_answer`` reads
+    the run as ever. ``store`` admitted the run (``review_run_store``); a final saved unstamped owes its exact bytes."""
+    from ouroboros.delegate_custody_usage import run_names, summary_of
+    from ouroboros.delegate_output import earlier_output_read, kept_terminal_identity, terminal_answer_identity
+
+    def owed(unknown):
+        return "", {"retry": "transient", "unknown": unknown}, False, ""
+
+    if not payload or not (payload.get("usage") or {}).get("earlier_answer_read_pending"):
+        return None
+    binding = payload["producer_outcome"]["recovery_binding"]  # verified by its reader (``recover_review_producer``)
+    subject = {key: value for key, value in binding.items() if key != "pending_invocation_id"}
+    if summary_of(detail).get("state") == "succeeded" and read_session_answer_checkpoint(root, subject, manifest_only=True, require_final=True):
+        return None  # the existing checkpoint owns the pair and its one-read wait projection
+    if "message" not in payload:  # the manifest-bound progress projection deliberately has no response body
+        found = read_review_producer_receipt(root, binding["task_id"], binding["operation_id"])
+        pinned = (wait or {}).get("producer") or {}
+        if not (found and found[0] == pinned.get("suffix") and
+                found[1][2]["manifest_ref"]["sha256"] == pinned.get("manifest_sha256")):
+            return owed("producer_binding_unreadable")
+        payload.update(found[1][1])
+    usage, message, run_id = payload["usage"], payload.get("message") or {}, invocation["run_id"]
+    final, provenance = message.get("session_transcript") or "", usage.get("verdict_provenance") or {}
+    original = {"sha256": provenance.get("raw_transcript_sha256"), "chars": provenance.get("raw_transcript_chars")}
+    if not (final.strip() and original["sha256"]):
+        return None
+    if (usage.get("delegated_run_id") != run_id or run_id not in run_names(detail)
+            or binding.get("pending_invocation_id") != invocation.get("invocation_id")):
+        return owed("producer_binding_unreadable")
+    stamp = (message.get("earlier_assistant_output") or {}).get("terminal_answer_identity")
+    if kept_terminal_identity(root, run_id, stamp) not in ("", terminal_answer_identity(detail, run_id)):
+        return owed("terminal_identity_unproved")
+    earlier = session_earlier_evidence(earlier_output_read(gateway, run_id, detail, timeout_sec=timeout_sec,
+                                                           expected_store=store, owed=True, halt=halt))
+    if earlier.get("retry") != "transient" and (not stamp or answer_identity(final) != original):
+        if not (final := exact_final_reread(gateway, run_id, detail, original, store, timeout_sec)):
+            return owed("original_final_unreadable")
+    return final, earlier, provenance.get("ask_answer_framed") is True, ""
+
+
+def exact_final_reread(gateway, run_id, detail, original, store, timeout_sec):
+    from ouroboros.delegate_output import _resolve_full_primary_output
+
+    primary, whole, _ = _resolve_full_primary_output(gateway, run_id, terminal_primary(detail), check="prefix",
+                                                     timeout_sec=timeout_sec, expected_store=store)
+    text = complete_session_primary_text(primary) if whole else ""
+    return text if text and answer_identity(text) == original else ""
+
+
+def checkpoint_verdict_input(root, gateway, run_id, detail, checkpoint, earlier, digest, store, timeout_sec):
+    """Rejoin a whole checkpoint. A masked copy can be shown, but never parsed as the original verdict: only the
+    engine's bytes under the digest its delivery bound stand in for it, whether or not that copy was stamped."""
+    from ouroboros.delegate_output import kept_terminal_identity, terminal_answer_identity
+    from ouroboros.review_verdict_extraction import successful_ask_answer
+
+    text, now = checkpoint["text"], terminal_answer_identity(detail, run_id)
+    if kept_terminal_identity(root, run_id, checkpoint["terminal_answer_identity"]) not in ("", now):
+        return None
+    if checkpoint["words"].get("masked"):
+        original = {key: checkpoint["delivery_identity"][key] for key in ("chars", "sha256")}
+        if not (text := exact_final_reread(gateway, run_id, detail, original, store, timeout_sec)):
+            return None
+    framed = complete_session_primary_text(terminal_primary(detail)) == text and successful_ask_answer(detail, run_id)
+    return text, earlier, bool(framed) or checkpoint.get("ask_answer_framed") is True, digest
+
+
 def producer_outcome_fields(actor: Any) -> dict:
     """The actor facts a producer receipt's payload carries. ``producer_outcome`` keeps the keywords an older
     build rebuilds its actor from, so the newer fact rides beside it, and only when set (#5691)."""
@@ -711,11 +796,75 @@ def producer_outcome_fields(actor: Any) -> dict:
             **({"error_event_unconfirmed": True} if actor.error_event_unconfirmed else {})}
 
 
-def retain_collected_outcome(root, request, slot, actor, *, transcript="", transcript_gap="", earlier_assistant_output=None):
+def _producer_sources(payload):
+    message = payload.get("message") or {}
+    earlier = message.get("earlier_assistant_output") or {}
+    terminal = (payload.get("producer_outcome") or {}).get("operation_state") in {"settled", "late_settled"}
+    return (
+        terminal,
+        2 if (message.get("session_transcript") or message.get("unjudged_answer") or "").strip()
+        else int(bool(message.get("session_transcript_gap") or earlier.get("official_final_unavailable"))
+                 and message.get("session_transcript_retry") != "transient"
+                 and earlier.get("official_final_retry") != "transient"),
+        bool((message.get("content") or "").strip()),
+        2 if (earlier.get("text") or "").strip()
+        else int(bool(earlier.get("unavailable")) and earlier.get("retry") != "transient"),
+    )
+
+
+def publish_review_producer(write, root, request, actor, operation, *, call_type, payload, manifest, wait=None):
+    """Publish one session operation monotonically. Re-read the winner under the short CAS writer lock;
+    the engine read, verdict extraction and ledger publication are all outside it."""
+    from contextlib import nullcontext
+
+    from ouroboros.observability import call_manifest_path
+    from ouroboros.plan_intention_ledger import persist_plan_producer
+    from ouroboros.review_records import ReviewActorRecord
+    from ouroboros.utils import json_update_lock
+
+    task_id = request.task_id or "review"
+    suffix = "error" if actor.status == "error" else "response"
+    binding = actor.recovery_binding
+    bound = bool(binding.get("pending_invocation_id"))
+    path = call_manifest_path(root, task_id, f"{operation}_response")
+    candidate = {**payload, "usage": actor.usage, **producer_outcome_fields(actor)}
+    actor._producer_payload = payload
+    with json_update_lock(path) if bound else nullcontext():
+        saved = read_review_producer_receipt(root, task_id, operation, wait=wait) if bound else None
+        prior_suffix, (prior, body, refs) = saved or ("", ({}, {}, {}))
+        outcome = body.get("producer_outcome") if isinstance(body, dict) else None
+        if prior.get("producer_complete") and isinstance(outcome, dict):
+            if prior.get("review_operation_binding") == binding == outcome.get("recovery_binding"):
+                projected = (wait or {}).get("producer") or {}
+                progress = projected.get("manifest_sha256") == refs["manifest_ref"]["sha256"]
+                before = projected["sources"] if progress else _producer_sources(body)
+                after = _producer_sources(candidate)
+                if (any(a < b for a, b in zip(after, before)) or before == after and before[0]
+                        or prior_suffix == "response" and suffix == "error"):
+                    if progress:  # a winning old answer, unlike progress, must be read whole under this same lock
+                        _, (_, body, _) = read_review_producer_receipt(root, task_id, operation)
+                        outcome = body["producer_outcome"]
+                    winner = ReviewActorRecord(**{**outcome, "error_event_unconfirmed": body.get("error_event_unconfirmed") is True})
+                    message = body.get("message") or {}
+                    winner.raw_text, winner.usage = str(message.get("content") or ""), body.get("usage") or {}
+                    winner.prompt_ref = actor.prompt_ref
+                    ref = {**refs, **({"redaction": prior["redaction"]} if "redaction" in prior else {})}
+                    if request.surface == "plan_review":
+                        ref["producer_projection"] = bool(refs.get("full_payload_redacted"))
+                        if "plan_original" in prior:
+                            ref["plan_original"] = prior["plan_original"]
+                    vars(actor).update(vars(winner), _producer_payload={"message": message})
+                    return ref
+            elif (body.get("usage") or {}).get("delegated_run_id"):
+                raise ValueError("A different bound review producer already owns this operation")
+        return persist_plan_producer(write, root, request, actor, task_id=task_id, call_id=f"{operation}_{suffix}",
+                                     call_type=call_type, payload=candidate, manifest=manifest)
+
+
+def retain_collected_outcome(root, request, slot, actor, *, transcript="", transcript_gap="", earlier_assistant_output=None, wait=None):
     """Cold observation uses the saved contract and the same durable producer receipt (an unreadable
     output's named ``session_transcript_gap`` included)."""
     from ouroboros.observability import persist_call
-    from ouroboros.plan_intention_ledger import persist_plan_producer
     from ouroboros.triad_review import emit_review_run_errors
 
     finalize_seat_outcome(request, slot, actor)
@@ -725,26 +874,28 @@ def retain_collected_outcome(root, request, slot, actor, *, transcript="", trans
     if intent:  # only the claim's holder ever writes the row
         emit_review_run_errors(None, request, [actor], drive_root=root)
         _settle_error_append(root, request, actor)
-    suffix = "error" if actor.status == "error" else "response"
     message = {"content": actor.raw_text, "session_transcript": transcript,
-               **({"earlier_assistant_output": earlier_assistant_output} if earlier_assistant_output else {}),
+               **({"earlier_assistant_output": earlier_assistant_output} if earlier_assistant_output is not None else {}),
                **({"session_transcript_gap": transcript_gap} if transcript_gap else {})}
     try:
-        actor.response_ref = persist_plan_producer(
-            persist_call, root, request, actor, task_id=request.task_id or "review", call_id=f"{actor.operation_id}_{suffix}",
-            call_type=f"{request.surface}_review_collected",
-            payload={"message": message, "usage": actor.usage, "error": actor.error, **producer_outcome_fields(actor)},
+        actor.response_ref = publish_review_producer(
+            persist_call, root, request, actor, actor.operation_id,
+            call_type=f"{request.surface}_review_collected", wait=wait,
+            payload={"message": message, "error": actor.error},
             manifest={"surface": request.surface, "slot_id": slot.slot_id, "collection": "attach_only_observation",
                       "producer_complete": True, "review_operation_binding": actor.recovery_binding})
     except Exception:
         log.warning("Collected review outcome could not be retained: %s", actor.operation_id, exc_info=True)
         return None  # Remain deferred: collection never advertises undurable readiness.
-    return unvoted_output(actor, message)
+    return unvoted_output(actor, actor._producer_payload["message"])
 
 
 def unvoted_output(actor, message):
-    """#3813: the one owner of which masked words a seat that voted nothing carries to its room, from the message its
-    durable producer receipt kept and never written back into that receipt: a stopped run's partial output
+    """#3813: the one owner of which masked words of its own a seat carries to its room, from the message its
+    durable producer receipt kept and never written back into that receipt. A seat whose verdict the Light model read
+    from a story keeps that story as its answer, Light's reading (the receipt's ``content``) after it: the saved outcome
+    is what votes, and whoever opens the answer can compare the two. A seat that told its verdict in words and then gave
+    the form itself (``native_transcript``) keeps both the same way. A seat that voted nothing carries a stopped run's partial output
     (``stopped_partial``), or both texts of a pair read without a combined verdict (``paired_output``: its final and
     its earlier answer, each masked whole or as its named gap, whatever method left it without one). While the
     earlier answer is still owed, the pair shows nothing yet; a final blocker's pair (``paired_final_blocker``) rides
@@ -754,6 +905,15 @@ def unvoted_output(actor, message):
     stopped_partial(actor, message)
     usage, earlier = actor.usage, message.get("earlier_assistant_output")
     attested = isinstance(earlier, dict) and bool({"text", "unavailable"} & set(earlier)) and earlier.get("retry") != "transient"
+    if usage.get("verdict_method") == "light_model_extraction" and actor.outcome:
+        from ouroboros.review_records import unvoted_words
+
+        story = str(message.get("session_transcript") or message.get("native_transcript") or "")
+        if told := unvoted_words({"paired_output": {"final": {"text": story}, "earlier": earlier if attested else {}}}):
+            actor.raw_text = redact_projection(
+                f"{told}\n\nThe Light model read it as:\n\n```json\n{message.get('content') or ''}\n```").value
+    elif actor.outcome and usage.get("verdict_method") == "strict" and message.get("native_transcript") not in (None, "", message.get("content")):
+        actor.raw_text = redact_projection(message["native_transcript"]).value
     unvoted_pair = actor.status == "empty" or (usage.get("verdict_method") == "paired_final_blocker"
                                                and actor.status not in {"error", "not_dispatched"})
     if unvoted_pair and attested and not usage.get("earlier_answer_read_pending"):
@@ -795,8 +955,6 @@ def unvoted_shape(seat: Mapping[str, Any]) -> str:
 
 def room_seat_words(seat: dict[str, Any], saved: Optional[dict] = None) -> str:
     """One seat's own outcome in words, per question it was asked (the gate's own seat parser), never a verdict."""
-    from ouroboros.triad_review import parse_two_part_answer
-
     state, status, shape = str(seat.get("operation_state") or ""), str(seat.get("status") or ""), unvoted_shape(seat)
     # What a seat's run kept rides the source and votes nothing: a stopped run's partial output, or the final answer and
     # earlier report of a run read without a combined verdict or whose outcome stays unknown (``unvoted_output``).
@@ -831,18 +989,52 @@ def room_seat_words(seat: dict[str, Any], saved: Optional[dict] = None) -> str:
                    if part in (saved.get("parts") or parts) and isinstance(answer, dict)}
     elif seat.get("outcome"):
         answers = seat["outcome"].get("answers")
-    elif parts == ("result",):  # a result seat answers the findings array (contract A), not the two-part object
-        from ouroboros.triad_review import parse_seat_answers
-
-        answers = (parse_seat_answers({"results": [{**seat, "text": raw}]}, {str(seat.get("slot_id") or ""): parts})
-                   .actor_records[0].answers or None)
     else:
-        answers = parse_two_part_answer(raw, parts) if parts else None
-    if not answers:  # its words are kept whole; no paid reading forms a verdict from them here
+        answers = parse_seat_answer({**seat, "text": raw}, parts).answers if parts else None
+    if not any(answer.get("status") == "responded" for answer in (answers or {}).values()):  # no paid reading forms one here
         return "answered without a verdict read here; its full answer is in the retained source"
+    marks = seat_marks(saved or {"effective": usage, "status": "responded", "capability_delta": usage.get("capability_delta")})
+    told = "".join(said for mark, said in (("read_by_light", "; read by the Light model from its story"),
+                                           ("author_wrote_to_it", "; the work under review wrote to it meanwhile")) if mark in marks)
     return "; ".join(f"{part} {answer.get('verdict') or answer.get('status')}"
                      + (f" ({answer['critical']} critical)" if answer.get("critical") else "")
-                     for part, answer in answers.items()) + (f"; {kept}" if paired and kept else "")  # a final blocker's pair
+                     for part, answer in answers.items()) + told + (f"; {kept}" if paired and kept else "")  # a final blocker's pair
+
+
+def uncounted_said(seat: Any, words: str) -> str:
+    """The one sentence for every place that hands an author a reviewer whose answer is no vote."""
+    return (f"Reviewer seat {seat} answered, but no verdict could be read from its answer, so nothing in it is counted. "
+            "Read its words, kept in the review record, and weigh them yourself." if words.strip()
+            else f"Reviewer seat {seat} returned an empty answer; there is nothing in it to count or to read.")
+
+
+def uncounted_answers(root: Callable[[], Any], record: Mapping[str, Any], seats: Any = None) -> List[dict]:
+    """What the settled seats (of ``seats``) wrote that no verdict counts, each its row with one sentence (``said``)
+    and the seat's own ``words``: a whole answer without a readable verdict, as the record retained it (or the named
+    gap), or the rows it stated beside its verdict that the gate could not read. The author weighs them. ``root``
+    names the data root and is asked only when a saved text is read."""
+    from ouroboros.review_ledger import read_source, seat_text_source
+
+    found = []
+    for row in record.get("rows") or []:
+        seat = str(row.get("seat_id") or "") if isinstance(row, dict) else ""
+        if not seat or (seats is not None and seat not in seats):
+            continue
+        if row.get("status") != "parse_failure":
+            lost = [f"- {item.get('item') or '?'}: {uncounted_row(part, answer, item)}"
+                    for part, answer in (row.get("answers") or {}).items() if isinstance(answer, dict)
+                    for item in answer.get("discarded") or []]
+            if lost:
+                found.append({**row, "said": f"Reviewer seat {seat} also wrote, beside its verdict:", "words": "\n".join(lost)})
+            continue
+        source = seat_text_source(row) or {}
+        try:
+            words = ("" if source.get("status") == "empty" else "(no text of its answer was saved)" if not source
+                     else read_source(root(), str(record.get("task_id") or ""), source).decode("utf-8", "replace"))
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            words = f"(its saved answer could not be read: {exc})"
+        found.append({**row, "said": uncounted_said(seat, words), "words": words})
+    return found
 
 
 def stopped_partial(actor, message):
@@ -857,6 +1049,44 @@ def stopped_partial(actor, message):
         actor.usage["partial_output"] = {"partial": True, "votes": False, **retry,
                                          **redact_projection({"text": words} if words.strip() else {"gap": gap}).value}
     return actor
+
+
+def read_stopped_output(root: Any, binding: Mapping[str, Any]) -> Optional[dict]:
+    """The later read a stopped seat's receipt owed, as ``keep_stopped_output`` saved it under that receipt's exact
+    binding: its masked words or the gap nothing later heals. Absent is None; unreadable now raises ``OSError``, another
+    operation's bytes ``ValueError``."""
+    found = saved_call(root, binding["task_id"], f"{binding['operation_id']}_{STOPPED_OUTPUT_CHECKPOINT}")
+    if found is None:
+        return None
+    manifest, saved, _refs = found
+    words = saved.get("partial_output") if isinstance(saved, dict) else None
+    if (manifest.get("call_type") != STOPPED_OUTPUT_CHECKPOINT or manifest.get("review_operation_binding") != binding
+            or not isinstance(words, dict)):
+        raise ValueError("stopped output binding or payload mismatch")
+    return words
+
+
+def keep_stopped_output(root: Any, binding: Mapping[str, Any], words: dict, *, stop: Any = None) -> dict:
+    """Save that read at its operation's own address before anything publishes it: only then may the registration it
+    read through go (``kept_session_outcome``). A failed save raises ``OSError``; ``stop`` is asked last before the write."""
+    from ouroboros.observability import call_manifest_path, persist_call
+    from ouroboros.review_pause import _StopAsked, _ask_stop
+    from ouroboros.utils import json_update_lock
+
+    task_id, call_id = binding["task_id"] or "review", f"{binding['operation_id']}_{STOPPED_OUTPUT_CHECKPOINT}"
+    try:
+        with json_update_lock(call_manifest_path(root, task_id, call_id)):
+            kept = read_stopped_output(root, binding)
+            if kept is not None and (kept.get("text") or not words.get("text")):
+                return kept
+            _ask_stop(stop)
+            persist_call(root, task_id=task_id, call_type=STOPPED_OUTPUT_CHECKPOINT, keep_raw=False, call_id=call_id,
+                         manifest={"review_operation_binding": binding}, payload={"partial_output": words})
+    except _StopAsked:
+        raise
+    except Exception as exc:
+        raise OSError(f"The stopped output of {binding['operation_id']} could not be saved ({type(exc).__name__})") from exc
+    return words
 
 
 def _held_error_append(root, request, actor):
@@ -966,14 +1196,11 @@ def ensure_producer_prompt(root, request, slot, actor, *, original=None, write=N
 
 
 def answer_awaits_its_prompt(root: Any, address: Mapping[str, Any], attempt: Any = None) -> bool:
-    """A reader with no registry entry (another process) finds this seat's own complete producer outcome saved
-    before its prompt (``ReviewCoordinator._save_held_prompt`` failed; ``review_wave.hold_unsaved_answer`` keeps the
-    sent words for a save-only retry): while the holding controller is alive or unverifiable that is a pending gap.
-    A dead or absent holder took the only copy of those words: the seat stays lost, its answer stays on disk. A
-    missing, foreign, differently bound or observed (attach-only) outcome changes nothing; unreadable bytes raise.
-    A row still the wave's early reservation (``parallel_review._reserved_actor_row``: its settlement never wrote the
-    roster back) has no binding of its own: the ``attempt`` that reserved this operation on this seat binds it
-    (``review_owner_custody.reservation_stands``), its own live wave included. The words wait for the saved prompt."""
+    """After ``_save_held_prompt`` fails, only the controller holds the prompt (``review_wave.hold_unsaved_answer``).
+    While it is alive or unverifiable, a reader waits. A dead or absent holder leaves a lost seat and its saved answer.
+    Missing, foreign, differently bound or attach-only outcomes give False; unreadable bytes raise. For an early
+    ``_reserved_actor_row`` without its own binding, the reserving ``attempt`` binds this operation to this seat
+    (``reservation_stands``), including the local live wave."""
     from ouroboros.review_dispatch import recorded_binding_conflicts, recorded_invocation_tokens
     from ouroboros.review_operation import attempt_owner_controller, controller_state
     from ouroboros.review_owner_custody import reservation_stands
@@ -1011,3 +1238,362 @@ def answer_awaits_its_prompt(root: Any, address: Mapping[str, Any], attempt: Any
         and all(not address.get(key) or bound.get(key) == address[key] for key in ("root_task_id", "review_contract"))
         and (reserved or bool(recorded) and not recorded_binding_conflicts(recorded, bound))
         and recorded_invocation_tokens(row) in (set(), {str(binding.get("pending_invocation_id") or "")}))
+
+
+def system_report_failure(exc):
+    """A failed /review can leave engine evidence, but has no successful report or panel vote."""
+    words = getattr(exc, "review_partial_output", "") or ""
+    gap = getattr(exc, "review_partial_output_gap", "") or "The review did not return a report."
+    retry = (getattr(exc, "review_partial_output_retry", "") or getattr(exc, "final_retry", "")
+             or ("changed_input" if hasattr(exc, "review_partial_output") else "transient"))
+    return {"content": "", "session_transcript": words,
+            **({"session_transcript_gap": gap, "session_transcript_retry": retry or "transient"} if not words else {})}
+
+
+def keep_system_review_report(write, root, task_id, manifest, binding, message, usage, *, session, prompt=None,
+                              failed=False, retire=True):
+    """Save a direct report or its terminal evidence before release, at its own operation address."""
+    from ouroboros.anthropic_native_custody import public_custody_projection
+    from ouroboros.delegate_custody_current import run
+    from ouroboros.delegate_registration_policy import retire_after_review_producer
+    from ouroboros.observability import call_manifest_path, write_call_manifest
+    from ouroboros.utils import json_update_lock
+
+    op = binding["operation_id"]
+    run_id = str(usage.get("delegated_run_id") or "")
+    entry = run(root, run_id) if session and run_id else None
+    start = (entry.request_event or {}) if entry else {}
+    call_id = f"{op}_response"
+    message = public_custody_projection(message)
+    if not (entry and entry.source == "deep_self_review" and entry.invocation_id and all(
+            start.get(key) == binding.get(key) for key in ("operation_id", "task_id", "surface", "slot_id"))):
+        return write(root, task_id=task_id, call_id=f"{op}_unbound_response" if session else call_id,
+                     call_type="deep_self_review_response",
+                     payload={"message": message, "usage": usage}, manifest=manifest)
+    producer = {**binding, "pending_invocation_id": entry.invocation_id}
+    usage["system_review_producer"] = {"operation_id": op, "run_id": run_id, "invocation_id": entry.invocation_id}
+    if prompt is not None:
+        prompt()  # This is the exact prompt attempted before the send, not a fresh rendering.
+    if (message.get("earlier_assistant_output") or {}).get("official_final_retry") == "transient":
+        message["session_transcript_retry"] = "transient"
+    saved = None
+    with json_update_lock(call_manifest_path(root, task_id, call_id)):
+        if (found := saved_call(root, task_id, call_id)) is not None:
+            prior, payload, ref = found
+            if (prior.get("review_operation_binding") != producer or prior.get("call_type") != "deep_self_review_response"
+                    or (payload.get("usage") or {}).get("delegated_run_id") != run_id):
+                raise ValueError("system review producer mismatch")
+            failed = failed or prior.get("system_evidence_only") is True
+            old = payload["message"]
+            if (str(old.get("session_transcript") or "").strip()
+                    or old.get("session_transcript_retry") != "transient" and not message.get("session_transcript")):
+                if (prior.get("producer_complete") or not entry.terminal_source
+                        or old.get("session_transcript_retry") == "transient"
+                        or not (old.get("session_transcript") or old.get("session_transcript_gap"))
+                        or retained_terminal_detail(root, task_id, run_id, entry.terminal_state,
+                                                    entry.terminal_source, require_name=True) is None):
+                    return ref
+                # Completion was missing only the terminal observation. Advance the same manifest without rewriting
+                # either the paid words or the accounting/evidence classification already bound to them.
+                saved = {**ref, "manifest_ref": write_call_manifest(root, task_id=task_id, call_id=call_id,
+                                                                   manifest={**prior, "producer_complete": True})}
+                message = old
+        if saved is None:
+            if not str(message.get("session_transcript") or "").strip() and not message.get("session_transcript_gap"):
+                message["session_transcript_gap"] = ((message.get("earlier_assistant_output") or {}).get("official_final_unavailable")
+                                                     or "The run completed without a report.")
+            saved = write(root, task_id=task_id, call_id=call_id, call_type="deep_self_review_response",
+                          payload={"message": message, "usage": usage}, manifest={**manifest,
+                              "producer_complete": bool(entry.terminal_source), "review_operation_binding": producer,
+                              "system_evidence_only": failed or entry.terminal_state != "succeeded"}, keep_raw=False)
+    if retire and saved and entry.settled and message.get("session_transcript_retry") != "transient":
+        retire_after_review_producer(root, run_id, usage.get("settlement"))
+    return saved
+
+
+def collect_system_review_source(root, entry, *, read_only=False, may_read=lambda: True, retire=True):
+    """Read/recover one report's exact terminal run. This path presents evidence without redoing `/review`."""
+    from contextlib import closing
+
+    from ouroboros.claudexor_daemon import read_owned_gateway
+    from ouroboros.delegate_collection import observe_run
+    from ouroboros.delegate_custody_current import run
+    from ouroboros.delegate_custody_usage import run_names, summary_of
+    from ouroboros.delegate_invocation import invocation_state
+    from ouroboros.execution_domain import run_gateway
+    from ouroboros.observability import persist_call
+    from ouroboros.remote_stops import owed
+    from ouroboros.review_pause import _ask_stop
+    from ouroboros.review_session_custody import collect_session_output
+    from ouroboros.review_state_custody import review_run_store_matches
+
+    start = entry.request_event or {}
+    if (entry.source != "deep_self_review" or not entry.terminal_state or entry.closed_absent_store_id
+            or not entry.invocation_id or not start.get("operation_id") or read_only and not entry.terminal_source):
+        return None
+    task_id = entry.task_id or "review"
+    saved = read_review_producer_receipt(root, task_id, start["operation_id"])
+    _, (manifest, payload, ref) = saved or ("", ({}, {"usage": {"delegated_run_id": entry.run_id}}, None))
+    message, usage = payload.get("message") or {}, payload.get("usage") or {}
+    read_ended = message.get("session_transcript_retry") != "transient"  # no later read can add words to it
+    whole = manifest.get("producer_complete") and read_ended
+    if read_only and saved is None or whole and not retire:
+        return None  # the duty only needs to fill missing words; release separately verifies identity
+    assignment = saved_session_assignment(root, entry)
+    if not assignment:
+        return None
+    binding = {**assignment, "pending_invocation_id": entry.invocation_id}
+    if saved is not None and (
+            manifest.get("review_operation_binding") != binding or manifest.get("call_type") != "deep_self_review_response"
+            or usage.get("delegated_run_id") != entry.run_id):
+        raise ValueError("system review source does not belong to this producer")
+    if read_only or whole:
+        return {"source": ref, "message": message, "evidence_only": manifest.get("system_evidence_only") is True}
+    if not may_read():
+        return None
+    invocation = invocation_state(root, entry.invocation_id) or {}
+    if (invocation.get("state") != "started" or invocation.get("run_id") != entry.run_id
+            or any(invocation.get(key) != start.get(key) for key in ("task_id", "slot_id", "surface", "operation_id"))):
+        return None
+    if not entry.terminal_source:
+        # The periodic orphan pass skips paid terminals. Recover only this modern direct report's missing observation,
+        # by its own admitted store and run, never from the money row and never on behalf of an outstanding Stop.
+        if not (saved is not None and entry.settled and entry.daemon_store_id) or owed(entry):
+            return None
+        with closing(run_gateway(entry, read_owned_gateway)) as observer:
+            if not review_run_store_matches(root, observer, {**invocation, "invocation_id": entry.invocation_id}, entry.run_id):
+                return None
+            detail = observer.get_run(entry.run_id, timeout_sec=3)
+            if (entry.run_id not in run_names(detail) or summary_of(detail).get("state") != entry.terminal_state
+                    or not may_read() or owed(run(root, entry.run_id) or entry)):
+                return None
+            observe_run(root, entry, detail)
+        entry = run(root, entry.run_id)
+        if not (entry and entry.terminal_source):
+            return None
+    if read_ended and (message.get("session_transcript") or message.get("session_transcript_gap")):
+        keep_system_review_report(persist_call, root, task_id, {}, assignment, message, usage, session=True, retire=retire)
+        return collect_system_review_source(root, entry, read_only=True)
+    with closing(run_gateway(entry, read_owned_gateway)) as observer:
+        if not review_run_store_matches(root, observer, {**invocation, "invocation_id": entry.invocation_id}, entry.run_id):
+            return None
+        detail = retained_terminal_detail(root, entry.task_id, entry.run_id, entry.terminal_state, entry.terminal_source)
+        if detail is None or not may_read():
+            return None  # a missing terminal source does not prove empty output
+        text, earlier, failure = collect_session_output(root, observer, entry, detail, binding=assignment, timeout_sec=3,
+                                                        halt=lambda: _ask_stop(lambda: not may_read()))
+    if not may_read() or (failure and getattr(failure, "review_partial_output_retry", "") == "transient"):
+        return None
+    message = (system_report_failure(failure) if failure else {"content": text, "session_transcript": text,
+               **({"earlier_assistant_output": earlier} if earlier else {})})
+    keep_system_review_report(persist_call, root, task_id, {"surface": "deep_self_review", "slot_id": binding["slot_id"]},
+                              assignment, message, usage, session=True, failed=bool(failure or not text.strip()), retire=retire)
+    return collect_system_review_source(root, entry, read_only=True)
+
+
+def system_review_record_source(root, record, *, read_only):
+    """History keeps the report's producer address, not a success inferred from a later read."""
+    from ouroboros.delegate_custody_current import run
+
+    if record.get("surface") != "system" or len(record.get("rows") or ()) != 1:
+        return {}
+    seat = record["rows"][0]
+    address = seat.get("system_review_producer") or {}
+    entry = run(root, address["run_id"]) if address.get("run_id") else None
+    start = (entry.request_event or {}) if entry else {}
+    if (not entry or entry.task_id != record.get("task_id") or entry.invocation_id != address.get("invocation_id")
+            or (start.get("operation_id"), start.get("slot_id")) != (address.get("operation_id"), seat.get("seat_id"))):
+        return {}
+    try:
+        source = collect_system_review_source(root, entry, read_only=read_only)
+    except (OSError, ValueError, RuntimeError):
+        source = None
+    return {"system_review_source": source or {"status": "unavailable", "operation_id": address["operation_id"]}}
+
+
+def owed_earlier_source(root, run, invocation, binding, earlier, *, local=False, halt=lambda: None):
+    """Read a final blocker's earlier report, preserving the verdict, bill and final words in the CAS. Its own custody
+    row ``run`` names the engine to ask (``invocation_state`` does not); ``halt`` is asked after each read and before the write."""
+    from ouroboros.delegate_output import earlier_output_read
+    from ouroboros.execution_domain import same_engine
+    from ouroboros.observability import call_manifest_path, persist_call
+    from ouroboros.review_operation import _OBSERVE_TIMEOUT_SEC, _engine_read
+    from ouroboros.review_state_custody import review_run_store_matches
+    from ouroboros.utils import json_update_lock
+
+    task_id, operation = run.task_id or "review", binding["operation_id"]
+    binding = {**binding, "pending_invocation_id": invocation["invocation_id"]}
+
+    def current():
+        found = read_review_producer_receipt(root, task_id, operation)
+        if found is not None:
+            suffix, (manifest, body, _refs) = found
+            if (manifest.get("review_operation_binding") == binding and manifest.get("producer_complete")
+                    and (body.get("usage") or {}).get("verdict_method") == "paired_final_blocker"
+                    and (body.get("usage") or {}).get("delegated_run_id") == run.run_id):
+                return suffix, manifest, body
+        return "", {}, {}
+
+    def existing(body):
+        return (body.get("message") or {}).get("earlier_assistant_output", earlier)
+
+    halt()
+    suffix, _, prior = current()
+    kept = existing(prior)
+    if kept.get("retry") != "transient" or local or not run.terminal_source or not (
+            detail := retained_terminal_detail(root, run.task_id, run.run_id, "succeeded", run.terminal_source)):
+        return kept
+
+    def observe(observer):
+        halt()
+        if same_engine(observer, run) and review_run_store_matches(root, observer, invocation, run.run_id):
+            return earlier_output_read(observer, run.run_id, detail, timeout_sec=_OBSERVE_TIMEOUT_SEC,
+                                       expected_store=run.daemon_store_id, owed=True, halt=halt)
+
+    halt()
+    fresh = _engine_read(run, run.run_id, observe)
+    halt()  # the engine reader takes a stop raised inside it for a failed read
+    if fresh is None or (answer := output_earlier_words(fresh)).get("retry") == "transient":
+        return kept
+    answer = {**answer, **{k: v for k, v in kept.items() if k.startswith("official_final_")}}
+    if not suffix:
+        return answer  # optional evidence of an all-clear owes no producer revision
+    call_id = f"{operation}_{suffix}"
+    with json_update_lock(call_manifest_path(root, task_id, f"{operation}_response")):
+        now, manifest, payload = current()
+        if now != suffix or existing(payload).get("retry") != "transient":
+            return existing(payload)
+        halt()
+        persist_call(root, task_id=task_id, call_id=call_id, call_type=manifest["call_type"],
+                     payload={**payload, "message": {**payload["message"], "earlier_assistant_output": answer}},
+                     manifest={k: manifest[k] for k in ("surface", "slot_id", "model", "producer_complete",
+                                                       "collection", "review_operation_binding") if k in manifest})
+    return answer
+
+
+def saved_session_assignment(root: Any, run: Any) -> Optional[dict]:
+    """The operation binding a review run's prompt was saved under, at its own START's address: what every later
+    collector reads first. None (never saved, unbound, or another seat's): only the run's live author can read it."""
+    from ouroboros.review_operation import recorded_review_assignment
+
+    start = run.request_event or {}
+    found = saved_call(root, run.task_id, f"{start['operation_id']}_prompt") if start.get("operation_id") else None
+    if found is None:
+        return None
+    manifest, inputs, refs = found
+    bound = manifest.get("review_operation_binding") or {}
+    token = str(bound.get("pending_invocation_id") or "")
+    expected = {key: value for key, value in bound.items() if key != "pending_invocation_id"}
+    if token not in ("", run.invocation_id) or any(str(bound.get(key) or "") != str(start.get(key) or "")
+                                                  for key in ("task_id", "surface", "slot_id", "operation_id")):
+        return None
+    if start["surface"] == "deep_self_review":  # direct report has no roster, contract vote, or retry key
+        if not _system_prompt_matches(root, run, manifest, inputs):
+            return None
+    else:
+        wait = {"assignment": {**inputs, "manifest_sha256": refs["manifest_ref"]["sha256"]}}
+        recorded_review_assignment(root, task_id=run.task_id, surface=start["surface"],
+            retry_key=inputs["request"].get("retry_key", ""), root_task_id=run.root_task_id, wait=wait,
+            row={**expected, "recovery_binding": expected, "pending_invocation_id": run.invocation_id})
+    return expected
+
+
+def _system_prompt_matches(root, entry, manifest, inputs):
+    """The masked call is hash-verified by its manifest; match the original prompt to the frozen START separately."""
+    from ouroboros.delegate_pending import request_body
+    from ouroboros.utils import sha256_text
+
+    stamp = manifest.get("session_prompt_sha256")
+    if (manifest.get("call_type") != "deep_self_review_prompt" or manifest.get("full_payload_redacted") is not True
+            or not stamp or not isinstance((inputs or {}).get("session_prompt"), str)):
+        return False
+    start = entry.request_event
+    original = (start.get("work_order_source_request") or {}).get("original_prompt_sha256")
+    if not original:
+        prompt = (request_body(root, start) or {}).get("prompt")
+        original = sha256_text(prompt) if isinstance(prompt, str) else ""
+    if original != stamp:
+        raise ValueError("The system review prompt does not match its START")
+    return True
+
+
+def recover_review_source(root, entry, *, may_read=lambda: True):
+    """Read only an ended review's exact owed source; owning a registration is relevant only to release. ``may_read`` is
+    asked again after each read and before the write: closed, it raises ``_StopAsked`` and that source stays owed."""
+    from ouroboros.delegate_invocation import invocation_state
+    from ouroboros.review_pause import _ask_stop
+    from ouroboros.review_session_custody import reread_stopped_output
+
+    if not (entry.settled and entry.terminal_state and not entry.closed_absent_store_id and entry.invocation_id):
+        return
+    if entry.source == "deep_self_review":
+        collect_system_review_source(root, entry, may_read=may_read, retire=False)
+        return
+    op = (entry.request_event or {}).get("operation_id") if entry.review_owned else ""
+    receipt = read_review_producer_receipt(root, entry.task_id or "review", op) if op else None
+    if receipt is None:
+        return  # an unread full vote still belongs to the panel collector
+    _, (manifest, body, _ref) = receipt
+    message, usage = body.get("message") or {}, body.get("usage") or {}
+    earlier = message.get("earlier_assistant_output") or {}
+    stopped = message.get("session_transcript_retry") == "transient"
+    if not (manifest.get("producer_complete") and usage.get("delegated_run_id") == entry.run_id
+            and (stopped or usage.get("verdict_method") == "paired_final_blocker" and earlier.get("retry") == "transient")):
+        return
+    if not (assignment := saved_session_assignment(root, entry)):
+        return
+    binding = {**assignment, "pending_invocation_id": entry.invocation_id}
+    outcome = body.get("producer_outcome") or {}
+    if manifest.get("review_operation_binding") != binding or outcome.get("recovery_binding") != binding or not may_read():
+        return
+    if stopped:
+        if outcome.get("failure_code") in STOPPED_RUN_CODES or stopped_run_state(usage):
+            reread_stopped_output(root, {**outcome, "usage": usage}, stop=lambda: not may_read())
+    elif (invocation := invocation_state(root, entry.invocation_id)) and invocation.get("run_id") == entry.run_id:
+        owed_earlier_source(root, entry, {**invocation, "invocation_id": entry.invocation_id}, assignment, earlier,
+                            halt=lambda: _ask_stop(lambda: not may_read()))
+
+
+def kept_session_outcome(root: Any, run: Any, assignment: Mapping[str, Any]) -> Optional[dict]:
+    """The producer outcome that durably holds this exact run's answer, or None while a read of its engine is still
+    owed. ``producer_complete`` alone proves nothing: an in-flight or lost outcome carries it too. The receipt must bind
+    this START, name this run (or its proven successor) and end the read: with the whole words, a gap nothing heals, a
+    stop with no words, or a stop's later read at its own address (``read_stopped_output``)."""
+    from ouroboros.delegate_invocation import invocation_state
+    from ouroboros.review_session_custody import review_continuation_descends_from
+
+    receipt = read_review_producer_receipt(root, run.task_id or "review", assignment["operation_id"])
+    if receipt is None:
+        return None
+    suffix, (manifest, payload, _refs) = receipt
+    binding, payload = manifest.get("review_operation_binding"), payload if isinstance(payload, dict) else {}
+    outcome, usage, message = payload.get("producer_outcome"), payload.get("usage") or {}, payload.get("message")
+    if (manifest.get("call_type") == "deep_self_review_response" and isinstance(binding, dict)
+            and assignment.get("surface") == "deep_self_review" and isinstance(message, dict)):
+        outcome = {"operation_state": "settled", "recovery_binding": binding,
+                   "slot_id": binding.get("slot_id"), "operation_id": binding.get("operation_id")}
+    if (not manifest.get("producer_complete") or not isinstance(outcome, dict) or not isinstance(binding, dict)
+            or outcome.get("recovery_binding") != binding
+            or any(outcome.get(k) != assignment.get(k) for k in ("operation_id", "slot_id"))
+            or {key: value for key, value in binding.items() if key != "pending_invocation_id"} != assignment
+            or (state := outcome.get("operation_state")) not in {"settled", "late_settled", "custody_lost"}):
+        return None
+    start = invocation_state(root, str(binding.get("pending_invocation_id") or "")) or {}
+    answer_run = str(usage.get("delegated_run_id") or "")
+    anchor = {key: str(run.request_event.get(key) or "") for key in ("task_id", "root_task_id", "surface", "slot_id", "operation_id")}
+    if (start.get("state") != "started" or any(start.get(key) != value for key, value in anchor.items())
+            or not review_continuation_descends_from(root, answer_run, start, retry_unavailable=True)
+            or not review_continuation_descends_from(root, answer_run, {**anchor, "run_id": run.run_id}, retry_unavailable=True)
+            or usage.get("earlier_answer_read_pending")):
+        return None
+    message = message if isinstance(message, dict) else {}
+    if message.get("session_transcript_retry") == "transient":
+        return outcome if read_stopped_output(root, binding) is not None else None
+    if (usage.get("verdict_method") == "paired_final_blocker"
+            and (message.get("earlier_assistant_output") or {}).get("retry") == "transient"):
+        return None  # its vote is final, but the earlier report is still owed
+    if (isinstance(message.get("session_transcript"), str)
+            or any(str(message.get(key) or "").strip() for key in ("session_transcript_gap", "unjudged_answer"))):
+        return outcome
+    ended = suffix == "error" and (outcome.get("failure_code") in STOPPED_RUN_CODES or stopped_run_state(usage))
+    return outcome if ended and state != "custody_lost" else None

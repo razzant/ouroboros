@@ -46,7 +46,8 @@ from ouroboros.chat_chain import format_address, row_address
 from ouroboros.contracts.chat_id_policy import is_a2a_chat_id
 from ouroboros.deadline_utils import ago_text
 from ouroboros.dialogue_provenance import RoomLabelResolver, owner_speech, recorded_person, row_author, row_provenance
-from ouroboros.knowledge_versions import JOURNAL_NAME, is_claim_commit
+from ouroboros.knowledge_versions import JOURNAL_NAME, is_commit
+from ouroboros.outcome_ending import told_outcome
 from ouroboros.text_sentences import first_sentence
 
 SECTION_ID = "return_facts"  # = ``context_budget.RETURN_FACTS_KIND``, the running row's kind
@@ -139,9 +140,10 @@ def _quiz_id(row: Mapping[str, Any]) -> str:
 
 
 def word_to_me(row: Mapping[str, Any], accounts: Any = None) -> bool:
-    """My human's word to me: their row outside places and A2A traffic (Main, a room, a bound chat, a card answer)."""
+    """My human's word to me: their row outside places and A2A traffic (Main, a room, a bound chat, a card answer), a
+    message they forwarded there too."""
     return (row_provenance(row) != "place" and not is_a2a_chat_id(row.get("chat_id"))
-            and owner_speech(row, row_author(row, owner_accounts=accounts)))
+            and owner_speech(row, row_author(row, owner_accounts=accounts), forwards=True))
 
 
 def previous_word(root: Any, word: ds.Row, accounts: Any = None, skip: Any = ()) -> Optional[ds.Row]:
@@ -295,7 +297,7 @@ def _sort(found: Dict[str, Any], entry: ds.Row, transports: Mapping[int, Any], a
     """One row of the interval into its fact: my human's words, a place's line, a room's event, or nothing."""
     row, chat = entry.row, _chat(entry.row)
     author = row_author(row, owner_accounts=accounts)
-    if owner_speech(row, author) and not is_a2a_chat_id(chat):
+    if owner_speech(row, author, forwards=True) and not is_a2a_chat_id(chat):
         card = _quiz_id(row)
         if card and any(_quiz_id(seen.row) == card and (_late(seen.row) or _late(row)) for seen in found["mine"]):
             return  # a late click's two rows are one word (as ``previous_word``)
@@ -369,7 +371,7 @@ def _page_writes(root: pathlib.Path, begin: str, end: str, own: Own, labels: Roo
     except OSError as exc:
         gaps.append(f"project knowledge journals unreadable: {type(exc).__name__}")
     written = [(scope, row) for scope, journal in journals for row in journal_rows_between(journal, begin, end, gaps)
-               if isinstance(row, dict) and row.get("topic") and not is_claim_commit(row)
+               if isinstance(row, dict) and row.get("topic") and not is_commit(row)
                and not own.write(row.get("focus") if isinstance(row.get("focus"), Mapping) else {})]
     labels.warm({_chat(row["focus"]) for _scope, row in written if isinstance(row.get("focus"), Mapping)} - {None})
     pages: Dict[Tuple[str, str], Dict[str, Any]] = {}
@@ -389,17 +391,21 @@ def _page_writes(root: pathlib.Path, begin: str, end: str, own: Own, labels: Roo
 
 
 def _said(row: Mapping[str, Any]) -> str:
-    """My human's word as they gave it: a card answer by its choice and words beside the card's own title (the
-    host's frame around it is not theirs), anything else whole."""
+    """My human's word as they gave it: a card answer by its choice, words and the part it quotes beside the card's own
+    title (the host's frame around it is not theirs), a forward under the line saying whose words it holds, anything else whole."""
+    from ouroboros.answer_facts import quoted_part
+    from ouroboros.presence_message_facts import forwarded_text
+
     quiz = row.get("quiz") if isinstance(row.get("quiz"), Mapping) else None
     if quiz is None or row.get("type") not in {"quiz_answer", "quiz_closed"}:
-        return f"«{str(row.get('text') or '').strip()}»"
+        return f"«{(forwarded_text(row) or str(row.get('text') or '')).strip()}»"
     options, index = quiz.get("options") if isinstance(quiz.get("options"), list) else [], quiz.get("answered_index")
     chosen = options[index] if isinstance(index, int) and not isinstance(index, bool) and 0 <= index < len(options) else None
     label = _words(chosen.get("label") if isinstance(chosen, Mapping) else chosen)
     parts = ([f"chose «{label}»"] if label else []) + ([f"with the words «{str(quiz['comment']).strip()}»"]
                                                         if _words(quiz.get("comment")) else [])
-    return f"card answer: {'; '.join(parts) or 'closed it'}; the card: «{_title(quiz.get('question'))}»"
+    parts = (parts or ["with a file" if quiz.get("attachments") else "closed it"]) + list(filter(None, [quoted_part(quiz)]))
+    return f"card answer: {'; '.join(parts)}; the card: «{_title(quiz.get('question'))}»"
 
 
 def _utc(ts: Any) -> str:
@@ -454,6 +460,13 @@ def _persons(found: Mapping[str, Any], *, speaking: bool = False) -> set:
             if not speaking or str(held["newest"].row.get("text") or "").strip()}
 
 
+def _said_beside(row: Mapping[str, Any]) -> str:
+    """Why a work ended so, in the host's sentence: a clean Done leaves its technical remarks to the reader named beside
+    it, as Main leaves them to the work's card (``terminal_projection.completion_notice``)."""
+    notice = row.get("completion_notice") if isinstance(row.get("completion_notice"), dict) else {}
+    return "" if notice.get("neutral") and notice.get("phase") == "done" else str(row.get("reason_detail") or "")
+
+
 def _structure(found: Mapping[str, Any]) -> str:
     labels = found["labels"]
     lines = _head(found)
@@ -474,7 +487,8 @@ def _structure(found: Mapping[str, Any]) -> str:
         places.append(f"- {key[0]} · {place.label}{named}, {_when(place.first)}–{_when(place.last)}: " + "; ".join(parts))
     lines += ["Places since then:", *places] if places else []
     works = [f"- ended: {labels.label(e.row)} · {e.row.get('target_label') or e.row.get('suggested_name') or e.row.get('task_id')}: "
-             f"{e.row.get('outcome') or e.row.get('status')} {_when(e.row.get('ts'))}"
+             f"{told_outcome(e.row)} {_when(e.row.get('ts'))}"
+             + (f" ({why})" if (why := _said_beside(e.row)) else "")
              + (f" «{first_sentence(_words(e.row['wake_summary']))}»" if e.row.get("wake_summary") else "")
              + f"; get_task_result(task_id='{e.row.get('task_id')}')" for e in found["ended"]]
     works += [f"- started: {_title(e.row.get('text'))} {_when(e.row.get('ts'))}; {_reader(e, e)}" for e in found["started"]]
@@ -611,7 +625,7 @@ def _line(root: pathlib.Path, task_id: str, found: Mapping[str, Any]) -> str:
 
 # My human's inputs this drain carried: their words, and their acts typed apart from words (a press without words,
 # a card submission no longer readable), which equally owe a reply after what happened since.
-_HEARD = frozenset({"direct_incoming", "owner_mailbox", "owner_quiz_answer", "owner_press", "owner_card_input"})
+_HEARD = frozenset({"direct_incoming", "owner_mailbox", "owner_quiz_answer", "owner_press", "owner_card_input", "owner_forward"})
 
 
 def _word_row(root: pathlib.Path, origin: Mapping[str, Any], chat: Optional[int], task_id: str = "") -> Optional[ds.Row]:

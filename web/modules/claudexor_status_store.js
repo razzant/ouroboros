@@ -59,8 +59,8 @@
 // while it has subscribers, the page is visible, and either some subscriber
 // says its surface is on screen or a caller holds it open (a live login job).
 // A tick (DEFAULT_POLL_MS, 5 s) reads the passive roster/quota view; full status
-// follows every `discoveryMs` (120 s), on each tick of a held login, and once
-// when the two disagree on whether the engine serves (a start, stop or crash).
+// follows every `discoveryMs` (120 s), on each tick of a held login, and once when
+// the two disagree on whether the engine serves (a start, its recovery's end, a stop or crash).
 // Everything acquired — the timer and the visibilitychange listener — is
 // released by `dispose()` (DEVELOPMENT.md «UI resources carry a disposer»).
 //
@@ -68,16 +68,21 @@
 
 import { apiFetch, createAccountReset, getAccountReset, refreshAccountResources, withinRequestLifetime } from './api_client.js';
 import { harnessPresentation } from './harness_presentation.js';
-import { createObservationReads, resourceCapabilitiesRead } from './claudexor_observation_reads.js';
+import { createObservationReads, isSubscriptionKind, lifecycleVerdict, resourceCapabilitiesRead } from './claudexor_observation_reads.js';
+import { fmt, tx } from './i18n.js';
+import { isLeaving } from './layout.js';
 
 export const STATUS_ENDPOINT = '/api/claudexor/status';
 export const WAKE_ENDPOINT = '/api/claudexor/wake';
 export const RESTART_ENDPOINT = '/api/claudexor/restart';
+/** A typed refusal stopped nothing; any other answer to a restart, or none, may hide one that ran. */
+export const restartRefused = (httpStatus, answer) => Boolean(answer?.error) && (httpStatus === 400
+    || ([409, 503].includes(httpStatus) && typeof answer.code === 'string' && Boolean(answer.code)));
 export const DEFAULT_POLL_MS = 5000;
 
 // Full status may read the daemon's facets and then its model catalogs. Allow for both read rounds and the
-// response body. Expiry bounds this client's wait; it says nothing about whether the daemon is running. The passive
-// view keeps the same lifetime wherever it is read: here, Costs › Subscriptions and the Settings home's roster.
+// response body. Restart uses the same bound for its POST and body together. Expiry says nothing about the effect
+// or whether the daemon is running. The passive view shares this bound across Settings and Costs › Subscriptions.
 export const STATUS_READ_LIFETIME_MS = 150_000;
 
 export const READ_OK = 'ok';
@@ -189,7 +194,7 @@ function refreshReadsReset(envelope, action) {
 /** Receipts settle operations; their observations may predate the current display. */
 export function mergeAccountResources(snapshot, envelope, target = null, { preferPreviousOnTie = false } = {}) {
     if (!snapshot || !Array.isArray(envelope?.snapshots) || !Array.isArray(envelope?.absences)) {
-        throw new Error('The account resource response could not be understood');
+        throw new Error(tx('The account resource response could not be understood'));
     }
     if (!target) {
         // A full reply can replay an older attempt after an exact-account read.
@@ -276,10 +281,14 @@ const WIRE_READ_STATES = new Set([READ_OK, READ_NOT_READ, READ_FAILED]);
 export const DAEMON_STATES_STOPPED = ['stale', 'not_provisioned', 'foreign_daemon'];
 const STOPPED = new Set(DAEMON_STATES_STOPPED);
 
-// The typed refusals of a preview the engine did not answer (`ouroboros/gateway/onboarding.py`
-// resolve_install_preset), read here beside the daemon states so no consumer spells that vocabulary itself.
-const ENGINE_UNANSWERED = new Set(['daemon_unavailable', 'daemon_timeout']);
-export const engineUnanswered = (code) => ENGINE_UNANSWERED.has(code);
+/** The engine's phase by a status's typed facts alone, for a surface that waits for a start: it 'serves', it 'recovers'
+ *  (answers, takes no new work yet), it is 'silent' (the process this Ouroboros started is alive and does not answer, or the
+ *  connection check of an engine anyone started ran into its time limit) or 'stopped'; '' where the status does not say. */
+export function enginePhase(status) {
+    const verdict = lifecycleVerdict(status), daemon = status?.daemon;
+    if (verdict !== 'down') return verdict;
+    return daemon?.self_started || daemon?.silent ? 'silent' : STOPPED.has(String(daemon?.state || '')) ? 'stopped' : '';
+}
 
 export function facetReadState(payload, facet, { transportError = '' } = {}) {
     // The ONE place that decides what an empty collection MEANS, for ONE facet.
@@ -338,6 +347,18 @@ export function quotaConstraintFact(constraint, nowMs = Date.now()) {
         // A non-blocking incomplete reading never certifies available quota.
         unknown: full && !cooling && !exhausted,
     };
+}
+
+export function humanizeResetAt(resetsAt, nowMs = Date.now()) {
+    // "resets in 2h", not "resets 2026-08-09T21:04:00Z". Absence is absence.
+    const at = Date.parse(String(resetsAt || ''));
+    if (!Number.isFinite(at)) return '';
+    const minutes = Math.round((at - nowMs) / 60000);
+    if (minutes <= 1) return 'in a moment';
+    if (minutes < 60) return `in ${minutes}m`;
+    const hours = Math.round(minutes / 60);
+    if (hours < 48) return `in ${hours}h`;
+    return `in ${Math.round(hours / 24)}d`;
 }
 
 export const INCLUDED_USAGE_DENIED = 'Included text usage denied';
@@ -452,74 +473,34 @@ export function familyLabel(harnessId, payload, { catalogKnown = false } = {}) {
     return harnessPresentation(id).label;
 }
 
-export function facetGapClause(reads, facets = []) {
-    // ONE clause naming the OTHER facets a surface renders that were not read,
-    // so a surface can explain its primary gap without silently dropping the
-    // second one. Every surface projects more than one facet — the accounts
-    // panel renders rows AND quota, the reviewer rows render the catalog AND
-    // account pins — and a banner that consults a single facet leaves a stale
-    // value on screen dressed as a fresh one. '' when they were all read.
-    //
-    // Coalescing is by SUBJECT, never by enum. The callers used to drop a
-    // secondary facet whose state merely EQUALLED the primary's, so with all
-    // three facets failed the accounts panel said «your agent accounts could
-    // not be read» and silently omitted agent discovery and subscription
-    // limits, whose values stayed on screen looking fresh. Equal state is not
-    // equal subject: one sentence may cover several subjects, but every
-    // rendered facet that is not ok has to be named in it.
-    //
-    // `indeterminate` is the exception, and for the same reason: it is not a
-    // verdict ABOUT a facet, so naming subjects under it would invent the
-    // per-facet accusation the coarse state exists to avoid. Its own global
-    // sentence covers the whole answer.
-    const gaps = (facets || []).filter((name) => {
-        const state = reads ? reads[name] : '';
-        return Boolean(state) && state !== READ_OK && state !== READ_UNREAD
-            && state !== READ_INDETERMINATE;
-    });
-    if (!gaps.length) return '';
-    const subjects = [...new Set(gaps.map((name) => FACET_SUBJECT[name] || name))];
-    const list = subjects.length > 1
-        ? `${subjects.slice(0, -1).join(', ')} and ${subjects[subjects.length - 1]}`
-        : subjects[0];
-    // Every subject is a plural noun, and «were not read» is true of all three
-    // gap states (never asked, asked and refused, request died) — «could not be
-    // read» would overclaim an attempt for a daemon nobody asked.
-    return `${list.charAt(0).toUpperCase()}${list.slice(1)} were not read, so anything `
-        + 'shown for them is last known.';
-}
-
 export function statusUnavailableNote(readState, {
     error = '', facet = FACET_ACCOUNTS, subject = '',
 } = {}) {
     // ONE sentence per read state, shared by every consumer, so the app cannot
     // explain the same gap three different ways. `null` = nothing to say.
     //
-    // `action` is a SLOT, deliberately null here: this branch of the repo has
-    // no owner action that can change the answer. The daemon is lazy by design,
-    // and an owner-initiated "wake it and read again" is the natural occupant —
-    // when such an endpoint exists, filling this field is the whole change, and
-    // a surface that already renders `note.action` needs no rewrite. Shape:
-    // `{ kind, label, run }` — `kind` names the action, `label` is the button
-    // text, `run()` performs it and resolves once the store has re-read.
     // `subject` overrides the per-facet noun for a caller that speaks for MORE
     // than one facet — the Agents tab's single banner, when every facet failed
     // the same way and naming just one of them would under-report the gap.
     subject = subject || FACET_SUBJECT[facet] || FACET_SUBJECT[FACET_ACCOUNTS];
+    const cause = error ? ' ({error})' : '';  // the engine's own words: a value of `fmt`, never asked of the translator
     if (readState === READ_TRANSPORT) {
         return {
-            tone: 'error', action: null,
-            text: `Could not read your ${subject}${error ? ` (${error})` : ''}, so nothing `
-                + 'could be listed here. Your saved choices are unchanged — retry when the '
-                + 'connection is back.',
+            tone: 'error',
+            text: fmt(`Could not read your ${subject}${cause}, so nothing could be listed here. `
+                + 'Your saved choices are unchanged — retry when the connection is back.', { error }),
         };
     }
     if (readState === READ_NOT_READ) {
         // Neither an unasked nor a superseded read can vouch for the current value.
         return {
-            tone: 'muted', action: null,
+            tone: 'muted',
             text: `Your ${subject} were not read for this view. Your saved choices are unchanged.`,
         };
+    }
+    if (readState === READ_FAILED && error === 'daemon_recovery_only') {
+        return { tone: 'muted', recovering: true,
+            text: `Claudexor is recovering after its start. Your ${subject} are read here once it is ready.` };
     }
     if (readState === READ_FAILED) {
         // The read did not land. That covers a RUNNING daemon refusing this one
@@ -529,9 +510,9 @@ export function statusUnavailableNote(readState, {
         // running would be a second lie — so the sentence stops at what is
         // known: the status could not be read. Siblings stay authoritative.
         return {
-            tone: 'warn', action: null,
-            text: `Your ${subject} could not be read${error ? ` (${error})` : ''}. `
-                + 'Nothing below is missing or wrong — your saved choices are unchanged.',
+            tone: 'warn',
+            text: fmt(`Your ${subject} could not be read${cause}. `
+                + 'Nothing below is missing or wrong — your saved choices are unchanged.', { error }),
         };
     }
     if (readState === READ_INDETERMINATE) {
@@ -544,14 +525,13 @@ export function statusUnavailableNote(readState, {
         // the payload. `error` is the daemon's own global last_error, which is
         // the only explanation a legacy payload carries at all.
         return {
-            tone: 'warn', action: null,
-            text: `The agent service did not finish answering${error ? ` (${error})` : ''}, `
-                + 'so some of what is shown may be out of date — which parts is not known. '
-                + 'Your saved choices are unchanged.',
+            tone: 'warn',
+            text: fmt(`The agent service did not finish answering${cause}, so some of what is shown `
+                + 'may be out of date — which parts is not known. Your saved choices are unchanged.', { error }),
         };
     }
     if (readState === READ_UNREAD) {
-        return { tone: 'muted', action: null, text: `Reading your ${subject}…` };
+        return { tone: 'muted', text: `Reading your ${subject}…` };
     }
     return null;
 }
@@ -610,7 +590,7 @@ export function statusPayloadValid(payload) {
         && Array.isArray(payload.quota);
 }
 
-export function accountRows(payload) {
+export function accountRows(payload, { subscriptionSeats = false } = {}) {
     // Consume the REAL ControlCredentialProfilesResponse shape (Claudexor
     // packages/schema/src/credential-profile.ts): `profiles` is an ARRAY of
     // wrapper objects `{profile, status, identity}` with snake_case fields —
@@ -627,6 +607,10 @@ export function accountRows(payload) {
     const profiles = payload?.profiles?.profiles || [];
     for (const wrapper of Array.isArray(profiles) ? profiles : []) {
         const profile = wrapper?.profile || {};
+        // Setup's _profile_seat_verdict requires explicit enablement even on an older roster.
+        const status = wrapper?.status || {};
+        if (subscriptionSeats && (!profile.enabled || !isSubscriptionKind(profile.credential_kind)
+            || status.verification !== 'passed' || (status.availability && status.availability !== 'available'))) continue;
         rows.push({
             harness: String(profile.harness_id || ''),
             profile_id: String(profile.profile_id || ''),
@@ -639,7 +623,7 @@ export function accountRows(payload) {
             // Absent reads as enabled (fail-open): an older payload without
             // the field must not paint every account excluded from rotation.
             enabled: profile.enabled !== false,
-            status: wrapper?.status || {},
+            status,
             location_refusal: locationRefusal(profile, wrapper?.status),
         });
     }
@@ -748,6 +732,8 @@ export function createClaudexorStatusStore({
         loading: false,
         everSettled: false,
         generation: 0,
+        // Restart requests that may have restarted the engine: its facts may then read the same as before.
+        restarts: 0,
         // Full discovery keeps requested models; fast observations leave that facet intact.
         includeModels: false,
         snapshotHasModels: false,
@@ -974,10 +960,10 @@ export function createClaudexorStatusStore({
                     // A 200 whose body is not a status answer is a PROTOCOL
                     // failure, not an empty world: deriving facets from it would
                     // hand every consumer a confident "nothing is connected".
-                    error = 'the status answer could not be understood';
+                    error = tx('the status answer could not be understood');
                 }
             } catch (err) {
-                error = err?.name === 'StateReadEnded' && err.reason === 'expired' ? 'timed out' : String(err?.message || err);
+                error = err?.name === 'StateReadEnded' && err.reason === 'expired' ? tx('timed out') : String(err?.message || err);
             }
             inner.readAbort = null;
             if (inner.disposed) return inner.snapshot;
@@ -992,7 +978,7 @@ export function createClaudexorStatusStore({
                 // The snapshot is KEPT (a consumer may still want to show what
                 // it had), but the service state now says nobody could be
                 // asked — so no consumer may read absence as discovery.
-                inner.error = error || 'unreachable';
+                inner.error = error || tx('unreachable');
                 inner.errorStamp = stamp;
                 lastDiscovery = -Infinity; // a failed discovery is retried on the next tick
             }
@@ -1045,12 +1031,10 @@ export function createClaudexorStatusStore({
                     // The world may have moved while this follow-up waited: a wake or
                     // resource write that started meanwhile goes first. The re-entrant
                     // refresh keeps this caller's own models flag (an upgrade is already sticky).
-                    if (inner.wakeInFlight) {
-                        return inner.wakeInFlight.then(() => refresh({ includeModels: wantModels }));
-                    }
-                    if (inner.resourcesInFlight) {
-                        return inner.resourcesInFlight.then(() => refresh({ includeModels: wantModels }));
-                    }
+                    const writer = inner.wakeInFlight || inner.resourcesInFlight;
+                    if (writer) return writer.then(() => refresh({ includeModels: wantModels }));
+                    // A listener of the settled read may have asked again already: that read is after the event too.
+                    if (inner.inFlight) return refresh({ includeModels: wantModels });
                     // A model caller may have joined after this follow-up was queued.
                     return startRead(inner.includeModels);
                 };
@@ -1066,7 +1050,7 @@ export function createClaudexorStatusStore({
      *  A refusal leaves the held snapshot and read error alone. A confirmed stop
      *  with no usable status retires the old startup facts and reads again. The account panel
      *  keeps the act's error until the daemon really answers (`daemonAnswered`).
-     *  @returns {Promise<{ok: boolean, error: string, httpStatus?: number, data?: Object}>}
+     *  @returns {Promise<{ok: boolean, error: string, recovering?: boolean, httpStatus?: number, data?: Object}>}
      */
     function wake(restartToken = null) {
         const restarting = restartToken !== null;
@@ -1080,11 +1064,18 @@ export function createClaudexorStatusStore({
             try {
                 if (pendingRead) await pendingRead.then(() => {}, () => {});
                 const stamp = observations.ticket();
-                const resp = await fetchImpl(restarting ? RESTART_ENDPOINT : WAKE_ENDPOINT, restarting
-                    ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ token: restartToken }) }
-                    : { method: 'POST' });
-                const body = await resp.json().catch(() => null);
+                const exchange = async signal => {
+                    const resp = await fetchImpl(restarting ? RESTART_ENDPOINT : WAKE_ENDPOINT, restarting
+                        ? { method: 'POST', signal, headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify({ token: restartToken }) }
+                        : { method: 'POST' });
+                    return { resp, body: await resp.json().catch(() => null) };
+                };
+                const { resp, body } = restarting
+                    ? await withinRequestLifetime(exchange, { lifetimeMs: readLifetimeMs }) : await exchange();
                 const data = restarting ? body?.status : body;
+                const mayHaveRestarted = restarting && !restartRefused(resp?.status, body);
+                if (mayHaveRestarted) inner.restarts += 1;
                 if (inner.disposed) return { ok: false, error: 'store disposed' };
                 if (resp && resp.ok && statusPayloadValid(data)) {
                     inner.loading = false;
@@ -1101,30 +1092,34 @@ export function createClaudexorStatusStore({
                         ok: false,
                         error: String(body?.error || (restarting && data?.error)
                             || (resp && resp.ok
-                                ? 'the status answer could not be understood'
+                                ? tx('the status answer could not be understood')
                                 : `HTTP ${resp ? resp.status : 'error'}`)),
                         httpStatus: resp ? resp.status : 0,
                         data: body,
                     };
-                    const stop = body?.restart?.stop;
-                    if (restarting && resp?.ok && (stop === 'stopped' || stop === 'nothing_to_stop')) {
-                        // The former child's startup facts cannot stand for this one, even if the new start failed.
-                        if (inner.snapshot?.daemon) inner.snapshot = { ...inner.snapshot,
-                            daemon: { ...inner.snapshot.daemon, extra_ca: null } };
-                        inner.everSettled = true;
-                        inner.snapshotHasModels = false;
-                        inner.error = outcome.error;
-                        inner.errorStamp = observations.ticket();
-                        inner.generation += 1;
-                        readAfterRestart = true;
-                    }
+                    // An explicit unconfirmed stop is its own receipt. A lost reply gives no such evidence:
+                    // retire the former child's startup facts just as on a confirmed stop with missing status.
+                    readAfterRestart = mayHaveRestarted && body?.restart?.stop !== 'unconfirmed';
+                    // The engine did start; its recovery only outlasted the wake's wait.
+                    if (!restarting && body?.code === 'daemon_recovery_only') outcome.recovering = true;
                 }
             } catch (err) {
-                outcome = { ok: false, error: String(err?.message || err || 'request failed') };
+                if (restarting) { inner.restarts += 1; readAfterRestart = true; }
+                outcome = { ok: false, error: restarting && err?.name === 'StateReadEnded' && err.reason === 'expired'
+                    ? tx('timed out') : String(err?.message || err || tx('request failed')) };
             } finally {
                 inner.wakeInFlight = null;
             }
             if (!inner.disposed) {
+                if (readAfterRestart) {
+                    if (inner.snapshot?.daemon) inner.snapshot = { ...inner.snapshot,
+                        daemon: { ...inner.snapshot.daemon, extra_ca: null, claude_model_source: null } };
+                    inner.everSettled = true;
+                    inner.snapshotHasModels = false;
+                    inner.error = outcome.error;
+                    inner.errorStamp = observations.ticket();
+                    inner.generation += 1;
+                }
                 // Re-arm the poll on EVERY settle, refusal included. A tick
                 // that fired during the POST disarmed itself and joined the
                 // wake; re-arming only on success left a visible panel with no
@@ -1135,6 +1130,9 @@ export function createClaudexorStatusStore({
                 // Recover the missing status, or restore model discovery after a model-less answer.
                 // Join any read a listener began; the lifecycle POST is never replayed here.
                 if (readAfterRestart || (outcome.ok && inner.includeModels)) void refresh();
+                // Read before the press settles, so the caller sees the recovering engine.
+                // Its own read, never `refresh()`: that one waits for a queued account write, which waits for this wake.
+                else if (outcome.recovering) await startRead(inner.includeModels);
             }
             return outcome;
         })();
@@ -1163,6 +1161,14 @@ export function createClaudexorStatusStore({
         return inner.resourceActions.get(target ? accountTargetKey(target) : 'all') || {};
     }
 
+    /** Whether the engine still recovers, by a status read now: it refuses an account refresh for that long. */
+    async function stillRecovers() {
+        await (inner.inFlight || startRead(inner.includeModels));
+        return enginePhase(inner.snapshot) === 'recovers';
+    }
+
+    /** Renews the account resources. A recovering engine is asked nothing: its state is read again, and the answer
+     *  `{ recovering: true }` is no failure of the accounts. */
     function refreshResources(target = null) {
         const key = target ? accountTargetKey(target) : 'all';
         const entry = inner.resourceActions.get(key) || {};
@@ -1174,6 +1180,10 @@ export function createClaudexorStatusStore({
         notify();
         return resourceWrite(async () => {
             try {
+                if (enginePhase(inner.snapshot) === 'recovers' && await stillRecovers()) {
+                    entry.refreshDone = false;
+                    return { recovering: true };
+                }
                 const envelope = await refreshAccountResources(target, { fetchImpl });
                 if (inner.disposed) return null;
                 const replay = envelope.refresh_attempt?.reused === true;
@@ -1196,6 +1206,15 @@ export function createClaudexorStatusStore({
                 saveResetRequests();
                 return envelope;
             } catch (err) {
+                // The recovery began after the held status was read: a status asked after this refusal tells whether it
+                // lasts, and then no account failed. An engine that serves by now did not renew the limits.
+                if (err?.body?.code === 'daemon_recovery_only') {
+                    entry.refreshDone = false;
+                    await inner.inFlight;
+                    if (await stillRecovers()) return { recovering: true };
+                    entry.error = 'The limits were not refreshed: Claudexor was still recovering. Refresh them again.';
+                    return null;
+                }
                 // Its own failed attempt is a later failure about this account: the reading it could not renew ages.
                 entry.error = String(err?.message || err);
                 entry.refreshDone = entry.resourceRead = false;
@@ -1238,7 +1257,7 @@ export function createClaudexorStatusStore({
                 if (!receipt?.id || !sameTarget(receipt.request?.target, target)
                     || receipt.request.offer_id !== entry.request.offer_id
                     || receipt.request.grant_id !== entry.request.grant_id) {
-                    throw new Error('The reset receipt did not match the requested operation');
+                    throw new Error(tx('The reset receipt did not match the requested operation'));
                 }
                 entry.receipt = { ...receipt, resources: null };
                 if (receipt.resources) {
@@ -1279,13 +1298,7 @@ export function createClaudexorStatusStore({
         inner.listeners.add(entry);
         ensureVisibilityListener();
         armPoll();
-        let released = false;
-        return () => {
-            if (released) return;
-            released = true;
-            inner.listeners.delete(entry);
-            armPoll();
-        };
+        return () => { if (inner.listeners.delete(entry)) armPoll(); };
     }
 
     /**
@@ -1299,13 +1312,7 @@ export function createClaudexorStatusStore({
         inner.holds.add(hold);
         ensureVisibilityListener();
         armPoll();
-        let released = false;
-        return () => {
-            if (released) return;
-            released = true;
-            inner.holds.delete(hold);
-            armPoll();
-        };
+        return () => { if (inner.holds.delete(hold)) armPoll(); };
     }
 
     function dispose() {
@@ -1332,6 +1339,7 @@ export function createClaudexorStatusStore({
         get loading() { return inner.loading; },
         get everSettled() { return inner.everSettled; },
         get generation() { return inner.generation; },
+        get restarts() { return inner.restarts; },
         // PER-FACET provenance — the primary question. `reads` is the whole map;
         // the three convenience getters are the questions each surface asks.
         get reads() { return reads(); },
@@ -1360,7 +1368,9 @@ export function createClaudexorStatusStore({
             // read's failure to another read's subject is the misattribution
             // this whole derivation exists to prevent.
             // Deliberately NOT attached to `not_read`: the stopped-daemon line
-            // stays calm on purpose (a crashed daemon also lands in `stale`).
+            // stays calm on purpose (a crashed daemon also lands in `stale`). A
+            // `not_read` with an error of its own was no such calm: the engine ran
+            // and its handshake failed, so that read failed.
             //
             // `subject` widens the noun for a caller that speaks for SEVERAL
             // facets at once (the Agents tab's single banner). It rides through
@@ -1371,12 +1381,12 @@ export function createClaudexorStatusStore({
             // A failed facet's own typed error (`facets.<name>.error`) is the exact detail;
             // a backend without it leaves the daemon's last_error as before. The
             // retired account model is no read failure and says why in its own words.
-            const state = facet(name);
+            const own = String(inner.snapshot?.facets?.[name]?.error || '');
+            const state = facet(name) === READ_NOT_READ && own ? READ_FAILED : facet(name);
             if (name === FACET_ACCOUNTS && state === READ_FAILED && accountModelUnsupported(inner.snapshot)) {
-                return { tone: 'warn', action: null, text: accountModelUnsupportedText(inner.snapshot) };
+                return { tone: 'warn', text: accountModelUnsupportedText(inner.snapshot) };
             }
             const daemonError = String(inner.snapshot?.daemon?.last_error || '');
-            const own = String(inner.snapshot?.facets?.[name]?.error || '');
             const detail = (state === READ_TRANSPORT ? inner.error : '')
                 || (state === READ_FAILED ? own || daemonError : state === READ_INDETERMINATE ? daemonError : '');
             return statusUnavailableNote(state, { error: detail, facet: name, subject });
@@ -1451,7 +1461,7 @@ export function bindStatusSurface(store, {
     const visible = () => {
         if (!elementId) return true;
         const el = getDoc()?.getElementById?.(elementId);
-        return Boolean(el) && el.offsetParent != null;
+        return Boolean(el) && el.offsetParent != null && !isLeaving(el);
     };
     const disposers = [store.subscribe(listener, { visible })];
     const target = getWin();
@@ -1515,13 +1525,14 @@ export function claudexorPreparationLine(payload, { installing = '' } = {}, form
         return runtime.target_version ? format('Installing Claudexor {version}…', { version: runtime.target_version })
             : format('Installing Claudexor…');
     }
-    if (state === 'ready' && String(daemon.state || '') === 'stale') {
+    if (state === 'ready' && String(daemon.state || '') === 'stale' && (daemon.self_started || !daemon.silent)) {
         // POSITIVE knowledge only: 'stale' is the producer's own "installed,
         // engine idle, starts automatically" verdict. A partially failed
         // fan-out rewrites a LIVE daemon's aggregate to 'unreachable' while
         // preserving the runtime projection, so anything but 'stale' falls to
         // the generic — never a "Starting…" claim about an engine that may
-        // already be serving.
+        // already be serving, as one that another process started and that
+        // answers too late (`silent`).
         return format('Starting the Claudexor daemon…');
     }
     // A sign-in whose program was read absent may install it first, on the engine's own host (its control is

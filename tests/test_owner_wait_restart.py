@@ -59,7 +59,8 @@ def kill_inert(pid, **kwargs):
 def restart_case(tmp_path, monkeypatch):
     from supervisor import task_lifecycle, update_merge, worker_pool_lifecycle
 
-    monkeypatch.setattr(worker_pool_lifecycle, "kill_worker_tree", kill_inert)
+    for module in (workers, worker_pool_lifecycle):  # the pool's stop calls it by its own name
+        monkeypatch.setattr(module, "kill_worker_tree", kill_inert)
 
     pending, running = [], {}
     # The inert pool must not inherit a prior test's manager-backed event bus.
@@ -645,6 +646,7 @@ def test_project_wait_positive_refusal_uses_existing_custody(restart_case, monke
         queue_timeouts._reap_pending_deadline(job)
         deadline_jobs.task_done()
     assert deadline_jobs.empty()
+    queue.drive_cancel_intent_scope(case.task_id)  # the pass leaves a row that ran to its cancel, which saves its work
     assert not sent and not workers.PENDING
     stored = load_task_result(case.root, case.task_id)
     assert stored["status"] == ("failed" if refusal == "deadline" else "cancelled")
@@ -762,5 +764,6 @@ def test_project_wait_refusal_retains_custody_until_cancel_intent_is_durable(res
     assert load_task_result(case.root, case.task_id)["status"] == "running"
     workers.assign_tasks()
     workers.assign_tasks()
+    queue.drive_cancel_intent_scope(case.task_id)
     assert not workers.PENDING and not sent
     assert load_task_result(case.root, case.task_id)["status"] == "cancelled"

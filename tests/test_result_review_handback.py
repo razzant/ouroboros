@@ -946,7 +946,7 @@ def test_pending_review_then_settlement_needs_no_completion_selection(tmp_path, 
     text, _trace, requests = _main(ctx, monkeypatch, _repeating(ANSWER, 4))
     assert text == ANSWER and len(requests) == 3
     assert [row[3] for row in _holds(ctx)] == ["pending", "pass"]
-    assert "Your next answer is delivered as written" in str(requests[1])
+    assert "Your next answer needs no separate selection: write the whole answer." in str(requests[1])
     assert "No completion selection was made" not in str(requests)
 
 

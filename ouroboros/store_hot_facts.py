@@ -1,4 +1,6 @@
-"""Addressed control/phase facts and the resumable ``hot_facts`` derivation job.
+"""Keeps what controls and lists read, such as pause and budget hold, in columns of their own in the current store.
+
+Addressed control/phase facts and the resumable ``hot_facts`` derivation job.
 
 Whole-document writers derive these columns in their owning transaction, so a derived
 row is read from its columns alone (no body read, no validation). NULL means an older
@@ -41,6 +43,7 @@ CUSTODY_START_VERSION = 14
 LEGACY_PLAN_READER_VERSION = 16
 PRODUCER_TASK_VERSION = 17
 CLAIM_COST_VERSION = 18
+HELD_STAMP_VERSION = 20
 VERSIONS = (VERSION, LIST_VERSION, ORIGIN_VERSION, CHAT_VERSION, WORKSPACE_VERSION)
 JOB = "hot_facts"
 TASK_COLUMNS = {
@@ -76,7 +79,8 @@ REQUEST_UNDERIVED = "set_name IN ('custody_open','custody_refused') AND request_
 _WORKSPACE_SQL = ("CASE WHEN json_valid({body}) THEN COALESCE(json_extract({body}, '$.request_event.registration_workspace'), "
                   "NULLIF(json_extract({body}, '$.execution_root'), ''), NULLIF(json_extract({body}, '$.request_event.execution_root'), ''), "
                   "json_extract({body}, '$.request_event.request.execution.workspaceRoot')) END")
-CUSTODY_WORKSPACE = _WORKSPACE_SQL.format(body="facts")
+# That column, its two indexes and the start order's two below serve only an earlier body, after a rollback: it names
+# the column in every custody write and the indexes in its releases and its maintenance.
 # The task of a measurement producer (``subagent_metrics.PRODUCERS``), the tree receipt's read of it. Any writer's row is
 # indexed, an older body's included; '' without a task; NULL for a body SQLite cannot read as JSON (NaN, Infinity),
 # which the receipt passes to Python (``swarm_receipt_sources._measurements``).
@@ -94,6 +98,11 @@ _CLAIM_UNPRICED = ("set_name='custody_refused' AND CASE WHEN json_valid(facts) T
 _CLAIM_COST_INDEXES = tuple(
     f"CREATE INDEX IF NOT EXISTS claim_cost_by_{axis} ON obligations({expression},{_CLAIM_WAVE},id) WHERE {_CLAIM_UNPRICED}"
     for axis, expression in (("task", _CLAIM_TASK), ("tree", _CLAIM_TREE)))
+# The held runs' stamps stand after the facts text in their rows: without an index of its own the body's tick walks
+# every held row's overflow pages to list them (``delegate_custody_current._held_listing``). ``state`` leads the key:
+# no SQLite uses the index for ``state=?`` without it.
+CUSTODY_HELD_STAMP_INDEX = ("CREATE INDEX IF NOT EXISTS custody_held_stamp ON custody_runs(state, run_id, write_seq, updated_at) "
+                            "WHERE state='held'")
 # A rollback's old writer still updates the index: derive from the enduring STARTED fact, not a new
 # writer column. Zero orders missing/corrupt observations separately; only explicit non-use is NULL.
 CUSTODY_START_ORDER = (
@@ -190,7 +199,7 @@ SCHEMA = ";\n".join([
       (("tasks", TASK_COLUMNS), ("custody_runs", CUSTODY_COLUMNS)) for name, kind in columns.items()),
     "ALTER TABLE obligations ADD COLUMN request_root_task_id TEXT",
     *INDEXES, INVALIDATE_CUSTODY, INVALIDATE_REQUEST, INVALIDATE_WORKSPACE, CUSTODY_START_INDEX,
-    CUSTODY_UNORDERED_INDEX, *CUSTODY_UNORDERED_TRIGGERS, *_CLAIM_COST_INDEXES,
+    CUSTODY_UNORDERED_INDEX, *CUSTODY_UNORDERED_TRIGGERS, *_CLAIM_COST_INDEXES, CUSTODY_HELD_STAMP_INDEX,
 ]) + ";\n"
 
 
@@ -213,6 +222,8 @@ def upgrade(txn, held: int, target: int) -> None:
     if held < CLAIM_COST_VERSION <= target:
         for sql in _CLAIM_COST_INDEXES:
             txn.conn.execute(sql)
+    if held < HELD_STAMP_VERSION <= target:
+        txn.conn.execute(CUSTODY_HELD_STAMP_INDEX)
 
 
 def _upgrade_projections(txn) -> None:

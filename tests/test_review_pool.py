@@ -240,12 +240,15 @@ def test_an_empty_pools_main_seat_sends_mains_binding_from_the_settings_the_pool
     beside it; the provider call carries all of it. Outside any task the route keys read the saved document
     too (``route_choice``): an environment Main beside a saved one is never the seat."""
     from ouroboros.settings_integrity import task_settings_scope
+    from tests._task_settings_helpers import save_role_choices
 
     _write(install, {"OPENAI_API_KEY": "sk-present-key", SUBAGENTS_SETTING: catalog,
                      "OUROBOROS_MODEL": "openai::gpt-5.6-sol", "USE_LOCAL_MAIN": local,
                      "OUROBOROS_MODEL_ACCOUNTS": {"main": "pin-7"},
                      "OUROBOROS_PROCESSING_PREFERENCE": "economy",
                      "OUROBOROS_MODEL_PROCESSING_PREFERENCES": {"main": "fast", "light": "standard"}})
+    choices = {"main": ("openai::gpt-5.6-sol", local)}
+    save_role_choices(choices)
     snapshot = _task_start()
     with clean_env.context() as patch:
         for key, value in {"OUROBOROS_MODEL": "openai::ambient-main", "USE_LOCAL_MAIN": str(not local),
@@ -256,9 +259,25 @@ def test_an_empty_pools_main_seat_sends_mains_binding_from_the_settings_the_pool
             [implicit] = rsc.review_pool_slots()
         [explicit] = rsc.review_pool_slots(dict(snapshot.settings))
         expected = ("openai::gpt-5.6-sol", "reviewer:main", "pin-7", "fast", local)
-        assert _sent(patch, implicit) == _sent(patch, explicit) == expected
+        assert _sent(patch, implicit) == expected
+        assert _sent(patch, explicit) == expected
         [ambient] = rsc.review_pool_slots()
         assert _sent(patch, ambient) == expected  # the saved slots, not the environment's copies beside them
+        if not local:
+            # A new Fast choice for the replacement key cannot authorize the already prepared seat.
+            save_role_choices(choices, OPENAI_API_KEY="sk-replacement-key")
+            assert _sent(patch, explicit)[3] == ""
+            [fresh] = rsc.review_pool_slots()
+            assert _sent(patch, fresh) == expected
+
+
+def test_catalog_reviewer_cannot_take_a_retired_fast_without_a_payer():
+    settings = {SUBAGENTS_SETTING: _roster(_row("critic", "openai::reader")),
+                "OUROBOROS_PROCESSING_PREFERENCE": "fast"}
+    [seat] = rsc.review_pool_slots(settings)
+    assert seat.processing_preference == ""
+    [main] = rsc.review_pool_slots({**settings, SUBAGENTS_SETTING: _roster(), "OUROBOROS_MODEL": "openai::reader"})
+    assert main.processing_preference == ""
 
 
 def test_captured_empty_processing_and_unspecified_processing_have_distinct_recovery_identities():

@@ -11,13 +11,14 @@ history (``maintenance``'s rule), and what a long-lived interpreter allocates fo
 So a pool worker (``JOBS_SINCE``) has ``held_view`` capture in a child that lives for that one read: the same
 ``capture_memory_view``, its frames down a pipe of its own (nothing the child prints can enter it), nothing on disk.
 The child takes its task's record, says it is born, and reads once it is told to: one byte, sent under the owner's
-Pause's own exclusion with the grant the task's own row carries (a sleeper's return reads through its job; a Pause
-pressed meanwhile leaves the job told nothing). One that cannot be born (it could not start, this process's modules changed on
-disk since it started, a nested capture, the owner's Pause standing over the task's tree: no process starts under
-it) leaves the capture to this process, named in the log and on the build's receipt. A child that was told to read
-and did not deliver the whole view loses the attempt (``ViewJobFailed``, with the child's own reason): nothing it
-sent is used and no second capture follows, since what killed it would meet this process next. The server's inline
-turns, tools and tests capture in their own process. Emergency Stop reaches the job through ``stop_jobs``, and from
+Pause's own exclusion with the grant the task's own row carries: a start is built before its loop takes that grant, so
+the return of a sleeper and of a resumed task read through their job while their fence still stands, and a Pause without
+such a grant, or a new one pressed meanwhile, leaves the job told nothing. One that was told nothing or cannot be born
+(it could not start, this process's own source changed on disk since it started) leaves the capture to this process,
+named in the log and on the build's receipt; a nested capture is this process's own from the start. A child that was told to read and did not deliver the whole view
+loses the attempt (``ViewJobFailed``, with the child's own reason): nothing it sent is used and no second capture
+follows, since what killed it would meet this process next. The server's inline turns, tools and tests capture in
+their own process. Emergency Stop reaches the job through ``stop_jobs``, and from
 then on this process neither starts a job nor captures itself; every other door ends the job with its worker's tree,
 and the job ends itself on every platform once its worker's end of the pipe is gone.
 """
@@ -61,12 +62,15 @@ def joined(framed: Iterable[Frame]) -> Iterator[str]:
     listed, elements, fields = None, 0, 0
     for name, text in framed:
         if name == listed and text is not None:
-            yield ("," if elements else "") + text
+            if elements:
+                yield ","
+            yield text  # itself, never a joined copy: one conversation can be most of the view
             elements += 1
             continue
         head = ("]" if listed is not None else "") + ("," if fields else "{") + json.dumps(name) + ":"
         listed, elements, fields = (name if text is None else None), 0, fields + 1
-        yield head + ("[" if text is None else text)
+        yield head
+        yield "[" if text is None else text
     yield ("]" if listed is not None else "") + ("}" if fields else "{}")
 
 
@@ -120,27 +124,22 @@ def view_sha256(snapshot: mv.MemoryViewSnapshot) -> str:
 
 
 def core_fingerprint(payload: dict, snapshot: Optional[mv.MemoryViewSnapshot]) -> str:
-    """sha256 of a context core's payload with the view's canonical JSON as its ``memory_view_json`` string ("" without
-    a view): the value ``json.dumps`` of that whole payload hashes to, the view passed through the string escape piece
-    by piece instead of built."""
-    hole = '"memory_view_json": '
-    head, tail = json.dumps({**payload, "memory_view_json": ""}, ensure_ascii=False, sort_keys=True).split(hole + '""')
-    digest = hashlib.sha256((head + hole + '"').encode("utf-8"))
-    for piece in joined(frames(snapshot)) if snapshot is not None else ():
-        digest.update(json.encoder.encode_basestring(piece)[1:-1].encode("utf-8"))
-    digest.update(('"' + tail).encode("utf-8"))
-    return digest.hexdigest()
+    """sha256 of a context core's payload with its view named by the view's own fingerprint ("" without a view), which
+    was taken as the view was parsed: writing a long history out once more is the largest memory of a start."""
+    named = {**payload, "memory_view_sha256": "" if snapshot is None else view_sha256(snapshot)}
+    return hashlib.sha256(json.dumps(named, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
 
 
 # --- the job ---------------------------------------------------------------------------------------
 
 JOBS_SINCE: Optional[float] = None  # when this pool worker began (``worker_process.worker_main``); None: no jobs here
-LAST_JOB: dict = {}  # the last job's own measures (its peak size, seconds), for the worker's report
+LAST_JOB: dict = {}  # this turn's job, once it ended: its peak size, seconds, processor seconds, for the worker's report
 _jobs: set = set()  # the jobs this process waits for now (a worker runs one task: one)
 _ENTRY = ("-m", "ouroboros.memory_view_job")  # the job's program, after its interpreter
 _EXIT_SEC = 5.0  # a job that delivered its whole view gets this long to exit by itself before its tree is ended
 _stopped = False  # Emergency Stop asked this process's jobs to end: from then on it reads nothing
 _turn_owner = ""  # the id of the row this worker was handed: its jobs' custody owner while that turn runs
+_turn_beat: Any = None  # sends that row's heartbeat now: called as its job ends, which frees the room charged for it
 
 
 class ViewJobFailed(RuntimeError):
@@ -175,19 +174,22 @@ def _published(proc: subprocess.Popen) -> None:
         request_process_tree_kill(proc)
 
 
-def bind_turn(task_id: Any) -> None:
+def bind_turn(task_id: Any, beat: Any = None) -> None:
     """A turn begins in this worker: ``task_id`` is the row it was handed, which the supervisor counts as living
-    (a retried Presence turn builds under another, physical id that no reaper knows)."""
-    global _turn_owner
-    _turn_owner = str(task_id or "")
+    (a retried Presence turn builds under another, physical id that no reaper knows); ``beat`` sends a heartbeat of
+    that row."""
+    global _turn_owner, _turn_beat
+    _turn_owner, _turn_beat = str(task_id or ""), beat
 
 
 def release_turn() -> None:
     """A pool worker's turn ended: the story a tool of that turn captured here (``memory_view.capture_story`` keeps the
     last one for reuse within a process) goes with it, and so does what only the turn's own cycles still hold (its
-    context, catalog copy and plan refer to each other; a build rests the collector). The server keeps its own."""
-    global _turn_owner
-    _turn_owner = ""
+    context, catalog copy and plan refer to each other; a build rests the collector). The server keeps its own. Its job
+    is forgotten: a beat of the next turn names a job only once that turn's own has ended."""
+    global _turn_owner, _turn_beat
+    _turn_owner, _turn_beat = "", None
+    LAST_JOB.clear()
     if JOBS_SINCE is not None:
         mv._STORIES.clear()
         gc.collect()
@@ -206,7 +208,7 @@ def _captured(root: Any, task: dict, spec: mv.ViewSpec, rendered: Optional[list]
 
 def held_view(root: Any, task: dict, spec: mv.ViewSpec, *, rendered: Optional[list] = None) -> mv.MemoryViewSnapshot:
     """The view a plan holds for ``spec``, captured once: by a job where this process starts them, else here."""
-    why = _here(root, task)
+    why = _here(root)
     if why is None:
         try:
             return _from_job(root, task, spec, rendered)
@@ -227,7 +229,7 @@ def held_view(root: Any, task: dict, spec: mv.ViewSpec, *, rendered: Optional[li
     return view
 
 
-def _here(root: Any, task: dict) -> Optional[str]:
+def _here(root: Any) -> Optional[str]:
     """Why this process captures itself ("": it is no pool worker, or the capture is nested in another's state and
     reads that state); None where a job may."""
     from ouroboros.chronicle_store import ChronicleStore
@@ -235,13 +237,15 @@ def _here(root: Any, task: dict) -> Optional[str]:
     if JOBS_SINCE is None or _stopped or ChronicleStore(root)._pinned() is not None:
         return ""
     for name, module in list(sys.modules.items()):
-        path = getattr(module, "__file__", None) if name.startswith(("ouroboros.", "supervisor.")) else None
+        # A skill's staged code is no source of the job's: it loads none (``extension_import_staging._module_key``).
+        core = name.startswith(("ouroboros.", "supervisor.")) and not name.startswith("ouroboros._extensions.")
+        path = getattr(module, "__file__", None) if core else None
         try:
             if path and os.stat(path).st_mtime > JOBS_SINCE:
                 return f"{name} changed on disk since this process started"
         except OSError:
             return f"{name} is no longer readable on disk"
-    return "the owner's Pause stands over its tree" if _paused(root, task) else None
+    return None
 
 
 def _member(root: Any, task: dict) -> Any:
@@ -252,18 +256,6 @@ def _member(root: Any, task: dict) -> Any:
     return SimpleNamespace(task_id=str(task.get("id") or ""), task_metadata=meta, drive_root=root,
                            root_task_id=str(task.get("root_task_id") or ""),
                            budget_drive_root=task.get("budget_drive_root"))
-
-
-def _paused(root: Any, task: dict) -> bool:
-    """Whether the owner's Pause stands over this task's tree, or cannot be read: a start built under it (a Resume's,
-    before its loop takes the grant) starts no process; its capture stays in the worker, as it always ran. A Pause
-    pressed after this look meets the job's command (``_from_job``: told to read under the Pause's own exclusion)."""
-    from ouroboros import owner_pause
-
-    try:
-        return bool(owner_pause.member_fence(_member(root, task)))
-    except Exception:
-        return True
 
 
 def _from_job(root: Any, task: dict, spec: mv.ViewSpec, rendered: Optional[list]) -> mv.MemoryViewSnapshot:
@@ -278,6 +270,7 @@ def _from_job(root: Any, task: dict, spec: mv.ViewSpec, rendered: Optional[list]
         request = json.dumps({"task": task, "spec": dataclasses.asdict(spec)}).encode("utf-8") + b"\n"
     except (TypeError, ValueError) as exc:
         raise _NotBorn("its task record is not plain data") from exc
+    LAST_JOB.clear()  # while this one runs, no beat says that it ended
     repo, started = pathlib.Path(__file__).resolve().parents[1], time.monotonic()
     env = runtime_environ()  # this task's settings, as the capture here would read them
     env.update(PYTHONDONTWRITEBYTECODE="1", PYTHONPATH=str(repo), **lifeline_parent_env())
@@ -345,9 +338,11 @@ def _from_job(root: Any, task: dict, spec: mv.ViewSpec, rendered: Optional[list]
     if rendered is not None:
         rendered[:] = head["rendered"]
     context_timing.join_window(head["window"])
-    LAST_JOB.clear()
-    LAST_JOB.update(peak_bytes=ended.get("peak_bytes"), seconds=round(time.monotonic() - started, 3))
+    LAST_JOB.update(peak_bytes=ended.get("peak_bytes"), seconds=round(time.monotonic() - started, 3),
+                    cpu_seconds=ended.get("cpu_seconds"))  # far under ``seconds``: it waited, for a processor or the disk
     object.__setattr__(view, "_job", dict(LAST_JOB))  # for this build's receipt (``context._record_memory_view``)
+    if _turn_beat is not None:  # now, not at the next tick: many a helper has made its first Main call by then
+        _turn_beat()
     return view
 
 
@@ -384,7 +379,9 @@ def main() -> None:
     """The job: ``python -m ouroboros.memory_view_job <custody session> <data root> <held|none>``."""
     out = os.fdopen(os.dup(1), "wb")  # the protocol's own descriptor
     os.dup2(2, 1)  # whatever anything prints to stdout is a diagnostic, never a frame
-    from ouroboros import context_timing, store, store_bindings
+    from ouroboros import context_timing, platform_darwin_abi, store, store_bindings
+
+    platform_darwin_abi.go_before_ordinary_work(platform_darwin_abi.BEHIND_THE_SERVER)  # beside the worker that waits
     from ouroboros.process_custody import adopt_session_id, start_parent_lifeline
     from ouroboros.observability import SecretRedactingLogFilter
     from ouroboros.process_logging import utc_log_formatter
@@ -418,18 +415,23 @@ def main() -> None:
     request, rendered = json.loads(request), []
     def sent(snapshot: mv.MemoryViewSnapshot) -> Iterator[Frame]:
         for name, text in frames(snapshot):
-            out.write(name.encode("ascii") + (b"" if text is None else b"\t" + text.encode("utf-8")) + b"\n")
+            # Encoded before any of it is written: a text that has no bytes is named by its failure, not by a cut frame.
+            out.writelines((name.encode("ascii"), *((b"\t", text.encode("utf-8")) if text is not None else ()), b"\n"))
             yield name, text
 
     try:
         with context_timing.collector_rests(), context_timing.measured_sections():
-            snapshot = _captured(root, request["task"], mv.ViewSpec(**request["spec"]), rendered)
+            spec = mv.ViewSpec(**request["spec"])
+            if spec.other_conversations and sys.platform == "darwin":
+                context_timing.timed("memory_view.index_ahead", _index_ahead, root)
+            snapshot = _captured(root, request["task"], spec, rendered)
             window = context_timing.section_spans()
         line(b"H", {"sequence": snapshot.chronicle_sequence, "rendered": rendered, "window": window})
         digest = hashlib.sha256()
         for piece in joined(sent(snapshot)):
             digest.update(piece.encode("utf-8"))
-        line(b"Z", {"sha256": digest.hexdigest(), "peak_bytes": _own_peak()})
+        line(b"Z", {"sha256": digest.hexdigest(), "peak_bytes": _own_peak(),
+                    "cpu_seconds": round(time.process_time(), 3)})
     except BaseException as exc:  # its own failure, in the read or the sending, named to its worker
         out.write(b"\n")  # ends a frame it may have been cut in
         line(b"X", {"error": f"{type(exc).__name__}: {exc}"[:500]})
@@ -437,6 +439,24 @@ def main() -> None:
         raise
     out.flush()
     os._exit(0)  # its view is sent and nothing is owed: a large heap is not torn down object by object
+
+
+def _index_ahead(root: Any) -> None:
+    """macOS: a view of all rooms reads most of the chronicle's index, a page here and a page there, and the system can
+    drop the pages of a file nobody holds open once other programs open many files. So the job first reads the whole
+    index once, in order, and holds it open for its life; the capture then finds the pages in memory. The descriptor is
+    never closed: closing one would drop the locks SQLite takes on the same file in this process. The capture needs none
+    of it: where there is no index yet, or it cannot be read, the capture goes on as it always did."""
+    from ouroboros.chronicle_store import ChronicleStore
+
+    try:
+        held, piece = os.open(ChronicleStore(root).index_path, os.O_RDONLY), bytearray(1 << 20)
+        while os.readv(held, [piece]):
+            pass
+    except FileNotFoundError:  # nothing was ever written, or the capture will make it
+        pass
+    except OSError as exc:
+        log.warning("The chronicle's index was not read ahead: %s", exc)
 
 
 def _end_with_worker() -> None:

@@ -14,6 +14,11 @@ NOT_PERFORMED by coupling → FAIL → PASS).
 Q25-A ordering stays: every seat is PREPARED (packet fit-checked, briefs built)
 before any seat is dispatched, so a deterministic assembly failure spends $0;
 money admission prices the whole wave before the first paid call.
+
+There is no second round in which reviewers see each other's answers: a majority could erase the one voice that saw
+the defect. Reopen this only if the records show that lone critical findings keep blocking work, that defects appear
+only in talk, or that false critical findings are the main cost; then try one cross-check in which only whoever raised
+a finding may withdraw it.
 """
 from __future__ import annotations
 

@@ -2,12 +2,14 @@
 
 import inspect
 import pathlib
+import re
 import tempfile
 
 import ouroboros.loop as loop_mod
 from ouroboros.tool_capabilities import CORE_TOOL_NAMES
-from ouroboros.tool_policy import initial_tool_schemas, list_non_core_tools
+from ouroboros.tool_policy import initial_tool_schemas
 from ouroboros.tools.registry import ToolRegistry
+from ouroboros.tools.tool_discovery import list_available_tools
 
 
 def _build_registry() -> ToolRegistry:
@@ -32,12 +34,15 @@ def test_initial_tool_schemas_include_standing_and_meta_tools():
     assert {"send_photo", "send_links"} <= all_names  # still permitted & callable via call_tool
 
 
-def test_non_core_listing_excludes_standing_and_lists_cold_tools():
+def test_the_catalog_marks_every_standing_tool_loaded_and_every_cold_one_not():
     registry = _build_registry()
-    names = {entry["name"] for entry in list_non_core_tools(registry)}
-    assert "send_user_message" not in names
-    assert "read_file" not in names
-    assert {"send_photo", "send_links", "plan_task"} <= names
+    started = initial_tool_schemas(registry)
+    listed = list_available_tools(registry, registry._ctx, started, namespace="builtin")
+    rows = {state: set(re.findall(rf"^- (\S+) \[{state}\]", listed, re.MULTILINE)) for state in ("loaded", "not loaded")}
+    names = {schema["function"]["name"] for schema in started}
+    assert rows == {"loaded": names, "not loaded": {s["function"]["name"] for s in registry.schemas()} - names}
+    assert {"send_user_message", "read_file"} <= rows["loaded"]
+    assert {"send_photo", "send_links", "plan_task"} <= rows["not loaded"]
 
 
 def test_loop_bootstraps_from_tool_policy():
@@ -136,13 +141,13 @@ def test_live_extension_tools_default_on_demand_and_pin_via_setting(monkeypatch)
         }
     monkeypatch.setattr(extension_loader, "is_extension_live", lambda *_a, **_k: True)
     try:
-        initial_names = {schema["function"]["name"] for schema in initial_tool_schemas(registry)}
-        non_core_names = {entry["name"] for entry in list_non_core_tools(registry)}
-        assert tool_name not in initial_names
-        assert tool_name in non_core_names
+        started = initial_tool_schemas(registry)
+        assert tool_name not in {schema["function"]["name"] for schema in started}
+        assert f"- {tool_name} [not loaded]" in list_available_tools(registry, registry._ctx, started, "weather")
         monkeypatch.setenv("OUROBOROS_STANDING_TOOLS", "weather")
-        pinned_names = {schema["function"]["name"] for schema in initial_tool_schemas(registry)}
-        assert tool_name in pinned_names
+        pinned = initial_tool_schemas(registry)
+        assert tool_name in {schema["function"]["name"] for schema in pinned}
+        assert f"- {tool_name} [loaded]" in list_available_tools(registry, registry._ctx, pinned, "weather")
     finally:
         with extension_loader._lock:
             extension_loader._tools.pop(tool_name, None)

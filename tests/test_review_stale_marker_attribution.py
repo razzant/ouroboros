@@ -627,6 +627,74 @@ def test_a_checkouts_own_marker_does_not_erase_an_ambiguous_one_still_owed_elsew
         "stale", "task-shell", "")
 
 
+def _mutate_unscoped(drive):
+    """A mutation whose checkout is not known: its marker applies to every checkout."""
+    invalidate_advisory_after_mutation(drive, mutation_root=None, changed_paths=[],
+                                       source_tool="run_shell", mutating_task_id="task-shell")
+
+
+def test_two_edits_of_one_clock_tick_name_the_first_after_each_checkouts_look(tmp_path, monkeypatch):
+    """A coarse clock can give both edits after the looks one time (#5125). B's own marker is not written once an
+    unscoped one covers B's look, so if both are held B's came first; for A the unscoped one is first either way."""
+    from ouroboros import review_state
+
+    drive, tick = _drive(tmp_path), "2099-01-01T00:00:00+00:00"
+    a, b = _checkout(tmp_path, "a"), _checkout(tmp_path, "b")
+    _fresh(drive, a, b)  # the order of markers needs no Git tree
+    monkeypatch.setattr(review_state, "_utc_now", lambda: tick)
+    own, unscoped = ("task-b", make_repo_key(b), tick), ("task-shell", "", tick)
+
+    def saved():
+        raw = json.loads((drive / "state" / "advisory_review.json").read_text(encoding="utf-8"))
+        return [(raw["last_stale_task_id"], raw["last_stale_repo_key"], raw["last_stale_from_edit_ts"]),
+                *((row["task_id"], key, row["ts"]) for key, row in raw.get("earlier_stale_markers", {}).items())]
+
+    def named(repo):
+        status = _status(drive, repo, "task-reader")
+        return status["stale_task_id"], status["stale_repo_key"], status["stale_from_edit_ts"]
+
+    _edit_through_the_tool_path(drive, b, "task-b", changed=["tracked.py"])
+    _mutate_unscoped(drive)
+    assert saved() == [unscoped, own]
+    assert (named(b), named(a)) == (own, unscoped)
+
+    update_state(drive, lambda state: state.on_successful_commit())  # clears the markers; both looks stay
+    _mutate_unscoped(drive)
+    _edit_through_the_tool_path(drive, b, "task-b", changed=["tracked.py"])
+    assert saved() == [unscoped]
+    assert (named(b), named(a)) == (unscoped, unscoped)
+
+
+def test_an_unscoped_marker_held_second_never_precedes_a_checkouts_own_of_its_tick(tmp_path, monkeypatch):
+    """An unscoped marker from before the looks keeps its scope's first place, so one written in B's tick while no look
+    can be read is held behind it (``then``), ahead of B's own. B's edit still came first; A reads the held one."""
+    from ouroboros import review_state
+
+    drive, a, b = _drive(tmp_path), _checkout(tmp_path, "a"), _checkout(tmp_path, "b")
+    _fresh(drive, a, b)
+    clock, key_b = ["2099-01-01T00:00:00+00:00"], make_repo_key(b)
+    monkeypatch.setattr(review_state, "_utc_now", lambda: clock[0])
+    update_state(drive, lambda state: state.mark_look_stale(
+        "2026-01-01T00:00:00+00:00", reason_ts="2026-01-01T00:00:01+00:00", reason="an old edit",
+        stale_task_id="task-old"))
+    _mutate(drive, b, "task-b", "x = 2\n")
+    heads = drive / "state" / "review_ledger" / "preflight_heads.json"
+    readable = heads.read_bytes()
+    heads.write_text("{broken", encoding="utf-8")
+    _mutate_unscoped(drive)
+    clock[0] = "2099-01-01T00:00:01+00:00"
+    _mutate(drive, _checkout(tmp_path, "c"), "task-c", "x = 4\n")  # displaces the unscoped one
+    heads.write_bytes(readable)
+
+    held = load_state(drive).earlier_stale_markers
+    assert [(key, row["task_id"], row.get("then", {}).get("task_id")) for key, row in held.items()] == [
+        ("", "task-old", "task-shell"), (key_b, "task-b", None)]
+    assert held[""]["then"]["ts"] == held[key_b]["ts"]
+    for repo, first in ((b, ("task-b", key_b)), (a, ("task-shell", ""))):
+        status = _status(drive, repo, "task-reader")
+        assert (status["stale_task_id"], status["stale_repo_key"]) == first, repo
+
+
 def test_a_single_checkout_keeps_the_legacy_file_and_a_legacy_marker_is_displaced(tmp_path):
     drive, a, b, c = _looked_at(tmp_path, "a", "b", "c")
     path = drive / "state" / "advisory_review.json"

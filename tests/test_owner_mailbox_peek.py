@@ -159,6 +159,72 @@ def test_failed_or_incomplete_read_is_never_a_cached_empty_result(tmp_path, monk
         assert len(calls) > previous
 
 
+@pytest.mark.parametrize("transient", [True, False], ids=["failed-drain", "deliberately-unread"])
+def test_round_redial_retries_a_failed_mail_drain_but_not_intentionally_unread_mail(tmp_path, monkeypatch, transient):
+    from ouroboros import loop
+    from ouroboros.model_slots import MODEL_ACCOUNTS_KEY
+    from tests.test_unknown_fallback_first import PRIMARY, REACHED, _death, _redial_clock, _RouteLLM, _run
+
+    data = tmp_path / "data"
+    monkeypatch.setenv("OUROBOROS_DATA_DIR", str(data))
+    monkeypatch.setenv("OUROBOROS_SETTINGS_PATH", str(data / "settings.json"))
+    monkeypatch.setenv("TOTAL_BUDGET", "100")
+    monkeypatch.setenv("OUROBOROS_TASK_REVIEW_MODE", "off")
+    monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", "")
+    monkeypatch.delenv("USE_LOCAL_FALLBACK", raising=False)
+    monkeypatch.delenv(MODEL_ACCOUNTS_KEY, raising=False)
+    monkeypatch.setattr(loop, "_rebind_context_fit_plan", lambda plan, *_a, **_kw: (plan, "max"))
+    monkeypatch.setattr(loop_transport, "upstream_transport_reachable", lambda *_a, **_kw: REACHED)
+    (data / "state").mkdir(parents=True)
+
+    task = "t-1a"
+    path = mailbox._mailbox_path(tmp_path, task)
+    llm = _RouteLLM(data, **{PRIMARY: [_death]})
+    words = "Use the corrected owner's instruction."
+    original_read, original_drain = Path.read_text, loop._drain_incoming_messages
+    delivered_drains, faults = [], []
+
+    def drain(*args, **kwargs):
+        if not path.exists():
+            return original_drain(*args, **kwargs)
+        before_redial = len(llm.sent) == 1
+        if before_redial:
+            delivered_drains.append(loop_transport.time.monotonic())
+        with monkeypatch.context() as patch:
+            if transient and before_redial and not faults:
+                def read(file, *a, **kw):
+                    if file == path and not faults:
+                        faults.append(file)
+                        raise PermissionError("injected error on delivery, after the positive peek")
+                    return original_read(file, *a, **kw)
+                patch.setattr(Path, "read_text", read)
+            elif not transient:  # real drain leaves carried mail unread across this fence
+                patch.setattr(kwargs["owner_ctx"], "_task_acceptance_sealed_fence_token", "sealed", raising=False)
+            return original_drain(*args, **kwargs)
+
+    def arrive(now, seconds):
+        if path.exists():
+            return min(1.0, seconds)  # let the restarted wait poll the same snapshot
+        assert now == 0 and seconds >= 1
+        if transient:
+            assert mailbox.write_owner_message(tmp_path, words, task, msg_id="letter")
+        else:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("malformed\n" + json.dumps({"msg_id": "letter", "kind": "relay_entry", "text": words,
+                                                         "host_carried": {"recorded": True}}) + "\n", encoding="utf-8")
+        return 1.0
+
+    monkeypatch.setattr(loop, "_drain_incoming_messages", drain)
+    sent_at, _ = _redial_clock(monkeypatch, llm, during_sleep=arrive)
+    text, _, _, registry = _run(tmp_path, llm)
+    assert text == f"answer from {PRIMARY}"
+    assert sent_at == ([0, 1] if transient else [0, 4])
+    assert [at for at in delivered_drains if at < 4] == ([1, 1] if transient else [1])
+    assert faults == ([path] if transient else [])
+    assert any(words in str(row.get("content")) for row in llm.sent[-1][1]) is transient
+    assert ("letter" in registry._ctx._loop_mailbox_seen_ids) is transient
+
+
 def test_stat_error_does_not_make_fail_soft_empty_sticky(tmp_path, monkeypatch):
     path, ack = acknowledged_history(tmp_path, 2)
     original = Path.stat
@@ -242,6 +308,7 @@ def test_a_torn_row_keeps_its_bytes_and_the_next_rows_stay_whole_and_reach_the_d
         return real(fd, data, path)
 
     monkeypatch.setattr(utils, "_write_fd_fully", tear_inside_a_character)
+    monkeypatch.setattr(utils, "_blank_half_row", lambda *_args: None)  # a power cut: nobody is left to blank it
 
     def place(msg_id):
         return mailbox.write_task_message(tmp_path, words, "worker", source_task_id="s", provenance="place_event", msg_id=msg_id,

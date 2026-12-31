@@ -1,4 +1,6 @@
-"""Mind lifecycle requests use the same owners as the owner's buttons."""
+"""Carries out the mind's pause_task, resume_task and continue_task as the owner's buttons do.
+
+Mind lifecycle requests use the same owners as the owner's buttons."""
 
 import json
 
@@ -19,13 +21,16 @@ def _apply(evt: dict) -> dict:
         return {"ok": False, "error": "self_pause_refused"}
     if action == "switch_model":
         from ouroboros.owner_model import request, ModelActRefused
+        from ouroboros.settings_tier_boot import CODE, ProcessingUpdatePending
 
         if actor != task_id:
             return {"ok": False, "error": "model_actor_mismatch"}
+        source = evt.get("cited_source") if evt.get("cited_source") in ("owner_press", "mind") else "owner_words"
         try:
             return request(task_id, {"request_id": nonce, "action": "set", "model": evt["model"],
-                                     "use_local": bool(evt.get("use_local")), "cited": evt["cited"]},
-                           source="owner_press" if evt.get("cited_source") == "owner_press" else "owner_words")
+                                     "use_local": bool(evt.get("use_local")), "cited": evt["cited"]}, source=source)
+        except ProcessingUpdatePending as exc:
+            return {"ok": False, "error": CODE, "saved": False, "detail": str(exc)}
         except ModelActRefused as exc:
             return {"ok": False, "error": exc.code}
     reason = str(evt.get("reason") or "")
@@ -40,8 +45,9 @@ def _apply(evt: dict) -> dict:
             return {"ok": False, "error": "invalid_panic_selection"}
         with mind_control(actor, reason):
             return resume_chosen(task_id, actor, str(evt.get("chosen_hold") or ""))
+    asked: dict = {}  # the Pause a general Resume looked at: the one it may lift
     with mind_control(actor, reason), accepting_unknown(named, reason), list_row(listed):
-        if action == "resume_task" and evt.get("general") and (kept := _kept_pause(task_id)):
+        if action == "resume_task" and evt.get("general") and (kept := _kept_pause(task_id, asked)):
             from ouroboros.work_stop import resume_outcome
 
             return resume_outcome(kept)
@@ -50,7 +56,7 @@ def _apply(evt: dict) -> dict:
             return request_owner_pause(task_id, request_id=nonce,
                                        by={"actor": "ouroboros", "text": reason.strip(), "at": utc_now_iso()})
         if action == "resume_task":
-            return resume_budget_paused_task(task_id)
+            return resume_budget_paused_task(task_id, asked=asked)
         if action == "continue_task":
             return admit_continuation(task_id, action_nonce=nonce)
     return {"ok": False, "error": "unknown_mind_control"}
@@ -82,14 +88,15 @@ def _sender_stopped(actor: str) -> dict | None:
     return {"ok": False, "error": "sender_stopped"} if stopped else None
 
 
-def _kept_pause(task_id: str) -> dict | None:
+def _kept_pause(task_id: str, asked: dict | None = None) -> dict | None:
     """The refusal a general (list) Resume owes ``task_id``, else ``None`` (the single door decides). Read where
     the single door and the owner's Pause read: the row in RUNNING or PENDING, its storage root (``_root_drive``),
     its result strictly, the fence of its tree (its logical root's for a retry attempt). In order: a stop the mind
     may not release (Panic first); a row whose root cannot be told, or a non-root (its root selects its children,
     owner Q9); a closed fence whose CREATING press was not Ouroboros's (``control_actor.creating_author``): the
     owner's (``owner_paused_by_name``) or one that declared nobody (``pause_author_unknown``, often the owner's own
-    from before the window declared him). A later press filling in an author never makes it Ouroboros's."""
+    from before the window declared him). A later press filling in an author never makes it Ouroboros's. ``asked``
+    receives the fence it read, by record (``owner_pause.asked_pause``)."""
     from ouroboros.control_actor import control_actor, creating_author, observed_control_stop
     from ouroboros.owner_pause import fence_closed, read_fence
     from ouroboros.task_results import load_task_result, resolve_task_lineage
@@ -113,9 +120,12 @@ def _kept_pause(task_id: str) -> dict | None:
             "metadata", "root_task_id", "parent_task_id", "delegation_role", "original_task_id", "timeout_retry_from")})
         if not lineage["is_root_task"]:
             return {"ok": False, "error": "not_a_root_task", "root_task_id": lineage["root_task_id"]}
-        fence = read_fence(drive, lineage["root_task_id"] if lineage["is_retry_root_attempt"] else task_id)
+        tree = lineage["root_task_id"] if lineage["is_retry_root_attempt"] else task_id
+        fence = read_fence(drive, tree)
     except Exception:
         return {"ok": False, "error": "task_result_unreadable"}
+    if asked is not None:
+        asked[drive, tree] = fence
     actor = creating_author(fence)["actor"] if fence_closed(fence) else "ouroboros"
     if actor != "ouroboros":
         return {"ok": False, "error": "owner_paused_by_name" if actor == "owner" else "pause_author_unknown",

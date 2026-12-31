@@ -6,12 +6,14 @@ Descriptive, not runtime validation. The frozen census
 """
 from __future__ import annotations
 
-from typing import Any, Dict, List, Literal, Optional
+from typing import Any, Dict, List, Literal, Optional, Union
 
 try:  # Python 3.11+
     from typing import NotRequired, TypedDict  # type: ignore[attr-defined]
 except ImportError:  # pragma: no cover - CI supports Python 3.10.
     from typing_extensions import NotRequired, TypedDict  # type: ignore[assignment]
+
+from ouroboros.cost_projection import CostPresentation
 
 
 class ChatModelRoute(TypedDict):
@@ -40,6 +42,7 @@ class RecipientConfirmation(TypedDict, total=False):
     fingerprint: str
     checker: Literal["keep", "send"]
     engine: str
+    media_scope: Literal["main", "vision", "main_chat", "room", "work"]
 
 
 class RecipientRoute(TypedDict):
@@ -55,6 +58,7 @@ class RecipientRoute(TypedDict):
     room: NotRequired[str]
     room_name: NotRequired[str]
     rooms_following: NotRequired[List[str]]  # Main's scope: the rooms that follow Main now
+    media: NotRequired[bool]  # this confirmation adds (true) or removes (false) the media extension
 
 
 class RecipientEngine(TypedDict):
@@ -118,13 +122,23 @@ class CitedModelWords(TypedDict):
 
 # A work's primary route and whose choice it is.
 class WorkPrimaryRoute(ChatModelRoute):
-    basis: str  # main | a role it follows | room | owner | owner_words | owner_press | mind | fallback | place | circle | presence.
+    basis: str  # Followed role | room | owner | owner_words | owner_press | mind | fallback | place | circle | presence | rules | unknown (legacy departure).
+    # Only an undecided rules projection carries an empty model; then use_local has no route to qualify.
     cited: NotRequired[CitedModelWords]
     copied: NotRequired[Literal[True]]  # ``room`` only: the model the room started with, never chosen there by its owner
+    own: NotRequired[Literal[True]]  # ``mind`` only: the work's own model by Ouroboros's decision, no passing switch
 
 
 class WorkPendingRoute(ChatModelRoute):
     """The next route's scope, when known separately from the acting route's."""
+
+    basis: NotRequired[str]
+    cited: NotRequired[CitedModelWords]
+    own: NotRequired[Literal[True]]
+
+
+class WorkRetryRoute(ChatModelRoute):
+    """Return and Wait's destination. A followed role moves with Settings. A wait_card choice stays fixed."""
 
     basis: NotRequired[str]
 
@@ -139,6 +153,7 @@ class WorkLead(WorkPrimaryRoute):
     since: NotRequired[str]  # an ISO instant in UTC.
     cause: NotRequired[str]  # a short code or phrase: `switch_model`, a failure's code, `configured fallback`.
     pending: NotRequired[WorkPendingRoute]
+    retry_target: NotRequired[WorkRetryRoute]  # Return/Wait destination when its route or scope differs from primary.
 
 
 ProcessingTier = Literal["", "standard", "fast", "economy", "ultrafast"]  # '' = no tier of its own: the default resolution
@@ -173,10 +188,11 @@ class WorkProcessing(TypedDict):
     last: NotRequired[ProcessingReceipt]
     # A tier the work carries for one confirmed destination (the Main chat's Ultrafast). ``bound``: its calls go
     # there, so ``choice`` is that tier for them alone (its helpers and calls elsewhere take the default resolution).
-    # ``withheld``: its calls go to another model or profile, or (Auto, an API connection) that confirmation no
-    # longer stands in the chat: ``choice`` is '' and they take the default resolution.
+    # ``withheld``: the saved tier lacks matching payment or destination evidence on this route.
+    # Its ``choice`` is '' and calls take the default resolution.
     bound: NotRequired[Literal[True]]
     withheld: NotRequired[ProcessingTier]
+    processing_target: NotRequired[str]  # opaque token for a new card act on the shown route
     # ``task_attempt``: the physical attempt these facts are of, whenever the host knows it (``captured_task_attempt``:
     # a first direct turn's 0, never its queue's 1), as its ending names it; ``standard_retry``: that attempt's provider
     # answered the host's Standard resend (``terminal_projection.mark_standard_retry``).
@@ -189,6 +205,24 @@ class WorkLeadFields(TypedDict):
     processing: NotRequired[WorkProcessing]
 
 
+class TaskModelCondition(ChatModelRoute):
+    """The work's primary and recorded tier. Null means no act or no recorded attempt, never any value."""
+
+    task_attempt: Optional[int]
+    model_request_id: Optional[str]
+    processing_request_id: Optional[str]
+    source: Literal["default", "room", "owner"]
+    tier: ProcessingTier
+    chosen_on: NotRequired[Optional[List[Union[str, bool]]]]  # null if absent, [] if explicitly unknown
+
+
+class TaskFallbackCondition(ChatModelRoute):
+    """The fallback on the card, including its chain row when published. Return and Wait also name the target."""
+
+    role: NotRequired[str]
+    primary: NotRequired[WorkRetryRoute]
+
+
 # One act on a work's model (POST /api/tasks/{task_id}/model): `set` gives it a model, `follow` returns
 # it to Main; `return`, `wait` and `keep` leave a fallback; `processing` sets its own tier from its next
 # call ('' = Default).
@@ -198,15 +232,29 @@ class TaskModelRequest(TypedDict):
     model: NotRequired[str]  # `set` only.
     use_local: NotRequired[bool]  # `set` only.
     processing: NotRequired[ProcessingTier]  # action ``processing`` only: the work's own tier from its next call
-    recipient_confirmation: NotRequired[RecipientConfirmation]  # ``set`` on a server engine: the owner's answer
+    recipient_confirmation: NotRequired[RecipientConfirmation]  # set or keep on a server engine
+    if_fallback: NotRequired[TaskFallbackCondition]  # keep, return or wait, unchanged on confirmation and retry
+    if_current: NotRequired[TaskModelCondition]  # bulk set, follow or processing, on active work
+    if_target: NotRequired[str]  # processing_target of the displayed lead, or of the primary with if_current
+    bind_existing: NotRequired[Literal[True]]  # conditional proof of a previous local subscription Fast
+    restore_source: NotRequired[Literal["default", "room", "owner"]]  # conditional processing only, also at rest
 
 
 class TaskModelResponse(TypedDict):
     ok: Literal[True]
     task_id: str
-    applied: Literal["next_step", "at_start"]  # a running work switches at its next step, a queued one starts on it.
+    applied: Literal["next_step", "at_start", "on_continue"]  # on_continue leaves the ended attempt unchanged
     lead: NotRequired[WorkLead]  # every model act
     processing: NotRequired[WorkProcessing]  # a tier act
+
+
+class TaskModelSuccessor(TypedDict):
+    """A matching Continue admission already took the decision. Check the successor separately."""
+
+    error: str
+    task_id: str
+    reason_code: Literal["already_continued"]
+    successor_task_id: str
 
 
 class TaskModelRecipientRefusal(TypedDict):
@@ -221,9 +269,11 @@ class TaskModelRecipientRefusal(TypedDict):
 class ChatModelChoice(TypedDict):
     """A room follows Main or chooses a route; a reference is never the same model pinned."""
 
-    kind: Literal["main", "model"]
+    kind: Literal["main", "model", "rules"]
     model: NotRequired[str]  # kind ``model`` only: the raw route, its source included
     use_local: NotRequired[bool]  # kind ``model`` only
+    fallback: NotRequired[Dict[str, Any]]  # saved ordinary choice on a Rules room; never supplied by a writer's caller
+    fallback_copied: NotRequired[bool]
 
 
 class MainChatChoice(TypedDict):
@@ -233,9 +283,9 @@ class MainChatChoice(TypedDict):
 
     model_choice: ChatModelChoice
     processing_choice: ProcessingTier
-    # A saved Ultrafast that is not in force: new work here now runs on another model or profile than the one it was
-    # confirmed for (a change no settings write made). New work takes Default until Ultrafast is chosen again.
-    processing_withheld: NotRequired[Literal["ultrafast"]]
+    # A saved acceleration without matching proof on the current destination. New work takes Default.
+    processing_withheld: NotRequired[Literal["fast", "ultrafast"]]
+    processing_target: NotRequired[str]
 
 
 class MainBindingConditions(TypedDict):
@@ -263,6 +313,105 @@ class OwnerChatModelRequest(ChatModelChoice):
     project_id: NotRequired[str]
     scope: NotRequired[Literal["main_chat"]]  # the Main chat's own choice; never beside project_id
     recipient_confirmation: NotRequired[RecipientConfirmation]
+    routing_revision: NotRequired[str]  # state.model_routing.revision when selecting Rules
+
+
+class ModelRoutingToolBinding(ChatModelRoute):
+    reads: List[Literal["conversation", "decisions", "attachments", "memory"]]
+
+
+class ModelRoutingOption(ChatModelRoute):
+    id: str
+    name: str
+
+
+class ModelRoutingPolicy(TypedDict):
+    router: str
+    rules: str
+    evaluator: ChatModelRoute
+    options: List[ModelRoutingOption]
+    default: str
+    reads: List[Literal["conversation", "decisions", "attachments", "memory"]]
+
+
+class ModelRouterEntry(TypedDict):
+    id: str
+    title: str
+    description: str
+    available: bool
+    reason: str
+
+
+class PluginModelToolEntry(TypedDict):
+    skill: str
+    title: str
+
+
+class ModelRoutingSettings(TypedDict):
+    routers: List[ModelRouterEntry]
+    tools: List[PluginModelToolEntry]
+    policy: Optional[ModelRoutingPolicy]
+    tool_models: Dict[str, ModelRoutingToolBinding]
+    revision: str
+    needs_confirmation: bool
+    policy_needs_confirmation: bool
+    tool_needs_confirmation: List[str]
+
+
+class ModelRoutingSettingsRequest(TypedDict):
+    if_unchanged: str
+    policy: NotRequired[Optional[ModelRoutingPolicy]]
+    tool_models: NotRequired[Dict[str, ModelRoutingToolBinding]]
+    recipient_confirmation: NotRequired[RecipientConfirmation]
+
+
+class ModelRoutingSettingsResponse(TypedDict):
+    model_routing: ModelRoutingSettings
+
+
+class ModelRoutingRecipientData(TypedDict):
+    scope: Literal["router", "lead", "plugin_tool"]
+    role: str
+    model: str
+    carries: str
+    skill: NotRequired[str]
+    option: NotRequired[str]
+
+
+class ModelRoutingRecipient(TypedDict):
+    """A model destination and what it receives; server engines carry the identity of RecipientEngine."""
+
+    label: str
+    source: str
+    sends: List[ModelRoutingRecipientData]
+    engine: NotRequired[str]
+    ssh_host: NotRequired[str]
+    engine_home: NotRequired[str]
+    store: NotRequired[str]
+    principal: NotRequired[str]
+
+
+class ModelRoutingRecipientsPreview(TypedDict):
+    recipients: List[ModelRoutingRecipient]
+    needed: bool
+    fingerprint: str
+
+
+class ModelRoutingSettingsRefusal(TypedDict):
+    error: str
+    saved: Optional[bool]
+    code: NotRequired[str]
+    recipients: NotRequired[ModelRoutingRecipientsPreview]
+
+
+class ModelRoutingResult(TypedDict):
+    status: Literal["selected", "default", "unavailable"]
+    model: str  # approved opening route, or empty; execution evidence remains separate
+    reason: str  # owner detail for this work's own routing decision
+
+
+class ModelRoutingResultFields(TypedDict, total=False):
+    model_routing_result: NotRequired[ModelRoutingResult]
 
 
 class OwnerChatModelResponse(TypedDict):
@@ -273,6 +422,9 @@ class OwnerChatModelResponse(TypedDict):
     choice_token: str  # the saved choice as one word: ``ChatInbound.new_work`` names it
     processing_choice: NotRequired[ProcessingTier]
     processing_choice_copied: NotRequired[bool]
+    processing_withheld: NotRequired[Literal["fast", "ultrafast"]]
+    processing_target: NotRequired[str]
+    media_recipients: NotRequired[Dict[str, str]]  # the saved own model's word, as ``GET /api/state`` spells it
 
 
 class ConfirmedChatUltrafast(TypedDict):
@@ -297,6 +449,7 @@ class OwnerChatProcessingRequest(TypedDict):
     project_id: NotRequired[str]
     scope: NotRequired[Literal["main_chat"]]  # the Main chat's own tier; never beside project_id
     confirmed: NotRequired[ConfirmedChatUltrafast]
+    if_target: NotRequired[str]
 
 
 class OwnerChatProcessingResponse(TypedDict):
@@ -304,6 +457,8 @@ class OwnerChatProcessingResponse(TypedDict):
     project_id: str  # '' for the Main chat.
     processing_choice: ProcessingTier
     previous_processing_choice: ProcessingTier
+    processing_withheld: NotRequired[Literal["fast", "ultrafast"]]
+    processing_target: NotRequired[str]
 
 
 class WorkReason(TypedDict):
@@ -403,6 +558,27 @@ class TaskCancelRequest(TypedDict, total=False):
     close_expired: str  # only with stop_policy="close_expired", no cascade or Stop action id
 
 
+class WindowPreviewGuideRequest(TypedDict):
+    op: Literal["guide"]
+    seq: int
+
+
+class WindowPreviewLocateRequest(TypedDict):
+    op: Literal["locate"]
+    seq: int
+    x: int
+    y: int
+
+
+class WindowPreviewTakeOrClearRequest(TypedDict):
+    op: Literal["take", "clear"]
+
+
+class WindowPreviewVerifyOrGiveRequest(TypedDict):
+    op: Literal["verify", "give"]
+    hold_generation: int
+
+
 class WorkControl(TypedDict):
     """An action the named door accepts now, on its exact target."""
 
@@ -416,6 +592,15 @@ class WorkControl(TypedDict):
 class WorkEpisode(TypedDict):
     task_id: str
     live: bool
+
+
+class WorkMemberUsage(TypedDict):
+    """What one unfinished helper has spent itself, without its own helpers."""
+
+    cost_presentation: CostPresentation  # scope ``own``: the same carrier and words as every card's
+    # Its settled calls' prompt and completion tokens. Absent, never 0, while a session of an outside agent is open or
+    # its bill has not come, when a settled call did not report its count, and before its first settled call.
+    total_tokens: NotRequired[int]
 
 
 class WorkMemberState(TypedDict):
@@ -433,9 +618,20 @@ class WorkMemberState(TypedDict):
     mark: str  # the member's own mark, independent of its tails
     queue_attempt: NotRequired[int]  # observed queue ordinal of this member's state, not an executor ordinal
     task_attempt: NotRequired[int]  # its physical attempt, as ``WorkProcessing.task_attempt`` names a root's
+    window_previews: NotRequired[Optional[List[str]]]  # local window offers, no right to look; None: the host could not look
     standard_retry: NotRequired[Literal[True]]  # that attempt's provider answered the host's Standard resend
     last_resume: NotRequired[LastResume]
+    returns_on: NotRequired[str]  # when this task, stopped by the monthly limit, goes on by itself; past: it is due
     close_expired: NotRequired[WorkControl]
+    # A helper's own row on its task's card; a root's are its ``active_chat_activities`` row's. Absent: nothing said yet
+    # in this attempt, a retry whose start is not known, or a member this read cannot confirm.
+    last_line: NotRequired[str]  # its newest words, or those of the run it watches: at most 240 characters
+    last_line_at: NotRequired[str]
+    started_at: NotRequired[float]  # when its running attempt began, epoch seconds; absent while no worker holds it
+    # Also a helper's only: what its own card may offer (wrap_up, stop), said while this read confirms it, and what it
+    # has spent, absent when the ledger could not be read. An ended helper is no member: its stored result has both.
+    controls: NotRequired[List[WorkControl]]
+    usage: NotRequired[WorkMemberUsage]
 
 
 class WorkMembers(TypedDict):
@@ -448,7 +644,7 @@ class WorkFocus(TypedDict):
     at: Any
 
 
-class Work(WorkLeadFields):
+class Work(WorkLeadFields, ModelRoutingResultFields):
     """One request with its Continue episodes and live members."""
 
     work_id: str
@@ -523,6 +719,7 @@ class WorkStateFields(TypedDict):
     """Work and recovery fields of ``/api/state``, inherited by ``contracts.StateResponse``."""
 
     works: List[Work]
+    model_routing: ModelRoutingSettings  # owner settings projection, including the catalog when no policy is saved
     rooms: Dict[str, RoomStatus]  # keyed by chat_id
     work_summary: WorkSummary  # the tray's one line.
     works_complete: bool  # false: a source was unreadable; keep what was seen, never read it as empty.

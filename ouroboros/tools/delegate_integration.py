@@ -36,7 +36,8 @@ from ouroboros.persistent_reasoning import sent_fact
 from ouroboros.tools.tool_result import ToolResult
 from ouroboros.tools.registry import ToolContext, active_repo_dir_for
 from ouroboros.utils import resolve_path_allow_missing
-from ouroboros.workspace_patch_rules import saved_file_paths as _saved_file_paths, unapplied_file_rows
+from ouroboros.workspace_copies import untracked_facts
+from ouroboros.workspace_patch_rules import head_moved, saved_file_paths as _saved_file_paths, unapplied_file_rows
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from ouroboros.subagents import DelegatedRunShape
@@ -170,7 +171,7 @@ def _retry_binding_refusal(record: Dict[str, Any], retry_token: str) -> Optional
         return None
     from ouroboros.delegate_directory import is_in_place_run
     if is_in_place_run(record) and record.get("target_root") and str(record.get("execution_root") or "") == str(record["target_root"]):
-        return None  # recorded in place by its starter's choice: the replay works there again
+        return None  # recorded in place: the replay works there again
     snapshot_id, baseline_sha, target_root = (
         str(record.get(key) or "") for key in ("snapshot_id", "baseline_sha", "target_root"))
     if snapshot_id and str(record.get("execution_root") or "") and baseline_sha and target_root:
@@ -575,15 +576,17 @@ _NESTED_REPOSITORIES_SHOWN = 20
 
 def _snapshot_facts(handle: Any) -> Dict[str, Any]:
     """Disclosure on the start receipt: how big the private snapshot is, how long it
-    took to provision (#1241) and which nested Git repositories it left out, so an
-    empty snapshot says why. Facts only — nothing refuses or truncates on them."""
+    took to provision (#1241), which files Git does not track it put into the project's
+    own store (#6854) and which nested Git repositories it left out, so an empty snapshot
+    says why. Facts only — nothing refuses or truncates on them."""
     if handle is None:
         return {}
     if getattr(handle, "adopted_from", ""):  # a continuation's predecessor snapshot
         facts: Dict[str, Any] = {"reused_from_run": handle.adopted_from}
     else:
         facts = {"entries": int(getattr(handle, "entry_count", 0) or 0),
-                 "provisioning_sec": float(getattr(handle, "provisioning_sec", 0.0) or 0.0)}
+                 "provisioning_sec": float(getattr(handle, "provisioning_sec", 0.0) or 0.0),
+                 **untracked_facts(getattr(handle, "untracked_files", None))}
     rows = [row for row in getattr(handle, "excluded_untracked", ()) or () if isinstance(row, dict)]
     nested = sorted(str(row.get("path") or "") for row in rows if row.get("reason") == "nested_repository")
     unlistable = sorted(str(row.get("path") or "") for row in rows if row.get("reason") == "unlistable_directory")
@@ -626,6 +629,7 @@ def _record_baseline_manifest(drive: pathlib.Path, task_id: str, invocation_id: 
             "target_head": handle.target_head,
             "execution_root": handle.path,
             "excluded_untracked": list(handle.excluded_untracked),
+            "untracked_files": handle.untracked_files or {},
             **extra,
         }, trailing_newline=True)
     except Exception:
@@ -651,7 +655,7 @@ def _capture_block(entry: _RunCustody, cap_dir: pathlib.Path, manifest: Dict[str
     checkout = ("the checkout is eligible for release after capture and evidence retention; custody may defer cleanup" if not unsaved else
                 f"the copy's checkout is KEPT until then: {len(unsaved)} path(s) in it could not be saved in the "
                 f"result (Git repositories or checked-out submodules inside it, or folders Git could not open): "
-                f"{', '.join(unsaved[:8])}. A submodule's own commits live in its separate Git directory "
+                f"{', '.join(unsaved)}. A submodule's own commits live in its separate Git directory "
                 "(`git -C <submodule> rev-parse --absolute-git-dir`), which goes with the copy, and apply never moves "
                 "a submodule pointer: save what you need from execution_root and those directories before you decide")
     block: Dict[str, Any] = {
@@ -698,14 +702,9 @@ def _capture_block(entry: _RunCustody, cap_dir: pathlib.Path, manifest: Dict[str
         block["note"] += " Backslash-named files stay out of apply; manifest_read names their recovery records."
     current_head = str(manifest.get("current_head") or "")
     if current_head and entry.baseline_sha and current_head != entry.baseline_sha:
-        # Single-writer snapshot: a moved HEAD can only mean the run itself committed.
         # The diff is still measured from the baseline (committed work is captured),
         # but the violation of the no-commit instruction is disclosed, not hidden.
-        block["head_moved"] = {
-            "baseline": entry.baseline_sha, "current": current_head,
-            "note": "the run COMMITTED inside its snapshot despite instructions; its "
-                    "committed work is still in the captured diff",
-        }
+        block["head_moved"] = head_moved(entry.baseline_sha, current_head)
     return block
 
 
@@ -752,8 +751,8 @@ def _write_result_commit_artifacts(entry: _RunCustody, snapshot: Dict[str, Any],
         added = [path for meta, path in rows if meta[4] == "A"]
         changed = [path for meta, path in rows if meta[4] != "A"]
         baseline_entries = {path: f"{meta[0][1:]} {meta[2]}" for meta, path in rows if meta[4] != "A"}
-        diffstat = _git_env(clone, "diff-tree", "-r", "--stat", "--no-renames", base, result["result_sha"],
-                            env=env).stdout.decode("utf-8", "replace").strip()
+        diffstat = _git_env(clone, "-c", "core.quotePath=false", "diff-tree", "-r", "--stat", "--no-renames", base,
+                            result["result_sha"], env=env).stdout.decode("utf-8", "backslashreplace").strip()
         # Each new file held out of C under the evidence folder, in the reason every reader of an
         # exclusion knows (format_patch_exclusions counts it as evidence, never a lost deliverable).
         held = sorted(set(_nul_paths(_git_env(clone, "ls-files", "-z", "--cached", "--others", "--exclude-standard",
@@ -849,8 +848,8 @@ def _legacy_recapture_gap(drive: Any, entry: _RunCustody, record: Dict[str, Any]
     present copy to the run's own ended generation (``copy_generation_hold``), retained file results hold the bytes
     they name, and that copy, captured again the same way into scratch, yields the same manifest (every decision input:
     patch bytes, root, base, file results with modes and preimages, exclusions; ``baseline_entries``, ``capture_kind``,
-    never emitted by the older writer, stay absent; 7.11's rules label 3 and its two renamed exclusion reasons pass
-    too). Nothing is written over them."""
+    never emitted by the older writer, stay absent; the rules' version and the words of a reason decide nothing,
+    ``legacy_manifest_mismatch``). Nothing is written over them."""
     import tempfile
     from ouroboros.delegate_continuation import copy_generation_hold
     from ouroboros.workspace_file_outputs import file_output_changes, verify_retained_outputs, verify_unapplied_file_artifacts

@@ -17,13 +17,14 @@ from hashlib import sha256
 from typing import Any, BinaryIO, Dict, Iterable, List, Literal, Optional, Sequence, Tuple  # noqa: F401
 from uuid import uuid4
 
+from ouroboros.artifact_storage import compress_in_place
 from ouroboros.contracts.task_constraint import normalize_task_constraint  # noqa: F401
 from ouroboros.post_task_checkpoint import (
     canonical_keeps_replica_ending, project_replica_task_result_fields, replica_attempt_matches,
 )
 from ouroboros.delegate_named_evidence import published_workspace_evidence
 from ouroboros.history_retention import build_memory_export, has_readable_memory_export, recovery_memory_export
-from ouroboros.workspace_file_outputs import UNAPPLIED_FILE_ARTIFACT, _directory_direct_artifacts
+from ouroboros.workspace_file_outputs import UNAPPLIED_FILE_ARTIFACT, _directory_direct_artifacts, share_earlier_saves
 from ouroboros.task_results import (
     STATUS_RUNNING, cancellation_blocks_child_result, load_task_result, task_result_ended as _ended,
     terminal_source_present, validate_task_id, write_task_result,
@@ -55,25 +56,6 @@ ARTIFACTS_DIR = pathlib.Path("task_results") / "artifacts"
 from ouroboros.drive_pruning import (  # noqa: F401
     DRIVE_SETTLEMENTS_PER_PASS, HEADLESS_TASKS_DIR, TASK_DRIVES_DIR, drive_candidates, prune_headless_task_drives,
     prune_task_drives, prune_task_trees, remove_subagent_task_drive,
-)
-
-
-# Pure patch rules keep their original identities on this facade; file I/O and
-# untracked_capture_veto_reason remain owned by workspace_patch_capture.
-from ouroboros.workspace_patch_rules import (  # noqa: F401
-    _ANY_SEGMENT_EXCLUDE_DIRS,
-    _LOCKFILE_MANIFESTS,
-    _PATCH_EXCLUDE_RULES_VERSION,
-    _PATCH_JUNK_RE,
-    _PATCH_MAX_UNTRACKED_FILE_BYTES,
-    _SENSITIVE_EXAMPLE_SUFFIXES,
-    _SENSITIVE_FILENAMES,
-    _SENSITIVE_KEY_NAMES,
-    _TOP_LEVEL_EXCLUDE_DIRS,
-    _incidental_lockfile_excludes,
-    _lockfile_manifest_for,
-    _patch_exclude_reason,
-    _sensitive_untracked_reason,
 )
 
 
@@ -390,14 +372,19 @@ def _retry_child_task_refs_locked(parent: pathlib.Path, child: pathlib.Path, tas
                 kept = {"late_attempt_results": _with_late(current.get("late_attempt_results"), late)} if late else {}
                 return {**(selected if replica is not None else {}), **patch, **kept, "status": selected["status"]}
 
-            def preserve_capture_owner(txn, current, document):
-                from ouroboros.task_custody import CustodyBusy
+            def accept_replica(txn, current, document):
+                if capture_basis is not None:
+                    from ouroboros.task_custody import CustodyBusy
 
-                held, debt = capture_basis
-                if (not _same_startup_capture_owner(held, current)
-                        or _startup_capture_state(held) != _startup_capture_state(current)
-                        or txn.get_row("pending_drives", task_id) != debt):
-                    raise CustodyBusy(f"replica capture owner changed for {task_id}")
+                    held, debt = capture_basis
+                    if (not _same_startup_capture_owner(held, current)
+                            or _startup_capture_state(held) != _startup_capture_state(current)
+                            or txn.get_row("pending_drives", task_id) != debt):
+                        raise CustodyBusy(f"replica capture owner changed for {task_id}")
+                if own and not keeps_ending and _ended(replica):
+                    from ouroboros.obligations import owe_project_letters
+
+                    return owe_project_letters(txn, current, document, replica=late_source)
                 return document
 
             # Only the worker's own clock is stamped over the projector's field; a foreign attempt's and a kept ending's stay their own.
@@ -405,7 +392,7 @@ def _retry_child_task_refs_locked(parent: pathlib.Path, child: pathlib.Path, tas
             try:
                 return write_task_result(parent, task_id, source["status"], _field_projector=project,
                                          strict_existing_dict=True, _terminal_time_source=replica,
-                                         _last_word=preserve_capture_owner if capture_basis is not None else None,
+                                         _last_word=accept_replica if replica is not None else None,
                                          **clock)
             except _RefPublicationChanged:
                 continue
@@ -419,7 +406,7 @@ def _child_result_adopted(child: pathlib.Path, result: Dict[str, Any]) -> bool:
     from ouroboros.task_custody import copied_child_drive
 
     source = copied_child_drive(result)
-    return (("result" in result or bool(result.get("late_attempt_results")))
+    return (_ended(result) and ("result" in result or bool(result.get("late_attempt_results")))
             and source is not None and source.resolve(strict=False) == child.resolve(strict=False))
 
 
@@ -720,10 +707,11 @@ def _copy_child_artifacts_to_parent(
     *, promotion: Dict[str, Any] | None = None, capture_targets=None,
 ) -> List[Dict[str, Any]]:
     """Copy back at child-store relpaths. Editable files keep their prior version; returned and historical capture
-    addresses are not replaced. A failure keeps the row and a pending reference to the child's file."""
+    addresses are not replaced. A failure keeps the row and its fact (``history_retention.record_failed_copy``)."""
     from ouroboros import artifacts as files
     from ouroboros.confined_files import lexical_relative, physical_path
     from ouroboros.delegate_folder_results import free_beside, returned_file_home
+    from ouroboros.history_retention import record_failed_copy
     from ouroboros.outcome_receipt_store import is_verification_receipts_path
     from ouroboros.payload_release_state import copyback_collision_path, read_release_state, released_publication_row
     from ouroboros.task_custody import _collision
@@ -799,19 +787,18 @@ def _copy_child_artifacts_to_parent(
                     rebased.append(saved)
                     continue
                 raise OSError("historical_capture_address_conflict")
+            if dest == src and item.get("sha256") and not os.path.lexists(dest):  # carried once, and gone from here since
+                own = task_artifacts_dir(child_drive.resolve(), task_id, create=False) / rel  # through no link
+                if own.is_file() and own.resolve() == own:
+                    src, expected = own, item  # the child's copy, if it holds these very bytes
             if expected is None and dest != src and dest.is_file() and not dest.is_symlink():
                 files._archive_previous_artifact_version(pathlib.Path(parent_drive_root), task_id, dest, src)
             measured = files.copy_artifact_file(src, dest, expected=expected, exclusive=dest != canonical_candidate)
         except OSError as exc:
             item.update(copy_status="failed", copy_error=f"{type(exc).__name__}: {exc}")
             if promotion is not None:
-                pending = {"path": str(source), "kind": "task_artifact", "reason": item["copy_error"]}
-                if expected is not None and isinstance(exc, files.ArtifactIdentityError):
-                    pending.update(failure_kind="immutable_identity_mismatch", source_path=str(source),
-                                   destination_path=str(dest), canonical_path=str(canonical_candidate),
-                                   sha256=item.get("sha256"), size=item.get("size"),
-                                   failed_path=str(exc.source_path), failed_stamp=list(exc.source_stamp))
-                promotion["pending_refs"].append(pending)
+                record_failed_copy(promotion, item, exc, source=source, dest=dest, canonical=canonical_candidate,
+                                   mismatch=expected is not None and isinstance(exc, files.ArtifactIdentityError))
             rebased.append(item)
             continue
         item.pop("copy_status", None)
@@ -841,11 +828,11 @@ def task_requires_workspace_capture(task: Dict[str, Any]) -> bool:
     """Capture applicability shared by completion, preparation and status readers.
 
     The actual execution owner wins over historical direct/Presence origin.
-    Source verification, cancellation and split-result adoption precede this test.
+    Source verification, cancellation and split-result adoption precede this test. Never admitted: nothing to capture.
     """
     from ouroboros.task_carrier import conversation_origin
 
-    return (_workspace_root_from_task(task) is not None
+    return (task.get("admission_outcome") != "never_admitted" and _workspace_root_from_task(task) is not None
             and not task_is_readonly_subagent(task) and not conversation_origin(task))
 
 
@@ -857,15 +844,19 @@ def _build_deliverable_manifest(
     """
     from ouroboros.artifacts import stream_artifact_file
     from ouroboros.store import is_wal_index
+    from ouroboros.workspace_patch_rules import standing_store_reason
 
     contents: List[Dict[str, Any]] = []
-    excluded: List[Dict[str, Any]] = []  # a WAL index: shared memory never read, rebuilt from the log
+    excluded: List[Dict[str, Any]] = []  # a tool's own folder, unopened; a WAL index: shared memory never read
     def failed(exc: OSError) -> None:
         path = pathlib.Path(exc.filename) if exc.filename else workspace_root
         contents.append({"rel": path.relative_to(workspace_root).as_posix(), "type": "directory",
                          "status": "unavailable", "error": f"{type(exc).__name__}: {exc}"})
     for root, dirs, files in os.walk(workspace_root, onerror=failed):
-        dirs[:] = sorted(d for d in dirs if d not in _TOP_LEVEL_EXCLUDE_DIRS and d != ".git")
+        stores = {name: standing_store_reason(workspace_root, pathlib.Path(root) / name) for name in dirs if name != ".git"}
+        excluded.extend({"rel": (pathlib.Path(root) / name).relative_to(workspace_root).as_posix(), "type": "directory",
+                         "reason": why} for name, why in sorted(stores.items()) if why)
+        dirs[:] = sorted(name for name, why in stores.items() if not why)
         for fname in sorted(files):
             fpath = pathlib.Path(root) / fname
             entry = {"rel": fpath.relative_to(workspace_root).as_posix()}
@@ -900,6 +891,7 @@ def _file_artifact(kind: str, path: pathlib.Path, **facts: Any) -> Dict[str, Any
 def _memory_export_artifact(directory, payload, task, *, fsync=False, staging=None):
     path = directory / "memory_export.json"
     atomic_write_json(staging or path, payload, trailing_newline=True, fsync=fsync)
+    compress_in_place(staging or path)  # before it is measured, as a patch is
     row = _file_artifact("memory_export", staging or path, memory_mode=str(task.get("memory_mode") or ""))
     return {**row, "path": str(path), "name": path.name}
 
@@ -1042,6 +1034,7 @@ def _finalize_task_artifacts_locked(parent_drive_root: pathlib.Path, task: Dict[
                                                      drive_root=parent_drive_root, **evidence)
                 patch_artifacts, manifest = direct if direct is not None else write_workspace_patch_artifacts(
                     workspace_root, artifact_dir, task=task, scratch_dir=artifact_base, **evidence)
+                share_earlier_saves(parent_drive_root, task, patch_artifacts)
                 summary_path = (manifest.get("named_evidence") or {}).get("summary_path")
                 if summary_path and manifest["named_evidence"].get("status") == "retained":
                     patch_artifacts.append(_file_artifact("named_evidence_manifest", pathlib.Path(summary_path),
@@ -1058,7 +1051,7 @@ def _finalize_task_artifacts_locked(parent_drive_root: pathlib.Path, task: Dict[
                 manifest["native_capture_sources"] = sources
                 manifest_path = artifact_dir / "workspace_patch.json"
                 atomic_write_json(manifest_path, manifest, trailing_newline=True)
-                patch_artifacts = [(_file_artifact("workspace_patch_manifest", manifest_path)
+                patch_artifacts = [({**row, **_file_artifact("workspace_patch_manifest", manifest_path)}
                                     if row["kind"] == "workspace_patch_manifest" else row) for row in patch_artifacts]
             artifacts.extend(patch_artifacts)
             artifact_status = str(manifest.get("status") or ARTIFACT_STATUS_READY_WITH_CHANGES)
@@ -1310,8 +1303,7 @@ def reopen_capture_at_entry(root, task_id) -> None:
     """The execution's entry (#3248): after its start consumed the continuation and passed every start check, before
     its first model or tool effect (``loop._resume_continuation``). An unfinished row whose capture says done (a withdrawn
     closure's) owes this execution's tree: that capture becomes history beside its bytes and the row's capture is
-    ``pending``, so the finish, a running task's Stop or a closure publishes a version. A Stop of the row queued again
-    (re-parked) captures nothing: it settles ``missing`` (``cancel_publication``), that capture only history. A start
+    ``pending``, so the finish, any Stop or a closure publishes a version. A start
     that never got here ran nothing, so its row keeps that capture. ``root`` is the canonical row's store
     (``preflight_receipts.canonical_data_root``: a split task's budget root, as terminal preparation reads it). Other
     publishers are waited out, attempt after attempt; a first read that fails leaves the decision to the row read under
@@ -1388,7 +1380,8 @@ def record_native_capture_effect(root, entry, outcome):
 def _native_capture_blockers(root, row):
     from ouroboros.delegate_custody import invocation_record
     from ouroboros.delegate_custody_current import run
-    from ouroboros.workspace_copies import removal_began
+    from ouroboros.delegate_directory import direct_writer_ended
+    from ouroboros.workspace_copies import removal_began, same_directory
     blockers = [why] if (why := removal_began(_workspace_root_from_task(row), root)) else []
     for rid, source in (row.get("native_capture_pending") or {}).items():
         entry = run(root, rid) if source.get("run_id") else None
@@ -1404,10 +1397,9 @@ def _native_capture_blockers(root, row):
               or not native_capture_owner(root, entry.task_id, entry.target_root)):
             blockers.append(f"{rid}: native owner target mismatch")
         elif source.get("effect") == "in_place":
-            from ouroboros.workspace_copies import same_directory
             if not same_directory(entry.execution_root, entry.target_root):
                 blockers.append(f"{rid}: in-place execution target mismatch")
-            elif not entry.terminal_source or not entry.terminal_state:
+            elif not direct_writer_ended(entry):
                 blockers.append(f"{rid}: in-place writer live or unknown")
         elif entry.patch_apply_pending or entry.patch_apply_key != source.get("apply_idempotency_key", ""):
             blockers.append(f"{rid}: apply outcome unknown")
@@ -1419,24 +1411,10 @@ def _native_capture_blockers(root, row):
 
 
 def _in_place_capture_inputs(root, task):
-    """Record every covered in-place writer, including those terminal before finalization."""
-    from ouroboros.delegate_custody_current import task_snapshot
-    from ouroboros.delegate_directory import is_in_place_run
-    tid = str(task.get("id") or task.get("task_id") or "")
-    if not tid or not native_capture_owner(root, tid, _workspace_root_from_task(task)):
-        return
-    snapshot = task_snapshot(root, tid)
-    pending = dict(task.get("native_capture_pending") or {})
-    for entry in snapshot["runs"].values():
-        if is_in_place_run(entry) and native_capture_owner(root, tid, entry.target_root):
-            pending[entry.run_id] = {"run_id": entry.run_id, "invocation_id": entry.invocation_id,
-                                     "target_root": entry.target_root, "effect": "in_place"}
-    for request in snapshot["pending"]:
-        if is_in_place_run(request) and native_capture_owner(root, tid, request.get("target_root")):
-            iid = request["invocation_id"]
-            pending["invocation:" + iid] = {"invocation_id": iid, "target_root": request["target_root"], "effect": "in_place"}
-    if pending != (task.get("native_capture_pending") or {}):
-        _native_capture_gap(root, tid, pending, "Native capture awaits the recorded in-place writers' terminal observations.")
+    from ouroboros.delegate_directory import in_place_writers
+    if (pending := in_place_writers(root, task)) != (task.get("native_capture_pending") or {}):
+        _native_capture_gap(root, str(task.get("id") or task.get("task_id") or ""), pending,
+                            "Native capture awaits the recorded in-place writers' terminal observations.")
 
 
 def refresh_native_capture(root, task_id, *, locked=False, read_refusal=None):
@@ -1482,15 +1460,16 @@ def refresh_in_place_native_capture(root, entry):
                 path = current_workspace_manifest(root, entry.task_id, owner)
                 previous = json.loads(path.read_text(encoding="utf-8"))
             except FileNotFoundError:
-                if refusal:
-                    return refusal  # the cancelled owner has no current manifest to invalidate
                 previous = {}
+            ready = previous.get("status") in {ARTIFACT_STATUS_READY_NO_CHANGES, ARTIFACT_STATUS_READY_WITH_CHANGES}
+            if refusal and not ready:
+                return refusal  # a cancelled owner has no capture to invalidate, and no debt is written back for it
             source = {"run_id": entry.run_id, "invocation_id": entry.invocation_id,
                       "target_root": entry.target_root, "effect": "in_place", "terminal_source": entry.terminal_source}
             covered = previous.get("native_capture_sources", {}).get(entry.run_id, {})
+            from ouroboros.delegate_directory import direct_writer_ended
             from ouroboros.workspace_copies import same_directory
-            if (previous.get("status") in {ARTIFACT_STATUS_READY_NO_CHANGES, ARTIFACT_STATUS_READY_WITH_CHANGES}
-                    and entry.terminal_source and entry.terminal_state and covered.get("terminal_source")
+            if (ready and direct_writer_ended(entry) and (covered.get("terminal_source") or not entry.terminal_source)
                     and same_directory(entry.execution_root, entry.target_root)
                     and all(covered.get(key) == source[key] for key in ("run_id", "invocation_id", "target_root", "effect"))):
                 return refusal
@@ -1524,8 +1503,8 @@ def _published_ledger_summary(task_id: str, rows: List[Dict[str, Any]],
 
 
 def _copy_stable_memory(parent: pathlib.Path, child: pathlib.Path, *, project_id: str = "") -> None:
-    parent_memory = parent / "memory"
-    child_memory = child / "memory"
+    from ouroboros.artifact_storage import clone_or_copy2  # tens of MB for each helper, shared where the disk can
+    parent_memory, child_memory = parent / "memory", child / "memory"
     project = bool(str(project_id or "").strip())
     # A project child inherits none of the global knowledge topics or index.
     paths = ["identity.md", "WORLD.md", "registry.md"]
@@ -1534,11 +1513,11 @@ def _copy_stable_memory(parent: pathlib.Path, child: pathlib.Path, *, project_id
         if src.is_file():
             dst = child_memory / rel
             dst.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(src, dst)
+            clone_or_copy2(src, dst)
     src_knowledge = parent_memory / "knowledge"
     dst_knowledge = child_memory / "knowledge"
     if not project and src_knowledge.is_dir():
-        shutil.copytree(src_knowledge, dst_knowledge, dirs_exist_ok=True)
+        shutil.copytree(src_knowledge, dst_knowledge, dirs_exist_ok=True, copy_function=clone_or_copy2)
 
 
 def _artifact_state(row):

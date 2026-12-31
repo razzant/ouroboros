@@ -54,6 +54,44 @@ def git_repository(destination: Path, *, unborn: bool = False, identity: bool = 
     return clone(world(key, build), destination)
 
 
+def current_store_files() -> dict[str, bytes]:
+    """A commit with every store and both format markers that this body reads."""
+    from ouroboros.dialogue_store import THREAD_FORMAT
+    from ouroboros.task_source_store import OBSERVABILITY_BLOB_CATEGORY
+
+    return {
+        "ouroboros/store.py": b"# facts\n",
+        "ouroboros/store_bindings.py": b"# bindings\n",
+        "ouroboros/usage_store.py": b"# usage\n",
+        "ouroboros/evidence_packs.py": b"# packs\n",
+        "ouroboros/dialogue_store.py": f"THREAD_FORMAT = {THREAD_FORMAT!r}\n".encode(),
+        "ouroboros/task_source_store.py": f"OBSERVABILITY_BLOB_CATEGORY = {OBSERVABILITY_BLOB_CATEGORY!r}\n".encode(),
+    }
+
+
+def stub_switch_target(monkeypatch, changes=None):
+    """Model a complete local tree and report each read. None denotes an absent path."""
+    from ouroboros import store_switch
+
+    reads = []
+    files = {
+        **current_store_files(),
+        "BIBLE.md": b"constitution\n",
+        "ouroboros/consciousness_transitions.py": b"# wake chain\n",
+        "ouroboros/delegate_restart_records.py": b"# restart records\n",
+        "supervisor/state_initialization.py": b"def accept_runtime_reset(): pass\n",
+        **(changes or {}),
+    }
+
+    def read(repo, sha, paths):
+        paths = tuple(paths)
+        reads.append((repo, sha, paths))
+        return {path: files.get(path) for path in paths}
+
+    monkeypatch.setattr(store_switch, "read_target_files", read)
+    return reads
+
+
 def restart_checkout(root: Path, monkeypatch) -> Path:
     """One current checkout, data root and restart transaction for this simulated process."""
     import server
@@ -61,11 +99,10 @@ def restart_checkout(root: Path, monkeypatch) -> Path:
     from supervisor import git_ops
 
     repo = git_repository(root / "restart-repo", unborn=True)
-    # A blank commit would request an export for an older body before teardown.
+    # Bindings without the facts store belong to an older body and would fence new binds.
     (repo / "ouroboros").mkdir()
-    for name in ("store_bindings.py", "task_source_store.py"):
-        source = Path(__file__).resolve().parents[1] / "ouroboros" / name
-        (repo / "ouroboros" / name).write_bytes(source.read_bytes())
+    for path, marker in current_store_files().items():
+        (repo / path).write_bytes(marker)
     commit(repo)
     monkeypatch.setattr(git_ops, "REPO_DIR", repo)
     monkeypatch.setattr(git_ops, "DRIVE_ROOT", root)
@@ -273,7 +310,7 @@ def saved_recovery_capture(source, folder, *, overlap, workspace_copy=None, inde
     recovery = retain_unapplied_file(source, recovery_path, folder, present=True)
     manifest = {
         "schema_version": 1, "status": "ready_with_changes", "workspace_root": str(source),
-        "base_ref": base, "base_head": base, "current_head": base, "exclude_rules_version": 4,
+        "base_ref": base, "base_head": base, "current_head": base, "exclude_rules_version": 5,
         "patch_name": patch.name, "manifest_name": "workspace_patch.json",
         "patch_size": record["size"], "sha256": record["sha256"],
         "tracked_changed": paths, "untracked_included": [], "untracked_excluded": [recovery],

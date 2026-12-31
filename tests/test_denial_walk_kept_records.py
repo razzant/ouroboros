@@ -160,12 +160,10 @@ def test_a_spare_added_after_a_denial_beside_a_lost_reply_is_never_asked(main_ca
     assert [model for model, _account in sent] == [A] * redials + [B] and run.source == UNKNOWN, _facts(run, polls, probes)
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError,
-                   reason="open: a passive edit between a quota card's own check and its send pairs the old model with the new account")
-def test_a_kept_quota_refusal_is_retried_on_its_own_account_after_an_edit_inside_its_card(main_call, monkeypatch):
+def test_an_edit_inside_a_kept_quota_card_never_pairs_the_old_model_with_the_new_account(main_call, monkeypatch):
     """No typed denial: the primary refuses, the first spare reports quota and the second refuses; the first spare's kept
-    refusal opens its card. Settings replaces that spare right after the card's own check returned: the retry should still
-    go to the refusal's own model and account. The base release has the same race."""
+    refusal opens its card. Settings replaces that spare right after the card's own check returned: as with an edit before
+    that check, the round starts again on the new route, and the old model is not paired with the new account."""
     polls, real = [], route_choice.wait_watch_change
 
     def watching(waiter, *args, **kwargs):
@@ -177,8 +175,123 @@ def test_a_kept_quota_refusal_is_retried_on_its_own_account_after_an_edit_inside
 
     monkeypatch.setattr(route_choice, "wait_watch_change", watching)
     run = _scripted_round(main_call, monkeypatch, [SIBLING, THIRD],
-                         {A: [_BAD, _says("never")], B: [_QUOTA, _says("spare")], C: [_FILTERED]}, accounts=("account-b", "account-c"))
-    if not (run.cards == 1 and B in [model for model, _account in run.sent]):
-        raise RuntimeError(f"card not reached: cards={run.cards}, sent={run.sent}, notes={run.notes}")
+                         {A: [_BAD, _says("never")], B: [_QUOTA, _says("spare")], C: [_BAD]}, accounts=("account-b", "account-c"))
+    assert run.cards == 1 and polls and run.text == "never", (polls, run.text, run.sent, run.notes)
     uploads = [(payload["model"], payload["account"].get("profileId")) for payload, _key in run.uploads]
-    assert (B, "account-e") not in uploads and (B, "account-b") in uploads, (uploads, run.notes)
+    assert uploads == [(A, "account-a"), (B, "account-b"), (C, "account-c"), (A, "account-a")], (uploads, run.notes)
+
+
+@pytest.mark.parametrize("timing", ["after-confirm", "manual-retry", "after-ask-kept", "before-send-pin"])
+def test_late_settings_edit_on_kept_quota_card_never_pairs_old_model_with_replacement_account(main_call, monkeypatch, timing):
+    """Ordinary 400 round without a typed denial: even if Settings replaces fallback:0 after confirm_catalog_retry,
+    concurrently with manual Retry, right after ask_kept, or right before dispatch pin projection, the round wakes with
+    route_moved, never pairs old model B with account-e, and restarts cleanly from the primary."""
+    from ouroboros import llm_route_options
+
+    _ctx, _gateway, _owner, events, decide, _obs = main_call
+    edited = []
+
+    if timing == "after-confirm":
+        real_confirm = llm_route_options.confirm_catalog_retry
+
+        def confirm_then_edit(*args, **kwargs):
+            result = real_confirm(*args, **kwargs)
+            if not edited and result[0] == "resource_available":
+                edited.append(timing)
+                _edit_settings(monkeypatch)
+            return result
+
+        monkeypatch.setattr(llm_route_options, "confirm_catalog_retry", confirm_then_edit)
+    elif timing == "manual-retry":
+        real_watch = route_choice.wait_watch_change
+
+        def retry_with_edit(waiter, *args, **kwargs):
+            passive = real_watch(waiter, *args, **kwargs)
+            if not edited:
+                wait = next(ev for ev in reversed(list(events.queue)) if ev.get("type") == "task_model_wait")
+                edited.append(decide({"request_id": "manual-retry-race",
+                                      "decision_id": f"model_wait:task-one:{wait['wait_id']}",
+                                      "revision": wait["revision"], "action": "retry"}).status_code)
+                _edit_settings(monkeypatch)
+            return passive
+
+        monkeypatch.setattr(route_choice, "wait_watch_change", retry_with_edit)
+    elif timing == "after-ask-kept":
+        real_ask = loop_routes.ask_kept
+
+        def ask_then_edit(*args, **kwargs):
+            resumed = real_ask(*args, **kwargs)
+            if not edited:
+                edited.append(timing)
+                _edit_settings(monkeypatch)
+            return resumed
+
+        monkeypatch.setattr(loop_routes, "ask_kept", ask_then_edit)
+        monkeypatch.setattr(loop_model_call, "ask_kept", ask_then_edit)
+    else:
+        real_deferred = llm_route_options.deferred_retry_account
+
+        def deferred_then_edit(*args, **kwargs):
+            pin = real_deferred(*args, **kwargs)
+            if not edited:
+                edited.append(timing)
+                _edit_settings(monkeypatch)
+            return pin
+
+        monkeypatch.setattr(llm_route_options, "deferred_retry_account", deferred_then_edit)
+
+    run = _scripted_round(main_call, monkeypatch, [SIBLING, THIRD],
+                         {A: [_BAD, _says("never")], B: [_QUOTA, _says("spare")], C: [_BAD]}, accounts=("account-b", "account-c"))
+    assert run.cards == 1 and edited and run.text == "never", (edited, run.cards, run.text, run.sent, run.notes)
+    uploads = [(payload["model"], payload["account"].get("profileId")) for payload, _key in run.uploads]
+    assert uploads == [(A, "account-a"), (B, "account-b"), (C, "account-c"), (A, "account-a")], (uploads, run.notes)
+
+
+@pytest.mark.parametrize("replacement", ["same-source", "other-engine"])
+def test_edit_before_kept_quota_card_wakes_immediately_without_stalling(main_call, monkeypatch, replacement):
+    """Ordinary 400 round without a typed denial: when Settings replaces fallback:0 after B's quota refusal and before
+    the walk reaches ask_kept, ask_kept wakes route_moved immediately without opening an obsolete card or polling."""
+    edited = []
+
+    def quota_then_edit():
+        if not edited:
+            edited.append(replacement)
+            if replacement == "same-source":
+                _edit_settings(monkeypatch)
+            else:
+                monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", f"claudexor@build::codex=other,{THIRD}")
+                monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-a", "fallback": ["account-e", "account-c"]}))
+        return _QUOTA
+
+    run = _scripted_round(main_call, monkeypatch, [SIBLING, THIRD],
+                         {A: [_BAD, _says("never")], B: [quota_then_edit, _says("spare")], C: [_BAD]},
+                         accounts=("account-b", "account-c"))
+    assert run.cards == 0 and edited == [replacement] and run.text == "never", (run.cards, edited, run.text, run.sent)
+    uploads = [(payload["model"], payload["account"].get("profileId")) for payload, _key in run.uploads]
+    expected_c_acct = "account-d" if replacement == "same-source" else "account-c"
+    assert uploads == [(A, "account-a"), (B, "account-b"), (C, expected_c_acct), (A, "account-a")], (uploads, run.notes)
+
+
+@pytest.mark.parametrize("mode", ["between-ask-kept-and-wait", "last-fallback-non-deferred"])
+def test_replaced_fallback_at_wait_entry_wakes_immediately_without_publishing_card(main_call, monkeypatch, mode):
+    """P2: An incompatible-engine edit landing right before wait_watch_entry (between ask_kept's pre-check and
+    wait entry, or before the last fallback's non-deferred wait) wakes route_moved before publishing any wait card."""
+    _ctx, _gateway, _owner, _events, _decide, _obs = main_call
+    edited, real_entry = [], route_choice.wait_watch_entry
+
+    def edit_before_entry(*args, **kwargs):
+        if not edited and len(args) >= 2 and str(args[1]).startswith("fallback:"):
+            edited.append(str(args[1]))
+            monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", "claudexor@build::codex=other")
+            monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-a", "fallback": ["account-e"]}))
+        return real_entry(*args, **kwargs)
+
+    monkeypatch.setattr(route_choice, "wait_watch_entry", edit_before_entry)
+    fallbacks = [SIBLING, THIRD] if mode == "between-ask-kept-and-wait" else [SIBLING]
+    accounts = ("account-b", "account-c") if mode == "between-ask-kept-and-wait" else ("account-b",)
+    run = _scripted_round(main_call, monkeypatch, fallbacks,
+                         {A: [_BAD, _says("never")], B: [_QUOTA, _says("spare")], C: [_BAD]}, accounts=accounts)
+    assert run.cards == 0 and edited == ["fallback:0"] and run.text == "never", (run.cards, edited, run.text, run.sent)
+    uploads = [(payload["model"], payload["account"].get("profileId")) for payload, _key in run.uploads]
+    expected = [(A, "account-a"), (B, "account-b"), (C, "account-c"), (A, "account-a")] if mode == "between-ask-kept-and-wait" else [(A, "account-a"), (B, "account-b"), (A, "account-a")]
+    assert uploads == expected, (uploads, run.notes)

@@ -30,7 +30,6 @@ def no_network(monkeypatch):
         raise AssertionError("cold-loop fixture attempted a provider/catalog call")
 
     monkeypatch.setattr("ouroboros.llm.LLMClient.chat", refuse_provider)
-    monkeypatch.setattr("ouroboros.llm.LLMClient.chat_async", refuse_provider)
     monkeypatch.setattr("ouroboros.pricing._fetch_live_rows", refuse_provider)
     yield
     assert attempted == []

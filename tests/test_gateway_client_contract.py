@@ -150,6 +150,21 @@ def test_a_completion_copys_answer_row_is_published_optional_live_and_in_history
         assert "project_row_address" not in schema.get("required", ()), cls.__name__
 
 
+def test_the_published_attachment_receipt_is_optional_on_both_answer_carriers(tmp_path):
+    from ouroboros.attachment_access_rows import ACCESS, KINDS
+
+    with TestClient(_contract_app(tmp_path)) as client:
+        schemas = client.get("/api/contract").json()["schemas"]
+    for schema in (schemas["ChatOutbound"], schemas["ChatHistoryResponse"]["properties"]["messages"]["items"]):
+        assert "attachment_access" not in schema.get("required", ())
+        receipt = schema["properties"]["attachment_access"]
+        assert receipt["type"] == "array"
+        assert set(receipt["items"]["required"]) == {"n", "name", "kind", "access"}
+        fields = receipt["items"]["properties"]
+        assert fields["access"]["enum"] == list(ACCESS) and fields["kind"]["enum"] == list(KINDS)
+        assert not {"path", "sha256", "route", "account"} & fields.keys()
+
+
 def test_contract_exposes_calls_without_diagnostic_probe_frames():
     from ouroboros.gateway.contracts import ChatInbound
 
@@ -349,6 +364,12 @@ def test_the_contract_is_served_derived_and_self_consistent(tmp_path):
     assert by_token["GET /api/storage/free/items"]["query"] == ["plan", "view", "cursor", "limit", "version"]
     assert by_token["GET /api/model-catalog"]["query"] == [
         "view", "provider_id", "source_id", "harness_id", "credential_profile_id", "processing_model", "contexts"]
+    provider_test = by_token["POST /api/providers/test"]
+    assert provider_test["request"]["schemas"] == ["ProviderTestRequest"]
+    assert provider_test["responses"]["409"]["schemas"] == ["ErrorResponse"]
+    provider_test_request = document["schemas"]["ProviderTestRequest"]
+    assert provider_test_request["required"] == ["provider_id"]
+    assert provider_test_request["properties"]["connections_if_unchanged"] == {"type": "string"}
     assert by_token["GET /auth/login"]["responses"] == {"200": {"content_type": "text/html", "schemas": []}}
     auth_login = by_token["POST /auth/login"]
     assert auth_login["request"] == {
@@ -521,11 +542,33 @@ def test_contract_modules_name_typed_dicts_only():
                 assert json_schema_for(obj)["type"] == "object", name
 
 
+def test_role_bind_id_is_optional_on_both_writers_and_addressed_on_read():
+    for request in (client_contracts.SettingsSaveRequest, client_contracts.OwnerSafetyModelRequest):
+        schema = json_schema_for(request)
+        for field in ("fast_bind_id", "role_fast", "agent_fast", "agent_processing"):
+            assert schema["properties"][field] == {"type": "string"}
+            assert field not in schema.get("required", ())
+    meta = json_schema_for(client_contracts.SettingsReadResponse)["properties"]["_meta"]
+    available = meta["properties"]["available_subagents"]
+    assert available["properties"]["processing_revisions"] == {"type": "object"}
+    assert "processing_revisions" not in available.get("required", ())
+    assert "fast_bind_ids" not in meta.get("required", ())
+    confirmations = meta["properties"]["fast_bind_ids"]
+    for family in ("roles", "agents"):
+        assert confirmations["properties"][family] == {"type": "object"}
+        assert family in confirmations["required"]
+
+
 def test_the_setup_bootstrap_types_mirror_the_producer_rows():
-    from ouroboros import settings_setup_contract as producer
+    from ouroboros import setup_bootstrap as producer
+    from ouroboros.gateway.contracts import OnboardingCompleteRequest
     from ouroboros.model_slots import MODEL_PROCESSING_PREFERENCES_KEY as tiers
     from ouroboros.settings_launch_inputs import role_map_layer_key
 
+    draft = typing.get_type_hints(OnboardingCompleteRequest)
+    assert not {"role_fast", "role_fast_if_unchanged", "agent_fast", "agent_fast_if_unchanged",
+                "agent_processing", "fast_bind_id"}.intersection(draft)
+    assert "agent_fast_status" not in typing.get_type_hints(client_contracts.OnboardingSubagentsPreviewResponse)
     bootstrap = producer.build_setup_bootstrap({}, "web", fresh_install=True)
     assert set(bootstrap) == set(typing.get_type_hints(client_contracts.SetupBootstrap))
     contract = bootstrap["contract"]
@@ -539,17 +582,24 @@ def test_the_setup_bootstrap_types_mirror_the_producer_rows():
     for key, cls in rows.items():
         for row in contract[key]:
             assert set(row) == set(typing.get_type_hints(cls)), key
-    for profile in contract["providerProfiles"].values():
-        assert set(profile) == set(typing.get_type_hints(client_contracts.SetupProviderProfile))
+    profile_fields = set(typing.get_type_hints(client_contracts.SetupProviderProfile))
+    for kind, profile in contract["providerProfiles"].items():
+        assert set(profile) == (profile_fields if kind == "openai-compatible" else profile_fields - {"kimiEffort"}), kind
+    effort = contract["providerProfiles"]["openai-compatible"]["kimiEffort"]
+    assert set(effort) == set(typing.get_type_hints(client_contracts.SetupKimiEffort))
+    for rules in effort["profiles"].values():
+        assert set(rules) == set(typing.get_type_hints(client_contracts.SetupKimiEffortProfile))
     for preset in bootstrap["localPresets"].values():
         assert set(preset) == set(typing.get_type_hints(client_contracts.SetupLocalPreset))
+    assert set(bootstrap["spendingLimit"]) == set(typing.get_type_hints(client_contracts.SetupSpendingLimit))
+    assert bootstrap["localPresets"]["qwen36-35b-a3b"]["memoryGb"] is None  # not measured is said, never guessed
     fixed = set(typing.get_type_hints(client_contracts.SetupInitialState))
     keyed = {row["stateKey"] for name in ("providerFields", "budgetFields", "modelSlots") for row in contract[name]}
-    # A wizard with no saved document has no tier read token. A kept global tier has both facts.
     initial = set(bootstrap["initialState"])
-    assert initial == (fixed - {"retainedTier", "role_tiers_if_unchanged"}) | keyed
+    tokens = {"role_tiers_if_unchanged", "connections_if_unchanged"}
+    assert initial == (fixed - {"retainedTier"} - tokens) | keyed
     saved = producer.build_setup_bootstrap({}, "web", document={})
-    assert set(saved["initialState"]) == initial | {"role_tiers_if_unchanged"}
+    assert set(saved["initialState"]) == initial | tokens
     kept = producer.build_setup_bootstrap({}, "web", document={"OUROBOROS_PROCESSING_PREFERENCE": "fast"})
     assert set(kept["initialState"]) == fixed | keyed
     assert set(kept["initialState"]["retainedTier"]) == {"tier", "launch"}

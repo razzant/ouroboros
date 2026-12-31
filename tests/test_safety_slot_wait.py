@@ -11,6 +11,7 @@ import pytest
 
 from ouroboros import config, deployment_policy, kimi_code, llm_claudexor, llm_local, model_slots, model_wait, route_choice, safety
 from ouroboros.gateway import task_model_wait as wait_card
+from ouroboros.gateways import claudexor_metadata
 from ouroboros.llm import LLMClient
 from ouroboros.task_results import write_task_result
 from ouroboros.usage_accounting import UsageScope, usage_scope
@@ -18,6 +19,7 @@ from tests._native_model_testing import Gateway, result as native_result
 from tests._openrouter_wire import _socket_wire
 from tests._safety_fixtures import supervisor as supervisor_fixture
 from tests._shared import saved_settings
+from tests._task_settings_helpers import save_role_choices
 from tests._socket_seal import block_network_except_socketpair
 from tests._usage_store_testing import ledger_rows
 
@@ -115,7 +117,7 @@ def waiting_safety(supervisor, tmp_path, monkeypatch):
 
     monkeypatch.setattr(engine, "create_model_operation", create_operation)
     monkeypatch.setattr(llm_claudexor, "ensure_owned_gateway", lambda **_kw: engine)
-    monkeypatch.setattr(llm_claudexor, "serving_build", lambda _connection: None)
+    monkeypatch.setattr(claudexor_metadata, "serving_build", lambda _connection: None)
     monkeypatch.setattr(llm_claudexor, "model_sources", lambda **_kw: {
         "sources": [{"id": "codex", "processingPreferences": ["standard", "fast", "economy"]}]})
 
@@ -320,23 +322,78 @@ def test_unrelated_settings_do_not_move_an_explicit_or_managed_checker(waiting_s
             assert h.calls[1]["wire"]["account"] == {"mode": "pin", "profileId": profile}
 
 
+def test_restored_safety_route_does_not_take_codex_fast_to_api_or_repair(waiting_safety, monkeypatch):
+    h = waiting_safety
+    saved_settings(monkeypatch, None, OUROBOROS_MODEL_SAFETY=OLD, OUROBOROS_MODEL_FALLBACKS="",
+                   OUROBOROS_MODEL_PROCESSING_PREFERENCES={"safety": "fast"})
+    save_role_choices({"safety": (OLD, False)})
+    h.waiter.restore_continuation({"overrides": {"safety": {
+        "model": NEW, "use_local": False, "model_account_override": "",
+    }}}, started_at=None)
+    h.send = lambda model, wire: completion(wire, "not JSON" if len(h.calls) == 1 else SAFE)
+    assert h.check()[0]
+    assert [call["model"] for call in h.calls] == [NEW, NEW]
+    assert safety.REPAIR_INSTRUCTION in h.calls[1]["wire"]["messages"][1]["content"]
+    assert all("service_tier" not in call["wire"] for call in h.calls)
+
+
+@pytest.mark.parametrize("tier, switched, asked", [("fast", "claudexor::codex=newer", "fast"), ("economy", NEW, "flex")])
+def test_a_switched_checker_keeps_the_inherited_tier_its_route_allows(waiting_safety, monkeypatch, tier, switched, asked):
+    """Economy goes with the check anywhere; Fast goes with it only while the same subscription pays."""
+    h = waiting_safety
+    saved_settings(monkeypatch, None, OUROBOROS_MODEL_FALLBACKS="", OUROBOROS_MODEL_PROCESSING_PREFERENCES={"light": tier})
+    save_role_choices({"light": (OLD, False)} if tier == "fast" else {})
+    h.waiter.restore_continuation({"overrides": {"safety": {
+        "model": switched, "use_local": False, "model_account_override": "",
+    }}}, started_at=None)
+    h.send = lambda model, wire: completion(wire) if model == NEW else SAFE
+    assert h.check()[0]
+    [call] = h.calls
+    assert call["model"] == switched
+    assert (call["wire"].get("service_tier") or call["wire"]["options"]["processingPreference"]) == asked
+
+
+@pytest.mark.parametrize("recheck_tier,chosen", [("", False), ("fast", False), ("fast", True)])
+def test_blind_second_safety_read_uses_its_own_tier(waiting_safety, monkeypatch, recheck_tier, chosen):
+    from ouroboros.settings_integrity import runtime_catalog_settings
+
+    h = waiting_safety
+    monkeypatch.setattr(safety, "runtime_catalog_settings", runtime_catalog_settings)
+    saved_settings(monkeypatch, None, OUROBOROS_MODEL_FALLBACKS="", OUROBOROS_MODEL_PROCESSING_PREFERENCES={"light": "fast"},
+                   OUROBOROS_MODEL_SAFETY_RECHECK=NEW, OUROBOROS_MODEL_SAFETY_RECHECK_PROCESSING=recheck_tier)
+    save_role_choices({"light": (OLD, False), **({"safety_recheck": (NEW, False)} if chosen else {})})
+
+    def send(model, wire):
+        if model == OLD:
+            return '{"status":"SUSPICIOUS","reason":"check the audience"}'
+        return completion(wire)
+
+    h.send = send
+    assert h.check()[0]
+    assert [call["model"] for call in h.calls] == [OLD, NEW]
+    assert h.calls[0]["wire"]["options"]["processingPreference"] == "fast"
+    assert h.calls[1]["wire"].get("service_tier") == ("priority" if chosen else None)
+
+
 def test_manual_safety_switch_rebuilds_wire_both_ways_without_recapturing_tier(waiting_safety, monkeypatch):
     h = waiting_safety
     rows = [{"kind": "openai-compatible", "name": "membership", "profile": kimi_code.PROFILE,
              "base_url": kimi_code.BASE_URL, "api_key": "synthetic-key"}]
     settings_path = saved_settings(monkeypatch, None, OUROBOROS_MODEL_LIGHT=MEMBER, OUROBOROS_MODEL_FALLBACKS="",
                                   OUROBOROS_CONNECTIONS=rows, OUROBOROS_MODEL_PROCESSING_PREFERENCES={"light": "fast"})
+    revision = save_role_choices({"light": (MEMBER, False)})["light"][-1]
     choices = iter([(OLD, "card-profile", "choose-native"), (MEMBER, "", "choose-membership")])
     document = None
 
     def switch(row):
         nonlocal document
         model, profile, request_id = next(choices)
-        assert row["processing_preference"] == "fast"
+        # Fast is paid on the connection it was captured on: Codex gets the ordinary mode, the way back gets Fast again.
+        assert row["processing_preference"] == ("fast" if model == OLD else "")
         if model == OLD:
             assert row["connection_profile"] == kimi_code.PROFILE and row["refusal_code"] == "subscription_window_exhausted"
             # Change only the saved tier while the card is open; Switch keeps the call's captured tier.
-            saved_settings(monkeypatch, None, OUROBOROS_MODEL_PROCESSING_PREFERENCES={"light": "economy"})
+            save_role_choices({}, OUROBOROS_MODEL_PROCESSING_PREFERENCES={"light": "economy"})
             document = settings_path.read_bytes()
         h.choose(row, "switch", request_id, model=model, use_local=False, credential_profile_id=profile)
 
@@ -345,7 +402,7 @@ def test_manual_safety_switch_rebuilds_wire_both_ways_without_recapturing_tier(w
             assert h.rows[-1]["applied_request_id"] == "choose-native"
             assert "response_format" not in wire
             assert wire["account"] == {"mode": "pin", "profileId": "card-profile"}
-            assert wire["options"]["processingPreference"] == "fast"
+            assert "processingPreference" not in wire["options"]
             return QUOTA
         assert model == MEMBER and wire["response_format"] == JSON_FORMAT and wire["max_tokens"] == 2000
         assert "service_tier" not in wire  # Kimi's wire has no native tier field
@@ -361,6 +418,7 @@ def test_manual_safety_switch_rebuilds_wire_both_ways_without_recapturing_tier(w
         (MEMBER, "model_switched", "choose-native"), (OLD, "model_switched", "choose-membership")]
     [usage] = [row["usage"] for row in h.ctx.event_queue.queue if row["type"] == "llm_usage"]
     assert usage["model_role_route"] == {"role": "safety", "model": MEMBER, "use_local": False,
+                                         "processing_connection": (revision, ""),
                                          "processing_preference": "fast", "credential_profile_id": ""}
     assert h.waiter.overrides["safety"] == {"model": MEMBER, "use_local": False, "model_account_override": ""}
     assert settings_path.read_bytes() == document

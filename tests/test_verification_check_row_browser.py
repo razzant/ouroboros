@@ -31,7 +31,7 @@ from types import SimpleNamespace
 import pytest
 
 from tests import test_ui_smoke_playwright as smoke
-from tests._task_map_shared import pick_on_map
+from tests._task_map_shared import pick_on_map, read_root
 from tests.test_owner_wait_integration import wait_clone as clone_fixture
 
 direct_server_with_data = smoke.direct_server_with_data
@@ -117,6 +117,8 @@ def _open(card):
     """Opens a card's Details; a helper is read once picked on its root's subagent map (DESIGN §5 "The subagent map")."""
     if card.get_attribute("data-subagent") == "1":
         pick_on_map(card.page, card.get_attribute("data-task-id"))
+    else:
+        read_root(card)
     if card.get_attribute("data-expanded") != "1":
         card.locator(":scope > [data-live-summary-button] [data-live-disclosure]").click()
 
@@ -447,11 +449,13 @@ def test_compound_card_child_check_late_frames_thresholds_and_replay(wait_clone,
                     child = kids.first
                     _open(child)
                     assert script.held.wait(180), "the child never reached its held round"
-                    _checks(root).first.wait_for(timeout=60_000)
-                    _checks(child).first.wait_for(timeout=60_000)
+                    for card in (root, child):   # one is read at a time on the root's card
+                        _open(card)
+                        _checks(card).first.wait_for(timeout=60_000)
                     # Live, both tasks still running: each card owns exactly its own check row.
                     assert _checks(root).count() == 1 and _checks(child).count() == 1, (_titles(root), _titles(child))
                     for card, criterion in ((root, "root-report-final"), (child, "child-report-final")):
+                        _open(card)
                         row = _checks(card)
                         row.locator("[data-live-line-toggle]").click()
                         assert criterion in row.locator(".chat-live-line-body").inner_text()
@@ -530,9 +534,9 @@ def test_compound_card_child_check_late_frames_thresholds_and_replay(wait_clone,
                         r_root.wait_for(state="visible", timeout=60_000)
                         _open(r_root)
                         r_child.wait_for(state="attached", timeout=30_000)
-                        _open(r_child)
-                        _checks(r_root).wait_for(timeout=30_000)
-                        _checks(r_child).wait_for(timeout=30_000)
+                        for card in (r_root, r_child):
+                            _open(card)
+                            _checks(card).wait_for(timeout=30_000)
                         assert _checks(r_root).count() == 1 and _checks(r_child).count() == 1
                         assert r_root.locator("[data-live-phase]").first.inner_text() == "Done"
                         assert r_child.locator("[data-live-phase]").first.inner_text() == "Done"
@@ -549,6 +553,7 @@ def test_compound_card_child_check_late_frames_thresholds_and_replay(wait_clone,
                         assert replay.locator("#chat-messages").evaluate("el => el.scrollWidth <= el.clientWidth + 1")
                         replay.screenshot(path=str(shots / f"{engine}-compound-{scheme}-{width}-replayed.png"), full_page=True)
                         for card, criterion in ((r_root, "root-report-final"), (r_child, "child-report-final")):
+                            _open(card)
                             _checks(card).locator("[data-live-line-toggle]").click()
                             body = _checks(card).locator(".chat-live-line-body").inner_text()
                             assert criterion in body and "status: draft" in body, body

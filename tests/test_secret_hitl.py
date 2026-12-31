@@ -224,11 +224,20 @@ def test_secret_fields_is_appended_so_positional_manifest_construction_keeps_eve
 
     from ouroboros.contracts.skill_manifest import SkillManifest
 
-    # Later additions append after it (mcp_servers), never before it.
-    assert [item.name for item in dataclasses.fields(SkillManifest)][-2:] == ["secret_fields", "mcp_servers"]
+    # New fields can follow the historical positional slots.
+    prefix = (
+        "name description version type when_to_use requires os runtime timeout_sec env_from_settings "
+        "scripts entry permissions conflicts subscribe_events companion_processes scheduled_tasks ui_tab "
+        "contributes plugin_api model_experience context_snapshot always_in_context body raw_extra "
+        "schema_version secret_fields mcp_servers window_preview_mcp_server"
+    ).split()
+    slots = dataclasses.fields(SkillManifest)[:len(prefix)]
+    assert [item.name for item in slots] == prefix
+    assert all(item.init and not item.kw_only for item in slots)
     positional = SkillManifest("n", "d", "1", "script", "", [], "any", "python3", 30, ["K"], [{"name": "run.py"}])
     assert positional.env_from_settings == ["K"] and positional.scripts == [{"name": "run.py"}]
     assert positional.secret_fields == {} and positional.mcp_servers == []
+    assert positional.window_preview_mcp_server == ""
 
 
 # ------------------------------------------------------------------ the tool
@@ -495,6 +504,13 @@ def test_values_must_match_the_request_and_be_keepable(env):
     _assert_absent(env, CANARY, CANARY_B)
 
 
+def test_a_secret_shaped_like_an_earlier_mask_is_kept_as_reading_settings_keeps_it(env):
+    """Eight characters after a space: only trimmed text of a mask's own length is one the saved Settings would drop."""
+    quiz_id = _ask(env)
+    assert _save(env, quiz_id, {"botToken": " Bonjour..."}).status_code == 200
+    assert _settings(env)["FAKEPLUG_TOKEN"] == " Bonjour..."
+
+
 def test_an_old_request_never_gains_a_changed_mapping_but_survives_an_unrelated_update(env):
     kept = _ask(env)
     _write_skill(env.root, version="0.2.0")  # new bytes, same mapping
@@ -551,6 +567,29 @@ def test_a_finished_asker_before_its_terminal_reconcile_is_settled_then_saved_la
     assert block["answered_after_terminal"] is True and not _mail(env)
     assert any(frame["state"] == "expired_terminal" for frame in env.frames)
     _assert_absent(env, CANARY)
+
+
+def test_update_pending_secret_refusal_releases_claim_without_writing(env, monkeypatch):
+    from ouroboros import config, settings_tier_boot as boot
+
+    quiz_id = _ask(env)
+    _put_settings(env, OPENAI_API_KEY="fixture-before")
+    before = config.SETTINGS_PATH.read_bytes()
+
+    def pending(*args, **kwargs):
+        raise boot.ProcessingUpdatePending()
+
+    # Inject the writer's refusal. A skill may ask only for a custom key.
+    with monkeypatch.context() as fault:
+        fault.setattr(config, "serialize_settings", pending)
+        refused = _save(env, quiz_id, {"botToken": CANARY})
+    reply = refused.json()
+    assert (refused.status_code, reply["reason_code"], reply["saved"]) == (409, boot.CODE, False)
+    assert "after Update" in reply["error"] and reply["state"] == "open"
+    assert config.SETTINGS_PATH.read_bytes() == before and not _mail(env)
+    assert "secret_save" not in _block(env, quiz_id)
+    _assert_absent(env, CANARY, texts=[refused.text])
+    assert _save(env, quiz_id, {"botToken": CANARY}).json()["saved"] is True
 
 
 def test_a_refused_settings_write_saves_nothing_and_stays_retryable(env, monkeypatch):

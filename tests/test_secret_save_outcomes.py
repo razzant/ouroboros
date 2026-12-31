@@ -331,15 +331,16 @@ def test_later_memory_attributes_secret_outcomes_to_the_host_and_names_them(env)
     assert _save(env, filled, {"botToken": CANARY}).status_code == 200
     assert _cancel(env, cancelled).status_code == 200
     entries = [(address, row_meta(row), pos) for address, row, pos in chat_chain.iter_room_rows(env.root, 1)]
-    outcomes = [row_class(meta, pos=pos) for _address, meta, pos in entries
-                if meta.get("type") in ("quiz_answer", "quiz_closed")]
+    closed = [entry for entry in entries if entry[1].get("type") in ("quiz_answer", "quiz_closed")]
+    outcomes = [row_class(meta, pos=pos) for _address, meta, pos in closed]
     assert [cls["author"]["kind"] for cls in outcomes] == ["host", "host"], outcomes
     lane1, lane2 = memory_view._lanes(env.root, entries, {})
     spoken = "\n".join(item["line"] for item in lane1)
     assert "secret request" not in spoken and "Owner" not in spoken
     [line] = [item["line"] for item in lane2 if item["task"] == TASK]
     assert f"; host; task {TASK}]" in line, line
-    assert "secret request secret_filled: row:1@" in line and "secret request secret_cancelled: row:1@" in line
+    saved, dropped = [chat_chain.short_address(address) for address, _meta, _pos in closed]
+    assert f"secret request secret_filled: {saved}" in line and f"secret request secret_cancelled: {dropped}" in line
     assert CANARY not in line
 
 

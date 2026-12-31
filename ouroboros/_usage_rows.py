@@ -519,8 +519,8 @@ class Bucket:
     caps: Dict[str, int] = field(default_factory=dict)
 
     def add(self, other: "Bucket", sign: int = 1, *, cap: Optional[str] = None) -> "Bucket":
-        """Add (``sign=1``) or subtract (``sign=-1``) ``other``; ``cap`` is the cap
-        literal the row carries on THIS bucket's axis (root or group scope)."""
+        """Add (``sign=1``, or as many times as it says) or subtract (``sign=-1``) ``other``; ``cap``
+        is the cap literal the row carries on THIS bucket's axis (root or group scope)."""
         self.rows += sign * other.rows
         with exact_money():
             self.cash = tuple(a + sign * b for a, b in zip(self.cash, other.cash))
@@ -916,9 +916,10 @@ def _projection_cap(bucket: Bucket, binding, cap, *, group=False) -> Optional[fl
 
 def projection_view(txn: Any, *, root_task_id: str = "", billing_group_id: str = "",
                     limit: Optional[float] = None, include_roots: bool = False,
-                    degraded: bool = False) -> Dict[str, Any]:
-    """``usage_projection``'s shape: a group or root (with its recorded and amended cap)
-    or the global total under ``limit``."""
+                    degraded: bool = False, money: Optional[tuple] = None) -> Dict[str, Any]:
+    """``usage_projection``'s shape: a group or root (with its recorded and amended cap),
+    or the money the limit in force counts under ``limit`` (``money``: as this transaction has already read it), with its
+    ``period`` while a month rules."""
     if billing_group_id or root_task_id:
         bucket = txn.bucket("group", billing_group_id) if billing_group_id else txn.bucket("root", root_task_id)
         group = bool(billing_group_id)
@@ -926,8 +927,8 @@ def projection_view(txn: Any, *, root_task_id: str = "", billing_group_id: str =
         key = billing_group_id or str(binding.get("billing_group_id") or root_task_id)
         cap = _projection_cap(bucket, binding, txn.binding(WORK_CAP_SCOPE, key), group=group)
         return _with_integrity(_with_limit(bucket.render_summary(), cap, bucket.cash), degraded)
-    total = txn.bucket("global")
-    result = _with_limit(total.render_summary(), limit, total.cash)
+    total, period = money or txn.limit_money()
+    result = {**_with_limit(total.render_summary(), limit, total.cash), **period}
     if include_roots:
         amendments = txn.bindings(WORK_CAP_SCOPE)
         roots = txn.bindings("root") if amendments else {}

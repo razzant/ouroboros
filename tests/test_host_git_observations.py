@@ -1,12 +1,17 @@
-"""Real Git: observations preserve the index; writers still acquire its lock."""
+"""Host Git reads preserve the index, writers take its lock, and only a complete local listing proves absence."""
 
 import json
 import os
 import subprocess
+from types import SimpleNamespace
 
 import pytest
 
+from ouroboros import git_observation
+from ouroboros.git_observation import TargetReadError, read_target_files
 from supervisor import git_ops
+from tests._workspace_git import FIXTURE_AUTHOR, commit, git, world_git
+from tests._worlds import clone, world
 from tests.test_git_lock_owners import _git, _repo
 
 
@@ -192,6 +197,81 @@ def test_pr_integration_checks_content_before_writing(tmp_path, monkeypatch, cha
             assert _git(repo, "rev-parse", "MERGE_HEAD") == feature
         else:
             assert _git(repo, "log", "-1", "--format=%s") == "feature"
+
+
+@pytest.mark.parametrize(("setting", "fate"), [
+    pytest.param((), "merged", id="no-setting"),
+    pytest.param(("diff.external", "echo"), "merged", id="own-diff-program"),
+    pytest.param(("color.ui", "always"), "merged", id="colour-always"),
+    pytest.param(("apply.whitespace", "fix"), "merged", id="whitespace-fixed-on-apply"),
+    pytest.param((), "renamed", id="a-rename-follows-the-target"),
+    pytest.param(("diff.external", "echo"), "conflict", id="own-diff-program-and-a-conflict"),
+    pytest.param(("diff.external", "echo"), "seed.txt", id="a-person-saves-the-adapted-file"),
+    pytest.param(("color.ui", "always"), "feature.txt", id="a-person-saves-a-file-of-the-branch"),
+    pytest.param((), "image.bin", id="a-program-makes-the-ignored-file-again"),
+])
+def test_a_staged_adaptation_reaches_the_merge_or_comes_back_whole(tmp_path, monkeypatch, setting, fate):
+    """The adaptation leaves the folder while the branches change. It ends staged on the merge, or staged again on the
+    integration branch, or the answer says that it is not back and names the command that shows it."""
+    from ouroboros.tools import git_pr
+    from ouroboros.tools.registry import ToolContext
+
+    repo = _repo(tmp_path)
+    ctx = ToolContext(repo_dir=repo, drive_root=tmp_path / "data", branch_dev="ouroboros")
+    seed = repo / "seed.txt"
+    (repo / ".gitignore").write_text("*.bin\n", encoding="utf-8")  # the adaptation takes image.bin out of this rule
+    _git(repo, "add", ".gitignore")
+    _git(repo, "commit", "-qm", "ignore")
+    _git(repo, "checkout", "-qb", "integrate/pr-1")
+    (repo / "feature.txt").write_text("incoming work\n", encoding="utf-8")
+    _git(repo, "add", "feature.txt")
+    _git(repo, "commit", "-qm", "feature")
+    if fate in {"conflict", "renamed"}:  # the merge itself is clean; the target changed the file the adaptation touches
+        _git(repo, "checkout", "-q", "ouroboros")
+        seed.write_text("the target's own seed\n", encoding="utf-8")
+        _git(repo, "commit", "-qam", "target")
+        _git(repo, "checkout", "-q", "integrate/pr-1")
+    if setting:
+        _git(repo, "config", *setting)
+    if fate == "renamed":
+        seed.rename(repo / "moved.txt")
+    else:
+        seed.write_text("adapted seed, two spaces kept  \n", encoding="utf-8")
+    (repo / ".gitignore").write_text("*.bin\n!image.bin\n", encoding="utf-8")
+    (repo / "image.bin").write_bytes(b"\0a picture")
+    assert git_pr._stage_adaptations(ctx).startswith("✅")
+    adapted, rows = _git(repo, "write-tree"), _git(repo, "ls-files", "-s", "--", "seed.txt", "image.bin")
+    original = git_pr._g
+
+    def saved_meanwhile(args, cwd, **kwargs):
+        result = original(args, cwd, **kwargs)
+        if args == ["checkout", "ouroboros"] and "." in fate:
+            (repo / fate).write_text("saved by a person\n", encoding="utf-8")
+        return result
+
+    monkeypatch.setattr(git_pr, "_g", saved_meanwhile)
+
+    result = git_pr._stage_pr_merge(ctx, "integrate/pr-1")
+
+    branch, staged = _git(repo, "rev-parse", "--abbrev-ref", "HEAD"), _git(repo, "write-tree")
+    if fate in {"merged", "renamed"}:
+        assert result.startswith("✅"), result
+        assert _git(repo, "ls-files", "-s", "--", "seed.txt", "image.bin") == rows
+        assert _git(repo, "rev-parse", "MERGE_HEAD") == _git(repo, "rev-parse", "integrate/pr-1")
+        if fate == "renamed":
+            assert (repo / "moved.txt").read_text(encoding="utf-8") == "the target's own seed\n"
+    elif fate == "conflict":
+        assert "re-apply failed" in result and result.endswith("Back on 'integrate/pr-1' with the staged adaptation."), result
+        assert (branch, staged) == ("integrate/pr-1", adapted)
+    else:  # what the person saved stays, nothing is staged beside it, and the command of the answer shows the adaptation
+        assert (repo / fate).read_text(encoding="utf-8") == "saved by a person\n"
+        there = "ouroboros" if fate == "feature.txt" else "integrate/pr-1"
+        said = "Not back on 'integrate/pr-1': " if fate == "feature.txt" else "Back on 'integrate/pr-1' without the staged adaptation: "
+        assert branch == there and f"\n{said}error: " in result, result
+        assert staged == _git(repo, "rev-parse", "HEAD^{tree}")
+        hint = result.partition("whole: git ")[2].removesuffix(" shows it.").split()
+        assert hint[-1] == adapted and "+adapted seed" in _git(repo, *hint), result
+    assert _git(repo, "diff", "--name-only") == ("seed.txt" if fate == "seed.txt" else "")  # the folder holds what is staged
 
 
 @pytest.mark.parametrize(("rename", "binary_metadata", "comparison"), [
@@ -491,3 +571,239 @@ def test_binary_batches_keep_literal_and_git_quoted_paths(tmp_path, monkeypatch,
         assert all(spec.startswith(":(literal)") for spec in args[args.index("--") + 1:])
     assert _index(repo) == before
     assert not (repo / ".git" / "index.lock").exists()
+
+
+def _build_target(repo):
+    world_git(repo, "init", "-q", "--template=")
+    (repo / "dir").mkdir()
+    (repo / "dir" / "empty").write_bytes(b"")
+    (repo / "dir" / "a[1]").write_bytes(b"\0\n\xff\n")
+    (repo / "dir" / "a1").write_bytes(b"different")
+    (repo / "--help").write_bytes(b"flag")
+    if os.name != "nt":
+        (repo / ":(glob)*\n\t").write_bytes(b"literal")
+    world_git(repo, "add", ".")
+    world_git(repo, "update-index", "--chmod=+x", "--", "--help")
+    world_git(repo, "-c", FIXTURE_AUTHOR[0], "-c", FIXTURE_AUTHOR[1], "commit", "-qm", "files")
+
+
+@pytest.fixture
+def target(tmp_path):
+    repo = clone(world("git-target-files", _build_target), tmp_path / "target")
+    return repo, git(repo, "rev-parse", "HEAD").decode().strip()
+
+
+@pytest.mark.parametrize(("key", "value"), [("core.fsyncObjectFiles", "true"), ("core.fsync", "bogus")])
+def test_restart_finalization_reads_literal_files_with_git_config_warnings(target, monkeypatch, key, value):
+    from ouroboros.tools import shell_process
+
+    repo, sha = target
+    (repo / "dir" / "empty").write_bytes(b"uncommitted")
+    expected = {"--help": b"flag", "dir/empty": b"", "dir/a[1]": b"\0\n\xff\n",
+                "dir/*": None, "dir/EMPTY": None, "absent/file": None}
+    if os.name != "nt":
+        expected[":(glob)*\n\t"] = b"literal"
+    monkeypatch.setattr(shell_process, "stop_begun", lambda: True)
+    monkeypatch.setenv("GIT_LITERAL_PATHSPECS", "0")
+    monkeypatch.setenv("GIT_GLOB_PATHSPECS", "1")
+    monkeypatch.setenv("GIT_ICASE_PATHSPECS", "1")
+    monkeypatch.setenv("GIT_TRACE", "1")
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", key)
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", value)
+    with shell_process.exit_finalization():
+        assert read_target_files(repo, sha, iter([*expected, "dir/empty"])) == expected
+        assert read_target_files(repo, sha, ["missing"]) == {"missing": None}
+    assert os.environ["GIT_LITERAL_PATHSPECS"] == "0"
+
+
+def test_target_read_respects_stop_and_panic_before_launch(tmp_path, monkeypatch):
+    from ouroboros.tools import shell_process
+
+    (tmp_path / ".git").mkdir()
+    monkeypatch.setattr(subprocess, "Popen", lambda *a, **k: pytest.fail("started Git after admission closed"))
+    monkeypatch.setattr(shell_process, "stop_begun", lambda: True)
+    with pytest.raises(TargetReadError, match="admission is closed"):
+        read_target_files(tmp_path, "a" * 40, ["file"])
+    monkeypatch.setattr(shell_process, "panic_termination_requested", lambda: True)
+    with shell_process.exit_finalization(), pytest.raises(TargetReadError, match="Emergency Stop"):
+        read_target_files(tmp_path, "a" * 40, ["file"])
+
+
+def test_only_a_full_commit_id_identifies_the_tree(target):
+    repo, sha = target
+    git(repo, "-c", FIXTURE_AUTHOR[0], "-c", FIXTURE_AUTHOR[1], "tag", "-am", "tag", "release")
+    for rev in ("release", "HEAD^{tree}", "HEAD:dir/empty"):
+        oid = git(repo, "rev-parse", rev).decode().strip()
+        with pytest.raises(TargetReadError):
+            read_target_files(repo, oid, ["dir/empty"])
+    with pytest.raises(TargetReadError):
+        read_target_files(repo, sha, ["dir"])
+
+
+def test_a_sha256_commit_is_not_its_40_character_prefix(tmp_path):
+    init = subprocess.run(["git", "init", "-q", "--object-format=sha256"], cwd=tmp_path, capture_output=True)
+    if init.returncode:
+        pytest.skip(f"Git without SHA-256 support: {init.stderr!r}")
+    (tmp_path / "file").write_bytes(b"bytes")
+    sha = commit(tmp_path)
+    assert len(sha) == 64 and read_target_files(tmp_path, sha, ["file"]) == {"file": b"bytes"}
+    with pytest.raises(TargetReadError):
+        read_target_files(tmp_path, sha[:40], ["file"])
+
+
+def test_reject_bad_addresses_before_git(tmp_path, monkeypatch):
+    (tmp_path / ".git").mkdir()
+    monkeypatch.setattr(git_ops, "_run_git_process_bounded", lambda *a, **k: pytest.fail("started Git"))
+    for bad in ["HEAD", "a" * 39, "a" * 41, "a" * 63, "g" * 64, "a" * 40 + "\n", "--help"]:
+        with pytest.raises(TargetReadError):
+            read_target_files(tmp_path, bad, ["file"])
+    for bad in ["", ".", "..", "/file", "dir/", "dir//file", "a/./b", "a/../b", "C:/file", "a\\b", "a\0b"]:
+        with pytest.raises(TargetReadError):
+            read_target_files(tmp_path, "a" * 40, ["file", bad])
+
+
+@pytest.mark.parametrize("rev", ["HEAD", "HEAD^{tree}", "HEAD:dir", "HEAD:dir/a1"])
+def test_lost_object_invalidates_the_whole_answer(target, rev):
+    repo, sha = target
+    oid = git(repo, "rev-parse", rev).decode().strip()
+    loose = repo / ".git" / "objects" / oid[:2] / oid[2:]
+    loose.chmod(0o600)  # Windows will not unlink Git's read-only file.
+    loose.unlink()
+    with pytest.raises(TargetReadError):
+        read_target_files(repo, sha, ["--help", "dir/a1", "dir/absent"])
+
+
+def test_linked_worktree_has_its_own_checkout_binding(target, tmp_path):
+    repo, sha = target
+    linked = tmp_path / "linked"
+    git(repo, "worktree", "add", "-q", "--no-checkout", "--detach", str(linked), sha)
+    assert read_target_files(linked, sha, ["dir/a1"]) == {"dir/a1": b"different"}
+
+
+def test_no_ancestor_ambient_repository_or_replaced_object(target, monkeypatch):
+    repo, sha = target
+    with pytest.raises(TargetReadError):
+        read_target_files(repo / "dir", sha, ["dir/empty"])
+    for key in ("GIT_DIR", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_REPLACE_REF_BASE"):
+        with monkeypatch.context() as mp:
+            mp.setenv(key, str(repo / ".git"))
+            with pytest.raises(TargetReadError):
+                read_target_files(repo, sha, ["dir/empty"])
+    git(repo, "replace", "HEAD:dir/empty", "HEAD:dir/a1")
+    with pytest.raises(TargetReadError, match="replacement"):
+        read_target_files(repo, sha, ["dir/empty"])
+
+
+def test_promised_blob_stays_missing_even_with_a_reachable_local_source(target, tmp_path, monkeypatch):
+    source, sha = target
+    monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file")
+    monkeypatch.delenv("GIT_NO_LAZY_FETCH", raising=False)
+    git(source, "config", "uploadpack.allowFilter", "true")
+    git(source, "config", "uploadpack.allowAnySHA1InWant", "true")
+    repo = tmp_path / "partial"
+    git(tmp_path, "clone", "-q", "--no-checkout", "--filter=blob:none", source.as_uri(), str(repo))
+
+    def missing():
+        return {row for row in git(repo, "rev-list", "--objects", "--missing=print", sha).splitlines()
+                if row.startswith(b"?")}
+
+    before = missing()
+    assert b"?" + git(source, "rev-parse", "HEAD:dir/a1").strip() in before
+    assert read_target_files(repo, sha, ["dir/absent"]) == {"dir/absent": None}
+    with pytest.raises(TargetReadError):
+        read_target_files(repo, sha, ["dir/absent", "dir/a1"])
+    assert missing() == before
+    assert os.environ["GIT_ALLOW_PROTOCOL"] == "file"
+    assert git(repo, "cat-file", "blob", "HEAD:dir/a1") == b"different"  # control: the local source answers
+
+
+def test_unreliable_git_output_never_proves_absence(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    from ouroboros.tools import shell_process
+    from tests._tracked_process_fixtures import fake_tree_read
+
+    (tmp_path / ".git").mkdir()
+    bounded = git_ops._run_git_process_bounded
+    sha, oid = "a" * 40, b"b" * 40
+    entry = b"100644 blob " + oid + b"\tfile\0"
+    batch = oid + b" blob 1\nx\n"
+    startup = b"warning: ignoring an unsupported setting\n"
+
+    def run(argv, **kwargs):
+        if argv[-1] in {"--show-toplevel", "--absolute-git-dir"}:
+            out = os.fsencode(tmp_path if argv[-1] == "--show-toplevel" else tmp_path / ".git") + b"\n"
+        elif "for-each-ref" in argv:
+            return 0, b"", startup + ref_error
+        elif argv[-1].startswith("--batch-check"):
+            out = sha.encode() + b" commit\n"
+        elif "ls-tree" in argv:
+            if isinstance(tree, Exception):
+                raise tree
+            return code, tree, startup + err
+        else:
+            assert argv[-2:] == ["cat-file", "--batch"] and kwargs["input_data"] == oid + b"\n"
+            out = body
+        return 0, out, startup
+
+    monkeypatch.setattr(git_ops, "_run_git_process_bounded", run)
+    code, tree, body = 0, entry, batch
+    err = ref_error = b""
+    assert read_target_files(tmp_path, sha, ["file"]) == {"file": b"x"}
+    for body in [b"", batch[:-1], batch[:-2], batch + b"\n", batch + batch, oid + b" missing\n",
+                 batch.replace(oid, b"c" * 40), batch.replace(b"blob", b"tree"), batch.replace(b"1", b"+1")]:
+        with pytest.raises(TargetReadError):
+            read_target_files(tmp_path, sha, ["file"])
+    body = batch
+    for tree in [entry[:-1], entry + entry, entry.replace(b"file", b"other"), entry.replace(oid, b"abc"),
+                 entry.replace(b"100644", b"120000"), entry.replace(b"100644 blob", b"160000 commit"),
+                 OSError("no Git"), subprocess.TimeoutExpired(["git"], 30)]:
+        with pytest.raises(TargetReadError):
+            read_target_files(tmp_path, sha, ["file"])
+    tree = InterruptedError("stop")
+    with pytest.raises(InterruptedError):
+        read_target_files(tmp_path, sha, ["file"])
+    tree = b""
+    assert read_target_files(tmp_path, sha, ["file"]) == {"file": None}
+    # A child reaped elsewhere can report the same zero and empty streams without a known exit.
+    with monkeypatch.context() as mp:
+        mp.setattr(git_ops, "_run_git_process_bounded",
+                   lambda argv, **kw: (bounded if "ls-tree" in argv else run)(argv, **kw))
+        child = Mock(returncode=0, stdin=None, stdout=None, stderr=None)
+        child.poll.return_value = 0
+        child.communicate.return_value = (b"", b"")
+        mp.setattr(shell_process, "_active_subprocesses", set())
+        mp.setattr(shell_process, "contained_popen", Mock(return_value=child))
+        fake_tree_read(mp, child, remains=None)
+        with pytest.raises(TargetReadError) as refused:
+            read_target_files(tmp_path, sha, ["file"])
+        assert refused.value.__cause__.tree_ended is False
+    for code, err, reason in [
+        (0, startup, "unsupported setting"),  # even a repeated line is extra
+        (128, b"", "exit 128"),
+        (0, b"cannot read tree", "cannot read tree"),
+        (128, b"cannot read tree", "cannot read tree"),
+        (git_ops.FETCH_TIMEOUT_RC, b"", f"exit {git_ops.FETCH_TIMEOUT_RC}"),
+        (0, b"warning: unable to read tree\n", "unable to read tree"),
+    ]:
+        with pytest.raises(TargetReadError, match=reason):
+            read_target_files(tmp_path, sha, ["file"])
+    code, err, ref_error = 0, b"", b"warning: ignoring broken ref refs/replace/abc\n"
+    with pytest.raises(TargetReadError, match="broken ref"):
+        read_target_files(tmp_path, sha, ["file"])
+
+
+def test_target_reads_share_one_deadline(target, monkeypatch):
+    repo, sha = target
+    real, limits = git_ops._run_git_process_bounded, []
+
+    def slow_git(argv, **kwargs):
+        limits.append(kwargs["timeout"])
+        return real(argv, **kwargs)
+
+    monkeypatch.setattr(git_observation, "time", SimpleNamespace(monotonic=lambda: len(limits) * 12.0))
+    monkeypatch.setattr(git_ops, "_run_git_process_bounded", slow_git)
+    with pytest.raises(TargetReadError, match="timed out"):
+        read_target_files(repo, sha, ["dir/empty"])
+    assert limits == [30.0, 18.0, 6.0]

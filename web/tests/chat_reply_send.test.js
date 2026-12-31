@@ -5,15 +5,18 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createChatInstance } from '../modules/chat.js';
-import { installDom, memoryStorage, PREVIEW_SCOPE, restoreDom, roomKey } from './chat_dom_fixture.js';
+import { disposeNotices } from '../modules/toast.js';
+import { installDom, memoryStorage, PREVIEW_SCOPE, restoreDom, roomKey, toastMessages } from './chat_dom_fixture.js';
+import { appendHtml, domDouble } from './dom_double.js';
 
 const ME = 'session-me';
 const TS = '2026-10-16T09:40:00Z';
 const settle = async () => { for (let i = 0; i < 8; i += 1) await new Promise((resolve) => setTimeout(resolve, 0)); };
 
-function fixture({ chatId = 1, history = () => [], savedReply, keptSends, onSend, local, session } = {}) {
+function fixture({ chatId = 1, history = () => [], savedReply, keptSends, onSend, local, session, coined = 0 } = {}) {
     const env = installDom(async (url) => ({ ok: true, json: async () =>
-        String(url).startsWith('/api/chat/history') ? { profile_scope: PREVIEW_SCOPE, messages: history(), window: { complete: true } }
+        String(url).startsWith('/api/chat/history') ? { profile_scope: PREVIEW_SCOPE, messages: await history(),
+            has_more: false, page_cursor: 'recent', next_cursor: null, window: { complete: true } }
             : { active_chat_activities: [], active_chat_activities_complete: true, supervisor_ready: true } }));
     if (local) globalThis.localStorage = local;
     if (session) globalThis.sessionStorage = session;
@@ -22,7 +25,6 @@ function fixture({ chatId = 1, history = () => [], savedReply, keptSends, onSend
     if (keptSends) globalThis.sessionStorage.setItem(roomKey('ouro_chat_unconfirmed', chatId), JSON.stringify(keptSends));
     const handlers = new Map();
     const sent = [];
-    let coined = 0;
     let status = 'sent';
     let generation = 0;
     const instance = createChatInstance({
@@ -322,7 +324,7 @@ test('a reply stages the speaker projected by the host rather than its generic d
     } finally { f.close(); }
 });
 
-test('a queued frame belongs to the socket queue until it is written; a bare slash command is no message', async () => {
+test('a queued frame belongs to the socket queue until it is written; a command is no message, a path is one', async () => {
     const f = fixture();
     try {
         f.status = 'queued';
@@ -342,6 +344,10 @@ test('a queued frame belongs to the socket queue until it is written; a bare sla
         assert.deepEqual(f.actions(f.bubbleOf((node) => node.dataset.clientMessageId === command)), [],
             'a command is never offered again');
         assert.equal(f.kept().some((entry) => entry.frame.client_message_id === command), false);
+        await f.send('/tmp/report.pdf explain');
+        const words = f.sent.at(-1).frame.client_message_id;
+        f.fire('close');
+        assert.deepEqual(f.actions(f.bubbleOf((node) => node.dataset.clientMessageId === words)), ['Send again', 'Discard']);
     } finally { f.close(); }
 });
 
@@ -372,6 +378,108 @@ test('a refused selected Reply waits in its bubble with the complete selection; 
         assert.equal(document.byId.get('chat-input').value, 'A newer draft.');
     } finally { f.close(); }
 });
+
+// A staged Reply to a part of a letter (peer_letter_card.js `letterRef`): the saved row that states it, the part's name and,
+// for a question, its id. The host keeps the same part under its own whole key.
+const LETTER_ROW = 'row:1@2026-10-16T09:39:00Z#0123456789ab';
+const letterReply = { address: `letter:question:${LETTER_ROW}`, row_address: LETTER_ROW, letter_part: 'question', letter_id: 'letter-1',
+    question_id: 'q-1', chat_id: 1, role: 'assistant', kind: 'peer_letter', author_label: 'Velm', snippet: 'Do folding chairs count?',
+    ts: '2026-10-16T09:39:00Z', task_id: 'hall-survey' };
+const wire = { row_address: LETTER_ROW, letter_part: 'question' };
+const stagedReply = () => JSON.parse(sessionStorage.getItem(roomKey('ouro_chat_reply')));
+const quoteOf = (bubble) => ['author', 'text'].map((name) => bubble.querySelector(`.chat-quote-${name}`).textContent);
+
+test('a Reply to a letter\'s part sends its row and the part\'s name; the saved row\'s own quote takes the echo\'s place', async () => {
+    const f = fixture({ savedReply: letterReply });
+    try {
+        await f.send('/tmp/report.txt');
+        const { frame } = f.sent.at(-1), bubble = f.bubbleOf(node => node.dataset.clientMessageId === frame.client_message_id);
+        assert.deepEqual([frame.type, frame.content], ['chat', '/tmp/report.txt']);
+        assert.deepEqual([frame.reply_to, 'reply_excerpt' in frame], [wire, false], 'the host resolves the words and their author');
+        assert.deepEqual([f.kept().at(-1).frame.reply_to, stagedReply()], [wire, null]);
+        assert.deepEqual(quoteOf(bubble), ['Velm', 'Do folding chairs count?']);
+        const local = bubble.querySelector('.chat-quote');
+        f.echo(frame.client_message_id, frame.content, { row_address: 'row:1@new#987654321abc', reply_to: { ...letterReply,
+            address: `letter:question:row:1@2026-10-16T09:39:00Z#${'9'.repeat(64)}`, row_sha256: '8'.repeat(64), chars: 41,
+            snippet: 'Do folding chairs count? As it was saved.' } });
+        assert.deepEqual(quoteOf(bubble), ['Velm', 'Do folding chairs count? As it was saved.']);
+        assert.equal(bubble.children.filter(node => node.classList.contains('chat-quote')).length, 1);
+        assert.notEqual(bubble.querySelector('.chat-quote'), local);
+        assert.deepEqual(f.kept(), []);
+        await f.send('And the stools?');
+        assert.equal(f.sent.at(-1).frame.reply_to, undefined, 'the next message answers nothing');
+    } finally { f.close(); }
+});
+
+// A command, ordinary words under one typed cause (the page treats every typed cause of them alike), and the one
+// refusal that types none.
+for (const [code, typed, words] of [
+    ['peer_letter_reply_command', true, '/status'],
+    ['peer_letter_reply_unavailable', true, 'Yes, count them.'],
+    ['ws_send_conflict', false, 'Yes, count them.'],
+]) {
+    test(`a refused Reply to a letter's part (${code}) gives its words and quote back, never over a newer draft`, async () => {
+        // The host's notice as it is sent (gateway/ws.py `_initialization_notice`): its code names the cause, for a letter's
+        // part a typed `reason_code` too; its words are the host's own.
+        const refuse = (f, id) => f.fire('chat', { type: 'chat', chat_id: 1, role: 'system', system_type: 'initialization_notice', ts: TS,
+            content: 'This message was not saved.', client_message_id: id, ...(typed ? { reason_code: code } : {}),
+            notice: { code, template: 'This message was not saved.', values: {} } });
+        const press = (bubble, name) => bubble.querySelector(`[data-unconfirmed-action="${name}"]`).click();
+        // Refuse once before the opening read lands, then again after it, regardless of timer resolution.
+        const local = memoryStorage(), session = memoryStorage();
+        let releaseHistory;
+        const opening = new Promise(resolve => { releaseHistory = resolve; });
+        let f = fixture({ savedReply: letterReply, history: () => opening, local, session }), id;
+        try {
+            await f.send(words);
+            const frame = structuredClone(f.sent.at(-1).frame);
+            assert.deepEqual([frame.content, frame.reply_to], [words, wire]);
+            id = frame.client_message_id;
+            const bubble = () => f.bubbleOf(node => node.dataset.clientMessageId === id);
+            f.type('A newer draft.');
+            refuse(f, id);
+            assert.deepEqual([f.input.value, stagedReply()], ['A newer draft.', null], 'a late refusal leaves the composer alone');
+            assert.deepEqual(f.actions(bubble()), ['Send again', 'Send as new', 'Discard']);
+            releaseHistory([]);
+            await f.instance.forJump();
+            assert.ok(f.instance.hasPaintedHistory());
+            assert.deepEqual(toastMessages(document.body), []);
+            press(bubble(), 'send_as_new');
+            assert.deepEqual([f.input.value, stagedReply(), toastMessages(document.body)],
+                ['A newer draft.', null, ['Finish or clear the current draft before using Send as new.']]);
+            disposeNotices(document.body);
+            assert.equal(f.sent.length, 1);
+            press(bubble(), 'retry');
+            assert.equal(f.sent.length, 2);
+            assert.deepEqual(f.sent.at(-1).frame, frame, 'the SAME frame: its id, words, row and part');
+            refuse(f, id);
+            assert.deepEqual([f.input.value, stagedReply()], ['A newer draft.', null]);
+            assert.deepEqual(f.actions(bubble()), ['Send again', 'Send as new', 'Discard']);
+        } finally { releaseHistory([]); f.close(); }
+        // The newer draft survives a reload. Clear it to bring back the refused words and their quote.
+        f = fixture({ local, session, coined: 1 });
+        try {
+            await f.instance.forJump();
+            assert.ok(f.instance.hasPaintedHistory());
+            const bubble = f.bubbleOf(node => node.dataset.clientMessageId === id);
+            assert.deepEqual([f.input.value, stagedReply(), quoteOf(bubble), f.sent.length],
+                ['A newer draft.', null, ['Velm', 'Do folding chairs count?'], 0]);
+            f.type('');
+            // The chat stub keeps the markup but drops text nodes. Read the words it actually rendered.
+            const rendered = appendHtml(domDouble().el(), bubble.innerHTML);
+            bubble.querySelector('.message').textContent = rendered.querySelector('.message').textContent;
+            press(bubble, 'send_as_new');
+            const { address, letter_id: letter, question_id: question } = stagedReply();
+            assert.deepEqual([f.input.value, address, letter, question], [words, letterReply.address, 'letter-1', 'q-1']);
+            assert.equal(f.sent.length, 0, 'preparing sends nothing');
+            await f.send(f.input.value);
+            assert.deepEqual(f.sent.at(-1).frame.reply_to, wire);
+            assert.notEqual(f.sent.at(-1).frame.client_message_id, id, 'a message of its own');
+            press(bubble, 'discard');
+            assert.equal(f.kept().some(entry => entry.frame.client_message_id === id), false);
+        } finally { f.close(); }
+    });
+}
 
 test('a late acceptance leaves the newer draft alone and the sent quote does not return to it', async () => {
     const address = 'row:1@2026-10-16T09:40:00Z#0123456789ab';

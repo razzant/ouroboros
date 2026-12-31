@@ -760,9 +760,18 @@ def _protected_numberless_retry(record, rows, place):
     assert retry["kind"] == "answered" and retry["tokens"] + REPLY_ALLOWANCE <= place.limit
     mode = sent[prior["n"]]["mode"]
     assert mode and sent[retry["n"]]["mode"] == mode, "the retry changed the running mode"
-    following = next(entry for entry in log[retry["n"]:] if entry["kind"] == "answered")
+    # The requests between only add: a read that leaves the next request's rows their room fits, and the one after it
+    # meets the full window.
+    following = next((entry for entry in log[retry["n"]:] if entry["kind"] == "answered"
+                      and sent[entry["n"]]["class"] != "append"), None)
+    assert following, "the life must meet an ordinary narrowing after the retry"
+    for entry in log[retry["n"]:following["n"] - 1]:  # each of them leaves the start the provider read as it was
+        assert (entry["kind"], entry["place"], sent[entry["n"]]["mode"]) == ("answered", place.name, mode), entry["n"]
+        assert entry["digests"][:entry["start_elements"]] == retry["digests"][:retry["start_elements"]], (
+            entry["n"], "a request that only adds sent another start")
+        assert entry["tokens"] + REPLY_ALLOWANCE <= place.limit, (entry["n"], "sent into the reply's room")
     following_row = sent[following["n"]]
-    assert (following["round"], following["place"]) == (episode[0] + 1, place.name)
+    assert following["round"] > episode[0] and following["place"] == place.name
     assert any(event.get("checkpoint_kind") == "context_fit_refused" and event.get("cause") == "known_window_prediction"
                and event.get("round") == following["round"] and event.get("model") == following_row["model"]
                for event in record["events"]), "the next room must come from an ordinary pre-send narrowing"
@@ -850,7 +859,12 @@ def breaches(record: Dict[str, Any], places: Dict[str, Place], *, sequence: str,
              and event.get("provider_code") == "model_capacity_unavailable"]
     if queue:
         found.append(f"P5 queue: the install's own queue refused {len(queue)} requests (it keeps a place instead)")
-    waits = [text for text in record["said"] if "waits in line" in text and "keeps its model" in text]
+    # Check the work's actual feed independently of the formatter. A refusal or a fallback notice cannot stand in
+    # for a waiting send, and a work that never queued should not receive even an incomplete waiting note.
+    waits = [text for text in record["said"] if "waiting in the model queue" in text]
+    for notice in waits:
+        if not all(part in notice for part in ("Requests at once per model", "nothing sent, $0)", "keeps its model")):
+            found.append(f"P5 words: incomplete queue note {notice!r}")
     told = [entry["n"] for entry in record["log"]
             if "in line under this install's Requests at once per model limit" in entry["facts"]]
     if queued != bool(waits) or queued != bool(told):

@@ -762,7 +762,6 @@ def test_restore_after_a_received_owner_restart_keeps_the_older_body_its_restric
     monkeypatch.setattr(control, "_acquire_repo_mutation_lock", lambda: (None, None))
     monkeypatch.setattr(control, "_quiesce_repo_writers", lambda reason: [])
     monkeypatch.setattr(control, "_respawn_workers_after_failed_update", lambda: None)
-    monkeypatch.setattr(store_switch, "reset_profile_refusal", lambda *args: "")
     restarted = []
 
     def switch(*args, **kwargs):
@@ -778,6 +777,9 @@ def test_restore_after_a_received_owner_restart_keeps_the_older_body_its_restric
             raise fault
         return True, "checkout completed", False
 
+    from tests._workspace_git import stub_switch_target
+
+    stub_switch_target(monkeypatch)
     monkeypatch.setattr(store_switch, "switch_or_reset", switch)
     status, payload = control.rollback_through_door("previous", door="ui_rollback",
                                                     request_restart=lambda: restarted.append(True) or True)

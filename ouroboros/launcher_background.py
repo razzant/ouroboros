@@ -35,9 +35,7 @@ import re
 import signal
 import sys
 import threading
-import urllib.error
 import urllib.parse
-import urllib.request
 from contextlib import contextmanager
 
 from ouroboros.config import PANIC_EXIT_CODE, read_version
@@ -46,8 +44,10 @@ from ouroboros.desktop_notifications import UNAVAILABLE, capability, native_noti
 from ouroboros.launcher_appearance import NativeAppearance
 from ouroboros.launcher_page_zoom import PageZoom
 from ouroboros.launcher_pre_main import PreMainClose
-from ouroboros.launcher_server_reaper import yield_to_panic_exit
+from ouroboros.launcher_readiness import DESKTOP_HOST, read_health
+from ouroboros.launcher_server_reaper import request_captured_stops, yield_to_panic_exit
 from ouroboros.launcher_window_chrome import WindowChrome
+from ouroboros.loopback_http import open_url
 from ouroboros.platform_layer import request_native_attention, signal_pid
 from ouroboros.win_hosting_consent import DesktopHostingApproval
 
@@ -87,6 +87,11 @@ def background_env(presentation: str) -> dict:
 TRAY_LINE_MAX = 63  # the Windows notify-icon tooltip limit (launcher_tray.py)
 
 
+def elsewhere_line(port: int, host: str) -> str:
+    """For a server the window cannot open: only its public health is read there; its state may need the password."""
+    return "Ouroboros: not responding" if read_health(port, host) is None else "Ouroboros: open it in your browser"
+
+
 def status_line(port: int) -> str:
     """The indicator's state line from the server's own ``/api/state`` work projection: a work is working,
     pausing, paused or waiting as the server classified it, an incomplete projection is said as unknown, and
@@ -95,7 +100,7 @@ def status_line(port: int) -> str:
     try:
         # The line reads no task bindings: it names the revision the server last sent, so that map stays home.
         seen = f"?bindings_since={urllib.parse.quote(_bindings_seen)}" if _bindings_seen else ""
-        with urllib.request.urlopen(f"http://127.0.0.1:{int(port)}/api/state{seen}", timeout=5) as response:
+        with open_url(f"http://127.0.0.1:{int(port)}/api/state{seen}", timeout=5) as response:
             state = json.loads(response.read().decode("utf-8"))
         works = [work for work in state["works"] if isinstance(work, dict)]
         summary = state["work_summary"]
@@ -147,7 +152,7 @@ def signin_startup_on(port: int) -> bool:
     """Sign-in startup as the OS reports it (``desktop_autostart.autostart_status``), asked of the server:
     the packaged-launcher facts it needs live in the server's environment, not in this process."""
     try:
-        with urllib.request.urlopen(f"http://127.0.0.1:{int(port)}/api/desktop/autostart", timeout=10) as response:
+        with open_url(f"http://127.0.0.1:{int(port)}/api/desktop/autostart", timeout=10) as response:
             return json.loads(response.read().decode("utf-8")).get("state") == "on"
     except Exception:
         log.warning("Sign-in startup state unreadable; the window is shown.", exc_info=True)
@@ -193,7 +198,7 @@ def other_copy_line(lock_path, port_file, bundle_dir) -> str:
     theirs = app_copy(pathlib.Path((tail if seeded else command.split(" --", 1)[0]).strip().strip('"')))
     try:
         port = int(pathlib.Path(port_file).read_text(encoding="utf-8").strip())
-        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/health", timeout=2) as response:
+        with open_url(f"http://127.0.0.1:{port}/api/health", timeout=2) as response:
             app_version = str(json.loads(response.read().decode("utf-8")).get("app_version") or "").strip()
     except Exception:
         app_version = ""
@@ -428,7 +433,7 @@ class Background:
     """The desktop window's close policy, its indicator (None where there is none) and the way back."""
 
     def __init__(self, exit_launcher, read_port, shutdown_event, *, panic_child=lambda: (None, None),
-                 owner_exit=None, panic_exiting=None) -> None:
+                 owner_exit=None, panic_exiting=None, endpoint=None, first_setup=lambda: False) -> None:
         cls = indicator_class()
         self._close = exit_launcher  # the launcher's close body: stop the agent, clean up, ``leave``
         self._closing = False  # that body runs now, on the one closer thread
@@ -446,6 +451,7 @@ class Background:
         except Exception:
             log.debug("Panic data folder unresolved at start", exc_info=True)
         self.read_port = read_port
+        self.endpoint = endpoint or (lambda: (DESKTOP_HOST, self.read_port()))  # the proven one; None between two (#5995)
         self.panic_child = panic_child  # snapshot of this launcher's Popen and optional Job, not a PID scan
         self.shutdown = shutdown_event
         self.quit = threading.Event()  # a quit request: never asked, never cancelled
@@ -454,6 +460,7 @@ class Background:
         self.panic = threading.Event()
         self.panic_exiting = panic_exiting or threading.Event()  # the lifecycle's Panic exit owns the process (#5015)
         self.window = None
+        self.first_setup = first_setup  # true while this install is new and its setup is not saved
         self.stopped = ""  # the indicator's line once the crash fuse ended a server that served (#5185)
         self.native_ready = False
         self.indicator = cls(self) if cls is not None else None
@@ -515,8 +522,8 @@ class Background:
         return window
 
     def attach_setup(self, window):
-        """A Git-setup, onboarding or Startup Failed window: the app's Quit is this launcher's Quit (``request_quit``),
-        while the window's own close keeps its meaning (no ``closing`` policy, no ``native_ready``)."""
+        """A Git-setup, Startup Failed or cannot-open-setup window: the app's Quit is this launcher's Quit
+        (``request_quit``), while the window's own close keeps its meaning (no ``closing`` policy, no ``native_ready``)."""
         if self.indicator is not None:
             window.events.before_show += self._attach_app
         return window
@@ -553,8 +560,8 @@ class Background:
     def end_setup(self, release_lock, windows) -> None:
         """A startup close body's end, after its stops. A pending AppKit terminate is answered by this process's exit
         (``leave``: lock, then exit); destroying the windows first would stop pywebview's loop (``app.stop_``,
-        ``abortModal``) inside AppKit's wait. Otherwise, or under an accepted Panic, the setup windows close so
-        their ``webview.start`` returns to main."""
+        ``abortModal``) inside AppKit's wait. Otherwise, or under an accepted Panic, the windows before the main one
+        close so their ``webview.start`` returns to main."""
         if self.app_quit.is_set():
             self.leave(release_lock)  # returns only when an accepted Panic owns the exit
         notice = self._setup_notice
@@ -681,9 +688,11 @@ class Background:
         decide()
 
     def window_closed(self):
-        """The owner closed the window (never a quit request). False cancels the close."""
+        """The owner closed the window (never a quit request). False cancels the close. Before the first setup is
+        saved the close quits and asks nothing: the answer would write the settings document whose absence says that
+        this install is new, and the next start would lose a new install's defaults."""
         choice = keep_running_choice()
-        if choice == "" and not self.stopped:  # a stopped server's window closes as a terminal notice
+        if choice == "" and not self.stopped and not self.first_setup():  # a stopped server's window: a terminal notice
             if self._asking.acquire(blocking=False):
                 threading.Thread(target=self._ask, name="ouroboros-background-consent", daemon=True).start()
             return False
@@ -727,7 +736,7 @@ class Background:
             walked.wait(CAPTURED_STOP_WAIT_SEC)
             from ouroboros.server_control import execute_panic_stop
 
-            execute_panic_stop(None, None, data_dir=DATA_DIR, panic_exit_code=PANIC_EXIT_CODE, log=log)
+            execute_panic_stop(None, data_dir=DATA_DIR, panic_exit_code=PANIC_EXIT_CODE, log=log)
 
         try:  # A main() returning at the shutdown latch must not lose the stop marker.
             threading.Thread(target=stop, name="ouroboros-indicator-panic", daemon=False).start()
@@ -741,25 +750,8 @@ class Background:
         except Exception as exc:
             notes.append(("Panic input publication unavailable; installation Panic continues.", exc))
         try:
-            proc, job = self.panic_child()
-            if proc is not None and proc.poll() is None:
-                from ouroboros.platform_layer import IS_WINDOWS, kill_process_tree, request_process_tree_kill
-
-                if IS_WINDOWS:
-                    stopped = request_process_tree_kill(proc, job_handle=job)
-                    notes.append((f"Panic captured server stop: {stopped}", None))
-                else:
-                    # Capture descendants before server exit orphans workers' separate-session children.
-                    kill_process_tree(proc)
-        except Exception as exc:
-            notes.append(("Captured server stop request failed; installation Panic continues.", exc))
-        finally:  # the bootstrap requests too, before the coordinator: a frozen POSIX child has no guardian (#5015)
-            try:
-                from ouroboros.launcher_bootstrap import stop_bootstrap_commands
-
-                notes.append((f"Bootstrap stop requests: {stop_bootstrap_commands()}", None))
-            except Exception as exc:
-                notes.append(("Bootstrap stop request failed; installation Panic continues.", exc))
+            request_captured_stops(self.panic_child, notes)
+        finally:
             walked.set()
         if inline is not None:
             inline()  # never returns: thread admission failure cannot turn the owner gesture into a no-op
@@ -880,7 +872,9 @@ class Background:
             if (not self.indicator.carries_notifications and keep_running_choice() != "true"
                     and self.indicator.stop_if_visible()):
                 return  # the owner turned background off: no icon while the window is visible
-            line = self.stopped or ("Ouroboros: starting" if self.window is None else status_line(self.read_port()))
+            at = self.endpoint()  # one reading: its address and port are the same generation's
+            line = self.stopped or ("Ouroboros: starting" if self.window is None or at is None else
+                                    status_line(at[1]) if at[0] == DESKTOP_HOST else elsewhere_line(at[1], at[0]))
             self.indicator.set_status(self.stopped or line)  # the fuse may have tripped during the status read
             if self.shutdown.wait(STATUS_POLL_SEC):
                 return
@@ -892,7 +886,7 @@ def request_panic_consciousness_start(port: int, confirm_fn, send_stdin) -> dict
     if not port:
         return {"submitted": False, "error": "The local server is restarting; try again in a moment."}
     try:
-        with urllib.request.urlopen(f"http://127.0.0.1:{int(port)}/api/consciousness?switch=on", timeout=15) as resp:
+        with open_url(f"http://127.0.0.1:{int(port)}/api/consciousness?switch=on", timeout=15) as resp:
             preview = json.loads(resp.read().decode("utf-8") or "{}")
     except (OSError, ValueError) as exc:
         return {"submitted": False, "error": f"Could not read the consciousness preview from the local server: {exc}"}
@@ -920,6 +914,12 @@ class DesktopApi(DesktopHostingApproval):
 
     _background = None  # set by the inheriting MainApi; a leading underscore keeps it off the bridge
     _shell_facts = {}  # installed seed and loaded source, supplied by launcher.MainApi
+
+    def window_preview_ticket(self, task_id, attempt, room, session) -> str:
+        """A short grant for the current owner page; older shells need no alternate bridge."""
+        from ouroboros.preview_ticket import issue
+
+        return issue(self, task_id, attempt, room, session)
 
     def panic_stop(self) -> dict:
         """Independent desktop emergency door; no server or reconnect dependency. ``stopping`` with ``persisted``

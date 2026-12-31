@@ -69,7 +69,7 @@ test('a read-only multiline value is whole, selectable text that collection stil
     const field = { name: 'miniapp_status', label: 'Mini App', type: 'textarea', disabled: true };
     const html = portable.renderSafeField(field, { miniapp_status: long });
     assert.equal(html, '<label class="ui-field widget-field"><span>Mini App</span><span class="ui-control ui-control-readonly">'
-        + '<output class="ui-readonly-body scroll-fade-y" name="miniapp_status" aria-label="Mini App" tabindex="0">Restoring the '
+        + '<output class="ui-readonly-body scroll-fade-y" name="miniapp_status" aria-label="Mini App" tabindex="0" data-i18n-skip>Restoring the '
         + 'previous owner&#39;s menu button: Telegram did not confirm the restored menu button.</output></span></label>');
     assert.doesNotMatch(html, /<textarea|disabled|rows=/, 'no inert control, no fixed rows, no disabled ink');
     const hostile = portable.renderSafeField({ name: 's', type: 'textarea', disabled: true }, { s: '</output><script>x</script>' });
@@ -231,15 +231,15 @@ test('errorWords says the server\'s own reason when it gave one, generic words o
     assert.equal(portable.errorWords(undefined).text, "Didn't work.");
 });
 
-test('an authored server reason marks its own words for the overlay, and the neutral fallback keeps the plain line', () => {
-    // A refusal the server explained for a person: those words, marked as the server's own, so the overlay leaves them.
+test('a server reason marks its own words for the overlay, and the neutral fallback keeps the plain line', () => {
+    // A refusal the server explained for a person: those words, marked as the server's, so the overlay asks for them as such.
     const said = { status: 400, body: { error: 'That folder does not exist.', reason_code: 'bad_path' } };
-    const authored = portable.errorWords(said, { authored: true });
+    const authored = portable.errorWords(said, { authored: 'server' });
     assert.deepEqual(authored, { text: 'That folder does not exist.', tone: 'danger',
-        details: 'bad_path: That folder does not exist.', authored: true });
+        details: 'bad_path: That folder does not exist.', authored: 'server' });
     const { node } = resultNode();
     portable.setResult(node, authored);
-    const span = node.children.find((child) => child.dataset?.i18nAuthored === '');
+    const span = node.children.find((child) => child.dataset?.i18nServer === '');
     assert.equal(span.textContent, 'That folder does not exist.');
     assert.match(node.textContent, /^That folder does not exist\./);
     // The same refusal without its sentence, or one that only repeats its code: the neutral words, and no authored mark.
@@ -250,8 +250,8 @@ test('an authored server reason marks its own words for the overlay, and the neu
     portable.setResult(node, fallback);
     assert.ok(node.textContent.startsWith(fallback.text));
     assert.equal(node.children.find((child) => child.tagName.toLowerCase() === 'details').children[1].textContent, 'x');
-    assert.equal(node.children.find((child) => child.dataset?.i18nAuthored === ''), undefined,
-        'a neutral line carries no authored span');
+    assert.equal(node.children.find((child) => child.dataset?.i18nServer === '' || child.dataset?.i18nAuthored === ''), undefined,
+        'a neutral line carries no mark');
     const echo = portable.errorWords({ status: 409, body: { error: 'card_stale', reason_code: 'card_stale' } }, { authored: true });
     assert.equal(echo.text, 'Ouroboros refused this.');
     assert.ok(!('authored' in echo), 'a line that repeats its code is not authored either');
@@ -294,9 +294,8 @@ test('async actions expose the same busy and status semantics', () => {
     assert.match(controlsJs, /export function setButtonBusy\(button, busy\)/);
     assert.match(controlsJs, /setAttribute\('aria-busy', 'true'\)/);
     assert.match(connectionsJs, /setButtonBusy\(button, true\)/);
-    assert.match(connectionsJs, /setInlineStatus\(status, 'Testing…', 'muted'\)/);
-    assert.match(connectionsJs, /providerTestStatusText\(data\), providerTestTone\(data\)/);
-    assert.match(connectionsJs, /setInlineStatus\(row\.querySelector\('\[data-connection-test-status\]'\), '', 'muted'\)/);
+    assert.match(connectionsJs, /say\(\{ text: 'Testing…', tone: 'muted' \}, true\)/);
+    assert.match(connectionsJs, /testVerdict\(answered\)/);
     assert.match(primitivesJs, /if \(el\.textContent !== next\) el\.textContent = next/);
     // The catalog's result is the shared result line: its count ends by itself, a read gap stays.
     assert.match(catalogJs, /import \{ setResult \} from '\.\/ui_primitives\.js'/);

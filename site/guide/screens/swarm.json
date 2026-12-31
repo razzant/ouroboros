@@ -1,0 +1,729 @@
+{
+  "talk": {
+    "Move billing to the new database. Use…": {
+      "you": {"ru": "Перенеси биллинг в новую базу данных. Используй субагентов.", "en": "Move billing to the new database. Use subagents."},
+      "at": "8:06"
+    },
+    "214 call sites in 37 files": {
+      "ouroboros": {"ru": "214 вызовов в 37 файлах", "en": "214 call sites in 37 files"},
+      "at": "8:07",
+      "task_id": "h1",
+      "is_progress": true,
+      "parent_task_id": "sw",
+      "root_task_id": "sw",
+      "delegation_role": "subagent",
+      "subagent_task_id": "h1",
+      "subagent_role": {"ru": "Найти все места, где пишем в базу", "en": "Map every place that writes"},
+      "subagent_event": "running",
+      "model": "claude-opus-5-6",
+      "suggested_name": {"ru": "Найти все места, где пишем в базу", "en": "Map every place that writes"},
+      "status": "running",
+      "task_attempt": 1,
+      "requested_executor_route": {"kind": "agent_session", "target_id": "claude=claude-opus-5-6"},
+      "executor_observation": {
+        "task_id": "h1",
+        "task_attempt": "1",
+        "run_id": "run-h1",
+        "attempt_id": "a-h1",
+        "harness_id": "claude",
+        "model": "claude-opus-5-6",
+        "model_source": "observed",
+        "revision": 1
+      }
+    },
+    "7 subagents at work": {
+      "ouroboros": {"ru": "Работают 7 субагентов", "en": "7 subagents at work"},
+      "at": "8:06:20",
+      "task_id": "sw",
+      "is_progress": true,
+      "suggested_name": {"ru": "Перенос биллинга в новую базу", "en": "Move billing to the new database"},
+      "cancelable": true,
+      "model": "gpt-6.3-astra",
+      "tool_calls": 42,
+      "rounds": 12
+    },
+    "Rewriting invoice totals": {
+      "ouroboros": {"ru": "Переписываю итоги счетов", "en": "Rewriting invoice totals"},
+      "at": "8:07:01",
+      "task_id": "h2",
+      "is_progress": true,
+      "parent_task_id": "sw",
+      "root_task_id": "sw",
+      "delegation_role": "subagent",
+      "subagent_task_id": "h2",
+      "subagent_role": {"ru": "Перенести счета", "en": "Port the invoices"},
+      "subagent_event": "running",
+      "model": "gpt-6.3-astra",
+      "suggested_name": {"ru": "Перенести счета", "en": "Port the invoices"},
+      "status": "running",
+      "task_attempt": 1,
+      "requested_executor_route": {"kind": "agent_session", "target_id": "codex=gpt-6.3-astra"},
+      "executor_observation": {
+        "task_id": "h2",
+        "task_attempt": "1",
+        "run_id": "run-h2",
+        "attempt_id": "a-h2",
+        "harness_id": "codex",
+        "model": "gpt-6.3-astra",
+        "model_source": "observed",
+        "revision": 1
+      }
+    },
+    "38 tests written, 35 pass": {
+      "ouroboros": {"ru": "38 тестов, 35 проходят", "en": "38 tests written, 35 pass"},
+      "at": "8:07:02",
+      "task_id": "h3",
+      "is_progress": true,
+      "parent_task_id": "h2",
+      "root_task_id": "sw",
+      "delegation_role": "subagent",
+      "subagent_task_id": "h3",
+      "subagent_role": {"ru": "Написать тесты миграции", "en": "Write migration tests"},
+      "subagent_event": "running",
+      "model": "claude-sonnet-5-6",
+      "suggested_name": {"ru": "Написать тесты миграции", "en": "Write migration tests"},
+      "status": "running",
+      "task_attempt": 1,
+      "requested_executor_route": {"kind": "agent_session", "target_id": "claude=claude-sonnet-5-6"},
+      "executor_observation": {
+        "task_id": "h3",
+        "task_attempt": "1",
+        "run_id": "run-h3",
+        "attempt_id": "a-h3",
+        "harness_id": "claude",
+        "model": "claude-sonnet-5-6",
+        "model_source": "observed",
+        "revision": 1
+      }
+    },
+    "Two refund paths skip the lock": {
+      "ouroboros": {"ru": "Два возврата идут мимо блокировки", "en": "Two refund paths skip the lock"},
+      "at": "8:07:03",
+      "task_id": "h4",
+      "is_progress": true,
+      "parent_task_id": "h2",
+      "root_task_id": "sw",
+      "delegation_role": "subagent",
+      "subagent_task_id": "h4",
+      "subagent_role": {"ru": "Проверить, где можно потерять данные", "en": "Check where data can be lost"},
+      "subagent_event": "running",
+      "model": "grok-4.7",
+      "suggested_name": {"ru": "Проверить, где можно потерять данные", "en": "Check where data can be lost"},
+      "status": "running",
+      "task_attempt": 1,
+      "requested_executor_route": {"kind": "agent_session", "target_id": "cursor=grok-4.7"},
+      "executor_observation": {
+        "task_id": "h4",
+        "task_attempt": "1",
+        "run_id": "run-h4",
+        "attempt_id": "a-h4",
+        "harness_id": "cursor",
+        "model": "grok-4.7",
+        "model_source": "observed",
+        "revision": 1
+      }
+    },
+    "Waiting for the check": {
+      "ouroboros": {"ru": "Жду результатов проверки", "en": "Waiting for the check"},
+      "at": "8:07:04",
+      "task_id": "h5",
+      "is_progress": true,
+      "parent_task_id": "sw",
+      "root_task_id": "sw",
+      "delegation_role": "subagent",
+      "subagent_task_id": "h5",
+      "subagent_role": {"ru": "Перенести возвраты", "en": "Port the refunds"},
+      "subagent_event": "running",
+      "model": "grok-4.7",
+      "suggested_name": {"ru": "Перенести возвраты", "en": "Port the refunds"},
+      "status": "running",
+      "task_attempt": 1,
+      "requested_executor_route": {"kind": "agent_session", "target_id": "cursor=grok-4.7"},
+      "executor_observation": {
+        "task_id": "h5",
+        "task_attempt": "1",
+        "run_id": "run-h5",
+        "attempt_id": "a-h5",
+        "harness_id": "cursor",
+        "model": "grok-4.7",
+        "model_source": "observed",
+        "revision": 1
+      }
+    },
+    "1,204 refunds replayed, totals match": {
+      "ouroboros": {"ru": "1 204 возврата, суммы сошлись", "en": "1,204 refunds replayed, totals match"},
+      "at": "8:07:05",
+      "task_id": "h6",
+      "is_progress": true,
+      "parent_task_id": "h5",
+      "root_task_id": "sw",
+      "delegation_role": "subagent",
+      "subagent_task_id": "h6",
+      "subagent_role": {"ru": "Прогнать возвраты за месяц", "en": "Replay last month’s refunds"},
+      "subagent_event": "running",
+      "model": "gemini-4-neon",
+      "suggested_name": {"ru": "Прогнать возвраты за месяц", "en": "Replay last month’s refunds"},
+      "status": "running",
+      "task_attempt": 1,
+      "requested_executor_route": {"kind": "agent_session", "target_id": "agy=gemini-4-neon"},
+      "executor_observation": {
+        "task_id": "h6",
+        "task_attempt": "1",
+        "run_id": "run-h6",
+        "attempt_id": "a-h6",
+        "harness_id": "agy",
+        "model": "gemini-4-neon",
+        "model_source": "observed",
+        "revision": 1
+      }
+    },
+    "Cutover fits a 20-minute window": {
+      "ouroboros": {"ru": "Укладываемся в 20 минут", "en": "Cutover fits a 20-minute window"},
+      "at": "8:07:06",
+      "task_id": "h7",
+      "is_progress": true,
+      "parent_task_id": "sw",
+      "root_task_id": "sw",
+      "delegation_role": "subagent",
+      "subagent_task_id": "h7",
+      "subagent_role": {"ru": "Проверить план переезда", "en": "Review the cutover plan"},
+      "subagent_event": "running",
+      "model": "gemini-4-neon",
+      "suggested_name": {"ru": "Проверить план переезда", "en": "Review the cutover plan"},
+      "status": "running",
+      "task_attempt": 1,
+      "requested_executor_route": {"kind": "agent_session", "target_id": "agy=gemini-4-neon"},
+      "executor_observation": {
+        "task_id": "h7",
+        "task_attempt": "1",
+        "run_id": "run-h7",
+        "attempt_id": "a-h7",
+        "harness_id": "agy",
+        "model": "gemini-4-neon",
+        "model_source": "observed",
+        "revision": 1
+      }
+    }
+  },
+  "state": {"subagents_mode": "swarm"},
+  "answers": {
+    "/api/tasks": {},
+    "/api/tasks/h1": {},
+    "/api/tasks/h2": {},
+    "/api/tasks/h3": {},
+    "/api/tasks/h4": {},
+    "/api/tasks/h5": {},
+    "/api/tasks/h6": {},
+    "/api/tasks/h7": {},
+    "/api/ui/preferences": {"nested_subagents_expanded": true}
+  },
+  "screens": {
+    "done": {
+      "rooms": {
+        "1": [
+          "Move billing to the new database. Use…",
+          {
+            "ouroboros": {"ru": "Работают 7 субагентов", "en": "7 subagents at work"},
+            "at": "8:06:20",
+            "task_id": "sw",
+            "is_progress": true,
+            "suggested_name": {"ru": "Перенос биллинга в новую базу", "en": "Move billing to the new database"},
+            "cancelable": false,
+            "model": "gpt-6.3-astra",
+            "tool_calls": 42,
+            "rounds": 12
+          },
+          {
+            "ouroboros": {"ru": "214 вызовов в 37 файлах", "en": "214 call sites in 37 files"},
+            "at": "8:07",
+            "task_id": "h1",
+            "is_progress": true,
+            "parent_task_id": "sw",
+            "root_task_id": "sw",
+            "delegation_role": "subagent",
+            "subagent_task_id": "h1",
+            "subagent_role": {"ru": "Найти все места, где пишем в базу", "en": "Map every place that writes"},
+            "subagent_event": "completed",
+            "model": "claude-opus-5-6",
+            "suggested_name": {"ru": "Найти все места, где пишем в базу", "en": "Map every place that writes"},
+            "status": "completed",
+            "task_attempt": 1,
+            "requested_executor_route": {"kind": "agent_session", "target_id": "claude=claude-opus-5-6"},
+            "executor_observation": {
+              "task_id": "h1",
+              "task_attempt": "1",
+              "run_id": "run-h1",
+              "attempt_id": "a-h1",
+              "harness_id": "claude",
+              "model": "claude-opus-5-6",
+              "model_source": "observed",
+              "revision": 1
+            },
+            "task_terminal_status": "completed"
+          },
+          {
+            "ouroboros": {"ru": "Переписываю итоги счетов", "en": "Rewriting invoice totals"},
+            "at": "8:07:01",
+            "task_id": "h2",
+            "is_progress": true,
+            "parent_task_id": "sw",
+            "root_task_id": "sw",
+            "delegation_role": "subagent",
+            "subagent_task_id": "h2",
+            "subagent_role": {"ru": "Перенести счета", "en": "Port the invoices"},
+            "subagent_event": "completed",
+            "model": "gpt-6.3-astra",
+            "suggested_name": {"ru": "Перенести счета", "en": "Port the invoices"},
+            "status": "completed",
+            "task_attempt": 1,
+            "requested_executor_route": {"kind": "agent_session", "target_id": "codex=gpt-6.3-astra"},
+            "executor_observation": {
+              "task_id": "h2",
+              "task_attempt": "1",
+              "run_id": "run-h2",
+              "attempt_id": "a-h2",
+              "harness_id": "codex",
+              "model": "gpt-6.3-astra",
+              "model_source": "observed",
+              "revision": 1
+            },
+            "task_terminal_status": "completed"
+          },
+          {
+            "ouroboros": {"ru": "38 тестов, 35 проходят", "en": "38 tests written, 35 pass"},
+            "at": "8:07:02",
+            "task_id": "h3",
+            "is_progress": true,
+            "parent_task_id": "h2",
+            "root_task_id": "sw",
+            "delegation_role": "subagent",
+            "subagent_task_id": "h3",
+            "subagent_role": {"ru": "Написать тесты миграции", "en": "Write migration tests"},
+            "subagent_event": "completed",
+            "model": "claude-sonnet-5-6",
+            "suggested_name": {"ru": "Написать тесты миграции", "en": "Write migration tests"},
+            "status": "completed",
+            "task_attempt": 1,
+            "requested_executor_route": {"kind": "agent_session", "target_id": "claude=claude-sonnet-5-6"},
+            "executor_observation": {
+              "task_id": "h3",
+              "task_attempt": "1",
+              "run_id": "run-h3",
+              "attempt_id": "a-h3",
+              "harness_id": "claude",
+              "model": "claude-sonnet-5-6",
+              "model_source": "observed",
+              "revision": 1
+            },
+            "task_terminal_status": "completed"
+          },
+          {
+            "ouroboros": {"ru": "Два возврата идут мимо блокировки", "en": "Two refund paths skip the lock"},
+            "at": "8:07:03",
+            "task_id": "h4",
+            "is_progress": true,
+            "parent_task_id": "h2",
+            "root_task_id": "sw",
+            "delegation_role": "subagent",
+            "subagent_task_id": "h4",
+            "subagent_role": {"ru": "Проверить, где можно потерять данные", "en": "Check where data can be lost"},
+            "subagent_event": "completed",
+            "model": "grok-4.7",
+            "suggested_name": {"ru": "Проверить, где можно потерять данные", "en": "Check where data can be lost"},
+            "status": "completed",
+            "task_attempt": 1,
+            "requested_executor_route": {"kind": "agent_session", "target_id": "cursor=grok-4.7"},
+            "executor_observation": {
+              "task_id": "h4",
+              "task_attempt": "1",
+              "run_id": "run-h4",
+              "attempt_id": "a-h4",
+              "harness_id": "cursor",
+              "model": "grok-4.7",
+              "model_source": "observed",
+              "revision": 1
+            },
+            "task_terminal_status": "completed"
+          },
+          {
+            "ouroboros": {"ru": "Жду результатов проверки", "en": "Waiting for the check"},
+            "at": "8:07:04",
+            "task_id": "h5",
+            "is_progress": true,
+            "parent_task_id": "sw",
+            "root_task_id": "sw",
+            "delegation_role": "subagent",
+            "subagent_task_id": "h5",
+            "subagent_role": {"ru": "Перенести возвраты", "en": "Port the refunds"},
+            "subagent_event": "completed",
+            "model": "grok-4.7",
+            "suggested_name": {"ru": "Перенести возвраты", "en": "Port the refunds"},
+            "status": "completed",
+            "task_attempt": 1,
+            "requested_executor_route": {"kind": "agent_session", "target_id": "cursor=grok-4.7"},
+            "executor_observation": {
+              "task_id": "h5",
+              "task_attempt": "1",
+              "run_id": "run-h5",
+              "attempt_id": "a-h5",
+              "harness_id": "cursor",
+              "model": "grok-4.7",
+              "model_source": "observed",
+              "revision": 1
+            },
+            "task_terminal_status": "completed"
+          },
+          {
+            "ouroboros": {"ru": "1 204 возврата, суммы сошлись", "en": "1,204 refunds replayed, totals match"},
+            "at": "8:07:05",
+            "task_id": "h6",
+            "is_progress": true,
+            "parent_task_id": "h5",
+            "root_task_id": "sw",
+            "delegation_role": "subagent",
+            "subagent_task_id": "h6",
+            "subagent_role": {"ru": "Прогнать возвраты за месяц", "en": "Replay last month’s refunds"},
+            "subagent_event": "completed",
+            "model": "gemini-4-neon",
+            "suggested_name": {"ru": "Прогнать возвраты за месяц", "en": "Replay last month’s refunds"},
+            "status": "completed",
+            "task_attempt": 1,
+            "requested_executor_route": {"kind": "agent_session", "target_id": "agy=gemini-4-neon"},
+            "executor_observation": {
+              "task_id": "h6",
+              "task_attempt": "1",
+              "run_id": "run-h6",
+              "attempt_id": "a-h6",
+              "harness_id": "agy",
+              "model": "gemini-4-neon",
+              "model_source": "observed",
+              "revision": 1
+            },
+            "task_terminal_status": "completed"
+          },
+          {
+            "ouroboros": {"ru": "Укладываемся в 20 минут", "en": "Cutover fits a 20-minute window"},
+            "at": "8:07:06",
+            "task_id": "h7",
+            "is_progress": true,
+            "parent_task_id": "sw",
+            "root_task_id": "sw",
+            "delegation_role": "subagent",
+            "subagent_task_id": "h7",
+            "subagent_role": {"ru": "Проверить план переезда", "en": "Review the cutover plan"},
+            "subagent_event": "completed",
+            "model": "gemini-4-neon",
+            "suggested_name": {"ru": "Проверить план переезда", "en": "Review the cutover plan"},
+            "status": "completed",
+            "task_attempt": 1,
+            "requested_executor_route": {"kind": "agent_session", "target_id": "agy=gemini-4-neon"},
+            "executor_observation": {
+              "task_id": "h7",
+              "task_attempt": "1",
+              "run_id": "run-h7",
+              "attempt_id": "a-h7",
+              "harness_id": "agy",
+              "model": "gemini-4-neon",
+              "model_source": "observed",
+              "revision": 1
+            },
+            "task_terminal_status": "completed"
+          },
+          {
+            "ouroboros": {
+              "ru": "Биллинг работает в новой базе, пока в тестовой копии. **38 из 38 тестов проходят, 1 204 возврата сошлись до копейки.** Проверка нашла два места, где возврат мог потеряться, оба исправлены.\n\nПереключение займёт 20 минут. В пятницу в 9:00, сразу после дайджеста?",
+              "en": "Billing runs on the new database in a test copy. **38 of 38 tests pass, 1,204 refunds match to the cent.** The check found two places where a refund could be lost; both are fixed.\n\nThe switch takes 20 minutes. Friday 9:00, right after the digest?"
+            },
+            "at": "8:52",
+            "task_id": "sw"
+          }
+        ]
+      },
+      "do": [["end"]]
+    },
+    "panel": {
+      "state": {
+        "active_chat_activities": [
+          {
+            "activity_id": "sw",
+            "task_id": "sw",
+            "chat_id": 1,
+            "kind": "managed_task",
+            "phase": "working",
+            "started_at": "2026-12-16T08:06:00Z",
+            "task_attempt": 1,
+            "last_line": {"ru": "Работают 7 субагентов", "en": "7 subagents at work"},
+            "tool_calls": 9,
+            "lead": {"model": "gpt-6.3-astra", "use_local": false, "basis": "main"}
+          },
+          {
+            "activity_id": "h1",
+            "task_id": "h1",
+            "chat_id": 1,
+            "kind": "managed_task",
+            "phase": "working",
+            "started_at": "2026-12-16T08:06:00Z",
+            "task_attempt": 1,
+            "last_line": {"ru": "214 вызовов в 37 файлах", "en": "214 call sites in 37 files"},
+            "tool_calls": 13,
+            "lead": {"model": "claude-opus-5-6", "use_local": false, "basis": "main"}
+          },
+          {
+            "activity_id": "h2",
+            "task_id": "h2",
+            "chat_id": 1,
+            "kind": "managed_task",
+            "phase": "working",
+            "started_at": "2026-12-16T08:06:00Z",
+            "task_attempt": 1,
+            "last_line": {"ru": "Переписываю итоги счетов", "en": "Rewriting invoice totals"},
+            "tool_calls": 17,
+            "lead": {"model": "gpt-6.3-astra", "use_local": false, "basis": "main"}
+          },
+          {
+            "activity_id": "h3",
+            "task_id": "h3",
+            "chat_id": 1,
+            "kind": "managed_task",
+            "phase": "working",
+            "started_at": "2026-12-16T08:06:00Z",
+            "task_attempt": 1,
+            "last_line": {"ru": "38 тестов, 35 проходят", "en": "38 tests written, 35 pass"},
+            "tool_calls": 21,
+            "lead": {"model": "claude-sonnet-5-6", "use_local": false, "basis": "main"}
+          },
+          {
+            "activity_id": "h4",
+            "task_id": "h4",
+            "chat_id": 1,
+            "kind": "managed_task",
+            "phase": "working",
+            "started_at": "2026-12-16T08:06:00Z",
+            "task_attempt": 1,
+            "last_line": {"ru": "Два возврата идут мимо блокировки", "en": "Two refund paths skip the lock"},
+            "tool_calls": 25,
+            "lead": {"model": "grok-4.7", "use_local": false, "basis": "main"}
+          },
+          {
+            "activity_id": "h5",
+            "task_id": "h5",
+            "chat_id": 1,
+            "kind": "managed_task",
+            "phase": "working",
+            "started_at": "2026-12-16T08:06:00Z",
+            "task_attempt": 1,
+            "last_line": {"ru": "Жду результатов проверки", "en": "Waiting for the check"},
+            "tool_calls": 29,
+            "lead": {"model": "grok-4.7", "use_local": false, "basis": "main"}
+          },
+          {
+            "activity_id": "h6",
+            "task_id": "h6",
+            "chat_id": 1,
+            "kind": "managed_task",
+            "phase": "working",
+            "started_at": "2026-12-16T08:06:00Z",
+            "task_attempt": 1,
+            "last_line": {"ru": "1 204 возврата, суммы сошлись", "en": "1,204 refunds replayed, totals match"},
+            "tool_calls": 33,
+            "lead": {"model": "gemini-4-neon", "use_local": false, "basis": "main"}
+          },
+          {
+            "activity_id": "h7",
+            "task_id": "h7",
+            "chat_id": 1,
+            "kind": "managed_task",
+            "phase": "working",
+            "started_at": "2026-12-16T08:06:00Z",
+            "task_attempt": 1,
+            "last_line": {"ru": "Укладываемся в 20 минут", "en": "Cutover fits a 20-minute window"},
+            "tool_calls": 37,
+            "lead": {"model": "gemini-4-neon", "use_local": false, "basis": "main"}
+          }
+        ]
+      },
+      "rooms": {
+        "1": [
+          "Move billing to the new database. Use…",
+          "7 subagents at work",
+          "214 call sites in 37 files",
+          "Rewriting invoice totals",
+          "38 tests written, 35 pass",
+          "Two refund paths skip the lock",
+          "Waiting for the check",
+          "1,204 refunds replayed, totals match",
+          "Cutover fits a 20-minute window"
+        ]
+      },
+      "do": [["tap", "#chat-messages button:has-text(\"Team\")"]]
+    },
+    "team2": {
+      "state": {
+        "active_chat_activities": [
+          {
+            "activity_id": "sw",
+            "task_id": "sw",
+            "chat_id": 1,
+            "kind": "managed_task",
+            "phase": "working",
+            "started_at": "2026-12-16T08:06:00Z",
+            "task_attempt": 1,
+            "last_line": {"ru": "Работают 2 субагента", "en": "2 subagents at work"},
+            "tool_calls": 9,
+            "lead": {"model": "gpt-6.3-astra", "use_local": false, "basis": "main"}
+          },
+          {
+            "activity_id": "h1",
+            "task_id": "h1",
+            "chat_id": 1,
+            "kind": "managed_task",
+            "phase": "working",
+            "started_at": "2026-12-16T08:06:00Z",
+            "task_attempt": 1,
+            "last_line": {"ru": "214 вызовов в 37 файлах", "en": "214 call sites in 37 files"},
+            "tool_calls": 13,
+            "lead": {"model": "claude-opus-5-6", "use_local": false, "basis": "main"}
+          },
+          {
+            "activity_id": "h2",
+            "task_id": "h2",
+            "chat_id": 1,
+            "kind": "managed_task",
+            "phase": "working",
+            "started_at": "2026-12-16T08:06:00Z",
+            "task_attempt": 1,
+            "last_line": {"ru": "Переписываю итоги счетов", "en": "Rewriting invoice totals"},
+            "tool_calls": 17,
+            "lead": {"model": "gpt-6.3-astra", "use_local": false, "basis": "main"}
+          }
+        ]
+      },
+      "rooms": {
+        "1": [
+          "Move billing to the new database. Use…",
+          {
+            "ouroboros": {"ru": "Работают 2 субагента", "en": "2 subagents at work"},
+            "at": "8:06:20",
+            "task_id": "sw",
+            "is_progress": true,
+            "suggested_name": {"ru": "Перенос биллинга в новую базу", "en": "Move billing to the new database"},
+            "cancelable": true,
+            "model": "gpt-6.3-astra",
+            "tool_calls": 42,
+            "rounds": 12
+          },
+          "214 call sites in 37 files",
+          "Rewriting invoice totals"
+        ]
+      },
+      "do": []
+    },
+    "team4": {
+      "state": {
+        "active_chat_activities": [
+          {
+            "activity_id": "sw",
+            "task_id": "sw",
+            "chat_id": 1,
+            "kind": "managed_task",
+            "phase": "working",
+            "started_at": "2026-12-16T08:06:00Z",
+            "task_attempt": 1,
+            "last_line": {"ru": "Работают 4 субагента", "en": "4 subagents at work"},
+            "tool_calls": 9,
+            "lead": {"model": "gpt-6.3-astra", "use_local": false, "basis": "main"}
+          },
+          {
+            "activity_id": "h1",
+            "task_id": "h1",
+            "chat_id": 1,
+            "kind": "managed_task",
+            "phase": "working",
+            "started_at": "2026-12-16T08:06:00Z",
+            "task_attempt": 1,
+            "last_line": {"ru": "214 вызовов в 37 файлах", "en": "214 call sites in 37 files"},
+            "tool_calls": 13,
+            "lead": {"model": "claude-opus-5-6", "use_local": false, "basis": "main"}
+          },
+          {
+            "activity_id": "h2",
+            "task_id": "h2",
+            "chat_id": 1,
+            "kind": "managed_task",
+            "phase": "working",
+            "started_at": "2026-12-16T08:06:00Z",
+            "task_attempt": 1,
+            "last_line": {"ru": "Переписываю итоги счетов", "en": "Rewriting invoice totals"},
+            "tool_calls": 17,
+            "lead": {"model": "gpt-6.3-astra", "use_local": false, "basis": "main"}
+          },
+          {
+            "activity_id": "h3",
+            "task_id": "h3",
+            "chat_id": 1,
+            "kind": "managed_task",
+            "phase": "working",
+            "started_at": "2026-12-16T08:06:00Z",
+            "task_attempt": 1,
+            "last_line": {"ru": "38 тестов, 35 проходят", "en": "38 tests written, 35 pass"},
+            "tool_calls": 21,
+            "lead": {"model": "claude-sonnet-5-6", "use_local": false, "basis": "main"}
+          },
+          {
+            "activity_id": "h4",
+            "task_id": "h4",
+            "chat_id": 1,
+            "kind": "managed_task",
+            "phase": "working",
+            "started_at": "2026-12-16T08:06:00Z",
+            "task_attempt": 1,
+            "last_line": {"ru": "Два возврата идут мимо блокировки", "en": "Two refund paths skip the lock"},
+            "tool_calls": 25,
+            "lead": {"model": "grok-4.7", "use_local": false, "basis": "main"}
+          }
+        ]
+      },
+      "rooms": {
+        "1": [
+          "Move billing to the new database. Use…",
+          {
+            "ouroboros": {"ru": "Работают 4 субагента", "en": "4 subagents at work"},
+            "at": "8:06:20",
+            "task_id": "sw",
+            "is_progress": true,
+            "suggested_name": {"ru": "Перенос биллинга в новую базу", "en": "Move billing to the new database"},
+            "cancelable": true,
+            "model": "gpt-6.3-astra",
+            "tool_calls": 42,
+            "rounds": 12
+          },
+          "214 call sites in 37 files",
+          "Rewriting invoice totals",
+          "38 tests written, 35 pass",
+          "Two refund paths skip the lock"
+        ]
+      },
+      "answers": {
+        "/api/tasks": {"ru": null, "en": {}},
+        "/api/tasks/h1": {"ru": null, "en": {}},
+        "/api/tasks/h2": {"ru": null, "en": {}},
+        "/api/tasks/h3": {"ru": null, "en": {}},
+        "/api/tasks/h4": {"ru": null, "en": {}}
+      },
+      "do": []
+    },
+    "team7": {"like": "panel", "do": []},
+    "typed": {
+      "answers": {"/api/ui/preferences": {}},
+      "do": [
+        [
+          "fill",
+          "#chat-input",
+          {"ru": "Перенеси биллинг в новую базу данных. Используй субагентов.", "en": "Move billing to the new database. Use subagents."}
+        ],
+        ["tap", "#page-chat .chat-subagents-mode"],
+        ["hover", "#page-chat .chat-subagents-mode button:has-text(\"Swarm\")"]
+      ]
+    }
+  }
+}

@@ -97,6 +97,49 @@ def test_activity_elsewhere_gives_facts_and_this_rooms_own_rows_are_not_told(tmp
         "a place was heard: configure_presence(action='list')"), "only this room moved: what stays unknown is the place"
 
 
+@pytest.mark.parametrize(("task_id", "stored", "said"), [
+    ("cut", {"status": "failed", "reason_code": "provider_unavailable", "outcome_axes": {"execution": {
+        "status": "infra_failed", "reason_code": "provider_unavailable"}}},
+     "Stopped (cut off, nobody stopped it) {when} (The task could not get a usable model answer, so it could not finish.)"),
+    ("human", {"status": "cancelled", "reason_code": "cancelled",
+               "cancel_origin": {"source": "http_single", "stop_policy": "immediate"}},
+     "Stopped (by my human) {when} (Stopped from the app (Stop now))"),
+    ("agent", {"status": "cancelled", "reason_code": "cancelled",
+               "cancel_origin": {"source": "agent_tool", "reason": "not needed"}},
+     "Stopped (cancelled by agent_tool) {when} (Stopped by Ouroboros · not needed.)"),
+    # The same outage under my human's accepted Wrap up: the forced rail's control is the only sign of their press.
+    ("wrapped", {"status": "failed", "reason_code": "provider_unavailable",
+                 "outcome_axes": {"execution": {"status": "infra_failed", "reason_code": "provider_unavailable"}},
+                 "trace_refs": {"forced_finalization": {"control_reason": "owner_requested_finalization", "source": "host"}}},
+     "Stopped (by my human) {when} (The task could not get a usable model answer, so it could not finish.)"),
+    ("timed", {"status": "failed", "reason_code": "provider_unavailable",
+               "outcome_axes": {"execution": {"status": "infra_failed", "reason_code": "provider_unavailable"}},
+               "trace_refs": {"forced_finalization": {"control_reason": "deadline", "source": "host"}}},
+     "Stopped (cut off, nobody stopped it) {when} (The task could not get a usable model answer, so it could not finish.)"),
+    ("finished", {"status": "completed"}, "Done {when}"),
+    # What Main leaves to the card this block leaves to the reader it names; what a Done really lacks stays beside it.
+    ("remarks", {"status": "completed", "outcome_axes": {"execution": {"status": "ok"}, "objective": {
+        "status": "pass", "warnings": ["receipt_absent"], "warning": "receipt_absent"}}}, "Done {when}"),
+    ("delivered", {"status": "failed", "reason_code": "finalization_incomplete", "terminal_origin": "model_final",
+                   "finalization_recovery": {"cause": "app_stop", "answer": "delivered", "delivery_bound": True, "attempt": 1},
+                   "outcome_axes": {"execution": {"status": "infra_failed", "reason_code": "finalization_incomplete"}}},
+     "Done {when} (The answer was delivered. The task stopped before its review evidence, artifacts and cost accounting were "
+     "stored.)"),
+])
+def test_an_ended_work_says_who_or_what_ended_it_beside_my_humans_word(tmp_path, place, task_id, stored, said):
+    """A cut-off, my human's Stop and an agent's cancel share one word: the block says which it was, and why, so the
+    word alone is never read as my human's wish to leave the work."""
+    from ouroboros.terminal_projection import _project_row
+
+    ended = {**_project_row(task_id, {"task_id": task_id, "result": "", **stored}, {}, {"chat_id": 1}), "ts": _iso(T0 + 90)}
+    _rows(tmp_path, _owner("Before.", T0, cmid="a"), ended, _owner("And now?", T0 + 36000, cmid="b"))
+    full = rf.render(rf.facts(tmp_path, _word(tmp_path, "b"), rf.Own(room=2)))[0]
+    assert f"· {task_id}: {said.format(when=rf._when(ended['ts']))}; get_task_result(" in full
+    kept = ended.get("trace_refs")
+    assert kept == ({"forced_finalization": {"control_reason": "owner_requested_finalization"}} if task_id == "wrapped" else None), \
+        "their press alone crosses into the row, never the run's trace"
+
+
 def test_the_boundary_is_my_humans_word_to_me_never_their_words_in_a_place(tmp_path, place):
     accounts = places.place_owner_accounts(tmp_path)
     _rows(tmp_path, _owner("First words ever.", T0, cmid="a"))

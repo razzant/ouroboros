@@ -577,10 +577,11 @@ export function createPanicRecovery({ insertMessageNode, stampNodeTimestamp, mut
             }
             paint();
         },
-        // The pill's target while something here waits on the owner: work still stopped (or not confirmed otherwise).
+        // The pill's target while something here waits on the owner: work still stopped (or not confirmed otherwise),
+        // with the message's own sentence for its row in the pill's list.
         target() {
             if (!view || ![...records.values()].some(record => waiting(record) && !expired(record))) return null;
-            return { at: Number(view.bubble.dataset.ts) || 0 };
+            return { at: Number(view.bubble.dataset.ts) || 0, needs: view.lead.textContent };
         },
         node: () => view?.bubble || null,
         // Main already owns the passive, stable-viewport write. Controls and choices are untouched here.

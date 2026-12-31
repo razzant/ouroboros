@@ -85,7 +85,7 @@ def _docker(monkeypatch, *, code=0, backend="completed", no_start=False, timeout
         return subprocess.CompletedProcess(argv, 0, backend, "")
     monkeypatch.setattr(subprocess, "Popen", popen)
     monkeypatch.setattr(subprocess, "run", run)
-    monkeypatch.setattr(executor, "_process_command_sha256", lambda _pid: "")
+    monkeypatch.setattr(executor, "_host_fingerprint", lambda _pid: {})
     return calls
 
 
@@ -109,11 +109,11 @@ def test_docker_popen_no_start_is_positive_no_effect(tmp_path, monkeypatch, serv
 
 def _fake_vcs_git(monkeypatch, run):
     """Answer every Git dispatch of the VCS tools with ``run(cmd)``: the facade's run_cmd, and the
-    byte read behind diff's displayed text."""
+    byte read behind what diff and status show."""
     from ouroboros.tools import git, git_vcs_ops
 
     monkeypatch.setattr(git, "run_cmd", lambda cmd, **_kw: run(cmd))
-    monkeypatch.setattr(git_vcs_ops, "_git_display_text", lambda cmd, _repo: (run(cmd), ""))
+    monkeypatch.setattr(git_vcs_ops, "_git_bytes", lambda cmd, _repo: run(cmd).encode())
 
 
 @pytest.mark.parametrize("name,args", [
@@ -190,6 +190,6 @@ def test_docker_completion_gc_keeps_recoverable_fact(tmp_path, monkeypatch, fail
         assert executor._retire_docker_completion(path)
     else:
         assert not marker.exists() and executor._load_process_record(path)["backend_completed"]
-        monkeypatch.setattr(executor, "_kill_host_pid", lambda *_a: pytest.fail("completed CLI PID must not be signaled"))
+        monkeypatch.setattr(executor, "_kill_host_pid", lambda *_a, **_kw: pytest.fail("completed CLI PID must not be signaled"))
         assert executor.kill_all_foreground(tmp_path)[0]["cleanup_dispatched"]
     assert not marker.exists() and not path.exists()

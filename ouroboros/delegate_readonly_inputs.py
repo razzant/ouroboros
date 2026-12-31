@@ -51,12 +51,12 @@ ADDRESS_HEX = 16  # the content folder is the sha256's first 16 hex (receipts ke
 INPUT_FILE_ROOTS = ("active_workspace", "system_repo", "runtime_data", "task_drive", "artifact_store",
                     "user_files", "subagent_projects", "deliverables")
 INPUT_FILES_CONTRACT = (
-    "Read-only inputs, every entry mandatory. File {path, root?} from "
-    + ", ".join(INPUT_FILE_ROOTS) + " (skill_payload and others refuse). Omit root to infer from absolute path "
-    "or use active_workspace. {git_range:{base,head,root?,repository?,path?}}: each end is a local commit or "
-    f"{STAGED_INDEX} (snapshot only the index). Empty repository/path use defaults. Full patch and manifest. "
-    "Nonempty selection replaces folderless lineage; omit/null/[] keep it. Bound folders and plan threads keep "
-    "their scope; native read reach governs absolute copies. Preparation is not a read. Documents: attachment_paths.")
+    "Files to read, copied as they are now; if one cannot be taken, nothing starts. {path, root?}: a relative path without "
+    "root is read from active_workspace. {git_range: {base, head, …}}: the patch and file list between two local commits, one of "
+    f"which may be {STAGED_INDEX} for what is staged now; repository says where in root the worktree lies, path keeps it to one "
+    "file or folder. A session without a folder would get this tree's files by itself; a list with an entry replaces them, [] does "
+    "not. In one with a folder the copies lie outside it, so the agent must be able to read there. Sent is not read. Documents: "
+    "attachment_paths.")
 
 
 class InputSelectionError(ValueError):
@@ -1020,7 +1020,7 @@ def _lineage_copies(ctx: Any, root: pathlib.Path, *, first_order: bool = False) 
     """Verified bytes on a separate inode, with ROOT's new-file mode, not the source's mode or times. A clone is
     atomic; a bounded stream refuses a changing source (``artifacts.copy_artifact_file``). Reserved task-relative
     container paths and files held only inside them (run captures) are never copied in any mode: use ``read_file``
-    or an explicit selection. An uncompressed record eligible for ``record_compression`` always streams: APFS
+    or an explicit selection. An uncompressed record ``record_compression.in_scope`` names always streams: APFS
     clones otherwise keep the source shared while they live (permanently before macOS 14). Cloning an already
     compressed record keeps its compression."""
     from ouroboros.artifact_storage import compression_supported, is_compressed

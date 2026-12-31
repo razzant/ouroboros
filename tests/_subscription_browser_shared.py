@@ -96,6 +96,17 @@ def scoped_catalog_answer(url, catalog, harnesses):
     return catalog
 
 
+def recovery_refusal(path: str):
+    """What the gateway answers for a route the recovering engine refuses: it admits its status and its recovery alone
+    (Claudexor control-protocol.ts), and every other read or write is a 503 with this code."""
+    code, words = "daemon_recovery_only", ("daemon is serving recovery only; product routes are closed until journal "
+                                           "recovery completes")
+    if path.startswith("/api/claudexor/maintenance/"):  # harness_maintenance.py: the engine's problem as it came
+        return {"error": {"code": code, "message": words, "retryable": True, "context": {}, "fieldErrors": {},
+                          "requiredActions": ["retry after recovery completes"], "evidenceRefs": []}}
+    return {"error": words, "code": code, "required_actions": ["retry after recovery completes"]}
+
+
 @pytest.fixture
 def subscription_ui():
     if os.environ.get("OUROBOROS_RUN_UI_SMOKE") != "1":
@@ -126,6 +137,20 @@ def subscription_ui():
                       "OUROBOROS_MODEL_CONTEXT_WINDOWS", "OUROBOROS_MODEL_PROCESSING_PREFERENCES",
                       "OUROBOROS_WEBSEARCH_BACKEND", "OUROBOROS_WEBSEARCH_MODEL")}},
     }
+
+    def read_settings():
+        """What a settings GET answers: the document with the read token of the roster in it, by the server's own rule
+        (a roster write without one is not sent), and '' for a roster that was never saved. A scenario that serves a
+        gateway's whole answer keeps that answer's token."""
+        from ouroboros.configured_subagents import SUBAGENTS_SETTING
+        from ouroboros.gateway.owner_settings import setting_tokens
+
+        meta = settings.get("_meta") or {}
+        tokens = meta.get("tokens") or {}
+        if SUBAGENTS_SETTING in tokens:
+            return settings
+        return {SUBAGENTS_SETTING: "", **settings,
+                "_meta": {**meta, "tokens": {**tokens, **setting_tokens(settings, (SUBAGENTS_SETTING,))}}}
 
     class Handler(SimpleHTTPRequestHandler):
         def log_message(self, *_):
@@ -183,6 +208,12 @@ def subscription_ui():
         request = route.request
         path = urlparse(request.url).path
         reads.append(request.url)
+        if (fixture["status"].get("daemon", {}).get("servingMode") == "recovery_only"
+                and path.startswith(("/api/claudexor/maintenance/", "/api/claudexor/quota/refresh"))):
+            if request.method == "POST":
+                posts.append((path, request.post_data_json or {}))
+            route.fulfill(status=503, json=recovery_refusal(path))
+            return
         body = {}
         draft_catalog = path == "/api/onboarding/model-catalog"  # the wizard's catalog read: a POST answered below, as a GET's
         if request.method == "POST" and not draft_catalog:
@@ -218,7 +249,14 @@ def subscription_ui():
                         body["model_settings"] = {key: value for key, value in body["model_settings"].items()
                                                   if key in payload.get("propose_models", [key])
                                                   and (not payload.get(key) or payload[key] == SETTINGS_DEFAULTS.get(key))}
-                if not payload.get('subscriptionsConnected'):
+                if payload.get("skipSubscriptionPresets"):
+                    from ouroboros.gateway.onboarding import recovery_reviewers, with_factory_review_rows
+
+                    body["model_settings"] = {}
+                    catalog = payload.get("OUROBOROS_SUBAGENTS")
+                    body["available_subagents"] = recovery_reviewers(catalog, payload) if catalog else (
+                        with_factory_review_rows({"enabled": True, "items": []}, payload, recovery=True))
+                elif not payload.get('subscriptionsConnected'):
                     body['model_settings'] = {key: payload.get(key, '') for key in body['model_settings']}
                     main = payload.get('OUROBOROS_MODEL')
                     # The endpoint mints the factory reviewer row of an API-only draft.
@@ -226,21 +264,10 @@ def subscription_ui():
                         'subagent_id': 'review-1', 'recommended_use': 'Independent review.', 'effort': 'high',
                         'route': {'kind': 'api_model', 'target_id': main},
                         'review_eligible': True, 'minted_from': 'factory_default'}] if main else []}
-                if payload.get("skipSubscriptionPresets"):
-                    body["model_settings"] = {key: payload.get(key, '') for key in body["model_settings"]}
-                    catalog = payload.get("OUROBOROS_SUBAGENTS") or body["available_subagents"]
-                    pin = payload.get("OUROBOROS_MODEL_ACCOUNTS", {}).get("main")
-                    # Like ``review_rows_on_main``: every marked row moves onto Main; the rest stay.
-                    catalog["items"] = [{
-                        **{key: row[key] for key in ("subagent_id", "recommended_use", "effort", "review_eligible",
-                                                     "minted_from", "enabled") if key in row},
-                        "route": {"kind": "api_model", "target_id": payload["OUROBOROS_MODEL"],
-                                  **({"credential_profile_id": pin} if pin else {})},
-                    } if row.get("review_eligible") is True else row for row in catalog["items"]]
-                    body["available_subagents"] = catalog
             elif path == "/api/onboarding/complete":
                 assert "OUROBOROS_REVIEWER_SLOTS" not in payload, "the wizard never authors review lanes"
-                assert isinstance(payload["OUROBOROS_SUBAGENTS"], dict)
+                if bootstrap["freshInstall"]:  # a used install names its list only where this run changed it
+                    assert isinstance(payload["OUROBOROS_SUBAGENTS"], dict)
                 if backend.get("client"):
                     result = backend["client"].post(path, json=payload)
                     route.fulfill(status=result.status_code, content_type="application/json", body=result.text)
@@ -254,7 +281,7 @@ def subscription_ui():
                 settings.update(payload.get("settings") or {})
                 body = {"ok": True}
         elif path == "/api/claudexor/maintenance/harnesses":
-            body = {"harnesses": []}  # the running engine's answer with no program of its own; a test serves its rows
+            body = {"harnesses": backend.get("programs", [])}  # the running engine's answer; none unless a test gives rows
         elif path == "/api/claudexor/status":
             body = fixture["status"]
             if parse_qs(urlparse(request.url).query).get("view") == ["quota"]:
@@ -271,7 +298,7 @@ def subscription_ui():
                         "window": window_projection(WindowRecord("fixture", reserve=65536,
                             total=WindowLimit(window, "total", "user_setting") if window else None))}
             else:
-                body = settings
+                body = read_settings()
         elif path == "/api/review-pool":
             body = backend.get("review_pool", {"pool": [], "excluded": [], "last_executions": {},
                                                "row_costs": {}, "config_error": "", "migration": None})
@@ -387,8 +414,11 @@ def role_ui(subscription_ui):
     # This fixture serves saved maps except for the retained tier's launch inputs.
     tiers = MODEL_PROCESSING_PREFERENCES_KEY
     settings.update(USE_LOCAL_LIGHT=False, USE_LOCAL_FALLBACK=False)
-    for key in ("OUROBOROS_MODEL_LIGHT", "USE_LOCAL_LIGHT", "OUROBOROS_MODEL_FALLBACKS", "USE_LOCAL_FALLBACK"):
-        meta["tokens"][key] = f"fixture-{key.lower()}"
+    # A real read has a token for every role's route and Local box; moving Main to another source holds its followers' too.
+    for slot in meta["setup_contract"]["modelSlots"]:
+        local = [f"USE_LOCAL_{slot['slot'].upper()}"] if slot.get("settingsToggleId") else []
+        for key in (slot["settingKey"], *local):
+            meta["tokens"][key] = f"fixture-{key.lower()}"
 
     def settings_route(route):
         if route.request.method == "POST":
@@ -425,7 +455,7 @@ def role_ui(subscription_ui):
             if retained := meta.get("retained_tier"):
                 saved[tiers] = retained.get("chosen", [])
             meta["role_options_saved"] = saved
-            result = settings
+            return route.fallback()  # the shared read, with the token of the roster it answers
         route.fulfill(content_type="application/json", body=json.dumps(result))
 
     ui["page"].route("**/api/settings", settings_route)
@@ -444,12 +474,20 @@ def open_agents(ui):
     return page
 
 
-def open_agent(ui, agent_id, *, fresh=True):
-    """One agent's page, opened from the list; returns the page's form (its `[data-subagent-row]`)."""
+def open_agent(ui, agent_id, *, fresh=True, settled=False):
+    """One agent's page, opened from the list; returns the page's form (its `[data-subagent-row]`). The form stands at once
+    as the last read of Settings has it and is drawn once more as the page's own read lands, with the words and the focus
+    it holds: `settled` returns it after that, for a test that keeps its nodes."""
     page = open_agents(ui) if fresh else ui["page"]
     if not fresh:
         open_settings(page, "agents").locator("[data-entry-id]").first.wait_for(state="visible")
-    return open_entry(page, agent_id).locator("[data-subagent-row]")
+    if not settled:
+        return open_entry(page, agent_id).locator("[data-subagent-row]")
+    with page.expect_response(lambda answer: urlparse(answer.url).path == "/api/settings") as own:
+        form = open_entry(page, agent_id).locator("[data-subagent-row]")
+    own.value.finished()
+    page.evaluate("() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done)))")
+    return form
 
 
 def roster_writes(ui):

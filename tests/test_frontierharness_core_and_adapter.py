@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
 import time
 from datetime import datetime, timezone
@@ -108,14 +107,7 @@ def test_s3_main_two_clock_stream_completes_inside_reserve_and_cuts_at_deadline(
                 ).encode("utf-8")
             yield b'data: {"id":"gen-1","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n'
 
-        async def aiter_bytes(self):
-            for chunk in self.iter_bytes():
-                yield chunk
-
         def close(self):
-            self.closed = True
-
-        async def aclose(self):
             self.closed = True
 
     with ua.usage_scope(ua.UsageScope(drive_root=tmp_path, task_id="t1", root_task_id="t1")):
@@ -127,16 +119,11 @@ def test_s3_main_two_clock_stream_completes_inside_reserve_and_cuts_at_deadline(
             assembled = llm_stream.consume_stream(_DripResponse([120.0, 190.0, 250.0]))
             assert assembled.body["choices"][0]["message"]["content"] == "t0t1t2"
 
-            # Drip past 300 cuts immediately with PhysicalDispatchInterrupted("deadline") on both sync & async.
+            # Drip past 300 cuts immediately with PhysicalDispatchInterrupted("deadline").
             clock[0] = 100.0
-            with pytest.raises(PhysicalDispatchInterrupted) as sync_exc:
+            with pytest.raises(PhysicalDispatchInterrupted) as cut:
                 llm_stream.consume_stream(_DripResponse([120.0, 301.0]))
-            assert sync_exc.value.control_reason == "deadline"
-
-            clock[0] = 100.0
-            with pytest.raises(PhysicalDispatchInterrupted) as async_exc:
-                asyncio.run(llm_stream.consume_stream_async(_DripResponse([120.0, 305.0])))
-            assert async_exc.value.control_reason == "deadline"
+            assert cut.value.control_reason == "deadline"
 
 
 def test_s4_subagent_density_pinned_openrouter_probe_and_seed_capabilities(tmp_path, monkeypatch):
@@ -216,7 +203,6 @@ def test_s4_subagent_density_pinned_openrouter_probe_and_seed_capabilities(tmp_p
 
 def test_wave2_socket_window_sparse_save_and_audit_attribution(tmp_path, monkeypatch):
     """Wave-2 regressions: two-clock Main socket horizon, sparse fresh save, attributed audit, custom OR base."""
-    import asyncio
     from datetime import datetime, timezone
     from unittest.mock import patch
     from ouroboros import config as cfg
@@ -237,31 +223,7 @@ def test_wave2_socket_window_sparse_save_and_audit_attribution(tmp_path, monkeyp
     with patch.object(du, "utc_now", return_value=datetime.fromtimestamp(179, timezone.utc)):
         assert _wire(**du.main_deadline_kwargs(300, 120)) == (121, (121, None))
 
-    # 2. Async stream chunk read cancels inner __anext__ immediately when caller task cancels.
-    monkeypatch.setattr(du, "accepted_stream_window", lambda: (10.0, None))
-
-    async def _cancel_probe():
-        started, release, finished = asyncio.Event(), asyncio.Event(), asyncio.Event()
-
-        class _Stream:
-            async def __anext__(self):
-                started.set()
-                try:
-                    await release.wait()
-                    return b"x"
-                finally:
-                    finished.set()
-
-        task = asyncio.create_task(du.next_stream_chunk_async(_Stream()))
-        await started.wait()
-        task.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await task
-        return finished.is_set()
-
-    assert asyncio.run(_cancel_probe()) is True
-
-    # 3. Unrelated sparse first save on a fresh install preserves fresh Low default.
+    # 2. Unrelated sparse first save on a fresh install preserves fresh Low default.
     fresh_dir = tmp_path / "fresh-sparse"
     fresh_dir.mkdir()
     monkeypatch.setattr(cfg, "DATA_DIR", fresh_dir)
@@ -273,7 +235,7 @@ def test_wave2_socket_window_sparse_save_and_audit_attribution(tmp_path, monkeyp
     cfg.save_settings({"TOTAL_BUDGET": 30})
     assert cfg.load_settings()["OUROBOROS_CONTEXT_MODE"] == "low"
 
-    # 4. Private custom OpenRouter base_url does not contact public endpoint catalog; Anthropic require_parameters keeps pin.
+    # 3. Private custom OpenRouter base_url does not contact public endpoint catalog; Anthropic require_parameters keeps pin.
     reads = []
     monkeypatch.setattr(pricing, "_read_endpoint_catalog", lambda m, allow_live_fetch=True: reads.append(m) or {})
     priv_route = {"provider": "openrouter", "model": "example/priv", "allow_fetch": True}
@@ -305,7 +267,7 @@ def test_wave2_socket_window_sparse_save_and_audit_attribution(tmp_path, monkeyp
         {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 131072, "extra_body": {"provider": pin}},
     )["max_tokens"] == 32768
 
-    # 5. Attributed audit ignores local read_file & truncated trajectory, catches web manifest + symlink escape, checks /api/extensions live tools.
+    # 4. Attributed audit ignores local read_file & truncated trajectory, catches web manifest + symlink escape, checks /api/extensions live tools.
     monkeypatch.setattr(runner, "starter_state_path", tmp_path / "starter.json")
     monkeypatch.setattr(runner, "api", lambda *a, **kw: {
         "skills": [{"name": "keenable", "enabled": True, "executable_review": True}],
@@ -344,7 +306,7 @@ def test_wave2_socket_window_sparse_save_and_audit_attribution(tmp_path, monkeyp
     with pytest.raises(ValueError):
         run_tb.validate_methodology(k=0, timeout_multiplier=1.0, resource_overrides=[], allow_low_k=True)
 
-    # 6. Container-relocated /logs/agent/ouroboros-data blob_ref is caught on host; >2k instruction.txt echo in run_command stays clean.
+    # 5. Container-relocated /logs/agent/ouroboros-data blob_ref is caught on host; >2k instruction.txt echo in run_command stays clean.
     reloc_data = tmp_path / "reloc" / "agent" / "ouroboros-data"
     (reloc_data / "logs").mkdir(parents=True)
     reloc_rec = persist_call(reloc_data, task_id="t1", call_id="c-reloc", call_type="tool_call",

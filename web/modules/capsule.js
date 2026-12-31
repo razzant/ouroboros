@@ -223,17 +223,17 @@ export function createCapsule({
         }
     };
     // A press on another capsule is its own to answer: opening it closes this one at once,
-    // before anything moves under the pointer.
+    // before anything moves under the pointer. One in a place over the capsule's room is not the room's.
     const onDocPointerDown = (event) => {
         keyboardFocus = false;
-        if (state.open && !own(event.target) && !api.peers.some((peer) => peer.el.contains(event.target))) {
+        if (state.open && !own(event.target) && !el.closest?.('[data-covered]') && !api.peers.some((peer) => peer.el.contains(event.target))) {
             state.pinned = false;
             setOpen(false);
         }
     };
     const onDocKeyDown = (event) => {
         keyboardFocus = true;
-        if (event.key !== 'Escape' || !state.open || event.defaultPrevented) return;
+        if (event.key !== 'Escape' || !state.open || event.defaultPrevented || el.closest?.('[inert]')) return;
         event.preventDefault();  // the capsule took this Escape: the Project room under it stays open
         state.pinned = false;
         setOpen(false);

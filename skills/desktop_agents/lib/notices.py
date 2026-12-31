@@ -1,7 +1,9 @@
-"""Room notices the skill owes: settings changes, late delivery facts, and kept answers waiting to be read.
+"""Room notices the skill owes: settings changes, late delivery facts, letters whose watch ended untaken, and kept
+answers waiting to be read.
 
 Each is one passive line through the host's keyed ``POST /project-notice`` (no model turn, no mirror). It is written
-down before it is sent, with its key, text and room exactly as decided (``Outbox.owe_notice``), and stays owed until
+down before it is sent, with its key, text and room exactly as decided (``Outbox.owe_notice``; a letter's line in the
+write that ended it, ``Outbox.transition``), and stays owed until
 the host acknowledges that key or refuses the line for good. A host that cannot be reached, is busy (429) or could
 not confirm (5xx) is asked again by the watcher with the same key and text, which the host answers with the row it
 first wrote, so the line appears once however often it is asked. A retry sends the line alone, never again the
@@ -19,7 +21,7 @@ from typing import Callable, Optional
 from . import common as c
 from . import connect
 from .authority import _over
-from .store import REPLIED, unproved_reply
+from .store import REPLIED, answer_line, unproved_reply
 
 RETRY_SEC = 30  # how long a line waits when the host names no time; the host's own ``retry_after_s`` up to 300 s
 _OWED = "kept and tried again until the host takes it"
@@ -38,7 +40,8 @@ class Notices:
             if _over(live) or not self._host_ok():
                 break
             corr_id = row.get("corr_id")
-            if corr_id and row["key"] == f"peer-reply:{corr_id}":
+            reply = corr_id and row["key"] == f"peer-reply:{corr_id}"
+            if reply:
                 record = self.outbox.get(corr_id)
                 if not (record and record.get("reply_text")) or unproved_reply(record):
                     if not self._host_ok() or _over(live):
@@ -46,7 +49,7 @@ class Notices:
                     self.outbox.end_notice(row["key"])
                     continue
             done, why = self._post(row, live)
-            if done is not None and corr_id:
+            if done is not None and reply:
                 self.outbox.transition(corr_id, states={REPLIED},
                                        pointer="noted" if done else f"not noted: {why}")
         return waiting
@@ -61,6 +64,15 @@ class Notices:
             then()
         return self._post(row, live)
 
+    def _destination(self, row: dict) -> Optional[bool]:
+        still = self._room_still(row)
+        if still and row["key"].startswith(("peer-placement:", "peer-untaken:")):
+            # Busy or held (including sleep and unreadable controls) waits. Gone, including Stop,
+            # failure or a passed deadline, retires the notice.
+            source = self._source_state(row)
+            return False if source == "gone" else None if source else True
+        return still
+
     def _post(self, row: dict, live: Optional[threading.Event] = None) -> tuple[Optional[bool], str]:
         """One attempt at an owed line: ``(True, "")`` once the host has it, ``(False, why)`` when the host refuses it
         for good or its room is no longer that room (either way it is owed no more), ``(None, "")`` while it stays
@@ -70,11 +82,19 @@ class Notices:
         key, where = str(row["key"]), row.get("return_to") or {}
         if not self._host_ok() or _over(live):
             return None, ""
-        still = self._room_still(row)
-        if still and key.startswith("peer-placement:"):
-            source = self._source_state(row)
-            still = False if source == "gone" else None if source else True
-        if not self._host_ok() or _over(live):  # reading the placement can outlast Panic's start or this run's end
+        still = self._destination(row)
+        if still and (ref := row.get("corr_id")) and key == f"peer-untaken:{ref}":
+            record = self.outbox.get(ref)
+            if not self._host_ok() or _over(live):
+                return None, ""
+            moot = not record or c.letter_taken(record) or self._late_take(record)
+            if not self._host_ok() or _over(live):
+                return None, ""
+            if moot:
+                self.outbox.end_notice(key)
+                return False, "no outstanding take to report"
+            still = self._destination(row)  # the transcript read can outlast a deadline or a change of room
+        if not self._host_ok() or _over(live):
             return None, ""
         if still is None:
             self.outbox.end_notice(key, wait=RETRY_SEC)
@@ -130,15 +150,12 @@ class Notices:
     def _pointer(self, record: dict, live: Optional[threading.Event] = None) -> str:
         """One passive line in the Project or Main room that asked: that an answer is kept, for which letter, and what
         the owner does next, in their words (the call that reads it is in the model's own results, never here). It
-        carries no answer text and wakes no work; other rooms get none. During Panic, or once the look's run ended,
-        the line is written down and not sent: the watcher sends it later."""
+        carries no answer text and wakes no work; other rooms get none. The write that kept the answer already owes
+        it (``Outbox.transition``); during Panic, or once the look's run ended, the watcher sends it later."""
         where = record.get("return_to") or {}
         if "local" in where or not where or not self.notify:
             return "none"
         corr_id = str(record["corr_id"])
-        text = (f"{c.DISPLAY.get(record.get('program', ''), 'A desktop agent')} chat "
-                f"{c.short_id(record.get('session_id', ''))} answered Ouroboros letter {corr_id}. The answer is kept: "
-                "ask Ouroboros in this room to show it.")
-        done, why = self._owe(f"peer-reply:{corr_id}", text[:400], where, str(record.get("origin_task_id") or ""),
-                              live, corr_id=corr_id)
+        done, why = self._owe(f"peer-reply:{corr_id}", answer_line(record), where,
+                              str(record.get("origin_task_id") or ""), live, corr_id=corr_id)
         return "noted" if done else f"not noted yet: {_OWED}" if done is None else f"not noted: {why}"

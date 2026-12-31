@@ -8,7 +8,7 @@ import pytest
 
 from ouroboros import usage_accounting as ua
 from ouroboros.contracts.live_conversation import LiveOptions
-from ouroboros.contracts.realtime import RealtimeSetupError
+from ouroboros.contracts.realtime import RealtimeControl, RealtimeSetupError
 from tests._grok_openai_wire import Wire, providers as providers, deny_network as deny_network
 from tests._live_world import host_world as host_world
 from tests.test_live_usage import token_usage
@@ -32,7 +32,7 @@ def test_response_dedup_pinned_quote_and_shared_limit(host_world):
         row, = ua.read_usage_records(host.ctx.drive_root)
         assert row['cost_usd'] == pytest.approx(.012)
         assert row['cost_evidence']['status'] == 'interrupted'
-        with pytest.raises(RealtimeSetupError, match='budget_exhausted'):
+        with pytest.raises(RealtimeControl, match='budget_exhausted'):  # the host's own end, never a failed call
             host.response_started('next')
         host.response_started('next')  # duplicate notification creates no second refusal row
         for _ in range(2):

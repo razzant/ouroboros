@@ -152,7 +152,7 @@ class PageZoom:
 
     def _run_page(self, command: str) -> None:
         """A View item (main thread): the page takes the step through its own setter, as its keys do; a page without
-        one (an older page, the setup window) ignores it."""
+        one (an older page, the setup page) ignores it."""
         with self._lock:
             view = None if self._closed else self._view
         if view is not None:

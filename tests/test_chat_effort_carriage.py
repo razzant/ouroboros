@@ -12,7 +12,6 @@ Carriage is not evidence that a provider applied the effort; the reported effort
 stays unknown until a provider reports one.
 """
 
-import asyncio
 import json
 
 import httpx
@@ -105,9 +104,11 @@ def _answer(payload, script):
 def route(monkeypatch, install_http):
     """One provider route whose HTTP peer records each JSON body it receives. Every client reaches that peer;
     the private gateway's own service reads (the check before each send) find no program and are not bodies."""
+    # Pricing reads use requests, outside the SDK's mock transport.
+    monkeypatch.setattr("ouroboros.llm.fetch_cloudru_pricing", lambda **_kwargs: {})
     opened = []
 
-    def make(provider, *, asynchronous=False, no_proxy=False, script=None):
+    def make(provider, *, no_proxy=False, script=None):
         model, env = ROUTES[provider]
         for key, value in env.items():
             monkeypatch.setenv(key, value)
@@ -122,39 +123,30 @@ def route(monkeypatch, install_http):
             return _answer(payload, script)
 
         transport = httpx.MockTransport(install_http(respond))
-        http = (httpx.AsyncClient if asynchronous else httpx.Client)(transport=transport)
-        remote = (openai.AsyncOpenAI if asynchronous else openai.OpenAI)(
+        http = httpx.Client(transport=transport)
+        remote = openai.OpenAI(
             api_key="fixture-not-live", base_url="https://route.invalid/v1", max_retries=0, http_client=http)
         opened.append(remote)
         if no_proxy:
-            name = "_make_no_proxy_async_client" if asynchronous else "_make_no_proxy_client"
-            monkeypatch.setattr(client, name, lambda *_a, **_kw: (remote, http))
+            monkeypatch.setattr(client, "_make_no_proxy_client", lambda *_a, **_kw: (remote, http))
         else:
             monkeypatch.setattr(client, "_get_remote_client", lambda *_a, **_kw: remote)
-            monkeypatch.setattr(client, "_get_async_remote_client", lambda *_a, **_kw: remote)
         return client, model, sent
 
     yield make
     for remote in opened:
-        if isinstance(remote, openai.AsyncOpenAI):
-            asyncio.run(remote.close())
-        else:
-            remote.close()
+        remote.close()
 
 
-def _chat(client, model, effort, *, asynchronous=False, **kwargs):
-    call = dict(messages=list(MESSAGES), model=model, reasoning_effort=effort, max_tokens=64, **kwargs)
-    return asyncio.run(client.chat_async(**call)) if asynchronous else client.chat(**call)
+def _chat(client, model, effort, **kwargs):
+    return client.chat(messages=list(MESSAGES), model=model, reasoning_effort=effort, max_tokens=64, **kwargs)
 
 
 @pytest.mark.parametrize("provider", sorted(ROUTES))
-@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize("delivery", ["json", "stream", "no_proxy"])
-def test_the_standard_field_reaches_the_wire_on_every_compatible_route(
-        isolated, route, provider, asynchronous, delivery):
-    client, model, sent = route(provider, asynchronous=asynchronous, no_proxy=delivery == "no_proxy")
-    msg, usage = _chat(client, model, "xhigh", asynchronous=asynchronous,
-                       stream=delivery == "stream", no_proxy=delivery == "no_proxy")
+def test_the_standard_field_reaches_the_wire_on_every_compatible_route(isolated, route, provider, delivery):
+    client, model, sent = route(provider, no_proxy=delivery == "no_proxy")
+    msg, usage = _chat(client, model, "xhigh", stream=delivery == "stream", no_proxy=delivery == "no_proxy")
     assert msg["content"] == "done"
     assert len(sent) == 1 and sent[0]["reasoning_effort"] == "xhigh"
     assert bool(sent[0].get("stream")) is (delivery == "stream")
@@ -165,52 +157,83 @@ def test_the_standard_field_reaches_the_wire_on_every_compatible_route(
     }
 
 
-@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
-def test_a_refusal_naming_the_field_adapts_only_that_route(isolated, route, asynchronous):
+@pytest.mark.parametrize(("requested", "applied"), [
+    ("none", "low"), ("minimal", "low"), ("low", "low"), ("medium", "high"),
+    ("high", "high"), ("xhigh", "max"), ("max", "max"), ("ultra", "max"),
+])
+def test_cloudru_gets_only_the_levels_it_lists_for_glm_53(isolated, route, monkeypatch, requested, applied):
+    """At its own address, on an added key too; another server saved under the same provider gets the chosen level as
+    it is. A changed level is said in the usage and on the attempt's row."""
+    from tests._usage_store_testing import ledger_rows
+
+    client, _model, sent = route("cloudru")
+    public, native = "https://foundation-models.api.cloud.ru/v1", "zai-org/GLM-5.3"
+    monkeypatch.setenv("CLOUDRU_FOUNDATION_MODELS_BASE_URL", public)
+    monkeypatch.setenv("OUROBOROS_CONNECTIONS", json.dumps([
+        {"kind": "cloudru", "name": "work", "base_url": "https://Foundation-Models.API.cloud.ru:443/v1/",
+         "api_key": "added-fixture-key"},
+        {"kind": "cloudru", "name": "own", "base_url": "https://cloudru.invalid/v1", "api_key": "own-fixture-key"}]))
+    for connection, level in (("cloudru", applied), ("cloudru@work", applied), ("cloudru@own", requested)):
+        _msg, usage = _chat(client, f"{connection}::{native}", requested)
+        assert (sent[-1]["model"], sent[-1]["reasoning_effort"]) == (native, level)
+        assert (usage["effort"]["requested"], usage["effort"]["sent"]) == (requested, {"reasoning_effort": level})
+        assert usage.get("reasoning_effort_clamped") == (None if level == requested else {
+            "requested": requested, "applied": level, "model": native, "reason": "provider_wire_mapping"})
+        assert ledger_rows(isolated)[-1]["effort"] == usage["effort"]
+    assert len(sent) == 3
+
+
+@pytest.mark.parametrize("base", [
+    "http://foundation-models.api.cloud.ru/v1", "https://foundation-models.api.cloud.ru:8443/v1",
+    "https://foundation-models.api.cloud.ru/V1", "https://foundation-models.api.cloud.ru/v1?tenant=other",
+    "https://tenant@foundation-models.api.cloud.ru/v1", "https://foundation-models.api.cloud.ru/v1#other",
+])
+def test_a_custom_cloudru_endpoint_keeps_the_requested_effort(isolated, route, monkeypatch, base):
+    client, _model, sent = route("cloudru")
+    monkeypatch.setenv("CLOUDRU_FOUNDATION_MODELS_BASE_URL", base)
+    _chat(client, "cloudru::zai-org/GLM-5.3", "medium")
+    assert [body["reasoning_effort"] for body in sent] == ["medium"]
+
+
+def test_a_refusal_naming_the_field_adapts_only_that_route(isolated, route):
     refused = httpx.Response(400, json=UNSUPPORTED_FIELD)
-    client, model, sent = route("cloudru", asynchronous=asynchronous, script=[refused])
-    msg, usage = _chat(client, model, "high", asynchronous=asynchronous)
+    client, model, sent = route("cloudru", script=[refused])
+    msg, usage = _chat(client, model, "high")
     assert msg["content"] == "done"
     assert [("reasoning_effort" in body) for body in sent] == [True, False]
     assert usage["effort"]["requested"] == "high"
     assert usage["effort"]["sent"] == {} and usage["effort"]["sent_state"] == "omitted"
     assert usage["effort"]["reported"] is None
     # Another route keeps its own evidence: one endpoint's refusal is not a global "no".
-    other, other_model, other_sent = route("openai-compatible", asynchronous=asynchronous)
-    _chat(other, other_model, "high", asynchronous=asynchronous)
+    other, other_model, other_sent = route("openai-compatible")
+    _chat(other, other_model, "high")
     assert other_sent[0]["reasoning_effort"] == "high"
 
 
-@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
-def test_a_nonspecific_400_neither_drops_effort_nor_resends(isolated, route, asynchronous):
-    client, model, sent = route("minimax", asynchronous=asynchronous,
-                                script=[httpx.Response(400, json=NONSPECIFIC)])
+def test_a_nonspecific_400_neither_drops_effort_nor_resends(isolated, route):
+    client, model, sent = route("minimax", script=[httpx.Response(400, json=NONSPECIFIC)])
     with pytest.raises(Exception):
-        _chat(client, model, "high", asynchronous=asynchronous)
+        _chat(client, model, "high")
     assert len(sent) == 1 and sent[0]["reasoning_effort"] == "high"
-    retry_client, _model, retry_sent = route("minimax", asynchronous=asynchronous)
-    _chat(retry_client, model, "high", asynchronous=asynchronous)
+    retry_client, _model, retry_sent = route("minimax")
+    _chat(retry_client, model, "high")
     assert retry_sent[0]["reasoning_effort"] == "high"  # nothing was learned from it
 
 
-@pytest.mark.parametrize(("stream", "asynchronous"), [
-    pytest.param(False, False, id='json-sync'),
-    pytest.param(True, True, id='stream-async'),
-])
-def test_a_model_without_thinking_is_resent_without_the_field_and_that_route_remembers(
-        isolated, route, asynchronous, stream):
-    client, model, sent = route("ollama", asynchronous=asynchronous, script=[httpx.Response(400, json=NO_THINKING)])
-    msg, usage = _chat(client, model, "medium", asynchronous=asynchronous, stream=stream)
+@pytest.mark.parametrize("stream", [pytest.param(False, id='json'), pytest.param(True, id='stream')])
+def test_a_model_without_thinking_is_resent_without_the_field_and_that_route_remembers(isolated, route, stream):
+    client, model, sent = route("ollama", script=[httpx.Response(400, json=NO_THINKING)])
+    msg, usage = _chat(client, model, "medium", stream=stream)
     assert msg["content"] == "done"
     assert [("reasoning_effort" in body) for body in sent] == [True, False]
     assert usage["effort"]["requested"] == "medium" and usage["effort"]["sent_state"] == "omitted"
     # Only that success taught the exact route: its next call starts without the field ...
-    again, _model, again_sent = route("ollama", asynchronous=asynchronous)
-    _chat(again, model, "medium", asynchronous=asynchronous, stream=stream)
+    again, _model, again_sent = route("ollama")
+    _chat(again, model, "medium", stream=stream)
     assert len(again_sent) == 1 and "reasoning_effort" not in again_sent[0]
     # ... while another model on the same server keeps the owner's effort.
-    other, other_model, other_sent = route("ollama-thinking", asynchronous=asynchronous)
-    _chat(other, other_model, "medium", asynchronous=asynchronous, stream=stream)
+    other, other_model, other_sent = route("ollama-thinking")
+    _chat(other, other_model, "medium", stream=stream)
     assert other_sent[0]["reasoning_effort"] == "medium"
 
 
@@ -251,30 +274,28 @@ def test_thinking_wording_alone_adapts_nothing(isolated, route, refusal):
     assert len(sent) == 1 and sent[0]["reasoning_effort"] == "medium"
 
 
-@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize("stream", [False, True], ids=["json", "stream"])
 @pytest.mark.parametrize("message", [TEMPLATE_REFUSAL.replace("glm-5", "<model>"), VLLM_014_REFUSAL],
                          ids=["issue-5765", "vllm-0.14"])
 def test_a_listed_effort_refusal_resends_low_to_the_same_model_and_that_value_remembers(
-        isolated, route, asynchronous, stream, message):
+        isolated, route, stream, message):
     """#5765: the refusal lists what the template accepts, so the same model at the same URL gets an explicit
     lower tier; after that success only this route's medium starts there."""
-    client, model, sent = route("openai-compatible", asynchronous=asynchronous,
-                                script=[_template_refusal(message)])
-    msg, usage = _chat(client, model, "medium", asynchronous=asynchronous, stream=stream)
+    client, model, sent = route("openai-compatible", script=[_template_refusal(message)])
+    msg, usage = _chat(client, model, "medium", stream=stream)
     assert msg["content"] == "done"
     assert [body["reasoning_effort"] for body in sent] == ["medium", "low"]
     assert len({body["model"] for body in sent}) == 1 and len(set(sent.urls)) == 1
     assert usage["effort"]["requested"] == "medium" and usage["effort"]["sent"] == {"reasoning_effort": "low"}
-    again, _model, again_sent = route("openai-compatible", asynchronous=asynchronous)
-    _chat(again, model, "medium", asynchronous=asynchronous, stream=stream)
+    again, _model, again_sent = route("openai-compatible")
+    _chat(again, model, "medium", stream=stream)
     assert [body["reasoning_effort"] for body in again_sent] == ["low"]
     # The lesson is about medium on this route: another tier and another route keep what the owner asked.
-    higher, _model, higher_sent = route("openai-compatible", asynchronous=asynchronous)
-    _chat(higher, model, "high", asynchronous=asynchronous, stream=stream)
+    higher, _model, higher_sent = route("openai-compatible")
+    _chat(higher, model, "high", stream=stream)
     assert [body["reasoning_effort"] for body in higher_sent] == ["high"]
-    other, other_model, other_sent = route("cloudru", asynchronous=asynchronous)
-    _chat(other, other_model, "medium", asynchronous=asynchronous, stream=stream)
+    other, other_model, other_sent = route("cloudru")
+    _chat(other, other_model, "medium", stream=stream)
     assert [body["reasoning_effort"] for body in other_sent] == ["medium"]
 
 
@@ -287,17 +308,15 @@ def test_a_listed_effort_refusal_resends_low_to_the_same_model_and_that_value_re
         "index": 0, "message": {"role": "assistant", "content": None}, "finish_reason": "stop"}])), id="empty-reply"),
 ])
 @pytest.mark.parametrize("first", [TEMPLATE_REFUSAL, ONE_OF_REFUSAL], ids=["template", "one-of"])
-@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
-def test_a_lower_tier_that_does_not_succeed_teaches_nothing(isolated, route, asynchronous, first, second):
-    client, model, sent = route("openai-compatible", asynchronous=asynchronous,
-                                script=[_template_refusal(first), second()])
+def test_a_lower_tier_that_does_not_succeed_teaches_nothing(isolated, route, first, second):
+    client, model, sent = route("openai-compatible", script=[_template_refusal(first), second()])
     try:
-        _chat(client, model, "medium", asynchronous=asynchronous)
+        _chat(client, model, "medium")
     except Exception:
         pass
     assert [body["reasoning_effort"] for body in sent] == ["medium", "low"]
-    again, _model, again_sent = route("openai-compatible", asynchronous=asynchronous)
-    _chat(again, model, "medium", asynchronous=asynchronous)
+    again, _model, again_sent = route("openai-compatible")
+    _chat(again, model, "medium")
     assert [body["reasoning_effort"] for body in again_sent] == ["medium"]
 
 
@@ -365,41 +384,37 @@ def test_a_lower_tier_that_does_not_succeed_teaches_nothing(isolated, route, asy
         {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "hi"}}) + "\n\n"}),
         id="quoted-native-text-delta"),
 ])
-@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
-def test_an_unread_foreign_or_worked_refusal_sends_once_and_teaches_nothing(isolated, route, asynchronous, refusal):
-    client, model, sent = route("openai-compatible", asynchronous=asynchronous, script=[refusal()])
+def test_an_unread_foreign_or_worked_refusal_sends_once_and_teaches_nothing(isolated, route, refusal):
+    client, model, sent = route("openai-compatible", script=[refusal()])
     try:  # a returned error body is the caller's to surface; what matters here is the one send
-        _chat(client, model, "medium", asynchronous=asynchronous)
+        _chat(client, model, "medium")
     except Exception:
         pass
     assert [body["reasoning_effort"] for body in sent] == ["medium"]
-    again, _model, again_sent = route("openai-compatible", asynchronous=asynchronous)
-    _chat(again, model, "medium", asynchronous=asynchronous)
+    again, _model, again_sent = route("openai-compatible")
+    _chat(again, model, "medium")
     assert [body["reasoning_effort"] for body in again_sent] == ["medium"]
 
 
-@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
-def test_a_returned_listed_refusal_without_work_resends_low(isolated, route, asynchronous):
+def test_a_returned_listed_refusal_without_work_resends_low(isolated, route):
     returned = httpx.Response(200, json={"error": {"message": TEMPLATE_REFUSAL, "type": "BadRequestError",
                                                    "code": 400}, "choices": [], "usage": {}})
-    client, model, sent = route("openai-compatible", asynchronous=asynchronous, script=[returned])
-    msg, _usage = _chat(client, model, "medium", asynchronous=asynchronous)
+    client, model, sent = route("openai-compatible", script=[returned])
+    msg, _usage = _chat(client, model, "medium")
     assert msg["content"] == "done"
     assert [body["reasoning_effort"] for body in sent] == ["medium", "low"]
 
 
-@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize("message", [TEMPLATE_REFUSAL.replace('"medium"', '"none"'), ONE_OF_REFUSAL],
                          ids=["template", "one-of"])
-def test_a_disabled_request_beside_an_offered_off_stays_disabled(isolated, route, asynchronous, message):
+def test_a_disabled_request_beside_an_offered_off_stays_disabled(isolated, route, message):
     refusal = _template_refusal(message)
-    client, model, sent = route("openai-compatible", asynchronous=asynchronous, script=[refusal])
+    client, model, sent = route("openai-compatible", script=[refusal])
     with pytest.raises(Exception):
-        _chat(client, model, "none", asynchronous=asynchronous)
+        _chat(client, model, "none")
     assert len(sent) == 1 and sent[0].get("reasoning_effort") in (None, "none")
 
 
-@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize("refusal", [
     pytest.param(lambda: httpx.Response(400, text=ONE_OF_REFUSAL), id="plain-text-one-of"),
     pytest.param(lambda: httpx.Response(400, text=VLLM_014_REFUSAL + "\n"), id="plain-text-vllm-0.14"),
@@ -413,31 +428,30 @@ def test_a_disabled_request_beside_an_offered_off_stays_disabled(isolated, route
                                                   "cost_details": {"upstream_inference_completions_cost": 0}}),
                  id="zero-charge-prompt-alone"),
 ])
-def test_a_clean_refusal_beside_who_answered_or_a_counted_prompt_resends_low(isolated, route, asynchronous, refusal):
+def test_a_clean_refusal_beside_who_answered_or_a_counted_prompt_resends_low(isolated, route, refusal):
     """Who answered, plain words and a prompt counted alone are no work: the same model at the same URL gets low."""
-    client, model, sent = route("openai-compatible", asynchronous=asynchronous, script=[refusal()])
-    msg, _usage = _chat(client, model, "medium", asynchronous=asynchronous)
+    client, model, sent = route("openai-compatible", script=[refusal()])
+    msg, _usage = _chat(client, model, "medium")
     assert msg["content"] == "done"
     assert [body["reasoning_effort"] for body in sent] == ["medium", "low"] and len(set(sent.urls)) == 1
 
 
-@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize("usage", [None, {"prompt_tokens": 9, "completion_tokens": 4, "cost": 0.02}],
                          ids=["clean-frame", "frame-after-work"])
-def test_a_stream_error_frame_keeps_its_existing_single_send(isolated, route, asynchronous, usage):
+def test_a_stream_error_frame_keeps_its_existing_single_send(isolated, route, usage):
     """A refusal as the stream's own error frame (HTTP 200, a numeric code, after a role chunk that may count work) is
     an interrupted stream to the planner (``stream_incomplete``), which resends no stream: one send, nothing learned,
     and the caller receives the provider's stream error with what its frames counted."""
     frame = _stream_frames({"error": {"message": VLLM_014_REFUSAL, "type": "BadRequestError", "code": 400}}, usage=usage)
-    client, model, sent = route("openai-compatible", asynchronous=asynchronous, script=[frame])
+    client, model, sent = route("openai-compatible", script=[frame])
     with pytest.raises(ProviderStreamError) as raised:
-        _chat(client, model, "medium", asynchronous=asynchronous, stream=True)
+        _chat(client, model, "medium", stream=True)
     assert [body["reasoning_effort"] for body in sent] == ["medium"]
     if usage:  # the worked frame reached the error before any resend could be weighed
         counted = json.dumps([raised.value.stream_usage, list(raised.value.stream_prior_usage or ())], default=str)
         assert '"completion_tokens": 4' in counted
-    again, _model, again_sent = route("openai-compatible", asynchronous=asynchronous)
-    _chat(again, model, "medium", asynchronous=asynchronous, stream=True)
+    again, _model, again_sent = route("openai-compatible")
+    _chat(again, model, "medium", stream=True)
     assert [body["reasoning_effort"] for body in again_sent] == ["medium"]
 
 
@@ -448,23 +462,20 @@ NOTE_TOOLS = [{"type": "function", "function": {"name": "note", "description": "
 NOTE_CALL = {"id": "note-1", "type": "function", "function": {"name": "note", "arguments": '{"note": "x"}'}}
 
 
-@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize(("first", "second", "stream"), [
     pytest.param(TEMPLATE_REFUSAL, LOW_REFUSAL, False, id="bare-json"),
     pytest.param(TEMPLATE_REFUSAL, LOW_REFUSAL, True, id="bare-stream"),
     pytest.param(TEMPLATE_REFUSAL, LOW_ENUM, False, id="bare-then-enum"),
     pytest.param(ONE_OF_REFUSAL, LOW_REFUSAL, False, id="enum-then-bare"),
 ])
-def test_a_chain_involving_the_bare_list_ends_on_the_second_effort_refusal(
-        isolated, route, asynchronous, first, second, stream):
-    client, model, sent = route("openai-compatible", asynchronous=asynchronous,
-                                script=[_template_refusal(first), _template_refusal(second)])
+def test_a_chain_involving_the_bare_list_ends_on_the_second_effort_refusal(isolated, route, first, second, stream):
+    client, model, sent = route("openai-compatible", script=[_template_refusal(first), _template_refusal(second)])
     with pytest.raises(openai.BadRequestError):
-        _chat(client, model, "medium", asynchronous=asynchronous, stream=stream)
+        _chat(client, model, "medium", stream=stream)
     assert [body["reasoning_effort"] for body in sent] == ["medium", "low"]
     assert len({body["model"] for body in sent}) == 1 and len(set(sent.urls)) == 1
-    again, _model, again_sent = route("openai-compatible", asynchronous=asynchronous)
-    _chat(again, model, "medium", asynchronous=asynchronous, stream=stream)
+    again, _model, again_sent = route("openai-compatible")
+    _chat(again, model, "medium", stream=stream)
     assert [body["reasoning_effort"] for body in again_sent] == ["medium"]
 
 
@@ -475,14 +486,13 @@ def test_two_explicit_enum_clauses_keep_their_existing_chain(isolated, route):
     assert [body["reasoning_effort"] for body in sent] == ["medium", "low", "high"]
 
 
-@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize(("finish", "calls", "later", "learned"), [
     pytest.param("tool_calls", [], "", False, id="callless-tool-finish"),
     pytest.param("tool_calls", [NOTE_CALL], "length", False, id="calls-then-later-limit"),
     pytest.param("stop", [], "length", True, id="callless-stop-then-later-limit"),
     pytest.param("tool_calls", [NOTE_CALL], "", True, id="whole-tool-round"),
 ])
-def test_the_retried_tier_teaches_only_on_a_whole_reply(isolated, route, asynchronous, finish, calls, later, learned):
+def test_the_retried_tier_teaches_only_on_a_whole_reply(isolated, route, finish, calls, later, learned):
     choice = {"role": "assistant", "content": "Notes are ready.", "tool_calls": calls}
     if later:
         delta = dict(choice, tool_calls=[dict(call, index=i) for i, call in enumerate(calls)])
@@ -490,11 +500,11 @@ def test_the_retried_tier_teaches_only_on_a_whole_reply(isolated, route, asynchr
             chunk(delta, finish), chunk({}, later, usage=completion()["usage"])))
     else:
         reply = httpx.Response(200, json=completion(choices=[{"index": 0, "message": choice, "finish_reason": finish}]))
-    client, model, sent = route("openai-compatible", asynchronous=asynchronous, script=[_template_refusal(), reply])
-    msg, usage = _chat(client, model, "medium", asynchronous=asynchronous, stream=bool(later), tools=NOTE_TOOLS)
+    client, model, sent = route("openai-compatible", script=[_template_refusal(), reply])
+    msg, usage = _chat(client, model, "medium", stream=bool(later), tools=NOTE_TOOLS)
     assert msg["content"] == "Notes are ready." and bool(msg.get("tool_calls")) == bool(calls)
     assert [body["reasoning_effort"] for body in sent] == ["medium", "low"]
     assert usage["request_wire"] and usage["effort"]["sent"] == {"reasoning_effort": "low"}
-    again, _model, again_sent = route("openai-compatible", asynchronous=asynchronous)
-    _chat(again, model, "medium", asynchronous=asynchronous, stream=bool(later), tools=NOTE_TOOLS)
+    again, _model, again_sent = route("openai-compatible")
+    _chat(again, model, "medium", stream=bool(later), tools=NOTE_TOOLS)
     assert [body["reasoning_effort"] for body in again_sent] == (["low"] if learned else ["medium"])

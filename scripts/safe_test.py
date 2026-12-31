@@ -171,8 +171,13 @@ def main() -> int:
             with suppress(OSError):
                 root.rmdir()  # This invocation made the empty directory and has no command to reap.
             parser.exit(2, f"{exc}\n")
+        with suppress(OSError):  # stage two takes over; a killed run's folder goes with a commit gate (test_scratch_custody.py)
+            (root / ".ouroboros-test-owner.json").write_text(
+                json.dumps({"pid": os.getpid(), "inode": root.stat().st_ino}), encoding="utf-8")
         env = boundary(root, repo, keep=(
             "OUROBOROS_RUN_UI_SMOKE", "OUROBOROS_EXPECT_BROWSER_ENGINES",
+            "OUROBOROS_TEST_PRIVATE_BROWSER_HOST", "OUROBOROS_TEST_PRIVATE_BROWSER_ADDRESS",
+            "OUROBOROS_EXPECT_PRIVATE_BROWSER",
             # A person's explicit engine for env-driven UI tests. The hermetic gate keeps scrubbing it.
             "OUROBOROS_UI_BROWSER_ENGINE",
             "OUROBOROS_PREFLIGHT_TEST_WORKERS", "OUROBOROS_PREFLIGHT_SERIAL",

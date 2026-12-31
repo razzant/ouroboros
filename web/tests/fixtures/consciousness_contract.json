@@ -50,18 +50,23 @@
         {
           "place_id": "slack-acme",
           "label": "Slack · Acme",
-          "state": "active",
-          "unanswered": 2
+          "state": "active"
         },
         {
           "place_id": "tg-community",
           "label": "Telegram · Ouroboros community",
-          "state": "silent",
-          "unanswered": 0
+          "state": "silent"
         }
       ],
       "appointment_at": "2026-10-24T09:30:00+00:00",
       "live_wake_held": false,
+      "detail_notice": {
+        "code": "sleeping",
+        "template": "Sleeping until {time}.",
+        "values": {
+          "time": "09:30 (UTC+00:00)"
+        }
+      },
       "position": "Also on its own and in places",
       "position_short": "Also on its own and in places",
       "gloss": "When Ouroboros acts"
@@ -325,18 +330,23 @@
       {
         "place_id": "slack-acme",
         "label": "Slack · Acme",
-        "state": "active",
-        "unanswered": 2
+        "state": "active"
       },
       {
         "place_id": "tg-community",
         "label": "Telegram · Ouroboros community",
-        "state": "silent",
-        "unanswered": 0
+        "state": "silent"
       }
     ],
     "appointment_at": "2026-10-24T09:30:00+00:00",
     "live_wake_held": false,
+    "detail_notice": {
+      "code": "sleeping",
+      "template": "Sleeping until {time}.",
+      "values": {
+        "time": "09:30 (UTC+00:00)"
+      }
+    },
     "position": "Also on its own and in places",
     "position_short": "Also on its own and in places",
     "gloss": "When Ouroboros acts",
@@ -836,8 +846,8 @@
           }
         },
         "reason_code": "final_message",
-        "outcome_phase": "done",
         "outcome_final": true,
+        "outcome_phase": "done",
         "root_task_id": "214a31b6",
         "parent_task_id": "",
         "delegation_role": "",
@@ -989,8 +999,8 @@
           }
         },
         "reason_code": "final_message",
-        "outcome_phase": "done",
         "outcome_final": true,
+        "outcome_phase": "done",
         "root_task_id": "w-summary",
         "parent_task_id": "",
         "delegation_role": "",
@@ -1145,8 +1155,8 @@
           }
         },
         "reason_code": "final_message",
-        "outcome_phase": "done",
         "outcome_final": true,
+        "outcome_phase": "done",
         "root_task_id": "w-spoke",
         "parent_task_id": "",
         "delegation_role": "",
@@ -1431,7 +1441,8 @@
     ],
     "window": {
       "complete": true,
-      "truncated_by": []
+      "truncated_by": [],
+      "teams": {}
     },
     "coverage": {
       "v": 1,
@@ -1567,13 +1578,18 @@
         },
         "suggested_name": "Own time",
         "reason_code": "final_message",
-        "continuation_offer": null,
+        "continuation_offer": {
+          "eligible": false,
+          "cause": "",
+          "refusal": "predecessor_live"
+        },
         "accounted_upper_bound_usd": null
       }
     ],
     "window": {
       "complete": true,
-      "truncated_by": []
+      "truncated_by": [],
+      "teams": {}
     },
     "coverage": {
       "v": 1,
@@ -1689,8 +1705,8 @@
             }
           },
           "reason_code": "final_message",
-          "outcome_phase": "done",
           "outcome_final": true,
+          "outcome_phase": "done",
           "root_task_id": "214a31b6",
           "parent_task_id": "",
           "delegation_role": "",
@@ -1831,7 +1847,8 @@
       ],
       "window": {
         "complete": true,
-        "truncated_by": []
+        "truncated_by": [],
+        "teams": {}
       },
       "coverage": {
         "v": 1,
@@ -1946,8 +1963,8 @@
             }
           },
           "reason_code": "final_message",
-          "outcome_phase": "done",
           "outcome_final": true,
+          "outcome_phase": "done",
           "root_task_id": "214a31b6",
           "parent_task_id": "",
           "delegation_role": "",
@@ -2088,7 +2105,8 @@
       ],
       "window": {
         "complete": true,
-        "truncated_by": []
+        "truncated_by": [],
+        "teams": {}
       },
       "coverage": {
         "v": 1,

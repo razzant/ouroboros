@@ -176,6 +176,7 @@ def _server_held(root: pathlib.Path) -> Iterator[None]:
         os.close(fd)
         raise StoreBusy(f"{root} is not provably stopped: its server lock refused ({exc})") from exc
     try:
+        os.ftruncate(fd, 0)  # the stamp names the server that holds the lock, and no server does now
         yield
     finally:
         file_unlock(fd)  # a Windows lock goes before its handle

@@ -11,7 +11,10 @@ import {
     placeRowHtml, placeRowsHtml, unassignedFoldHtml,
 } from '../modules/circles.js';
 import { normalizePlacesResponse } from '../modules/consciousness_api.js';
+import { renderConfirmDialogDetails } from '../modules/confirm_dialog.js';
+import { failureStatus } from '../modules/place_sheet.js';
 import { setup, NodeStub } from './dashboard_dom_fixture.js';
+import { overlayPage } from './helpers/overlay_page.js';
 
 const strip = (html) => html.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
 const raw = (id, fields = {}) => ({ place_id: id, connector: 'chat-bridge', provider: 'chat', label: `Chat · ${id}`, state: 'active',
@@ -337,6 +340,27 @@ test('the directory: places grouped by their circle in the owner\'s order; a los
     assert.match(strip(unassignedFoldHtml([], {}, {}, { alone: true })), /No place yet\. Add one to start; a circle gathers places that share words\. Add a place/);
     assert.deepEqual(migrationProblemLines([{ code: 'connector_missing', detail: 'gone.' }, { code: 'connector_missing', detail: 'gone' }]),
         ['Could not move an old connection: gone. Connect it again.']);
+    assert.deepEqual(migrationProblemLines([{ code: '', detail: '' }]), ['Could not move an old connection. Connect it again.']);
+});
+
+test('the translator is asked for the page\'s words, never for a circle\'s name and words, a place\'s, or a refusal\'s', (t) => {
+    const page = overlayPage(t);
+    const [named] = normalizePlacesResponse({ ...RESPONSE, places: [raw('x', { label: 'Settings', readiness: { text: 'Off in Skills', tone: 'warn' },
+        description: { text: 'Quill purpose', author: 'owner', at: '' }, last_activity_at: RESPONSE.places[0].last_activity_at })] }).places;
+    const circle = { ...team, name: 'Settings', text: 'Quill words 3' };
+    const refused = failureStatus(Object.assign(new Error('Quill 7 left the circle'), { status: 400 }));
+    const root = page.draw(circleFoldHtml(circle, [named], { open: 'team', status: { team: refused } })
+        + migrationProblemLines([{ code: 'x', detail: 'the behavior skill quill-bot is not installed' }]).map((line) => `<p>${line}</p>`).join('')
+        // The Delete question's row: the circle's name labels its words.
+        + renderConfirmDialogDetails({ rows: [{ label: circle.name, value: circle.text, authored: true }] }, true));
+    assert.deepEqual(page.asked().filter((key) => /quill/i.test(key)), []);
+    assert.deepEqual(['.circle-head-name', '.consciousness-place-name', 'dt'].map((where) => root.querySelector(where).textContent), ['Settings', 'Settings', 'Settings']);
+    for (const key of ['Open {place} ({where}): {facts}', 'Could not move an old connection: {why}. Connect it again.', 'Off in Skills', 'Edit', 'Show details']) {
+        assert.ok(page.asked().includes(key), key);
+    }
+    // A failure that never reached Ouroboros is the page's own sentence: that one translates.
+    page.draw(circleFoldHtml(team, [], { open: 'team', status: { team: failureStatus(new TypeError('Load failed')) } }));
+    assert.ok(page.asked().includes("Couldn't reach Ouroboros."));
 });
 
 const MODELS = { items: [
@@ -415,7 +439,7 @@ function page(t, { response = RESPONSE, writes = {}, askConfirm = async () => tr
     const priorCss = globalThis.CSS;
     globalThis.CSS = { escape: (value) => value };
     t.after(() => { globalThis.CSS = priorCss; });
-    env.mount.innerHTML = '<div id="content"></div>';
+    env.mount.innerHTML = '<div data-place-open="circles"><div id="content"></div></div>';  // the page says which place is open (place_window.js)
     const state = { activePage: 'circles' };
     let reads = 0, current = response, gate = null;
     const opened = [], connects = [], confirms = [];
@@ -460,6 +484,25 @@ test('the page reads places and circles once and opens the first circle; a row o
     assert.equal(view.opened[0][1].returnFocus(), row);
     await view.press('[data-circles-act="add-place"]');
     assert.equal(view.connects[0].returnFocus(), view.body.querySelector('[data-circles-act="add-place"]'));
+});
+
+test('a repaint gives the focus back to the row or the field that had it', async (t) => {
+    const view = page(t), at = () => view.env.document.activeElement;
+    await settled();
+    await view.press('[data-circles-act="edit"][data-circle="team"]');
+    for (const selector of ['[data-circles-draft="team:text"]', 'button[data-place-open="alpha"]']) {
+        const had = view.env.document.activeElement = view.body.querySelector(selector);
+        assert.ok(had, selector);
+        await view.controller.refresh();
+        assert.ok(at() !== had && at() === view.body.querySelector(selector), `${selector} after another window's change`);
+    }
+    // A rule under Your Ouroboroses is named by that block (own_ouroboroses.js `ownFocusKey`), never by the page around it.
+    const rule = view.body.appendChild(view.env.document.createElement('textarea')), asked = [], find = view.body.querySelector;
+    rule.setAttribute('data-own-draft', 'peer');
+    view.env.document.activeElement = rule;
+    view.body.querySelector = (selector) => { asked.push(selector); return find.call(view.body, selector); };
+    await view.controller.refresh();
+    assert.ok(asked.includes('[data-own-draft="peer"]'), asked.join());
 });
 
 test('a new install shows its places at once, open, with Add a place and New circle', async (t) => {
@@ -596,7 +639,8 @@ test('Delete names how many places stay connected and that they lose the words; 
     await view.press('[data-circles-act="edit"][data-circle="team"]');
     await view.press('[data-circles-act="delete"][data-circle="team"]');
     assert.equal(view.confirms[0].body, 'Its 2 places stay connected and keep their own notes, but lose these words.');
-    assert.equal(view.confirms[0].details.rows[0].value, team.text, 'the words that would be lost are shown before');
+    assert.deepEqual(view.confirms[0].details.rows, [{ label: 'Team', value: team.text, authored: true }], 'the words that would be lost are shown before');
+    assert.equal(view.confirms[0].composed, true, 'its label is the circle\'s name, never a word to translate');
     assert.ok(view.confirms[0].danger);
     assert.equal(deletes.length, 0, 'Cancel deletes nothing');
     answer = true;
@@ -618,6 +662,25 @@ test('Add a place from a circle carries the circle; another surface can ask for 
     assert.ok(fold.hasAttribute('open'));
     assert.ok(fold.scrolledIntoView, 'the page scrolls to it');
     assert.ok(view.body.querySelector('[data-circles-draft="home:text"]'), 'the circle opens in its edit state');
+});
+
+test('a circle asked for before it was read opens when it comes, and leaves the focus in a field gone to meanwhile', async (t) => {
+    const late = { ...RESPONSE.circles[0], circle_id: 'late', name: 'Late' };
+    for (const typing of [true, false]) await t.test(typing ? 'typing' : 'waiting', async (sub) => {
+        const view = page(sub);
+        await settled();
+        const field = view.env.document.createElement('textarea'), before = view.env.document.activeElement = null;
+        view.serve({ ...RESPONSE, circles: [...RESPONSE.circles, late] });
+        view.env.window.dispatchEvent(new CustomEvent('ouro:open-circles', { detail: { circle: 'late', edit: true } }));
+        await Promise.resolve();
+        if (typing) view.env.document.activeElement = field;
+        await settled(); await settled();
+        const fold = view.body.querySelectorAll('.circle-fold').find((node) => node.getAttribute('data-circle') === 'late');
+        assert.ok(fold.scrolledIntoView, 'the page scrolls to it');
+        const at = view.env.document.activeElement;
+        if (typing) assert.equal(at, field);
+        else assert.ok(at !== before && at === view.body.querySelector('[data-circles-draft="late:text"]'), 'its words have the caret');
+    });
 });
 
 test('a failed read says so and paints no directory; a place write elsewhere reads again only while shown', async (t) => {
@@ -1023,8 +1086,8 @@ test('returning after Telegram setup reopens Add once with its original circle a
     await view.press('[data-circles-act="add-place"][data-circle="team"]');
     const draft = { words: 'Answer when asked.', description: 'Group plans', branch: 'separate' };
     view.connects[0].onTelegramSetup(draft);
-    view.state.activePage = 'skills';
-    view.env.window.dispatchEvent(new CustomEvent('ouro:page-shown', { detail: { page: 'skills' } }));
+    view.state.activePage = 'settings';
+    view.env.window.dispatchEvent(new CustomEvent('ouro:page-shown', { detail: { page: 'settings' } }));
     assert.equal(view.connects.length, 1);
     view.state.activePage = 'circles';
     await shownAgain(view);

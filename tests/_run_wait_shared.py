@@ -8,9 +8,28 @@ the one read a wake makes, and ``held_run`` gives the run the custody facts the 
 """
 from __future__ import annotations
 
+import errno
 import json
 
 import pytest
+
+
+def supervision_rows(root, kind):
+    """The event log's ``delegate_supervision_<kind>`` rows (``custody_rows`` keeps only the runs' own)."""
+    from ouroboros import delegate_custody as custody
+
+    lines = custody.event_log_path(root).read_text(encoding="utf-8").splitlines()
+    return [row for row in map(json.loads, lines) if row.get("type") == f"delegate_supervision_{kind}"]
+
+
+def acknowledged_wakes(root):
+    """The wake id of each row that claims an acknowledgement, in order."""
+    return [row["wake_id"] for row in supervision_rows(root, "wake_acknowledged")]
+
+
+def disk_full(*_a, **_k):
+    """A run-state write (``delegate_supervision_state.atomic_write_json``) that fails before anything lands."""
+    raise OSError(errno.ENOSPC, "No space left on device")
 
 
 def held_run(root, run_id, task_id, *, ended="", asks="", **facts):

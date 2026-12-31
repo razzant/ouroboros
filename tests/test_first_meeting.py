@@ -73,6 +73,16 @@ def test_a_fresh_setup_opens_one_meeting_in_main_and_a_second_start_none(boot):
     assert [row["outcome"] for row in boot.rows()] == ["admitted"]
 
 
+def test_the_meeting_reads_the_page_of_its_press_as_a_turn_reads_a_messages(boot):
+    from ouroboros.client_surface import owner_client_fact
+
+    surface = {"ua": "Test/1", "timezone": "Europe/Moscow", "language": "ru-RU"}
+    boot.store[meeting.FIRST_MEETING_KEY] = meeting.owed(PRESSED, surface)
+    assert boot.start() == "admitted"
+    assert owner_client_fact(boot.admitted[0]["metadata"]) == surface
+    assert boot.admitted[0]["text"] == meeting.objective(PRESSED), "a fact beside the press, no word on how to greet"
+
+
 def test_the_press_s_root_goes_to_main_whatever_owner_chat_is_bound_or_unread(boot):
     """Owner item 1: the press was made in setup, so its work is in Main, never an external chat bound in between,
     and a binding that cannot be read does not hold back work whose room the owner already chose."""

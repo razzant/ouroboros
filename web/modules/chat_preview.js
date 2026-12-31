@@ -23,12 +23,13 @@
  * (`previewsRefused`); api_client.js clears them on sign-in, the core's sign-in page on every sign-out (server_auth.py,
  * by PREVIEW_FAMILY). The registry's word that a Project is gone or going takes its rooms' entries under the data
  * profile that word speaks for (app.js: a `deleting` row, an exact lookup of it: `forgetProjectPreviews`), as its
- * list that says it is complete takes those of the Projects it no longer names (`forgetUnlistedProjectPreviews`); a
- * Project deleted where this origin hears none of these keeps its entry until one comes or the total gives it way, and
+ * complete list takes those it omits (`forgetUnlistedProjectPreviews`). A page checks only the exact saved addresses
+ * requested alongside it (`projectPreviewCheck`). A deletion this origin never hears about leaves the entry until
+ * a later read confirms it or the storage limit evicts it, and
  * the same Project's rooms under another profile keep theirs. Its imports are the feed's tie rule and the words a
  * bubble draws (a host notice's line), so neither the order nor the words fork. */
 import { compareTimelineOrder, nextRevisionOrder, timelineTime } from './chat_timeline_order.js';
-import { hostRowDisplayText } from './host_notice_text.js';
+import { forwardedWords, hostRowDisplayText } from './host_notice_text.js';
 import { tx } from './i18n.js';
 
 // The record names the form, under the one key every eraser of every earlier version removes: entries are read only
@@ -111,7 +112,7 @@ const full = error => ['QuotaExceededError', 'NS_ERROR_DOM_QUOTA_REACHED'].inclu
 const roomOf = (name) => {
     let key = null;
     try { key = JSON.parse(name.slice(PREVIEW_KEY.length + 1)); } catch { /* the record, or not an entry */ }
-    return { scope: Array.isArray(key) ? String(key[0] ?? '') : '',
+    return { scope: Array.isArray(key) ? String(key[0] ?? '') : '', chat: key?.[1]?.[0],
         project: Array.isArray(key?.[1]) ? String(key[1][1] ?? '') : '' };
 };
 // Whether `store` holds this form's record. Another form's record, and entries standing without a record (an eraser
@@ -157,9 +158,45 @@ export function forgetProjectPreviews(projectIds, scope, storage) {
  * older core, an incomplete snapshot) takes nothing, and nothing to remove writes nothing. */
 export function forgetUnlistedProjectPreviews(answer, asked, storage) {
     const profile = answer?.complete === true ? provenScope(answer.profile_scope) : '';
-    if (!profile || !Array.isArray(answer.projects)) return;
+    if (!profile || 'next_key' in answer || !Array.isArray(answer.projects)) return;
     const listed = new Set(answer.projects.filter(row => row?.id && row.lifecycle !== 'deleting').map(row => String(row.id)));
     forgetRooms(storage, profile, project => !listed.has(project), asked);
+}
+
+/** Ask a catalog page about this profile's saved Project addresses, including those outside the search. Only the
+ * admitted answer may release them. A later save, another tab's new key and another profile's copy all survive. */
+export function projectPreviewCheck(scope, storage) {
+    const saved = new Map(), asked = Date.now();
+    try {
+        if (!provenScope(scope)) return null;
+        const store = storage || globalThis.localStorage;
+        if (store.getItem(PREVIEW_KEY) !== PREVIEW_RECORD) return null;
+        for (const key of familyOf(store)) {
+            const room = roomOf(key);
+            if (room.scope === scope && room.project && Number.isSafeInteger(room.chat) && room.chat > 1
+                && key === previewEntryKey(scope, [room.chat, room.project])) saved.set(key, room);
+        }
+        return {
+            chats: [...saved.values()].map(room => room.chat),
+            applyCatalogProof(answer, newer, unavailable) {
+                if (!saved.size || answer.complete !== true || provenScope(answer.profile_scope) !== scope) return;
+                const byChat = new Map(answer.projects.map(row => [row.chat_id, row]));
+                let canErase = false;
+                try { canErase = store.getItem(PREVIEW_KEY) === PREVIEW_RECORD; } catch { /* storage unavailable */ }
+                for (const [key, room] of saved) {
+                    const row = byChat.get(room.chat);
+                    if (newer(room.project) || (row && (row.id !== room.project || row.lifecycle !== 'deleting'))) continue;
+                    // This address is unavailable even if another tab has replaced the preview since the request.
+                    unavailable?.(room);
+                    if (!canErase) continue;
+                    try {
+                        const read = readOf(store.getItem(key) || '');
+                        if (read && read < asked) store.removeItem(key);
+                    } catch { canErase = false; }
+                }
+            },
+        };
+    } catch { return null; }
 }
 
 /** A history read made in this document, current and refused for authentication: every entry and every painted copy
@@ -236,8 +273,9 @@ export function createChatPreview({ feed, room, label, mutate, kept = () => null
             && !row.is_progress && !CARD_ROWS.includes(row.system_type) && !cardRows.has(row)).map(row => {
             const { ts: at, tsTail } = timelineTime(row.ts || now), position = row.history_position;
             const source = position ? String(position.source) : '';
+            const forwarded = row.role === 'user' && typeof row.forwarded_from === 'string' ? ` ${forwardedWords(row.forwarded_from)}` : '';
             return { id: String(row.history_id), role: row.role, text: hostRowDisplayText(row), speaker: label(row.role, false,
-                row.system_type, { source: row.source, senderLabel: row.sender_label, initiator: row.initiator }),
+                row.system_type, { source: row.source, senderLabel: row.sender_label, initiator: row.initiator }) + forwarded,
             ...(Number.isFinite(at) ? { at, ...(tsTail ? { tsTail } : {}) } : {}),
             ...(source ? { pos: [source, String(position.offset)] } : {}) };
         });

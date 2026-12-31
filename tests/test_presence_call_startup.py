@@ -433,7 +433,7 @@ def test_preparation_failure_is_retained_and_closes_the_call(call_world, monkeyp
         assert load_task_result(root, tid, strict=True)["reason_code"] == "call_start_failed"
         raise LostBeforeRoom
 
-    def fail_retention(root, tid):
+    def fail_retention(root, tid, **_named):
         running = load_task_result(root, tid, strict=True)
         assert running["status"] == "running"
         invoked.append({"id": tid})
@@ -569,6 +569,8 @@ def test_preparation_failure_is_retained_and_closes_the_call(call_world, monkeyp
         state, = closed
         assert state["reason"] == ("presence_ended" if stopped else "call_start_failed")
         assert state.get("detail") == (None if stopped else "The call could not start.")
+        assert state.get("notice") == (None if stopped else
+                                       {"code": "call_start_failed", "template": state["detail"], "values": {}})
         assert "action" not in state
     else:
         assert traffic == [traffic[-1]]

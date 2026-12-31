@@ -64,6 +64,381 @@ def _build(target, effort, tool_choice="auto", tools=None):
     return kwargs, client._pop_effort_clamp_disclosure()
 
 
+def _refusal(code, message, status=400):
+    import httpx
+
+    return httpx.Response(status, json={"error": {"code": code, "message": message}})
+
+
+TOOL = {"type": "function", "function": {"name": "lookup", "parameters": {"type": "object"}}}
+THOUGHT = "  first\r\n\u03bb\tsecond  "  # what the recorded stream assembles to
+
+
+@pytest.fixture
+def zai_wire(monkeypatch, tmp_path):
+    """The real client and SDK over synthetic HTTP: ``(sent, answers)``. ``answers`` holds one-shot replies."""
+    from pathlib import Path
+
+    import httpx
+    from ouroboros import net_transport, request_wire_contract
+    from ouroboros.usage_accounting import UsageScope, usage_scope
+    from tests._socket_seal import block_network_except_socketpair
+
+    recorded = (Path(__file__).parent / "fixtures/llm_wire/zai/glm-5.4/tool_stream.sse").read_bytes()
+    sent, answers = [], []
+
+    def answer(request):
+        body = json.loads(request.content)
+        sent.append((request, body))
+        if answers:
+            return answers.pop(0)
+        if body.get("stream"):
+            return httpx.Response(200, headers={"content-type": "text/event-stream"},
+                                  content=recorded.replace(b"glm-5.4", body["model"].encode()))
+        return httpx.Response(200, json=completion(model=body["model"], choices=[
+            {"index": 0, "finish_reason": "stop",
+             "message": {"role": "assistant", "content": "ok", "reasoning_content": "later"}}]))
+
+    block_network_except_socketpair(monkeypatch, lambda *_a, **_kw: pytest.fail("unexpected network access"))
+    monkeypatch.setattr(net_transport, "remote_httpx_transport", lambda *_a, **_kw: httpx.MockTransport(answer))
+    monkeypatch.setattr(net_transport, "env_proxies_configured", lambda: False)
+    monkeypatch.setattr(request_wire_contract, "canonical_wire_evidence_root", lambda: tmp_path)
+    monkeypatch.setenv("ZAI_PLAN", "payg")
+    monkeypatch.setenv("ZAI_API_KEY", "fixture-first")
+    monkeypatch.setenv("OPENAI_CUSTOM_HEADERS", "Authorization: Bearer ambient\nX-Ambient: no")
+    monkeypatch.setenv("OPENAI_ORG_ID", "org-ambient")
+    with usage_scope(UsageScope(drive_root=tmp_path, task_id="echo")):
+        yield sent, answers
+
+
+def _tool_turn(client, route):
+    from ouroboros.loop_completion_schema import append_ordinary_tool_reply
+
+    history = [{"role": "user", "content": "look up"}]
+    append_ordinary_tool_reply(None, history, client.chat(
+        messages=history, model=route, tools=[TOOL], max_tokens=128, stream=True)[0])
+    history.append({"role": "tool", "tool_call_id": "call_a", "content": "four"})
+    return json.loads(json.dumps(history))  # a task keeps its history as JSON between sends
+
+
+class TestPreservedThinking:
+    @pytest.mark.parametrize("plan", ["coding", "payg"])
+    @pytest.mark.parametrize("model", ["glm-5.4", "glm-5.3"])
+    def test_streamed_tool_reply_returns_only_to_its_producer(self, monkeypatch, zai_wire, model, plan):
+        """Two turns through the SDK, read from the serialized requests, for each model on each plan."""
+        import httpx
+        from openai import APIStatusError
+        from ouroboros.reasoning_artifacts import ECHO_OWNER_KEY
+
+        sent, answers = zai_wire
+        other = {"glm-5.4": "glm-5.3", "glm-5.3": "glm-5.4"}[model]
+        monkeypatch.setenv("ZAI_PLAN", plan)
+        monkeypatch.setenv("OUROBOROS_CONNECTIONS", json.dumps([
+            {"kind": "zai", "name": "other", "api_key": "fixture-first", "plan": plan},
+            {"kind": "openai-compatible", "name": "plain", "api_key": "fixture-key", "base_url": "https://plain.invalid/v1"},
+        ]))
+        client = LLMClient()
+        history = _tool_turn(client, f"zai::{model}")
+        saved = json.dumps(history)
+
+        def send(route=f"zai::{model}", **options):
+            client.chat(messages=history, model=route, tools=[TOOL], max_tokens=128, **options)
+            return sent[-1][1]["messages"][1]
+
+        assistant = send()
+        request, body = sent[-1]
+        assert assistant["reasoning_content"] == THOUGHT
+        assert assistant["tool_calls"][0]["id"] == body["messages"][2]["tool_call_id"] == "call_a"
+        assert body["messages"][2]["content"] == "four"
+        assert request.url == resolve_zai_base_url(plan) + "/chat/completions"
+        assert "thinking" not in body and "clear_thinking" not in json.dumps(body)  # the model's own mode stands
+        assert send(f"zai@default::{model}") == send(no_proxy=True) == assistant
+        negative_start = len(sent)
+        for route in (f"zai::{other}", f"zai@other::{model}", f"openai-compatible@plain::{model}"):
+            send(route)
+        monkeypatch.setenv("ZAI_PLAN", "coding" if plan == "payg" else "payg")
+        send()
+        monkeypatch.setenv("ZAI_PLAN", plan)
+        monkeypatch.setenv("ZAI_API_KEY", "fixture-second")
+        send()
+        for _request, body in sent[negative_start:]:
+            assert "reasoning_content" not in body["messages"][1]
+            assert body["messages"][1]["tool_calls"] == assistant["tool_calls"]
+        monkeypatch.setenv("ZAI_API_KEY", "fixture-first")
+        assert send() == assistant and json.dumps(history) == saved
+        previous = len(sent)
+        answers.append(httpx.Response(307, headers={"location": "https://elsewhere.invalid/v1"}))
+        with pytest.raises(APIStatusError) as error:
+            send()
+        assert error.value.status_code == 307 and len(sent) == previous + 1
+        zai_keys = ["fixture-first"] * negative_start + [
+            "fixture-first", "fixture-first", "fixture-first", "fixture-second", "fixture-first", "fixture-first",
+        ]
+        assert [request.headers.get_list("authorization") for request, _ in sent if request.url.host == "api.z.ai"] == [
+            [f"Bearer {key}"] for key in zai_keys
+        ]
+        for request, body in sent:
+            wire = json.dumps(body) + str(dict(request.headers))
+            assert ECHO_OWNER_KEY not in wire and history[1][ECHO_OWNER_KEY][-1] not in wire
+            if request.url.host == "api.z.ai":
+                assert "x-ambient" not in request.headers and "openai-organization" not in request.headers
+
+    @pytest.mark.parametrize(("field", "echo"), [
+        ("reasoning_content", THOUGHT), ("messages[1].reasoning_content", THOUGHT),
+        ("messages.1.reasoning_content", THOUGHT), ("reasoning_content", ""),
+    ])
+    def test_a_refusal_naming_the_echo_is_answered_once_without_it(self, zai_wire, tmp_path, field, echo):
+        """Z.ai's documented 1214 names the field. One retry omits it, the transcript adopts what was read, the
+        route learns nothing, and the next turn carries only the new reasoning."""
+        from ouroboros.request_wire_contract import REQUEST_WIRE_STATE_FILE
+        from ouroboros.send_clock import main_send_scope
+
+        sent, answers = zai_wire
+        client = LLMClient()
+        history = _tool_turn(client, "zai::glm-5.3")
+        history[1]["reasoning_content"] = echo
+        fresh = json.loads(json.dumps(history))
+        options = dict(model="zai::glm-5.3", tools=[TOOL], max_tokens=128)
+
+        def send(messages):
+            with main_send_scope(None, messages):
+                return client.chat(messages=messages, **options)
+
+        answers.append(_refusal("1214", f"Parameter `{field}` is invalid. Please check the documentation."))
+        reply, usage = send(history)
+        refused, retried = (body for _request, body in sent[-2:])
+        assert len(sent) == 3 and refused["messages"][1].pop("reasoning_content") == echo
+        assert refused == retried  # nothing but the refused field left the request
+        assert usage["request_wire"]["applied_actions"][0]["action"]["fields"] == ["messages.reasoning_content"]
+        store = tmp_path / "state" / REQUEST_WIRE_STATE_FILE
+        assert not store.exists() or "messages.reasoning_content" not in store.read_text()
+        assert "reasoning_content" not in history[1] and history[1]["tool_calls"] and history[2]["content"] == "four"
+        history += [reply, {"role": "user", "content": "go on"}]
+        send(history)
+        assert len(sent) == 4
+        assert [row.get("reasoning_content") for row in sent[-1][1]["messages"]] == [None, None, None, "later", None]
+        send(fresh)  # another conversation keeps its own reasoning at once
+        assert len(sent) == 5 and sent[-1][1]["messages"][1]["reasoning_content"] == echo
+
+    @pytest.mark.parametrize(("status", "code", "message"), [
+        (400, "1210", "Invalid API parameter, please check the documentation."),
+        (400, "1213", "Parameter `reasoning_content` was not received."),
+        (400, "1214", "Parameter `messages` is invalid. Please check the documentation."),
+        (400, "1214", "Parameter `thinking` is invalid. Please check reasoning_content."),
+        (400, "1214", "Parameter `messages[2].reasoning_content` is invalid."),  # tool result
+        (400, "1214", "Parameter `messages.99.reasoning_content` is invalid."),  # no such row
+        (400, "1261", "Prompt too long"),
+        (429, "1302", "Parameter `reasoning_content` is invalid. Please check the documentation."),
+        (500, "1214", "Parameter `reasoning_content` is invalid. Please check the documentation."),
+        (400, "", "Extra inputs are not permitted"),
+    ])
+    def test_no_other_refusal_resends_without_the_echo(self, zai_wire, status, code, message):
+        from openai import APIStatusError
+
+        sent, answers = zai_wire
+        client = LLMClient()
+        history = _tool_turn(client, "zai::glm-5.4")
+        answers += [_refusal(code, message, status) for _ in range(8)]
+        with pytest.raises(APIStatusError):
+            client.chat(messages=history, model="zai::glm-5.4", tools=[TOOL], max_tokens=128)
+        assert len(sent) > 1 and all(body["messages"][1]["reasoning_content"] == THOUGHT for _, body in sent[1:])
+
+    @pytest.mark.parametrize(("status", "param", "diagnostic", "retry"), [
+        (400, "messages[1].reasoning_content", "reasoning_content", True),
+        (400, "messages.1.reasoning_content", "reasoning_content", True),
+        (400, "messages[2].reasoning_content", "reasoning_content", False),
+        (400, "messages.99.reasoning_content", "reasoning_content", False),
+        (400, "reasoning_content", "messages[2].reasoning_content", False),
+        (422, "reasoning_content", "body.messages[2].reasoning_content", False),
+        (422, "reasoning_content", "body.messages[-1].reasoning_content", False),
+        (422, "body.messages[1].reasoning_content", "body.messages[1].reasoning_content", True),
+    ])
+    def test_typed_echo_refusal_checks_the_sent_row_without_1214(self, zai_wire, status, param, diagnostic, retry):
+        import httpx
+        from openai import APIStatusError
+        from ouroboros.reasoning_artifacts import ECHO_OWNER_KEY
+        from ouroboros.send_clock import main_send_scope
+
+        sent, answers = zai_wire
+        client = LLMClient()
+        route = "zai::glm-5.3"
+        history = _tool_turn(client, route)
+        saved = json.dumps(history)
+        answers.append(httpx.Response(status, json={"error": {
+            "code": "unsupported_parameter", "param": param,
+            "message": f"Unsupported parameter: '{diagnostic}'.",
+        }}))
+        with main_send_scope(None, history):
+            if retry:
+                client.chat(messages=history, model=route, tools=[TOOL], max_tokens=128)
+            else:
+                with pytest.raises(APIStatusError):
+                    client.chat(messages=history, model=route, tools=[TOOL], max_tokens=128)
+
+        assert len(sent) == (3 if retry else 2)
+        assert sent[1][1]["messages"][1]["reasoning_content"] == THOUGHT
+        if retry:
+            refused = json.loads(json.dumps(sent[1][1]))
+            refused["messages"][1].pop("reasoning_content")
+            assert sent[2][1] == refused
+            assert "reasoning_content" not in history[1] and ECHO_OWNER_KEY not in history[1]
+        else:
+            assert json.dumps(history) == saved
+
+    @pytest.mark.parametrize("reply_kind", ["sse_network_error", "sse_legacy_function_call", "json_empty",
+                                            "json_blank", "json_error_with_text", "json_malformed_tool"])
+    def test_unsuccessful_echo_retry_does_not_change_history(self, zai_wire, reply_kind):
+        import httpx
+        from ouroboros.send_clock import main_send_scope
+
+        sent, answers = zai_wire
+        client = LLMClient()
+        route = "zai::glm-5.3"
+        history = _tool_turn(client, route)
+        saved = json.dumps(history)
+        streamed = reply_kind.startswith("sse_")
+        answers.append(_refusal("1214", "Parameter `reasoning_content` is invalid."))
+        if streamed:
+            data, finish = {"role": "assistant"}, "network_error"
+            if reply_kind == "sse_legacy_function_call":
+                data["function_call"] = {"name": "lookup", "arguments": "{}"}
+                finish = "function_call"
+            answers.append(httpx.Response(
+                200, headers={"content-type": "text/event-stream"},
+                content=sse(chunk(data, finish, model="glm-5.3")),
+            ))
+        else:
+            finish, text = ("error", "partial") if reply_kind == "json_error_with_text" else ("stop", "  ")
+            message = {"role": "assistant", "content": text}
+            if reply_kind == "json_malformed_tool":
+                finish, message["content"] = "tool_calls", None
+                message["tool_calls"] = [{"id": "c", "type": "function", "function": {"name": "", "arguments": "{}"}}]
+            choices = [] if reply_kind == "json_empty" else [{
+                "index": 0, "finish_reason": finish, "message": message,
+            }]
+            answers.append(httpx.Response(200, json=completion(model="glm-5.3", choices=choices)))
+        options = dict(messages=history, model=route, tools=[TOOL], max_tokens=128, stream=streamed)
+
+        with main_send_scope(None, history):
+            client.chat(**options)
+
+        assert len(sent) == 3
+        assert sent[1][1]["messages"][1]["reasoning_content"] == THOUGHT
+        assert "reasoning_content" not in sent[2][1]["messages"][1]
+        assert json.dumps(history) == saved
+
+    @pytest.mark.parametrize("second", ["refused", "worked", "cut"])
+    def test_a_second_refusal_reported_work_or_a_cut_reply_is_not_repeated(self, zai_wire, second):
+        import httpx
+        from ouroboros.send_clock import main_send_scope
+
+        sent, answers = zai_wire
+        client = LLMClient()
+        history = _tool_turn(client, "zai::glm-5.4")
+        named = {"code": "1214", "message": "Parameter `reasoning_content` is invalid. Please check the documentation."}
+        streamed = second == "cut"
+        if second == "refused":
+            answers += [_refusal(named["code"], named["message"]) for _ in range(8)]
+        elif second == "worked":  # the refusal reports generated tokens: work was done, so nothing is sent again
+            answers += [httpx.Response(400, json={"error": named, "usage": {
+                "prompt_tokens": 9, "completion_tokens": 4, "total_tokens": 13}}) for _ in range(8)]
+        else:
+            partial = chunk({"role": "assistant", "content": "partial"}, model="glm-5.4")
+            answers += [httpx.Response(200, headers={"content-type": "text/event-stream"}, content=b"".join(
+                b"data: " + json.dumps(frame).encode() + b"\n\n" for frame in (partial, {"error": named}))) for _ in range(8)]
+        with pytest.raises(Exception, match="SSE error" if streamed else "reasoning_content"), main_send_scope(None, history):
+            client.chat(messages=history, model="zai::glm-5.4", tools=[TOOL], max_tokens=128, stream=streamed)
+        carried = ["reasoning_content" in body["messages"][1] for _request, body in sent[1:]]
+        assert carried == ([True, False] if second == "refused" else [True])
+        assert history[1]["reasoning_content"] == THOUGHT
+
+    def test_native_review_adopts_the_accepted_echo_removal(self, zai_wire, tmp_path):
+        import httpx
+        from dataclasses import replace
+        from ouroboros.reasoning_artifacts import ECHO_OWNER_KEY
+        from ouroboros.review_execution import ReviewAssignment, ReviewRouteKind
+        from ouroboros.review_native_episode import NativeToolRoundReviewExecutor
+        from ouroboros.review_substrate import ReviewRequest, ReviewSlot
+        from ouroboros.usage_accounting import current_usage_scope, usage_scope
+
+        foreign = {"role": "assistant", "content": "earlier route", "reasoning_content": "foreign echo",
+                   ECHO_OWNER_KEY: ["zai", "other", "https://other.invalid/v1", "key-only", "glm-5.3", "fixture"]}
+
+        class SeededEpisode(NativeToolRoundReviewExecutor):
+            def _open_episode(self, *args):
+                registry, schemas, self.history, size = super()._open_episode(*args)
+                self.history += [dict(foreign), {"role": "user", "content": "Continue the review"}]
+                return registry, schemas, self.history, size
+
+            def _store_source(self, source_id, source, **kwargs):
+                if source_id == "round-1":
+                    self.first_source_echo = source["messages"][0]["reasoning_content"]
+                return super()._store_source(source_id, source, **kwargs)
+
+        def tool_reply(call_id, reasoning):
+            return httpx.Response(200, json=completion(model="glm-5.3", choices=[{
+                "index": 0, "finish_reason": "tool_calls", "message": {"role": "assistant", "content": None,
+                "reasoning_content": reasoning, "tool_calls": [{"id": call_id, "type": "function", "function": {
+                    "name": "read_file", "arguments": '{"path":"subject.txt"}'}}]},
+            }]))
+
+        repo = tmp_path / "subject"
+        repo.mkdir()
+        (repo / "subject.txt").write_text("synthetic review source", encoding="utf-8")
+        request = ReviewRequest(surface="multi_model_review", goal="review", task_id="t-zai",
+                                session_root=str(repo), session_task="Read the file and return []", no_proxy=True)
+        slot = ReviewSlot(slot_id="zai", model="zai::glm-5.3", effort="low", route=ReviewRouteKind.API_CHAT)
+        sent, answers = zai_wire
+        answers += [tool_reply("first", ""), _refusal("1214", "Parameter reasoning_content is invalid."),
+                    tool_reply("next", THOUGHT), httpx.Response(200, json=completion(model="glm-5.3", choices=[{
+                        "index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "[]"},
+                    }]))]
+        episode = SeededEpisode(ReviewAssignment(request=request, slot=slot, call_id="zai-op", custody_root=tmp_path),
+                                llm=LLMClient())
+        with usage_scope(replace(current_usage_scope(), non_task_operation=True)):
+            result = episode.execute()
+        assert result.raw_text == "[]" and result.usage["native_rounds"] == 3 and len(sent) == 4
+        refused, retried, third = [body["messages"] for _, body in sent[1:]]
+        assert [row["reasoning_content"] for row in refused if "reasoning_content" in row] == [""]
+        first_holder = next(row for row in refused if "reasoning_content" in row)
+        assert first_holder.pop("reasoning_content") == "" and refused == retried
+        assert episode.history[2] == foreign  # another connection's canonical history was never a repair target
+        assert episode.first_source_echo == ""  # the source remains the original answer
+        assert [row["reasoning_content"] for row in third if "reasoning_content" in row] == [THOUGHT]
+        tool_results = [row for row in third if row["role"] == "tool"]
+        assert [row["tool_call_id"] for row in tool_results] == ["first", "next"]
+        assert all("synthetic review source" in row["content"] for row in tool_results), tool_results
+
+    def test_only_original_assistant_strings_survive_replay_and_estimation(self):
+        from ouroboros.context_measurement import estimate_context_prompt_tokens
+        from ouroboros.loop_output_exhaustion import kept_assistant_fields
+        from ouroboros.reasoning_artifacts import ECHO_OWNER_KEY
+
+        client = LLMClient()
+        target = _zai_target("glm-5.4")
+        plain = {"role": "assistant", "content": "ok"}
+
+        def receive(value, *, model="GLM-5.4-1220", role="assistant"):  # the producer is our dispatch, not a reply label
+            msg = {**plain, "role": role, "reasoning_content": value, ECHO_OWNER_KEY: ["from-body"]}
+            return client._normalize_remote_response({"model": model, "choices": [{"message": msg}]},
+                                                     target, skip_cost_fetch=True)[0]
+
+        first, last = receive("first"), receive("last")
+        empty = {**plain, **kept_assistant_fields(receive(""))}
+        foreign = {**plain, "reasoning_content": "unbound"}
+        rows = [first, empty, foreign, receive(None), receive(["bad"]),
+                receive("wrong", role="user"), last]
+        assert all(ECHO_OWNER_KEY not in row and "reasoning_content" not in row for row in rows[3:-1])
+        wire = client._build_remote_kwargs(target, rows, "high", 128, "auto", None, None)["messages"]
+        assert [row.get("reasoning_content") for row in wire] == ["first", "", None, None, None, None, "last"]
+        assert estimate_context_prompt_tokens(rows, provider="zai", chars=True) == estimate_context_prompt_tokens(wire, chars=True)
+        assert client.extract_display_reasoning(first) == ""
+        for model in ("zai::glm-5.3", "zai@second::glm-5.4", "zai/glm-5.4", "claudexor::codex=fixture"):
+            switched = client.sanitize_reasoning_on_model_switch([first], "zai::glm-5.4", model)
+            assert switched == [plain]
+        assert first["reasoning_content"] == "first" and first[ECHO_OWNER_KEY] != ["from-body"]
+
+
 class TestRegistry:
     def test_prefix_routes_direct(self):
         assert provider_for_model("zai::glm-5.3") == "zai"
@@ -207,8 +582,8 @@ class TestEffortCarriage:
 
 
 @pytest.mark.parametrize(('finish', 'mode'), [
-    ('network_error', 'stream'), ('sensitive', 'json'), ('model_context_window_exceeded', 'async'),
-    ('network_error', 'late'), ('network_error', 'json_async'), ('tool_calls', 'stream'),
+    ('network_error', 'stream'), ('sensitive', 'json'), ('model_context_window_exceeded', 'stream'),
+    ('network_error', 'late'), ('network_error', 'json'), ('tool_calls', 'stream'),
     ('tool_calls', 'json'), ('network_error', 'compatible'), ('network_error', 'json_tokens'),
     ('network_error', 'stream_tokens'), ('network_error', 'stream_unmetered'), ('sensitive', 'json_unmetered'),
 ])
@@ -260,8 +635,7 @@ def test_tool_batch_needs_an_uninterrupted_reply(isolated, monkeypatch, finish, 
             *([{'choices': [], 'usage': usage}] if usage else [])))
 
     def dispatch():
-        reply = run_driver(send, payload(model='glm-5.4', tools=[schema], stream=streamed), route,
-                           asynchronous=mode.endswith('async'))
+        reply = run_driver(send, payload(model='glm-5.4', tools=[schema], stream=streamed), route)
         for call in reply.model_dump()['choices'][0]['message']['tool_calls']:
             fn = call['function']
             result = registry.execute_result(fn['name'], load_tool_call_arguments(fn['arguments']))
@@ -303,7 +677,7 @@ def test_tool_batch_needs_an_uninterrupted_reply(isolated, monkeypatch, finish, 
             assert retained['choices'][0]['message']['tool_calls'] == calls
 
 
-@pytest.mark.parametrize('nested_bill', [False, True], ids=['route-health', 'nested-bill'])
+@pytest.mark.parametrize("nested_bill", [False, True], ids=['route-health', 'nested-bill'])
 def test_interrupted_json_keeps_its_bill_and_leaves_connection_health_alone(isolated, nested_bill):
     from types import SimpleNamespace
 
@@ -330,7 +704,7 @@ def test_interrupted_json_keeps_its_bill_and_leaves_connection_health_alone(isol
     else:
         body['usage']['cost'] = 0.25  # No error sidecar to hide the arguments from a refusal reader.
     with pytest.raises(RuntimeError, match='Interrupted tool batch') as caught:
-        run_driver(lambda **_: SimpleNamespace(model_dump=lambda: body), request, route, asynchronous=nested_bill)
+        run_driver(lambda **_: SimpleNamespace(model_dump=lambda: body), request, route)
 
     row, = rows(isolated)
     capture = caught.value.physical_attempt_capture
@@ -354,7 +728,7 @@ def test_interrupted_json_keeps_its_bill_and_leaves_connection_health_alone(isol
         raise AuthenticationError(error['message'], response=response, body=error)
 
     with pytest.raises(AuthenticationError) as control:
-        run_driver(refuse, request, route, asynchronous=nested_bill)
+        run_driver(refuse, request, route)
 
     kept_row, refusal_row = rows(isolated)
     control_capture = control.value.physical_attempt_capture
@@ -590,7 +964,7 @@ def test_zai_standalone_stream_error_checks_the_freshness_of_zero(isolated, monk
     assert not estimates
 
 
-@pytest.mark.parametrize('shape', ['delta', 'snapshot', 'repeated-snapshot', 'quiet'])
+@pytest.mark.parametrize("shape", ['delta', 'snapshot', 'repeated-snapshot', 'quiet'])
 def test_zai_timeout_observes_output_before_rejecting_the_frame(isolated, shape):
     from ouroboros.llm_stream import ProviderStreamError
     from ouroboros.transport_custody import attempt_custody_event_fields, attempt_end_known
@@ -606,8 +980,7 @@ def test_zai_timeout_observes_output_before_rejecting_the_frame(isolated, shape)
         if shape == 'repeated-snapshot':
             first['choices'][0]['message'] = failed['choices'][0]['message'].copy()
     with pytest.raises(ProviderStreamError) as caught:
-        run_driver(lambda **_: WireResponse(sse(first, failed)), payload(stream=True), _zai_target(),
-                   asynchronous=shape == 'snapshot')
+        run_driver(lambda **_: WireResponse(sse(first, failed)), payload(stream=True), _zai_target())
 
     failure = caught.value
     facts = attempt_custody_event_fields(failure)
@@ -649,10 +1022,10 @@ def test_zai_later_timeout_repeats_the_erased_output_once(wire_env, monkeypatch,
     answer, _ = call_llm_with_retry(llm, [{'role': 'user', 'content': 'Read'}], 'zai::glm-5.3', None,
         'low', 3, wire_env / 'logs', CHILD, 1, None, usage, 'task', configured_api_child=True)
 
-    assert answer is None  # The fixture's tool-call bytes are never dispatched as a tool.
-    if shape == 'name-only':
-        assert len(llm.sent) == 1 and TIMEOUT_REPEAT_KEY not in usage
+    if shape == 'name-only':  # Nothing was received: a timeout like any other, whatever text it echoes.
+        assert answer['content'] == 'Recovered answer.' and TIMEOUT_REPEAT_KEY not in usage
     else:
+        assert answer is None  # The fixture's tool-call bytes are never dispatched as a tool.
         assert len(llm.sent) == 2
         first_payload, repeat_payload = ({key: value for key, value in send.items() if key != 'timeout'} for send in llm.sent)
         assert first_payload == repeat_payload
@@ -716,7 +1089,7 @@ def test_zai_same_frame_conflict_survives_counter_growth(isolated, outer, inner,
         assert row['cost_invalid'] and row['reservation_upper_bound_usd'] == 1.0
 
 
-@pytest.mark.parametrize('case', ['mixed', 'trailing', 'standalone', 'compatible', 'overflow', 'ordinary-overflow'])
+@pytest.mark.parametrize("case", ['mixed', 'trailing', 'standalone', 'compatible', 'overflow', 'ordinary-overflow'])
 @pytest.mark.parametrize('configured_api_child', [False, True], ids=['primary', 'api-child'])
 def test_zai_private_interruption_projects_only_host_diagnostics(isolated, monkeypatch, case, configured_api_child):
     from ouroboros import loop_llm_call
@@ -737,7 +1110,7 @@ def test_zai_private_interruption_projects_only_host_diagnostics(isolated, monke
     call = {'index': 0, 'id': 'one', 'type': 'function', 'function': {'name': 'capture', 'arguments': '{}'}}
     vendor_type, vendor_words, upstream = 'fixture_vendor_type', 'Fixture vendor sentence', 'fixture_upstream_label'
     if case == 'trailing':
-        vendor_words = 'Fixture echoed text: quota exceeded'  # The original ladder files this 408 as non-retryable quota.
+        vendor_words = 'Fixture echoed text: quota exceeded'  # A 408 is a timeout whatever text it echoes.
     overflow = case.endswith('overflow')
     status = 400 if overflow else 408
     if overflow:
@@ -750,14 +1123,12 @@ def test_zai_private_interruption_projects_only_host_diagnostics(isolated, monke
     elif case in {'mixed', 'compatible'}:
         final['choices'] = chunk(finish='sensitive')['choices']
     with pytest.raises(ProviderStreamError) as caught:
-        run_driver(lambda **_: WireResponse(sse(*prefix, final)), payload(stream=True), route,
-                   asynchronous=case == 'trailing')
+        run_driver(lambda **_: WireResponse(sse(*prefix, final)), payload(stream=True), route)
 
     failure = caught.value
     ordinary = loop_llm_call.classify_llm_exception(ProviderStreamError(failure.body))
     classified = loop_llm_call.classify_llm_exception(failure)
-    expected = (('context_overflow', False) if overflow else
-                ('quota_exhausted', False) if case == 'trailing' else ('provider_transient', True))
+    expected = ('context_overflow', False) if overflow else ('provider_transient', True)
     assert (ordinary.kind, ordinary.retry_same_request) == expected
     assert (classified.kind, classified.retry_same_request) == expected
     row, = rows(isolated)
@@ -926,7 +1297,9 @@ def test_zai_early_quota_refusal_still_opens_wait_and_connection_notice(isolated
     _assert_zai_quota_access_outcome(isolated, monkeypatch, caught.value, after_output=False)
 
 
-@pytest.mark.parametrize('ending', ['prior', 'same-frame', 'eof', 'timeout', 'timeout-504', 'timeout-typed', 'standalone'])
+@pytest.mark.parametrize("ending", [
+    'prior', 'same-frame', 'eof', 'timeout',
+    'timeout-504', 'timeout-typed', 'standalone'])
 def test_zai_mixed_error_usage_is_drained_only_for_a_completed_interruption(isolated, monkeypatch, ending):
     from ouroboros.llm_stream import IncompleteProviderStream, ProviderStreamError, RejectedProviderStream
     from ouroboros.transport_custody import attempt_end_known
@@ -947,8 +1320,7 @@ def test_zai_mixed_error_usage_is_drained_only_for_a_completed_interruption(isol
     expected = (IncompleteProviderStream if ending == 'eof' else
                 ProviderStreamError if timeout or ending == 'standalone' else RejectedProviderStream)
     with pytest.raises(expected) as result:
-        run_driver(lambda **_: WireResponse(sse(*frames, done=ending != 'eof')), payload(stream=True), _zai_target(),
-                   asynchronous=ending == 'same-frame')
+        run_driver(lambda **_: WireResponse(sse(*frames, done=ending != 'eof')), payload(stream=True), _zai_target())
     error = result.value
     assert type(error) is expected
     if expected is ProviderStreamError:

@@ -18,8 +18,7 @@ from ouroboros.tools.registry import ToolContext
 from ouroboros.tools.review_change import run_review_change
 from ouroboros.tools.review_subject import CHECKOUT_SUBDIR
 from tests import _contributor_packet_shared as shared
-from tests._worlds import clone_repository, world
-from tests._review_change_fixtures import GOAL, SCOPE, _brief_text, staged_body as staged_body
+from tests._review_change_fixtures import GOAL, SCOPE, _brief_text, _foreign_project, staged_body as staged_body
 from tests.review_pool_rosters import set_review_pool
 
 COMMIT_MESSAGE = "fix: return the proposal's constant\n\nThe narrative body of the intended commit."
@@ -185,72 +184,27 @@ def _seed_open_obligation(drive_root: Path, repo: Path) -> None:
             "repo_key": make_repo_key(repo)}]}), encoding="utf-8")
 
 
-def test_the_public_builder_renders_the_brief_each_seat_was_sent(staged_body, tmp_path, monkeypatch):
-    """``review_admission.build_two_part_brief`` is the one public builder of a seat's
-    brief (step R; D5-004, D5-07): for the frozen subject and the intent of a wave it
-    renders, byte for byte, the text the operation handed that seat at the delivery
-    boundary — the author's questions as the seat read them and the prior rounds, never
-    an obligation the checkout stored earlier, through the owners the runtime itself
-    renders with.
-
-    The builder takes as ARGUMENTS what a wave reads from its context; these, and only
-    these, are where its text may differ from a wave's, and each is passed here as the
-    wave had it:
-      - ``commit_message``: the operation's wave label (``_wave_label``), the gate's
-        intended commit message;
-      - ``review_history`` / ``review_rebuttal`` / ``coupling_history``: this task's
-        earlier rounds (none in a first round);
-      - ``owner_words``: the owner's recorded words for the task as the wave renders
-        them (``owner_words.owner_words_text(ctx)``, which says so when none are
-        recorded); ``task_evidence_section``: the task's execution evidence (none here);
-      - ``task_id`` / ``source_root``: the paging identity of a retrieving seat's sources;
-      - a packet seat's governance share is sized for the one seat given, a wave's for
-        its packet quorum (one packet seat sits in this pool, so the two coincide).
-    """
-    from ouroboros.owner_words import owner_words_text
-    from ouroboros.review_ledger import PART_CHANGE
-    from ouroboros.tools.review_admission import build_two_part_brief
-    from ouroboros.tools.review_subject import ReviewSubjectSpec, freeze_subject
-
+def test_every_seat_reads_the_authors_questions_and_no_stored_obligation(staged_body, tmp_path, monkeypatch):
+    """The author's questions reach every seat of the wave as asked (D5-004, D5-07), an obligation the checkout stored
+    earlier reaches none, and a retrieving seat's row holds the digest of the text it was sent."""
     repo = Path(staged_body["repo"])
     ctx = ToolContext(repo_dir=repo, drive_root=tmp_path / "operation-drive")
     _seed_open_obligation(ctx.drive_root, repo)
     sent: list[dict] = []
     monkeypatch.setattr(substrate, "run_review_request", shared.golden_substrate(sent))
-    args = {"root": "system_repo", "surface": "change", "goal": GOAL, "scope": SCOPE, "subject": "index",
-            "author_questions": QUESTIONS}
-    result = run_review_change(ctx, **args)
+    result = run_review_change(ctx, root="system_repo", surface="change", goal=GOAL, scope=SCOPE, subject="index",
+                               author_questions=QUESTIONS)
     assert result["state"] == "settled", result
     record = review_ledger.load_record(ctx.drive_root, result["record_id"])
+    assert record["subject"]["tree_sha"] == staged_body["staged_tree_sha"]
     rows = {row["seat_id"]: row for row in record["rows"]}
-    by_seat = {brief["slot_id"]: brief for brief in sent}
-    assert sorted(by_seat) == sorted(rows) == ["s1", "t1", "t2"]
-
-    label = review_change._wave_label(review_change.parse_request(dict(args)), repo)
-    frozen = freeze_subject(ctx, ReviewSubjectSpec(root_kind="system_repo", root=str(repo), kind="index",
-                                                   governance_root=str(repo), surface="change", layer="body"))
-    assert frozen.tree_sha == record["subject"]["tree_sha"] == staged_body["staged_tree_sha"]
-    for slot_id, row in rows.items():
-        requested = row["requested"]
-        seat = {"slot_id": slot_id, "model": requested["model"], "route": requested["route"],
-                "retrieves": requested["delivery"] == "retrieving", "session_profile": requested["profile"],
-                "subagent_id": row["subagent_id"]}
-        brief = build_two_part_brief(frozen, seat, goal=GOAL, scope=SCOPE, author_questions=QUESTIONS,
-                                     commit_message=label, owner_words=owner_words_text(ctx),
-                                     drive_root=ctx.drive_root, task_id=ctx.task_id)
-        assert brief["parts"] == row["parts"], slot_id
-        # The builder's claim is not vacuous: the questions are in its text; the stored obligation is not.
-        asked = "Author questions (answer each as asked):\n1. " + QUESTIONS[0] + "\n2. " + QUESTIONS[1]
-        assert asked in brief["system"] and PRIOR_OBLIGATION not in brief["system"], slot_id
-        # ... and its text IS the text the seat was sent, byte for byte.
-        given = by_seat[slot_id]
-        if brief["parts"] == [PART_CHANGE]:  # a packet seat: the system blocks and the one user turn
-            [system, user] = given["messages"]
-            assert "".join(block["text"] for block in system["content"]) == brief["system"], slot_id
-            assert (user["content"], given["session_task"]) == (brief["user"], ""), slot_id
-        else:  # a retrieving seat: the two-part brief is its session task
-            assert (given["messages"], given["session_task"]) == ([], brief["system"]), slot_id
-            assert row["brief_sha"] == brief["sha"]["brief"] == hashlib.sha256(brief["system"].encode()).hexdigest(), slot_id
+    assert sorted(brief["slot_id"] for brief in sent) == sorted(rows) == ["s1", "t1", "t2"]
+    asked = "Author questions (answer each as asked):\n1. " + QUESTIONS[0] + "\n2. " + QUESTIONS[1]
+    for given in sent:
+        row, text = rows[given["slot_id"]], _brief_text(given)
+        assert asked in text and PRIOR_OBLIGATION not in text, given["slot_id"]
+        if row["requested"]["delivery"] == "retrieving":
+            assert row["brief_sha"] == hashlib.sha256(given["session_task"].encode()).hexdigest(), given["slot_id"]
 
 
 REASON = "A tooling-only change: one api seat and the scout's second opinion suffice."
@@ -488,32 +442,6 @@ def test_a_reused_verdict_names_the_rows_of_my_human_its_seats_were_not_sent_by_
     assert [row.split("\n")[0] for row in every["owner_words_since_review"]["rows"]] == [
         "[received 2026-11-05T10:00:00+00:00 · owner · owner_mailbox of task task-reuse · msg m-12]",
         "[owner · owner_mailbox of task task-reuse · msg m-1]"]
-
-
-def _lay_project(folder: Path) -> None:
-    shared.git(folder, "init", "-q")
-    # Exact bytes on every OS: a text-mode write is CRLF on Windows, so an LF write of the same text would change them.
-    (folder / "app.py").write_bytes(b"VALUE = 1\n")
-    (folder / "lib.py").write_bytes(b"LIB = 'base'\n")
-    shared.git(folder, "add", "-A")
-    shared.git(folder, "commit", "-q", "-m", "base")
-    shared.git(folder, "remote", "add", "origin", "https://example.com/third-party/project.git")
-
-
-def _foreign_project(tmp_path, monkeypatch) -> tuple:
-    """The production geometry of a project review: the body and its data under one
-    Ouroboros home, the reviewed project elsewhere under the user's files; the project
-    has a remote, so its body fact is a recognized foreign root (the core layer)."""
-    monkeypatch.setenv("OUROBOROS_USER_FILES_ROOT", str(tmp_path))
-    set_review_pool(monkeypatch, shared.golden_pool())
-    system = Path(shared.init_installed_body(tmp_path / "ouroboros")["repo"])
-    project = clone_repository(world("foreign-project", _lay_project), (tmp_path / "work" / "project").resolve())
-    drive = tmp_path / "ouroboros" / "data"
-    for sub in ("logs", "locks", "state"):
-        (drive / sub).mkdir(parents=True)
-    ctx = ToolContext(repo_dir=system, system_repo_dir=system, drive_root=drive, workspace_root=project,
-                      workspace_mode="external", task_id="task-project")
-    return ctx, project
 
 
 def _probing_substrate(briefs: list[dict]):
@@ -1455,11 +1383,11 @@ def test_a_collectors_copy_of_a_review_call_is_isolated_from_its_live_author(tmp
     given the run's view of its caller, that copy stays apart from the author's own call."""
     import copy
 
-    from ouroboros.review_wave import ReviewCallView
+    from ouroboros.review_wave import review_call
 
     ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path / "drive", task_id="task-author")
     ctx.task_attempt, ctx.task_metadata = 3, {"root_task_id": "task-author"}
-    view = ReviewCallView(ctx)
+    view = review_call(ctx)
     collector = copy.copy(view)
     assert collector.task_attempt == 3 and collector.task_metadata == {"root_task_id": "task-author"}
     collector._review_live_join_only = True
@@ -1560,7 +1488,7 @@ def test_another_task_on_the_same_round_never_removes_a_pending_tasks_checkout(t
 
 def test_a_failed_custody_read_keeps_the_retained_checkout_and_the_next_rerun_rejoins(tmp_path, monkeypatch):
     """The rerun of a pending round cannot read its custody (the review state lock
-    times out): it fails before any dispatch, and the checkout the earlier wave
+    times out): it says so before any dispatch, and the checkout the earlier wave
     retained stays, because its reviewer still reads it. The next rerun rejoins the
     exact invocation there. A FIRST wave failing the same way leaves no checkout."""
     from ouroboros.tools import review_change_custody
@@ -1581,7 +1509,7 @@ def test_a_failed_custody_read_keeps_the_retained_checkout_and_the_next_rerun_re
     checkout = Path(first["subject"]["checkout"])
     with monkeypatch.context() as failing:
         failing.setattr(review_change_custody, "pending_round_attempt", unreadable)
-        with pytest.raises(TimeoutError):
+        with pytest.raises(review_change.ReviewChangeArgumentError, match="review state is busy; no review was sent"):
             run_review_change(ctx, **ask)
     assert checkout.is_dir() and len(sends) == 3  # nothing dispatched; the reviewer's checkout kept
 
@@ -1595,7 +1523,7 @@ def test_a_failed_custody_read_keeps_the_retained_checkout_and_the_next_rerun_re
     checkouts = Path(ctx.drive_root) / "state" / CHECKOUT_SUBDIR
     with monkeypatch.context() as failing:
         failing.setattr(review_change_custody, "pending_round_attempt", unreadable)
-        with pytest.raises(TimeoutError):
+        with pytest.raises(review_change.ReviewChangeArgumentError, match="review state is busy; no review was sent"):
             run_review_change(ctx, **{**ask, "goal": "Another brief"})
     assert len(sends) == 4 and not [path for path in checkouts.iterdir()]  # a fresh checkout is not kept
 

@@ -235,6 +235,72 @@ def test_budget_counts_settlements_only_cursor_wraps_and_stop_defers(tmp_path, k
     assert [row["task_id"] for row in last["pruned"]] == ["a"]
 
 
+def _families(root, works):
+    """Finished helpers with direct drives, ids given per work, and each work's own finished root."""
+    for lead, helpers in works.items():
+        write_task_result(root, lead, "completed", ts=OLD)
+        for task in helpers:
+            _directory, drive, prune = _layout(root, "direct", task)
+            lineage = {} if task == lead else {"parent_task_id": lead, "root_task_id": lead, "delegation_role": "subagent"}
+            write_task_result(root, task, "completed", ts=OLD, child_drive_root=str(drive), **lineage)
+    return prune
+
+
+def test_a_lap_goes_family_by_family_resumes_inside_one_and_wraps(tmp_path, monkeypatch):
+    """Two works whose helpers' ids interleave, every drive kept by a settlement double, so that the population stands and
+    the order alone is seen: a work's drives in one run, the cursor resuming inside it, then the next work, then the first
+    again. A task id alone, what an older body left, is that root's own place in the lap. A pass out of time ends after
+    the attempt it is at, with its place recorded."""
+    from ouroboros import drive_pruning, task_custody
+
+    root, attempted = tmp_path / "data", []
+    prune = _families(root, {"lead": ["a", "c", "e", "g", "lead"], "lead-2": ["b", "d", "f"]})
+    monkeypatch.setattr(task_custody, "settle_child_drive", lambda _parent, task, _drive, **_kwargs: (
+        attempted.append(task), {"status": "retained", "reason": "custody_busy", "published": 0})[1])
+
+    def turn(after):
+        attempted.clear()
+        cursor = prune(root, retention_days=7, now=NOW, live=None, budget=3, after=after)["cursor"]
+        return "".join(task[0] for task in attempted), cursor
+
+    assert turn("") == ("ace", "lead/e")
+    assert turn("lead/e") == ("glb", "lead-2/b")
+    assert turn("lead-2/b") == ("dfa", "lead/a")
+    assert turn("lead/a") == ("ceg", "lead/g")
+    assert turn("lead") == ("bdf", "lead-2/f"), "after the root's own drive comes the next work"
+    monkeypatch.setattr(drive_pruning, "DRIVE_PASS_SEC", -1.0)
+    assert turn("lead/e") == ("g", "lead/g"), "one attempt at least, or a slow selection would never let it move on"
+
+
+def test_a_pass_stopped_in_its_first_layout_records_the_place_it_reached(tmp_path, monkeypatch):
+    """A Restart stops the pass between two drives. The layout it was at has moved drives and its cursor; losing both
+    because the other layout was not begun sent the next process back to the start of a long family."""
+    from ouroboros import drive_pass, maintenance_jobs
+
+    root, stopping = tmp_path / "data", []
+    _families(root, {"lead": ["a", "c"]})
+    monkeypatch.setattr(headless, "prune_headless_task_drives", lambda *_a, **_k: (stopping.append(True), {
+        "cursor": "lead/helper", "pruned": [{"task_id": "helper"}], "skipped": [], "errors": [], "arrivals": []})[1])
+    monkeypatch.setattr(headless, "prune_task_drives", lambda *_a, **_k: pytest.fail("a layout begun after the stop"))
+
+    drive_pass.run_pass(root, stop=lambda: bool(stopping))
+
+    assert maintenance_jobs.job(root, "drive_settlement")["cursor"]["headless"] == "lead/helper"
+
+
+def test_a_pass_reads_a_family_once_for_all_its_drives(tmp_path, monkeypatch):
+    """In name order a pass of three interleaved drives read both trees, and with hundreds of works nearly every drive
+    cost a tree of its own. A move still proves its family itself."""
+    from ouroboros import drive_use
+
+    root, original, reads = tmp_path / "data", drive_use.tree_facts, []
+    prune = _families(root, {"lead": "ace", "lead-2": "bdf"})
+    monkeypatch.setattr(drive_use, "tree_facts", lambda *a, **k: (reads.append(a[1]), original(*a, **k))[1])
+    report = prune(root, retention_days=7, now=NOW, live=lambda _: False, budget=3)
+    assert [row["task_id"] for row in report["pruned"]] == ["a", "c", "e"]
+    assert reads == ["lead"] * 4, "one read for the pass, one for each move"
+
+
 def _paced_layout(root, monkeypatch, names, adopting):
     """Old finished direct drives NAMES, every one kept by a settlement double, so the population stands. A drive of
     ADOPTING first asks the real adoption gate, where each adoption begun meets a busy publisher and outlasts the whole

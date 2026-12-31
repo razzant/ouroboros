@@ -80,7 +80,7 @@ test('only the attempt\'s own receipt completes; stored, refused and unconfirmed
     const refused = completionAttemptOutcome({ saved: false, error: 'nothing was written', code: 'onboarding_state_changed' });
     assert.equal(refused.state, 'failed');
     const refusal = completionFailureNotice(refused.failure);
-    assert.deepEqual([refusal.saved, refusal.saveUnknown, refusal.canSkip, refusal.text], [false, false, false, 'nothing was written']);
+    assert.deepEqual([refusal.saved, refusal.saveUnknown, refusal.text], [false, false, 'nothing was written']);
 
     const afterCommit = completionAttemptOutcome({ saved: true, error: 'Settings were saved to disk, but the hot-reload step failed', post_commit_failed: 'hot-reload' });
     const notice = completionFailureNotice(afterCommit.failure);

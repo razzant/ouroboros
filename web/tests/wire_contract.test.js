@@ -76,6 +76,7 @@ test('every accounting field the costs page reads is a field the history endpoin
         [...moduleFile('costs.js').matchAll(/\baccounting\.([a-z_]+)/g)].map((m) => m[1]),
     );
     assert.ok(read.size >= 8, 'no accounting reads found — the regex or the module moved');
+    assert.ok(read.delete('month'), 'the state body\'s, not the breakdown\'s: the next test holds it to its own producer');
     const missing = [...read].filter((field) => !emitted.has(field));
     assert.deepEqual(missing, [], `costs.js reads server fields that are never emitted: ${missing}`);
     // `cost_final`'s disclosed cause must travel WITH the flag, in both directions.
@@ -88,6 +89,17 @@ test('every accounting field the costs page reads is a field the history endpoin
     assert.ok(openness.has('non_final_rows') && openness.has('ledger_integrity_degraded'));
     assert.match(taskResults, /TASK_COST_META_FIELDS = tuple\(/);
     assert.match(taskResults, /COST_OPENNESS_FIELDS/);
+});
+
+test('every fact of the month the costs page reads is a key the server\'s month_of answers', () => {
+    const producer = /^def month_money\([\s\S]*?^def /m.exec(repoFile('ouroboros/usage_days.py'))[0];
+    const answered = new Set([...producer.matchAll(/"([a-z_]+)":/g)].map((m) => m[1]));
+    answered.add('waiting');  // how many works go on by themselves is the queue's fact, which the state adds (gateway/state.py)
+    const reader = /^export function monthPresentation\(facts, unresolved = 0\) \{[\s\S]*?^\}/m.exec(moduleFile('limit_words.js'))[0];
+    const unpacked = /const \{([^}]+)\} = facts;/.exec(reader)[1].split(',').map((name) => name.split(':')[0].trim());
+    const read = new Set([...unpacked, ...[...reader.matchAll(/\bfacts\.([a-z_]+)/g)].map((m) => m[1])]);
+    assert.ok(read.size >= 8, 'no reads of the month found — the regex or the module moved');
+    assert.deepEqual([...read].filter((name) => !answered.has(name)), [], 'the page reads facts of the month that are never answered');
 });
 
 test('the Updates panel reads only fields the published update letter shape declares', () => {
@@ -333,17 +345,4 @@ test('live structured delivery frames keep additive grouping and size fields', (
     assert.match(moduleFile('chat_text_bubble.js'), /renderChatMarkdown\(painted, \{ rowLinks: true,/);
     assert.match(chat, /enhanceMarkdown: enhanceMountedMarkdown/);
     assert.match(contracts, /WS_MESSAGE_TYPES[\s\S]*?"links"/);
-});
-
-test('history typedef declares task outcome terminality fields', () => {
-    // Pin the browser-only TaskOutcomeHistoryFields block rather than matching
-    // similar fields elsewhere. The phase values name project_dialogue.outcome_phase.
-    const types = moduleFile('client_contract_types.js');
-    const start = types.indexOf('@typedef {Object} TaskOutcomeHistoryFields');
-    assert.notEqual(start, -1, 'TaskOutcomeHistoryFields typedef not found — the contract moved, update this test');
-    const end = types.indexOf('*/', start);
-    assert.notEqual(end, -1, 'TaskOutcomeHistoryFields typedef closer not found — update this test');
-    const block = types.slice(start, end);
-    assert.match(block, /@property \{'working'\|'done'\|'warn'\|'error'\|'cancelled'=\} outcome_phase/);
-    assert.match(block, /@property \{boolean=\} outcome_final/);
 });

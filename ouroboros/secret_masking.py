@@ -158,20 +158,29 @@ _PAT_USERNAME_SENTINEL_PASSWORDS = frozenset({
 })
 
 
-def configured_secret_values(*, min_len: int = 6) -> Tuple[str, ...]:
-    """Best-effort snapshot of configured secret values for checker/diagnostic redaction.
+_MIN_SECRET_LENGTH = 6
+
+
+def configured_secret_values(*, min_len: int = _MIN_SECRET_LENGTH, strict: bool = False) -> Tuple[str, ...]:
+    """Configured values for redaction. With strict=True an unreadable inventory raises instead of looking empty.
 
     Shares the exact secret inventory with ``installation_secret_bytes`` (top-level secrets,
     ``OUROBOROS_CONNECTIONS`` typed fields, MCP ``auth_token``/credential headers, and MCP URL
     credentials including percent-decoded forms), while skipping local stub tokens like
     ``ollama`` so bare substring masking never blinds the Supervisor.
     """
-    from urllib.parse import unquote
-
     try:
-        pairs = _configured_secret_pairs(strict=False)
+        pairs = _configured_secret_pairs(strict=strict)
     except Exception:
+        if strict:
+            raise
         return ()
+    return diagnostic_secret_values(pairs, min_len=min_len)
+
+
+def diagnostic_secret_values(pairs: Collection[Tuple[str, str]], *, min_len: int = _MIN_SECRET_LENGTH) -> Tuple[str, ...]:
+    """Filter secret fields from the caller's snapshot without reading Settings again."""
+    from urllib.parse import unquote
 
     def _add(raw: Any) -> None:
         if not isinstance(raw, str):
@@ -255,10 +264,11 @@ class SecretScan:
 
 
 def mask_prefixed_secret(value: Any, *, visible_chars: int) -> str:
-    """Mask a token, retaining the prefix used by its calling surface."""
+    """Mask a token, retaining the prefix used by its calling surface. Outer whitespace takes no part in it."""
     text = str(value or "")
     if not text:
         return ""
+    text = text.strip()
     return text[:visible_chars] + "..." if len(text) > visible_chars else "***"
 
 
@@ -317,6 +327,14 @@ class MaskingFailed(RuntimeError):
     code = "masking_failed"
 
 
+def _append_span(spans, start, end):
+    """Extend a sorted union of overlapping occurrences. Adjacent masks stay separate."""
+    if spans and start < spans[-1][1]:
+        spans[-1] = spans[-1][0], max(spans[-1][1], end)
+    else:
+        spans.append((start, end))
+
+
 def selected_value_walk(text: str, secrets: Collection[str]) -> Optional["MaskWalk"]:
     """A walk over ``text`` keeping the selected values' occurrences in view, or None when none occurs in it.
 
@@ -329,22 +347,68 @@ def selected_value_walk(text: str, secrets: Collection[str]) -> Optional["MaskWa
     matcher, spans = _value_matcher(echoes), []
     for candidate in beginnings.finditer(text):
         match = matcher.match(text, candidate.start())
-        if match is None:
-            continue
-        start, end = match.span()
-        if spans and start < spans[-1][1]:
-            spans[-1] = (spans[-1][0], max(spans[-1][1], end))
-        else:
-            spans.append((start, end))
+        if match is not None:
+            _append_span(spans, *match.span())
     return MaskWalk(text, spans) if spans else None
 
 
-def call_mask_walk(text: str, secrets: Collection[str]) -> "MaskWalk":
+def _merged_spans(spans):
+    out = []
+    for start, end in sorted(spans):
+        _append_span(out, start, end)
+    return out
+
+
+def _crossing_spans(text, secrets, edits):
+    """Where a current value can cross a previous replacement, in the masked field's coordinates.
+
+    Each step records only (start, end, replacement length). Restore the widths in reverse order,
+    filling the gaps with an unknown character that cannot occur in a UTF-8 source. A literal ***
+    stays literal. A value may start or end inside a gap, or span several. Every visible character
+    must agree. We cannot disambiguate matches differing only under a mask.
+    """
+    unknown = "\ud800"
+    for step in reversed(edits):
+        parts, before, after = [], 0, 0
+        for start, end, size in step:
+            at = after + start - before
+            parts.extend((text[after:at], unknown * (end - start)))
+            before, after = end, at + size
+        text = "".join(parts + [text[after:]])
+
+    hits = []
+    values = known_value_echoes(secrets)
+    previous = 0
+    for gap in re.finditer(unknown + "+", text):
+        left, right = gap.span()
+        for value in values:
+            width = len(value)
+            last = min(right, len(text) - width + 1)
+            # Start in the preceding visible run, or inside the gap and reach its far side.
+            for first, stop in ((max(previous, left - width + 1), min(left, last)),
+                                (max(left, right - width + 1), last)):
+                for at in range(first, stop):
+                    if at < left and (text[at] != value[0] or not value.startswith(text[at:left])):
+                        continue
+                    if all(text[i] == unknown or text[i] == value[i - at] for i in range(right, at + width)):
+                        hits.append((at, at + width))
+        previous = right
+    spans = _merged_spans(hits)
+    for step in edits:
+        spans = _remapped_spans(spans, step)
+    return spans
+
+
+def call_mask_walk(text: str, secrets: Collection[str], *, prior=(), record=None) -> "MaskWalk":
     """The walk over one text of a tool CALL (the checker's, card's, notice's or retained copy): always a walk, with or
     without an occurrence, and one whose rules keep the ordinary text they re-emit beside a masked value (a header
-    name, a URL scheme, a key), so the call stays readable around the mask."""
+    name, a URL scheme, a key), so the call stays readable around the mask. Pass an empty list as
+    ``record`` to retain the positions and widths for a later walk on the result (``prior``)."""
     found = selected_value_walk(text, secrets)
-    return MaskWalk(text, found.spans if found is not None else (), keeps_framing=True)
+    spans = found.spans if found else []
+    if prior and secrets:
+        spans = _merged_spans([*spans, *_crossing_spans(text, secrets, prior)])
+    return MaskWalk(text, spans, keeps_framing=True, record=record)
 
 
 def _changed_core(start: int, original: str, replacement: str) -> Tuple[int, int, int]:
@@ -377,10 +441,7 @@ def _remapped_spans(spans: Sequence[Tuple[int, int]], matches: Sequence[Tuple[in
             finish = starts[last] + shift[last] + lengths[last] if end <= ends[last] else end + shift[last + 1]
         else:
             begin, finish = start + shift[first], end + shift[first]
-        if out and begin < out[-1][1]:
-            out[-1] = (out[-1][0], max(out[-1][1], finish))
-        else:
-            out.append((begin, finish))
+        _append_span(out, begin, finish)
     return out
 
 
@@ -394,10 +455,16 @@ class MaskWalk:
     attributed to the occurrence and none of it survives ``finish``. ``finish`` renders each remaining occurrence
     once; a text this walk did not produce refuses (``MaskingFailed``). ``keeps_framing`` (``call_mask_walk``) narrows
     each match to what its rule changed; an occurrence still keeps its whole extent."""
-    def __init__(self, text: str, spans: Sequence[Tuple[int, int]], *, keeps_framing: bool = False):
+    def __init__(self, text: str, spans: Sequence[Tuple[int, int]], *, keeps_framing: bool = False, record=None):
         self.text = text
         self.spans = list(spans)
         self.keeps_framing = keeps_framing
+        self.record = record
+
+    def _remap(self, changes):
+        if changes and self.record is not None:
+            self.record.append(changes)
+        self.spans = _remapped_spans(self.spans, changes)
 
     def substitute(self, pattern: re.Pattern, repl: Any, text: str) -> str:
         """``pattern`` applied once over ``text`` (this walk's own current text, as the caller holds it).
@@ -408,7 +475,7 @@ class MaskWalk:
         replacement with it, which ``finish`` renders as one mask."""
         if text != self.text:
             raise MaskingFailed("the selected-value walk was handed a text it did not produce")
-        if not self.spans:
+        if not self.spans and self.record is None:
             self.text = pattern.sub(repl, text)
             return self.text
         matches: List[Tuple[int, int, int]] = []
@@ -422,7 +489,7 @@ class MaskWalk:
             return out
 
         produced = pattern.sub(replacement, text)
-        self.spans = _remapped_spans(self.spans, matches)
+        self._remap(matches)
         self.text = produced
         return produced
 
@@ -435,7 +502,7 @@ class MaskWalk:
         for start, end, replacement in edits:
             parts.extend((text[position:start], replacement))
             position = end
-        self.spans = _remapped_spans(self.spans, [(start, end, len(new)) for start, end, new in edits])
+        self._remap([(start, end, len(new)) for start, end, new in edits])
         self.text = "".join(parts + [text[position:]])
         return self.text
 
@@ -443,6 +510,8 @@ class MaskWalk:
         """``text`` (this walk's own produced text) with every remaining occurrence rendered as one mask."""
         if text != self.text:
             raise MaskingFailed("the selected-value walk was handed a text it did not produce")
+        if self.spans and self.record is not None:
+            self.record.append([(start, end, len(SELECTED_VALUE_MASK)) for start, end in self.spans])
         parts, position = [], 0
         for start, end in self.spans:
             if end <= position:
@@ -464,14 +533,24 @@ def _looks_prefixed_mask(value: Any, *, visible_chars: int) -> bool:
     return len(text) == visible_chars + 3 and text.endswith("...")
 
 
-def looks_masked_settings_secret(key: Any, value: Any) -> bool:
+def legacy_prefix_echo(value: Any, current: Any) -> bool:
+    """Older Settings counted leading spaces among eight characters. Single-line inputs also drop CR and LF.
+    Leave ordinary eight-character masks to their usual handler.
+    Only compare with this field's saved value on input. On disk the same text may itself be a secret."""
+    if not isinstance(current, str) or len(current) <= 8 or _looks_prefixed_mask(value, visible_chars=8):
+        return False
+    old = current[:8] + "..."
+    return value == old or value == old.replace("\r", "").replace("\n", "")
+
+
+def looks_masked_settings_secret(key: Any, value: Any, *, current: Any = None) -> bool:
     """Recognize only the placeholder emitted for this Settings key class."""
     text = str(value or "").strip()
     if text == CONFIGURED_SECRET_PLACEHOLDER:
         return True
     if str(key or "") in PASSWORD_SECRET_SETTING_KEYS:
         return False
-    return text == "***" or _looks_prefixed_mask(text, visible_chars=8)
+    return text == "***" or _looks_prefixed_mask(text, visible_chars=8) or legacy_prefix_echo(value, current)
 
 
 def looks_masked_mcp_secret(value: Any) -> bool:

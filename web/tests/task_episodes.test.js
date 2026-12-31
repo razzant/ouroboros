@@ -40,12 +40,16 @@ test('one attempt\'s facts: when it started, when and how it ended, its cause in
     episode = noteEpisodeFacts(episode, { system_type: 'task_summary', status: 'failed', ts: '2026-10-10T18:15:00Z',
         reason_code: 'provider_failure', terminal_time: { source: 'executor_terminal', occurred_at: '2026-10-10T18:15:00Z' } });
     assert.equal(episode.ended, '2026-10-10T18:15:00Z');
-    assert.equal(episode.phase, 'error');
+    assert.equal(episode.phase, 'cancelled');
     assert.equal(episode.cause, 'The model provider failed to answer, so the task could not finish');
     assert.deepEqual(episode.codes, [], 'a cause in words leaves nothing for the details');
     // Owner 2A: a code no sentence describes yet reads neutrally; its exact code rides for the card's details.
     const unknown = noteEpisodeFacts(episode, { system_type: 'task_summary', status: 'failed', reason_code: 'example_new_reason' });
     assert.deepEqual([unknown.cause, unknown.codes], ['The recorded reason has no description yet.', ['example_new_reason']]);
+    // A fact that asks nothing of a person stays in the attempt's own Details, never beside its Done.
+    const unchecked = noteEpisodeFacts({}, { system_type: 'task_summary', status: 'completed', wake_summary: 'The totals match.',
+        outcome_axes: { lifecycle: { status: 'completed' }, execution: { status: 'ok' }, objective: { status: 'pass', warnings: ['receipt_absent'] } } });
+    assert.deepEqual([unchecked.phase, unchecked.cause, unchecked.summary], ['done', '', 'The totals match.']);
     assert.equal(noteEpisodeFacts(episode, { suggested_name: 'Check totals' }).name, 'Check totals');
     assert.equal(noteEpisodeFacts({ name: 'Retained name' }, {}).name, 'Retained name');
     assert.deepEqual(noteEpisodeFacts({}, { suggested_name: 'A subject', wake_summary: 'Sent the partial status.' }),

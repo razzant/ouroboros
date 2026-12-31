@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import asyncio
+import contextlib
 import copy
 from types import SimpleNamespace
 
@@ -23,6 +23,7 @@ from ouroboros.request_wire_contract import (
     build_request_wire_profile,
     canonical_sha256,
 )
+from ouroboros.request_wire_refusal import read_wire_rejection
 from ouroboros.request_wire_receipts import (
     WireAppliedAction,
     WireCandidateSpec,
@@ -90,14 +91,15 @@ class _Response:
 
 
 class _DialectError(Exception):
-    def __init__(self, message: str, *, param: str):
+    def __init__(self, message: str, *, param: str, code: str | None = "unsupported_value"):
         super().__init__(message)
         self.status_code = 400
-        self.code = "unsupported_value"
+        self.code = code
         self.param = param
         self.body = {
             "error": {
-                "code": "unsupported_value",
+                "code": code,
+                "type": "invalid_request_error",
                 "param": param,
                 "message": message,
             }
@@ -418,6 +420,40 @@ def test_body_parameter_recovery_stays_on_the_same_custom_rung(monkeypatch):
     assert usage["request_wire"]["ladder_ordinal"] == 1
 
 
+@pytest.mark.parametrize(("param", "message", "code"), [
+    ("tools[0].custom.description", "Invalid 'tools[0].custom.description': string too long.", None),
+    ("tools[0].function.parameters", "Invalid schema for function 'submit': 'marker' is not of type 'object'.", None),
+    ("tools[0].custom.name", "Invalid 'tools[0].custom.name': string does not match pattern.", None),
+    ("tool_choice", "Tool choice 'submit' not found in 'tools' parameter.", "invalid_value"),
+    ("tools[0]", "This model's maximum context length is 128000 tokens. However, your messages resulted in 140000 tokens.",
+     None),
+])
+def test_a_refused_part_of_a_tool_or_of_the_size_is_not_a_refused_form(monkeypatch, param, message, code):
+    """The provider's category of every 400 beside a path: the form is not the reason, so no other form is sent."""
+    client = LLMClient(api_key="test")
+    captured = _install_transport(monkeypatch, client, [_DialectError(message, param=param, code=code)])
+    with pytest.raises(_DialectError):
+        client.chat([{"role": "user", "content": "Use a tool."}], "openai::future-model-without-prefix",
+                    tools=_tools(), reasoning_effort="medium")
+    assert [(item["tools"][0]["type"], item["reasoning_effort"]) for item in captured] == [("custom", "medium")]
+
+
+@pytest.mark.parametrize(("own", "second", "forms"), [
+    (("Invalid value: 'custom'. Expected 'function'.", "tools[0].type", None),
+     ("function tools are not supported for ft:gpt-4.1:org:fast-reasoning", "tools"), ["custom", "function"]),
+    (("Missing required parameter: 'tools[0].function'.", "tools[0].function", "missing_required_parameter"),
+     ("'tools' is not supported with 'reasoning_effort' for this model", "tools"), ["custom", "function", "none"]),
+])
+def test_the_custom_form_is_refused_by_its_own_path_and_reasoning_goes_only_when_named(monkeypatch, own, second, forms):
+    client = LLMClient(api_key="test")
+    captured = _install_transport(monkeypatch, client, [
+        _DialectError(own[0], param=own[1], code=own[2]), _DialectError(second[0], param=second[1]), _text_response()])
+    with contextlib.nullcontext() if forms[-1] == "none" else pytest.raises(_DialectError):
+        client.chat([{"role": "user", "content": "Use a tool."}], "openai::future-model-without-prefix",
+                    tools=_tools(), reasoning_effort="medium")
+    assert [item["tools"][0]["type"] if item["reasoning_effort"] == "medium" else "none" for item in captured] == forms
+
+
 def test_caller_physical_rail_blocks_none_without_reordering(monkeypatch):
     client = LLMClient(api_key="test")
     captured = _install_transport(monkeypatch, client, [
@@ -475,26 +511,23 @@ def test_no_proxy_uses_the_same_custom_physical_send(monkeypatch):
     assert usage["request_wire"]["applied_tool_dialect"] == "openai_chat_custom"
 
 
-def test_public_async_api_preserves_tool_calls(tmp_path, monkeypatch):
+def test_the_public_call_preserves_tool_calls(tmp_path, monkeypatch):
     from ouroboros.usage_accounting import UsageScope, usage_scope
 
     client = LLMClient(api_key="test")
     captured = []
 
-    async def create(**kwargs):
+    def create(**kwargs):
         captured.append(kwargs)
-        return _tool_response(_custom_call("call-async", "probe", '{"marker":"ok"}'))
+        return _tool_response(_custom_call("call-one", "probe", '{"marker":"ok"}'))
 
     remote = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
     monkeypatch.setattr(client, "_resolve_remote_target", lambda _model: _target())
-    monkeypatch.setattr(client, "_get_async_remote_client", lambda _target: remote)
-    with usage_scope(UsageScope(drive_root=tmp_path, task_id="async-tool")):
-        message, usage = asyncio.run(client.chat_async(
-            [{"role": "user", "content": "Use a tool."}],
-            "openai::future-model-without-prefix",
-            tools=_tools(),
-            reasoning_effort="medium",
-        ))
+    monkeypatch.setattr(client, "_get_remote_client", lambda _target: remote)
+    call = dict(messages=[{"role": "user", "content": "Use a tool."}], model="openai::future-model-without-prefix",
+                tools=_tools(), reasoning_effort="medium")
+    with usage_scope(UsageScope(drive_root=tmp_path, task_id="one-tool")):
+        message, usage = client.chat(**call)
     assert len(captured) == 1 and captured[0]["tools"][0]["type"] == "custom"
     assert message["tool_calls"][0]["function"] == {"name": "probe", "arguments": '{"marker":"ok"}'}
     assert len(usage["ledger_attempt_ids"]) == 1
@@ -568,17 +601,17 @@ def test_generic_effort_value_rejection_is_not_a_tool_dialect_rejection():
         "reasoning_effort value medium is unsupported for this model",
         param="reasoning_effort",
     )
-    assert dispatch.exact_tool_dialect_rejection(error, candidate) is False
+    assert dispatch.exact_tool_dialect_rejection(read_wire_rejection(error), candidate) is False
     linked = _DialectError(
         "reasoning is not compatible with tools",
         param="reasoning_effort",
     )
-    assert dispatch.exact_tool_dialect_rejection(linked, candidate) is False
+    assert dispatch.exact_tool_dialect_rejection(read_wire_rejection(linked), candidate) is False
     exact = _DialectError(
         "reasoning is not compatible with custom tools",
         param="reasoning_effort",
     )
-    assert dispatch.exact_tool_dialect_rejection(exact, candidate) is True
+    assert dispatch.exact_tool_dialect_rejection(read_wire_rejection(exact), candidate) is True
 
 
 def _invalid_custom_exchange(tool=None, raw_input='{"marker":"wrong"}'):

@@ -22,6 +22,9 @@ test('catalog refresh key waits for a confirmed Accounts read', () => {
     assert.equal(accountCatalogRefreshKey({ reads: { accounts: 'unread' }, snapshot: {} }), null);
     assert.equal(accountCatalogRefreshKey({ reads: { accounts: 'failed' }, snapshot: {} }), null);
     assert.notEqual(accountCatalogRefreshKey(statusView()), null);
+    const recovering = statusView();
+    recovering.snapshot.daemon = { state: 'running', servingMode: 'recovery_only' };
+    assert.equal(accountCatalogRefreshKey(recovering), null, 'accounts read before a restart do not ask an engine still recovering');
 });
 
 test('account login/status changes produce a new catalog refresh key', () => {

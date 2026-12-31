@@ -541,7 +541,7 @@ test('a Main question regains its form after reopening even while the same index
     const reads = [], answers = [];
     let started = 0;
     const env = installDom((url, init) => {
-        if (String(url) === '/api/tasks/question-task') {
+        if (String(url).startsWith('/api/tasks/question-task?quiz_id=')) {
             return new Promise(resolve => { started += 1; reads.push(() => resolve({ ok: true, json: async () => detail })); });
         }
         if (String(url) === '/api/decisions' && init?.method === 'POST') {

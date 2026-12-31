@@ -4,6 +4,9 @@
    its registries. A row that needs a function is hand-written in its page and listed in HAND_WRITTEN by id and keys.
    Append a page's rows as one block under its own comment. */
 
+export const CLAUDE_USAGE_NOTICE = 'With Usage credits (formerly Extra usage) on, Anthropic may charge for use beyond '
+    + 'your plan. Ouroboros spending limits do not cover these charges. Check Settings › Usage on claude.ai.';
+
 export const ROWS = [
     // Dashboard › Costs: the limits card, then its fold.
     { id: 'TOTAL_BUDGET', keys: ['TOTAL_BUDGET'], page: 'costs', fold: false,
@@ -11,6 +14,12 @@ export const ROWS = [
         control: { kind: 'number', unit: '$', from: 'setup:totalBudget', nonPositiveIsUnlimited: true },
         aliases: ['Total Budget (USD)', 'Total budget ($)', 'spending limit'],
         writer: 'generic', codec: '', confirm: '', hiddenWhen: '' },
+    // Its codec and hidden-when entry, and the words the month's money adds to it, are costs.js's.
+    { id: 'OUROBOROS_MONTHLY_BUDGET_USD', keys: ['OUROBOROS_MONTHLY_BUDGET_USD'], page: 'costs', fold: false,
+        name: 'Limit for each month', meta: 'Paid work stops when the month\u2019s known spend reaches it.', more: '',
+        control: { kind: 'number', unit: '$', min: 0.01, noLimit: 'Remove the monthly limit', empty: 'none', blankKeeps: true },
+        aliases: ['Monthly limit', 'Monthly budget', 'Monthly budget ($)', 'spending limit'],
+        writer: 'shownSum', codec: 'monthlySum', confirm: '', hiddenWhen: 'noMonthlySum' },
     { id: 'OUROBOROS_PER_TASK_COST_USD', keys: ['OUROBOROS_PER_TASK_COST_USD'], page: 'costs', fold: false,
         name: 'One task', meta: 'A task and its subagents stop when their known spend reaches it.', more: '',
         control: { kind: 'number', unit: '$', from: 'setup:perTaskCostUsd', nonPositiveIsUnlimited: true },
@@ -19,9 +28,9 @@ export const ROWS = [
     { id: 'OUROBOROS_CONSCIOUSNESS_DAILY_USD', keys: ['OUROBOROS_CONSCIOUSNESS_DAILY_USD'], page: 'costs', fold: false,
         name: 'Consciousness per 24 hours',
         meta: 'Its wake-ups, replies in places and the work they start, over a rolling 24 hours.', more: '',
-        control: { kind: 'number', unit: '$', min: 0 },
+        control: { kind: 'number', unit: '$', min: 0, blankKeeps: true },
         aliases: ['Consciousness per 24 hours ($)', 'Spending limit over 24 hours', 'Daily allowance'],
-        writer: 'generic', codec: '', confirm: '', hiddenWhen: '' },
+        writer: 'shownSum', codec: '', confirm: '', hiddenWhen: '' },
     { id: 'OUROBOROS_MAX_ROUNDS', keys: ['OUROBOROS_MAX_ROUNDS'], page: 'costs', fold: true,
         name: 'Max rounds per task', meta: 'Model rounds one task may take.', more: '',
         control: { kind: 'number', noLimit: true },
@@ -49,7 +58,7 @@ export const ROWS = [
         name: 'Work you gave it', meta: 'What a second model reads before a step of your tasks runs.',
         more: 'Outside Cyber Pro Ouroboros cannot lower its own checks; under Cyber Pro it may set them too. Logs can show when this setting skips a check; not every unchecked step has a log entry. Some harmless calls still get checked because of their arguments or where they run.',
         control: { kind: 'strip', options: [
-            { value: 'off', label: 'Off', note: 'No model checks. Fixed rules still guard protected files.' },
+            { value: 'off', label: 'Off', note: 'No model checks. What Ouroboros may edit is set by Access.' },
             { value: 'light', label: 'Outgoing', note: 'Messages, posts, skills, connectors and starting work are read first.' },
             { value: 'full', label: '+ Commands', note: 'Also checks selected commands and edits, including some hooks, skill files and agent instructions. Routine reads, test runs and ordinary edits in your workspace or home usually need no model check. It does not inspect files a command loads or restrict program access.' }] },
         aliases: ['Safety Supervisor', 'Safety', 'Your work', 'safety level', 'Off', 'Light', 'Full'],
@@ -57,7 +66,7 @@ export const ROWS = [
     { id: 'OUROBOROS_CONSCIOUSNESS_SAFETY_MODE', keys: ['OUROBOROS_CONSCIOUSNESS_SAFETY_MODE'], page: 'permissions', fold: false,
         name: 'Its own life', meta: 'What a second model reads before a step it takes on its own, places included.', more: '',
         control: { kind: 'strip', options: [
-            { value: 'off', label: 'Off', note: 'No model checks. Fixed rules still guard protected files.' },
+            { value: 'off', label: 'Off', note: 'No model checks. What Ouroboros may edit is set by Access.' },
             { value: 'light', label: 'Outgoing', note: 'Messages, posts, skills, connectors and starting work are read first.' },
             { value: 'full', label: '+ Commands', note: 'Also checks selected commands and edits, including some hooks, skill files and agent instructions. Routine reads, test runs and ordinary edits in your workspace or home usually need no model check. It does not inspect files a command loads or restrict program access.' }] },
         aliases: ['Safety Supervisor', 'Safety', 'Consciousness', 'safety level', 'Check consciousness fully'],
@@ -232,7 +241,8 @@ export const ROWS = [
         name: 'Wakes every', meta: '', more: '',
         // Read and typed in minutes while both bounds are whole minutes, else in seconds as stored (owner 27.11.2026); a
         // minute may have decimals, so every second stays reachable. The value, its write, receipt and Undo are seconds.
-        control: { kind: 'pair', min: 60, units: [
+        // An empty longest wait is the shipped default: how long to sleep is its own choice (owner 22.12.2026).
+        control: { kind: 'pair', min: 60, empty: ['', 'no limit'], units: [
             { unit: 'min', factor: 60, labels: ['Shortest wait, in minutes', 'Longest wait, in minutes'] },
             { unit: 's', factor: 1, labels: ['Shortest wait, in seconds', 'Longest wait, in seconds'] }] },
         aliases: ['Shortest wake interval (s)', 'Longest wake interval (s)', 'wake interval', 'minutes'],
@@ -274,28 +284,28 @@ export const ROWS = [
         writer: '', codec: '', confirm: '', hiddenWhen: '' },
 
     // Dashboard › Evolution: whether a cycle may follow your tasks (one choice over two keys, said in its own words on
-    // the tab), its floor, and its standing direction (a card of its own).
+    // the tab), its floor, and its standing direction (a card of its own). An installed package leaves all three out.
     { id: 'OUROBOROS_POST_TASK_EVOLUTION', keys: ['OUROBOROS_POST_TASK_EVOLUTION', 'OUROBOROS_POST_TASK_EVOLUTION_CADENCE'],
         page: 'evolution', fold: false,
         name: 'After finishing your tasks', meta: '', more: '',
         control: { kind: 'custom', options: [{ value: 'off', label: 'Never' }, { value: 'llm', label: 'After each task' },
             { value: 'every_n', label: 'Every N tasks' }] },
         aliases: ['Post-Task Self-Evolution', 'Every N Tasks', 'evolution cadence'],
-        writer: 'evolutionWhen', codec: 'evolutionWhen', confirm: '', hiddenWhen: '' },
+        writer: 'evolutionWhen', codec: 'evolutionWhen', confirm: '', hiddenWhen: 'installedPackage' },
     { id: 'OUROBOROS_POST_TASK_EVOLUTION_BUDGET_USD', keys: ['OUROBOROS_POST_TASK_EVOLUTION_BUDGET_USD'], page: 'evolution', fold: false,
         name: 'Start only above', meta: 'Budget that must be left before a cycle starts. 0 sets no floor.', more: '',
         control: { kind: 'number', unit: '$', min: 0 },
         aliases: ['Post-task Start Floor (USD)', 'start floor'],
-        writer: 'generic', codec: '', confirm: '', hiddenWhen: '' },
+        writer: 'generic', codec: '', confirm: '', hiddenWhen: 'installedPackage' },
     { id: 'OUROBOROS_EVOLUTION_PERSISTENT_OBJECTIVE', keys: ['OUROBOROS_EVOLUTION_PERSISTENT_OBJECTIVE'], page: 'evolution', fold: false,
         name: 'What to work on', meta: 'A standing direction added to every cycle. Empty leaves the choice to Ouroboros.', more: '',
         control: { kind: 'text' },
         aliases: ['Standing Objective (optional)', 'standing objective'],
-        writer: 'generic', codec: '', confirm: '', hiddenWhen: '' },
+        writer: 'generic', codec: '', confirm: '', hiddenWhen: 'installedPackage' },
 
     // Dashboard › Updates: which official branch Update follows, each choice with its sentence. Its line of its own
-    // is where "Reading…" and "Could not be read" stand, so the choices under it never move when a read lands. A
-    // deployment that updates the installation itself leaves the row out.
+    // is where "Reading…" and "Could not be read" stand, so the choices under it never move when a read lands. An
+    // install that something else updates, its organization or a package installer, leaves the row out.
     { id: 'OUROBOROS_UPDATE_CHANNEL', keys: ['OUROBOROS_UPDATE_CHANNEL'], page: 'updates', fold: false,
         name: 'Which updates', meta: 'What Update installs.', more: '',
         control: { kind: 'custom', options: [
@@ -373,6 +383,12 @@ export const ROWS = [
         control: { kind: 'door', to: 'models/local' },
         aliases: ['Local Model Runtime', 'GGUF'],
         writer: '', codec: '', confirm: '', hiddenWhen: '' },
+    // Claude Code models for Main are turned on on Claude Code's own page (OUROBOROS_CLAUDE_MODEL_SOURCE): a door there.
+    { id: 'models:claude-source', keys: [], page: 'models', fold: false,
+        name: 'Claude Code models', meta: 'Turned on under Accounts and keys › Claude Code, with its conditions.', more: '',
+        control: { kind: 'door', to: 'accounts/claude' },
+        aliases: ['Use Claude Code for Main'],
+        writer: '', codec: '', confirm: '', hiddenWhen: '' },
     { id: 'models:catalogue', keys: [], page: 'models', fold: false,
         name: 'Model catalog', meta: 'The models your accounts and keys offer.', more: '',
         control: { kind: 'custom', label: 'Read again' },
@@ -380,7 +396,7 @@ export const ROWS = [
         writer: '', codec: '', confirm: '', hiddenWhen: '' },
     { id: 'OUROBOROS_PROMPT_CACHE_TTL', keys: ['OUROBOROS_PROMPT_CACHE_TTL'], page: 'models', fold: true,
         name: 'Prompt cache kept for', meta: 'On Anthropic routes, between calls.',
-        more: 'One hour keeps the large stable part of a request cached across long waits and review cycles; a cache write then bills at twice the base input price, not 1.25 times. Default sends no lifetime of its own. Codex and other OpenAI routes keep their own cache lifetime, which this does not reach.',
+        more: 'One hour asks to keep the stable part across long waits and reviews. On the Anthropic API, a one-hour write costs twice the base input price instead of 1.25 times. Claude Code receives the request when its engine offers this option. Default sends no lifetime of its own. Codex and other OpenAI routes keep their own cache lifetime, which this does not reach.',
         control: { kind: 'strip', options: [{ value: 'default', label: 'Default' }, { value: '5m', label: '5 min' }, { value: '1h', label: '1 hour' }] },
         aliases: ['Prompt Cache TTL', 'cache'],
         writer: 'generic', codec: '', confirm: '', hiddenWhen: '' },
@@ -483,6 +499,29 @@ export const ROWS = [
             + 'Built-in web search works only with OpenAI itself, so keep this empty when you want it.',
         control: { kind: 'text', empty: 'none' }, aliases: ['Legacy OpenAI Base URL', 'Legacy Compatibility', 'OPENAI_BASE_URL'],
         writer: 'generic', codec: '', confirm: '', hiddenWhen: '' },
+    // Claude Code's page (claude_model_source.js draws the row with what the engine offers now): whether the engine
+    // Ouroboros starts offers Claude Code as a model source (claudexor_model_source.py). Only that start reads it.
+    { id: 'OUROBOROS_CLAUDE_MODEL_SOURCE', keys: ['OUROBOROS_CLAUDE_MODEL_SOURCE'], page: 'accounts/claude', fold: false,
+        name: 'Claude Code as a Main model source',
+        meta: 'For your own use on this computer, only if Anthropic\'s terms allow it for your account: Ouroboros has '
+            + 'no confirmation that they do.',
+        more: 'Each call starts the unmodified claude program with the whole conversation, so it is slower than an '
+            + 'API. It draws on the same plan limits as Claude Code agents and reviews; the program may retry or '
+            + 'continue inside a call and use more of them. ' + CLAUDE_USAGE_NOTICE + '\n\n'
+            + 'A text reply that is cut off and resumed returns no text. Images go inline, up to 5 MiB each, and only '
+            + 'the newest 20 of a conversation; a PDF, audio or video file is left out with a note.\n\n'
+            + 'Leave the Main model’s Context window blank for automatic sizing. Before the engine reports a limit, '
+            + 'Ouroboros plans for up to 1M tokens including the reply. You can enter a limit your account confirms '
+            + 'for that model, including any [1m] suffix. No output limit is sent, so Max output tokens only affects the '
+            + 'room Ouroboros keeps for a reply. A request that still does not fit is shortened, in Low context if '
+            + 'needed, and that work stays in Low until it ends.\n\n'
+            + 'Every client of this Claudexor that has its token can use the source, through a tunnel too: keep the '
+            + 'token private and give no one else access. Sign in to your own claude.ai account in a Claude Code '
+            + 'profile managed by this Claudexor. Your regular terminal login, API keys and manually supplied OAuth '
+            + 'tokens won’t work here.',
+        control: { kind: 'switch' }, aliases: ['Claude Code model source', 'claude -p', 'Claude subscription for Main'],
+        writer: 'generic', codec: 'bool', confirm: 'claudeSourceOn', hiddenWhen: '',
+        effectWords: { next_task_engine: 'applies when Ouroboros next starts Claudexor' } },
 ];
 
 /** Rows drawn by their page's own code: `{ id, keys, page }`, read by search and by the "one key, one control" test.
@@ -539,9 +578,14 @@ export const HAND_WRITTEN = [
     { id: 'models:consciousness', keys: ['OUROBOROS_MODEL_CONSCIOUSNESS', 'USE_LOCAL_CONSCIOUSNESS'], page: 'models', name: 'Consciousness',
         meta: 'Thinks between your tasks.', aliases: ['Consciousness model'], writer: 'generic' },
     { id: 'models:websearch', keys: ['OUROBOROS_WEBSEARCH_BACKEND', 'OUROBOROS_WEBSEARCH_MODEL'], page: 'models', name: 'Web search',
-        meta: 'Where the built-in web search runs. Auto picks a source you have a key for; DeepSeek runs only when you choose it.', aliases: ['Search source', 'Search model'], writer: 'generic' },
+        meta: 'Auto tries available built-in sources, including DuckDuckGo without a key. DeepSeek and installed search skills run here only when chosen.', aliases: ['Search source', 'Search model'], writer: 'generic' },
     { id: 'models:role-choices', keys: ['OUROBOROS_MODEL_ACCOUNTS', 'OUROBOROS_MODEL_CONTEXT_WINDOWS', 'OUROBOROS_MODEL_PROCESSING_PREFERENCES'],
         page: 'models', name: 'A role’s account, context window and processing', aliases: ['Context window', 'Maximum response', 'Max output tokens', 'Pinned account', 'A role’s account, window and processing', 'Processing', 'Fast', 'Flex', 'Economy', 'Priority'], writer: 'checker' },
+    // The owner's model rules and each skill's own model: one profile, a door each on Settings › Models, written by its
+    // page's Save (settings_model_rules.js). The Main chat's and a room's choice of the rules is their own.
+    { id: 'models:rules', keys: ['OUROBOROS_MODEL_ROUTING'], page: 'models', name: 'Model rules',
+        meta: 'Your own words for which model leads each new task.',
+        aliases: ['By my rules', 'Router model', 'Automatic model choice', 'Model routing', 'Skill model'], writer: 'generic' },
 ];
 
 // The home of Settings (settings_home.js): its six groups in this order, each row a door to a Settings page or out of
@@ -550,7 +594,8 @@ export const HAND_WRITTEN = [
 // finds them, and a title its page had is `was`, which the rows on that page answer to as well. `reads` names the
 // sources its answer comes from, read again when its page is left or saved (the home's READS; a row of this device's
 // choices reads none, the device is asked at every repaint, and Updates reads none: the home takes the update status
-// each reader shares, a save of the channel included, with no read of its own then).
+// each reader shares, a save of the channel included, with no read of its own then; Extensions reads none either: a
+// skill's change and each status of the servers are heard as they happen).
 export const HOME_ROWS = [
     { id: 'home:models', group: 'Mind', name: 'Models', to: 'models', glyph: 'cube', aliases: ['Model', 'Main model'], reads: ['settings'] },
     { id: 'home:agents', group: 'Mind', name: 'Agents', to: 'agents', glyph: 'agents', aliases: ['Subagents', 'Helpers'], reads: ['settings'] },
@@ -563,10 +608,9 @@ export const HOME_ROWS = [
     { id: 'home:accounts', group: 'Connections', name: 'Accounts and keys', to: 'accounts', glyph: 'key', aliases: ['Providers', 'Accounts', 'Secrets', 'API keys'], reads: ['settings'] },
     // Claudexor engines (settings_computers.js): where Claude Code, Codex, Cursor and subscription models run.
     { id: 'home:engines', group: 'Connections', name: 'Claudexor engines', to: 'engines', glyph: 'server', aliases: ['Engines', 'Remote engines'], reads: ['settings'] },
-    // Extensions holds skills and MCP servers (extensions.js): Settings keeps one door to it, found by the names its
-    // pages and the Skills and Tools rows had.
-    { id: 'home:skills', group: 'Connections', name: 'Extensions', to: 'page:skills', glyph: 'skills',
-        aliases: ['Skills', 'Tools', 'MCP servers', 'Tool servers', 'Plugins'] },
+    // Extensions holds services, skills and MCP servers (extensions_sheet.js), found by the names its pages and the Skills and Tools rows had.
+    { id: 'home:skills', group: 'Connections', name: 'Extensions', to: 'extensions', glyph: 'skills',
+        aliases: ['Skills', 'Tools', 'MCP servers', 'Tool servers', 'Plugins'], reads: [] },
     { id: 'home:appearance', group: 'Interface', name: 'Appearance', to: 'appearance', glyph: 'moon', aliases: ['Theme', 'Language', 'Interface size'], reads: [] },
     { id: 'home:notifications', group: 'Interface', name: 'Notifications', to: 'notifications', glyph: 'bell', aliases: ['Sound'], reads: [] },
     { id: 'home:voice', group: 'Interface', name: 'Voice and calls', to: 'voice', glyph: 'mic', aliases: ['Calls', 'Dictation'], reads: [] },
@@ -577,9 +621,14 @@ export const HOME_ROWS = [
 
 // Search doors to pages a home row does not open directly (settings_home.js searchEntries).
 export const SEARCH_DOORS = [
-    { id: 'door:skill', name: 'Skill settings', to: 'skills:skill', glyph: 'skills', aliases: ['Extension Settings', 'Advanced', 'Settings of skills'] },
-    { id: 'door:kimi-code', name: 'Kimi Code', where: 'Accounts and keys › More providers', to: 'accounts/key/new/kimi-code', glyph: 'key',
-        aliases: ['Kimi Code membership key', 'More providers'] },
+    { id: 'door:browse', name: 'Browse', where: 'Extensions', to: 'extensions/browse', glyph: 'globe', aliases: ['Browse more', 'Skill catalog', 'Install a skill'] },
+    { id: 'door:sources', name: 'Sources', where: 'Extensions', to: 'extensions/sources', glyph: 'webhook', aliases: ['Skill sources', 'Where skills come from'] },
+    { id: 'door:skill', name: 'Skill settings', where: 'Extensions', to: 'skill', glyph: 'skills', aliases: ['Extension Settings', 'Advanced', 'Settings of skills'] },
+    // One Kimi entry (kimi_code_preset.js KIMI): its page's Plan chooses membership or pay as you go.
+    { id: 'door:kimi', name: 'Kimi', where: 'Accounts and keys › More providers', to: 'accounts/key/new/kimi-code', glyph: 'key',
+        aliases: ['Kimi Code', 'Kimi Code membership key', 'Kimi Open Platform', 'Kimi PAYG', 'Moonshot API', 'Pay as you go', 'More providers'] },
+    { id: 'door:hopscotch', name: 'Hopscotch', where: 'Accounts and keys › More providers', to: 'accounts/key/new/hopscotch', glyph: 'key',
+        aliases: ['Hopscotch key', 'Hopscotch Labs', 'More providers'] },
     { id: 'door:codex-credits', name: 'Codex credits', where: 'Accounts and keys › Codex › More on an account', to: 'accounts/codex',
         glyph: 'key', aliases: ['Allow credits', 'Turn off credits', 'Credits after included usage'] },
 ];

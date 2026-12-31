@@ -26,10 +26,15 @@ cannot recurse into another caption.
 
 A provider's refusal of a request that carried images is an observation about
 that request (size, count, format and content filters look the same), never a
-fact about the route. ``retry_refused_image_round`` gives a Main round one
-same-round retry with the refused images replaced, and the task remembers which
-route refused which image (``REFUSED_IMAGES_KEY``) so that image is not resent to
-that route; a VLM or caption refusal is remembered the same way, without a retry.
+fact about the route, nor about each of several images. ``retry_refused_image_round``
+gives a Main round one same-round retry without the images its route has not answered
+with yet (``ANSWERED_IMAGES_KEY``), and the task remembers what the answered retry left
+out (``REFUSED_IMAGES_KEY``) so that it is not resent to that route; a VLM or caption
+refusal is remembered the same way, without a retry.
+A refused request that also carried an attached video, audio or PDF original is first
+retried without the originals no answer read. Beside one an answer did read, a completed
+refusal earns the image retry as it does alone, and what it teaches speaks for such
+requests only: the same image without an original goes to that route again.
 Forced finalization and the prospective wrap-up candidate read that memory
 through this projection but do not recover a first refusal themselves.
 """
@@ -45,7 +50,7 @@ import json
 import logging
 import pathlib
 import threading
-from typing import Any, Callable, Dict, Iterable, Iterator, List, Mapping, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Tuple
 from urllib.parse import urlsplit
 
 from ouroboros.config import get_image_input_mode, get_vision_caption_timeout_sec, resolve_effort
@@ -54,6 +59,7 @@ from ouroboros.deadline_utils import owner_deadline_exhausted, transport_timeout
 from ouroboros.model_slots import local_lane_label
 from ouroboros.observability import new_call_id, persist_call
 from ouroboros.provider_models import image_input_from_modalities, provider_for_model, supports_vision
+from ouroboros.media_wire import TOOL_IMAGE_TYPE, is_inline_non_image, request_parts
 from ouroboros.utils import emit_cognitive_operation_event, utc_now_iso
 from ouroboros.vision_image_limits import prepare_caption_image, prepare_route_images, refusal_identity, sent_caption_identity
 from ouroboros.config import runtime_setting
@@ -74,7 +80,7 @@ _EVIDENCE_FRESH_SEC = 24 * 3600
 # Our own lanes that cannot carry image bytes: llama.cpp is launched without a
 # vision handler, and the GigaChat lane flattens message content to text.
 _OWN_LANES_WITHOUT_IMAGES = {"local": "local llama.cpp", "gigachat": "GigaChat"}
-_IMAGE_TYPES = frozenset({"image_url", "image"})
+_IMAGE_TYPES = frozenset({"image_url", "image", TOOL_IMAGE_TYPE})
 _OFF_MARKER = "[image omitted: the image-input mode is Off]"
 # A documented field present in a shape this parser does not read.
 _MALFORMED = object()
@@ -175,17 +181,18 @@ def image_input_from_row(row: Any) -> Optional[bool]:
 _MEDIA_INPUTS = ("video", "audio", "file")
 
 
-def media_input_from_row(row: Any) -> Optional[List[str]]:
-    """The video, audio and file inputs one catalog row's complete modality list states, else None (unknown).
+def media_input_from_row(row: Any) -> List[str] | Dict[str, bool] | None:
+    """The video, audio and file inputs one catalog row states: a complete modality list's, or the one fact of
+    Anthropic's ``capabilities.pdf_input.supported`` (``{"file": bool}``), else None (unknown).
 
-    The same strictness as ``image_input_from_row``: only a complete list counts, and two lists that disagree
-    leave the row unknown."""
+    The same strictness as ``image_input_from_row``: two lists that disagree leave the row unknown."""
     if not isinstance(row, dict) or not isinstance(row.get("architecture") or {}, dict):
         return None
     stated = {tuple(sorted(kind for kind in _MEDIA_INPUTS if kind in {str(item).strip().lower() for item in value}))
               for value in (row.get("input_modalities"), (row.get("architecture") or {}).get("input_modalities"))
               if image_input_from_modalities(value) is not None}
-    return list(stated.pop()) if len(stated) == 1 else None
+    pdf = _supported_object(row["capabilities"].get("pdf_input")) if isinstance(row.get("capabilities"), dict) else None
+    return list(stated.pop()) if len(stated) == 1 else {"file": pdf} if not stated and isinstance(pdf, bool) else None
 
 
 def image_route_scope(target: Mapping[str, Any], *, catalog: bool = True) -> str:
@@ -233,7 +240,7 @@ def record_catalog_image_input(provider: str, base_url: str, rows: Any, *, sourc
         if not key:
             return
         statements: Dict[str, bool] = {}
-        inputs: Dict[str, List[str]] = {}
+        inputs: Dict[str, List[str] | Dict[str, bool]] = {}
         for row in rows if isinstance(rows, list) else []:
             model = str(row.get("id") or row.get("name") or "") if isinstance(row, dict) else ""
             verdict = image_input_from_row(row)
@@ -277,11 +284,11 @@ def catalog_states_media(provider: str, base_url: str) -> bool:
         return False
 
 
-def _fresh_route_record(model: str) -> Tuple[Dict[str, Any], str]:
-    """The fresh catalog record of the exact API route ``model`` resolves to and its resolved model, else ``({}, "")``."""
+def _fresh_route_record(model: str) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """The fresh catalog record of the exact API route ``model`` resolves to, and that target; ``{}`` for either unknown."""
     name = str(model or "").strip()
     if not name or provider_for_model(name, use_local=False) == "claudexor":
-        return {}, ""
+        return {}, {}
     from ouroboros import capability_evidence as evidence
     from ouroboros.llm import LLMClient
 
@@ -290,19 +297,35 @@ def _fresh_route_record(model: str) -> Tuple[Dict[str, Any], str]:
     record = ((evidence._read(evidence.canonical_evidence_root()).get(EVIDENCE_NAMESPACE) or {}).get(key)
               if key else None)
     if not isinstance(record, dict) or evidence._age_seconds(str(record.get("observed_at") or "")) > _EVIDENCE_FRESH_SEC:
-        return {}, ""
-    return record, str(target.get("resolved_model") or "")
+        return {}, target
+    return record, target
+
+
+def _row_fact(rows: Any, model: str, target: Dict[str, Any]) -> Any:
+    """What a route record's ``rows`` state for ``model``: the exact id first, then the id without a public OpenRouter
+    sort shortcut (``:nitro``, ``:floor``), which names the same model and which the catalog never lists. Another
+    suffix (``:free``) or a private gateway has only its exact row."""
+    from ouroboros.llm_pricing import openrouter_endpoint_slug, openrouter_pool_sort
+
+    rows, exact = rows or {}, str(target.get("resolved_model") or "")
+    if exact in rows or not openrouter_pool_sort(model):
+        return rows.get(exact)
+    return rows.get(openrouter_endpoint_slug(model))
 
 
 def route_media_input(model: str, kind: str) -> ImageInputEvidence:
-    """Whether the fresh catalog of ``model``'s exact API route lists ``kind`` (video, audio or file) input; unknown
-    without one. Unlike an image, an unknown never sends the original into the conversation (``tools/vision_media``)."""
+    """Whether ``model``'s exact API route takes ``kind`` (video, audio or file) input: what its own fresh catalog
+    states, else what an official API documents (``vision_image_limits.documented_media_input``), else unknown.
+    Unlike an image, an unknown never sends the original into the conversation (``tools/vision_media``)."""
+    from ouroboros.vision_image_limits import documented_media_input
+
     try:
-        record, resolved = _fresh_route_record(model)
-        kinds = (record.get("media") or {}).get(resolved) if record else None
-        if not isinstance(kinds, list):
-            return ImageInputEvidence()
-        return ImageInputEvidence(kind in kinds, str(record.get("source") or ""), str(record.get("observed_at") or ""))
+        record, target = _fresh_route_record(model)
+        stated = _row_fact(record.get("media"), model, target)
+        verdict = kind in stated if isinstance(stated, list) else stated.get(kind) if isinstance(stated, dict) else None
+        if not isinstance(verdict, bool):
+            return ImageInputEvidence(*documented_media_input(target, kind))
+        return ImageInputEvidence(verdict, str(record.get("source") or ""), str(record.get("observed_at") or ""))
     except Exception:
         log.debug("media-input evidence read failed; the route stays unknown", exc_info=True)
         return ImageInputEvidence()
@@ -317,8 +340,8 @@ def route_image_input(model: str) -> ImageInputEvidence:
     catalog instead; a local lane has no catalog and is not asked.
     """
     try:
-        record, resolved = _fresh_route_record(model)
-        verdict = (record.get("models") or {}).get(resolved) if record else None
+        record, target = _fresh_route_record(model)
+        verdict = _row_fact(record.get("models"), model, target)
         if not isinstance(verdict, bool):
             return ImageInputEvidence()
         return ImageInputEvidence(verdict, str(record.get("source") or ""), str(record.get("observed_at") or ""))
@@ -443,9 +466,12 @@ def resolve_vision_caption_model(ctx: Any, llm: Any, *, use_local: bool = False,
     task (``refused``); automatic candidates prefer a confirmed yes, then an
     unknown, and skip a confirmed no, such a route and our own lanes. A local Main
     route captions only through an explicit vision slot, so it starts no hidden
-    remote image work.
+    remote image work; nor does work its routing rules keep on this computer
+    (``route_rules.here_only``), whatever route it acts on now: only the owner's
+    switch on its own card, or a vision slot that runs here, captions for it.
     """
     from ouroboros.model_wait import current_model_wait
+    from ouroboros.route_rules import here_only, keeps_local
 
     wait = current_model_wait()
     override = wait.overrides.get("vision") if wait is not None else None
@@ -454,15 +480,20 @@ def resolve_vision_caption_model(ctx: Any, llm: Any, *, use_local: bool = False,
     from ouroboros.route_choice import following_route, model_role_slot_override
 
     explicit = model_role_slot_override({"model_role": "vision"})  # None: the slot is empty and follows Main
-    if use_local and explicit is None:
+    tool_ctx = getattr(wait, "tool_context", None)
+    held = here_only(tool_ctx)
+    if held and explicit is not None and keeps_local(tool_ctx, *explicit):
+        explicit = None  # the slot every work shares is no choice of this one's: its image stays here
+    if (use_local or held) and explicit is None:
         return ""
     # Each candidate as it routes: one on our local lane is passed over by name.
-    automatic = [following_route("vision"), (getattr(ctx, "model", ""), getattr(ctx, "use_local", None)),
-                 acting_candidate(ctx), following_route("light"), *chain_candidates()]
-    try:
-        automatic.append(following_route("main", llm))
-    except Exception:
-        pass
+    automatic = [] if held else [following_route("vision"), (getattr(ctx, "model", ""), getattr(ctx, "use_local", None)),
+                                 acting_candidate(ctx), following_route("light"), *chain_candidates()]
+    if not held:
+        try:
+            automatic.append(following_route("main", llm))
+        except Exception:
+            pass
     return choose_image_model([explicit or ""], automatic, refused=refused)[0]
 
 
@@ -474,7 +505,7 @@ def _image_url_from_block(block: Dict[str, Any]) -> str:
     Chat (``image_url``), Responses (``input_image``) and Anthropic ``source``
     blocks; an Anthropic base64 source reads back as the data URL it was split from.
     """
-    image_url = block.get("image_url")
+    image_url = block.get(TOOL_IMAGE_TYPE if block.get("type") == TOOL_IMAGE_TYPE else "image_url")
     if isinstance(image_url, dict):
         return str(image_url.get("url") or "")
     if isinstance(image_url, str) and image_url:
@@ -524,6 +555,12 @@ def _rewrite(messages: List[Dict[str, Any]],
                 replacement["_source_path"] = block["_source_path"]
             if form:
                 note_image_projection(replacement, form)
+                if block.get("type") == TOOL_IMAGE_TYPE:
+                    from ouroboros.tools.vision_media import note_tool_image_projection
+
+                    note_tool_image_projection(block, omitted=text, reason_code={
+                        "caption": "caption", "refusal_marker": "media_refused", "preparation_failed": "unreadable",
+                        "remote_media_unconfirmed": form}.get(form, "no_media_form"))
             out[msg_index]["content"][block_index] = replacement
     return messages if out is None else out
 
@@ -542,32 +579,30 @@ def _image_digest(block: Dict[str, Any]) -> str:
 # Task memory of refused images in ``accumulated_usage`` ({route key: {digest: facts}}),
 # and the same shape alive only while the one same-round retry runs.
 REFUSED_IMAGES_KEY, _PENDING_REFUSALS_KEY = "_vision_refused_images", "_vision_refused_pending"
+# {route key: [digest]}: the images of a route's last answered Main request that carried any, so known to pass there.
+ANSWERED_IMAGES_KEY = "_vision_answered_images"
+# Route key suffix of what a request that also carried an original taught; a refusal there holds for such requests only.
+_BESIDE_ORIGINAL = "|beside an original"
 # A completed structural refusal: the classifier's typed kind at these HTTP statuses.
 _REFUSAL_STATUSES = {"bad_request": frozenset({400, 422}), "provider_error": frozenset({404, 415})}
 _PHYSICAL_IMAGE_TYPES = _IMAGE_TYPES | {"input_image"}
-_CANDIDATE_IMAGES: Dict[str, frozenset] = {}
+_CANDIDATE_IMAGES: Dict[str, Tuple[frozenset, bool]] = {}  # image digests, whether the same candidate carries originals
 _CANDIDATE_IMAGES_LOCK = threading.Lock()
 _CANDIDATE_IMAGES_KEPT, _REFUSAL_WORDS_MAX = 256, 500
 
 
-def _physical_image_urls(value: Any, depth: int = 0) -> Iterator[str]:
-    if isinstance(value, list) and depth < 8:
-        for item in value:
-            yield from _physical_image_urls(item, depth + 1)
-    elif isinstance(value, dict):
-        if str(value.get("type") or "") in _PHYSICAL_IMAGE_TYPES:
-            yield _image_url_from_block(value)
-        elif isinstance(value.get("content"), list):
-            yield from _physical_image_urls(value["content"], depth + 1)
+def _payload_parts(payload):
+    for field in ("messages", "input"):
+        yield from request_parts(payload.get(field))
 
 
 def payload_image_digests(payload):
-    return frozenset(_url_digest(url) for part in (payload.get("messages"), payload.get("input"))
-                     for url in _physical_image_urls(part) if url)
+    return frozenset(_url_digest(url) for part in _payload_parts(payload)
+                     if str(part.get("type") or "") in _PHYSICAL_IMAGE_TYPES and (url := _image_url_from_block(part)))
 
 
 def note_candidate_images(raw_sha256: Optional[str], payload: Any) -> None:
-    """Record which images one final physical candidate carries, under its raw sha256.
+    """Record which images one final physical candidate carries and whether it also carries originals, by raw sha256.
 
     Called where the candidate is bound (``llm_attempt._attempt_request``): a pure
     function of the candidate's bytes, read back by its identity alone (a dispatch
@@ -580,7 +615,7 @@ def note_candidate_images(raw_sha256: Optional[str], payload: Any) -> None:
                 _CANDIDATE_IMAGES[key] = _CANDIDATE_IMAGES.pop(key)
             if not key or key in _CANDIDATE_IMAGES or not isinstance(payload, Mapping):
                 return
-        found = payload_image_digests(payload)
+        found = (payload_image_digests(payload), any(map(is_inline_non_image, _payload_parts(payload))))
         with _CANDIDATE_IMAGES_LOCK:
             _CANDIDATE_IMAGES[key] = found
             while len(_CANDIDATE_IMAGES) > _CANDIDATE_IMAGES_KEPT:
@@ -589,14 +624,19 @@ def note_candidate_images(raw_sha256: Optional[str], payload: Any) -> None:
         log.debug("candidate image digests unavailable", exc_info=True)
 
 
+def _candidate_media(candidate: Any) -> Optional[Tuple[frozenset, bool]]:
+    raw_sha256 = candidate if isinstance(candidate, str) else getattr(candidate, "candidate_raw_sha256", None)
+    with _CANDIDATE_IMAGES_LOCK:
+        return _CANDIDATE_IMAGES.get(str(raw_sha256 or ""))
+
+
 def candidate_images(candidate: Any) -> Optional[frozenset]:
     """Images of an attempt or capture. A raw digest suffices on self-describing wires."""
     digests = getattr(candidate, "candidate_image_digests", None)
     if digests is not None:
         return frozenset(digests)
-    raw_sha256 = candidate if isinstance(candidate, str) else getattr(candidate, "candidate_raw_sha256", None)
-    with _CANDIDATE_IMAGES_LOCK:
-        return _CANDIDATE_IMAGES.get(str(raw_sha256 or ""))
+    facts = _candidate_media(candidate)
+    return facts[0] if facts is not None else None
 
 
 def image_route_key(model: str, role: str = "vision", pin: Optional[str] = None) -> str:
@@ -628,23 +668,31 @@ def image_route_key(model: str, role: str = "vision", pin: Optional[str] = None)
 
 
 def _route_refusals(accumulated_usage: Any, model: str, role: str = "vision",
-                    pin: Optional[str] = None) -> Dict[str, Dict[str, Any]]:
+                    pin: Optional[str] = None, scope: str = "") -> Dict[str, Dict[str, Any]]:
     usage = accumulated_usage if isinstance(accumulated_usage, dict) else {}
     records = [record for record in (usage.get(REFUSED_IMAGES_KEY), usage.get(_PENDING_REFUSALS_KEY))
                if isinstance(record, dict) and record]
-    route, merged = (image_route_key(model, role, pin) if records else ""), {}
+    route, merged = (image_route_key(model, role, pin) + scope if records else ""), {}
     for record in records:
         merged.update(record.get(route) or {})
     return merged
 
 
 def refused_images(routing: VisionRoutingContext) -> Dict[str, Dict[str, Any]]:
-    """Images this route refused earlier in the task: digest -> the provider's answer.
+    """Images kept from this route since a request with them was refused there: digest -> what is known of that refusal.
 
     Such an image takes its mode's text instead of pixels (Auto and Caption: a caption
     from a route that did not refuse it, else a marker; Inline: a marker)."""
     return _route_refusals(routing.accumulated_usage, routing.model, routing.model_role or "main",
                            routing.model_account_override)
+
+
+def _refused_beside_original(routing: VisionRoutingContext, messages: List[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
+    """Images this route refused beside an original, for a request that carries one too or that refusal's own retry."""
+    usage = routing.accumulated_usage if isinstance(routing.accumulated_usage, dict) else {}
+    if usage.get(REFUSED_IMAGES_KEY) and not any(map(is_inline_non_image, request_parts(messages))):
+        usage = {_PENDING_REFUSALS_KEY: usage.get(_PENDING_REFUSALS_KEY)}  # that retry's own, never the task's memory
+    return _route_refusals(usage, routing.model, routing.model_role or "main", routing.model_account_override, _BESIDE_ORIGINAL)
 
 
 def _refusal_answer(facts: Mapping[str, Any]) -> str:
@@ -659,12 +707,38 @@ def _refusal_answer(facts: Mapping[str, Any]) -> str:
     return f"{head or 'no status'}{said}"
 
 
+def _beside(facts: Mapping[str, Any]) -> str:
+    return " beside an attached file" if facts.get("beside_original") else ""
+
+
+def _images(facts: Mapping[str, Any]) -> str:
+    return ("an image" if (count := facts.get("images") or 1) == 1 else f"{count} images") + _beside(facts)
+
+
+def _unattributed_failure(facts: Mapping[str, Any]) -> str:
+    """What the route did with a request, where that is not certainly about one image; "" for an image's own refusal."""
+    if (facts.get("status") or 0) >= 500:
+        return f"hit a server error on a request with {_images(facts)}, not known to be the cause"
+    several = (facts.get("images") or 1) > 1 and facts.get("status") != 404  # a 404 takes no image at all
+    return f"refused a request with {_images(facts)}" if several else ""
+
+
 def refusal_words(facts: Mapping[str, Any]) -> str:
-    return f"this route refused this image earlier in the task ({_refusal_answer(facts)})"
+    said = f"this route refused this image{_beside(facts)} earlier in the task"
+    if failure := _unattributed_failure(facts):
+        new = {True: "; this one was new", False: "; none of them was new"}.get(facts.get("new"))
+        said = f"earlier in the task this route {failure}{new + ' since its last answer' if new else ''}"
+    return f"{said} ({_refusal_answer(facts)})"
 
 
-def refusal_check(accumulated_usage: Any, digests: Iterable[str]) -> Optional[Callable[[str], str]]:
-    """Why a candidate model may not receive these images (its route refused one), or None."""
+def _refused_requests(facts: Mapping[str, Any]) -> str:
+    return "requests that carry an attached file" if facts.get("beside_original") else "requests"
+
+
+def refusal_check(accumulated_usage: Any, digests: Iterable[str], *,
+                  alone: bool = False) -> Optional[Callable[[str], str]]:
+    """Why a candidate model may not receive these images (its route refused one), or None. A question about one
+    image ``alone`` is barred only by that image's own refusal."""
     found, usage = [digest for digest in digests if digest], accumulated_usage
     if not found or not isinstance(usage, dict) or not (usage.get(REFUSED_IMAGES_KEY) or usage.get(_PENDING_REFUSALS_KEY)):
         return None
@@ -672,20 +746,20 @@ def refusal_check(accumulated_usage: Any, digests: Iterable[str]) -> Optional[Ca
     def refused_by(model: str) -> str:
         refusals = _route_refusals(usage, model)
         facts = next((refusals[digest] for digest in found if digest in refusals), None)
-        return refusal_words(facts) if facts is not None else ""
+        return refusal_words(facts) if facts is not None and not (alone and _unattributed_failure(facts)) else ""
 
     return refused_by
 
 
 def record_image_refusal(accumulated_usage: Any, model: str, digests: Iterable[str],
                          facts: Mapping[str, Any]) -> None:
-    """Remember for the rest of the task that ``model``'s route refused these images.
+    """Remember for the rest of the task that ``model``'s route refused a request with these images.
 
     Task memory only, never ``capability_evidence.json``: a refusal observes one request."""
-    route, found = image_route_key(model), [digest for digest in digests if digest]
+    route, found = image_route_key(model), {digest for digest in digests if digest}
     if route and found and isinstance(accumulated_usage, dict):
         record = accumulated_usage.setdefault(REFUSED_IMAGES_KEY, {}).setdefault(route, {})
-        record.update({digest: dict(facts) for digest in found})
+        record.update({digest: {"images": len(found), **facts} for digest in found})
 
 
 def query_image_url(image: Mapping[str, Any]) -> str:
@@ -721,30 +795,94 @@ def completed_image_refusal(error: BaseException) -> Optional[Dict[str, Any]]:
         return None
 
 
-def image_refusal(accumulated_usage: Mapping[str, Any], failed: Any) -> Optional[Dict[str, Any]]:
-    """The facts of a completed refusal of a Main request that carried images, else None.
+_INPUT_REFUSALS = ("input_requirements_unmet", "remote_media_unconfirmed", "unsupported_input")
 
-    From the failed attempt itself: its capture's HTTP status and physical images, and
-    the kind the classifier stamped for it. A completed 400/422 (``bad_request``) or
-    404/415 (``provider_error``), or a 5xx once the ordinary same-request retries used
-    their whole attempt budget (not when a deadline or a refusal stopped them). Never
-    auth, quota, rate limits, policy, overflow, a deadline or an unknown outcome (nor
-    while the round holds an unresolved repeat); the ledger's money state is no outcome.
+
+def round_refusal(accumulated_usage: Mapping[str, Any], failed: Any, *, after_series: bool = False,
+                  engine_status: Any = None) -> Optional[Dict[str, Any]]:
+    """The facts of a completed refusal of a Main request, else None.
+
+    From the failed attempt itself: its capture's HTTP status (``engine_status``: the one a
+    Claudexor engine passed on from its provider, which no capture holds), and the kind the
+    classifier stamped for it. A completed 400/422 (``bad_request``) or 404/415
+    (``provider_error``), or a 5xx once the ordinary same-request retries used their
+    whole attempt budget (not when a deadline or a refusal stopped them; ``after_series``:
+    this single attempt followed such a spent series). Never auth, quota, rate limits,
+    policy, overflow, a deadline or an unknown outcome (nor while the round holds an
+    unresolved repeat); the ledger's money state is no outcome.
     """
     from ouroboros.loop_llm_call import RETRY_ATTEMPTS_SPENT_KEY, RETRY_WALL_EXHAUSTED_KEY, RESTORED_UNKNOWN_ROUND_KEY
 
     status, kind = getattr(failed, "provider_status_code", None), str(accumulated_usage.get("_last_llm_error_kind") or "")
+    status = engine_status if status is None else status
     if (not isinstance(status, int) or isinstance(status, bool) or accumulated_usage.get("_pending_transport_outcome")
             or isinstance(accumulated_usage.get(RESTORED_UNKNOWN_ROUND_KEY), dict)):
         return None
     completed = status in _REFUSAL_STATUSES[kind] if kind in _REFUSAL_STATUSES else (
         kind == "provider_transient" and 500 <= status <= 599
         and accumulated_usage.get(RETRY_WALL_EXHAUSTED_KEY) is True
-        and accumulated_usage.get(RETRY_ATTEMPTS_SPENT_KEY) is True)
-    digests = candidate_images(failed) if completed else None
+        and (after_series or accumulated_usage.get(RETRY_ATTEMPTS_SPENT_KEY) is True))
     return {"status": status, "kind": kind, "code": str(getattr(failed, "provider_code", "") or ""),
             "message": str(accumulated_usage.get("_last_llm_provider_message") or getattr(failed, "provider_error", "") or ""),
-            "digests": digests} if digests else None
+            } if completed else None
+
+
+def model_input_refusal(accumulated_usage: Mapping[str, Any], failed: Any) -> Optional[Dict[str, Any]]:
+    """The facts of this round's Main request that carried inline originals and was refused for them, proven before
+    any provider read it (``provider_not_dispatched``; an unknown upload or create answer is no refusal), else None:
+    this host's check at upload (``llm_claudexor_inputs.require_model_inputs``, its ``model_input`` reason), a server
+    engine's media consent (which a frame or a page of the owner's file needs too), the engine's own
+    ``inputRequirements`` or its source's ``unsupported_input`` (a file, or an older Claude Code). Its retry goes to the
+    same route without the one it names (``refused_input``) or without them all, never to another model. The pictures
+    are ``image_refusal``'s: one the source names (``refused_image``), or all when it names none (too many of them)."""
+    failure, media = accumulated_usage.get("_last_llm_failure") or {}, _candidate_media(failed)
+    source, picture = failure.get("provider_code") == "unsupported_input", str(failure.get("refused_image") or "")
+    originals = media and (media[1] or picture in media[0] or source and media[0]) and (
+        failure.get("model_input") or failure.get("provider_code") in _INPUT_REFUSALS)
+    if not (failure.get("physical_attempt_id") == getattr(failed, "attempt_id", None)
+            and failure.get("provider_not_dispatched") is True
+            and (originals or failure.get("provider_code") == "remote_media_unconfirmed")):
+        return None
+    return {"status": None, "kind": str(accumulated_usage.get("_last_llm_error_kind") or ""), "model_input": True,
+            "code": str(failure.get("model_input") or failure.get("provider_code") or ""),
+            "refused_input": str(failure.get("refused_input") or ""),
+            "refused_image": picture, "refused_images": frozenset({picture}) if picture else media[0] if (
+                source and not failure.get("refused_input")) else frozenset(),
+            "message": str(accumulated_usage.get("_last_llm_provider_message") or failure.get("error") or "")}
+
+
+def image_refusal(accumulated_usage: Mapping[str, Any], failed: Any, *, after_series: bool = False) -> Optional[Dict[str, Any]]:
+    """``round_refusal`` about pixels. An original an earlier answer read can still be in ``failed``: the same completed
+    refusals count beside it, and ``beside_original`` marks what they teach as true only of such requests. Of an engine's
+    own refusal (``model_input_refusal``) only the pictures it is about are refused, whatever stood beside them."""
+    facts = round_refusal(accumulated_usage, failed, after_series=after_series)
+    if not facts and (named := model_input_refusal(accumulated_usage, failed)) and named["refused_images"]:
+        return {**named, "digests": named["refused_images"]}
+    digests = candidate_images(failed) if facts else None
+    if not digests:
+        return None
+    media = _candidate_media(failed)
+    return {**facts, "digests": digests, **({"beside_original": True} if media and media[1] else {})}
+
+
+def _credit_attached_picture(block: Dict[str, Any], original: str, previous: Any, receipt: Dict[str, Any]) -> None:
+    """A picture's caption call is Vision's read of its file by the proof ``vlm_query`` asks for: its own settled attempt
+    carried exactly these pixels, and a Claudexor reply named who took them. Resized: a sample; a frame or a page: a
+    sample of the file it was cut from (``view_media.picture_source``)."""
+    from ouroboros.attachment_access import observe_delivered
+    from ouroboros.model_wait import current_model_wait
+    from ouroboros.tools.view_media import picture_source
+    from ouroboros.tools.vision import _accepted_by, _accepted_pixels, _picture_evidence
+
+    tool_ctx = getattr(current_model_wait(), "tool_context", None)
+    path, digest = block.get("_admitted_path") or block.get("_source_path"), block.get("_source_sha256")
+    by = _accepted_by(receipt) if tool_ctx is not None and path and digest else ""
+    if by and (pixels := _accepted_pixels(previous, receipt)):
+        source, access = (cut, "sample") if (cut := picture_source(block)) else _picture_evidence(tool_ctx, {
+            "url": original, "input_path": path, "source_sha256": digest,
+            "_attachment_image": block.get("_attachment_image")}, pixels)
+        observe_delivered(tool_ctx, source_path=source["source_path"], source_sha256=source["source_sha256"],
+                          access=access, by=by, coverage=source.get("coverage"), reason_code=source.get("reason_code", ""))
 
 
 def _caption_for_block(
@@ -757,14 +895,29 @@ def _caption_for_block(
     task_id: str = "",
     event_queue: Any = None,
 ) -> Tuple[str, str]:
-    """Return (caption, failure), both empty without a route. Each candidate's
-    prepared-byte identity governs its refusal and memo lookup."""
+    """Return (caption, failure). Each candidate's prepared-byte identity governs its
+    refusal and memo lookup: a kept caption answers for equal pixels of another page or
+    moment, as words, never as another delivery. Only the call's own proof of who accepted the
+    pixels credits their file with a read. A cut with an unresolved send is not asked about again
+    on the same route for the same local read. A returned error or empty caption can be retried."""
+    from ouroboros.llm_helper_window import capture_vision_slot_options
+    from ouroboros.route_choice import live_route_scope
+    from ouroboros.tools.view_media import picture_source
+    from ouroboros.tools.vision_media import _REP
+    from ouroboros.usage_accounting import last_physical_attempt_capture
+
     memo = accumulated_usage.setdefault("_vision_caption_memo", {})
-    model, url, url_digest, preparation_note, failure = prepare_caption_image(block, ctx, llm, accumulated_usage)
-    # Completed captions remain reusable after their generating account is unavailable.
-    key = f"{url_digest}|{model}|v1"
+
+    with live_route_scope():
+        model, url, url_digest, preparation_note, failure = prepare_caption_image(block, ctx, llm, accumulated_usage)
+        caption_opts = capture_vision_slot_options(model) if model and url else {}
+    key = f"{url_digest}|{model}|v1"  # Completed captions remain reusable after their generating account is unavailable.
     if memo.get(key):
         return str(memo[key]), ""
+    failed_key = (f"cut_unresolved|{getattr(block.get(_REP), 'occurrence', '') or url_digest}|{model}"
+                  if picture_source(block) else "")
+    if earlier := memo.get(failed_key):
+        return "", str(earlier)
     from ouroboros.loop_llm_call import TIMEOUT_REPEAT_KEY  # an owed timeout repeat (#1886) buys no caption
     if not model or not url:
         return "", failure
@@ -791,24 +944,34 @@ def _caption_for_block(
                 task_id=task_id,
                 call_id=f"{call_id}_request",
                 call_type="vision_caption_request",
-                payload={"prompt": _CAPTION_PROMPT, "image_url": url, "model": model},
+                payload={"prompt": _CAPTION_PROMPT, "model": model,
+                         "image_url": url},
                 manifest={"model": model},
             )
         except Exception:
             log.warning("vision caption request receipt failed", exc_info=True)
+    original = block.get("_original_image_url") or _image_url_from_block(block)
+    previous = getattr(last_physical_attempt_capture(), "attempt_id", None)
+    asked = False
     try:
         reserve = _vision_finalization_reserve()
         deadline_ts = getattr(ctx, "deadline_ts", None)
         if owner_deadline_exhausted(deadline_ts=deadline_ts, reserve_sec=reserve):
             raise TimeoutError("owner deadline leaves no window for a vision caption")
+        asked = True
         text, usage = llm.vision_query(
             _CAPTION_PROMPT,
-            [{"url": url, "_original_image_url": block.get("_original_image_url") or _image_url_from_block(block)}],
+            [{"url": url, "_original_image_url": original, "source_sha256": block.get("_source_sha256"),
+              "input_path": block.get("_admitted_path") or block.get("_source_path")}],
             model=model,
             reasoning_effort=resolve_effort("task"),
             timeout=transport_timeout_with_deadline(
                 get_vision_caption_timeout_sec(), deadline_ts=deadline_ts, reserve_sec=reserve),
             purpose="caption",
+            **({"model_account_override": caption_pin}
+               if (caption_pin := caption_opts.get("model_account_override")) is not None else {}),
+            **({"follow_settings_slot": False}
+               if caption_opts.get("follow_settings_slot") is False else {}),
             # The same window bounds the send after image preparation and the slot wait (#572).
             **({"caller_dispatch_deadline_ts": deadline_ts - reserve}
                if isinstance(deadline_ts, (int, float)) and not isinstance(deadline_ts, bool) else {}),
@@ -816,15 +979,17 @@ def _caption_for_block(
         response_received_at = utc_now_iso()
     except Exception as exc:
         from ouroboros.llm_claudexor import propagate_model_error
+        from ouroboros.transport_custody import lost_answer_on_chain
+
+        why = f"{type(exc).__name__}: {exc}"
+        if failed_key and asked and lost_answer_on_chain(exc):
+            memo[failed_key] = why
         propagate_model_error(exc)
         operation("failed")
-        # NOT memoized: a memoized failure used to block every retry for this
-        # image for the rest of the task. A completed refusal only takes this
-        # route out of this image's caption candidates.
         model, refusal, digests = refusal_identity(exc, model, lambda _route: [url_digest])
         if refusal is not None:
             record_image_refusal(accumulated_usage, model, digests, {**refusal, "via": "caption", "model": model})
-        return "", f"{type(exc).__name__}: {exc}"
+        return "", why
     model, key, preparation_note = sent_caption_identity(usage, model, key, preparation_note)
     try:
         from ouroboros.llm import add_usage
@@ -856,6 +1021,9 @@ def _caption_for_block(
         except Exception:
             log.warning("vision caption response receipt failed", exc_info=True)
     operation("finished", response_received_at=response_received_at)
+    receipt = (usage if isinstance(usage, dict) else {}).get("_vision_query_receipt") or {}
+    if key:  # exactly one picture was prepared (``sent_caption_identity``)
+        _credit_attached_picture(block, original, previous, receipt)
     if not caption:
         return "", f"{model} returned an empty caption"
     if key:
@@ -863,26 +1031,14 @@ def _caption_for_block(
     return caption, ""
 
 
-def _usable_existing_caption(value: str) -> str:
-    text = str(value or "").strip()
-    if not text:
-        return ""
-    # Browser/view_image producers use bracketed labels for eviction/re-view hints
-    # (e.g. "[browser screenshot ...]" / "[image: file.png]"), not visual captions.
-    if text.startswith("[") and text.endswith("]"):
-        return ""
-    return text
-
-
 def _caption_or_marker(block: Dict[str, Any], routing: VisionRoutingContext, reason: str,
-                       refusal: Optional[Dict[str, Any]] = None) -> tuple[str, str]:
+                       refusal: Optional[Dict[str, Any]] = None) -> tuple:
     """A caption (or a truthful marker) in place of the image; ``refusal`` also names the route's refusal."""
     memo = _start_captions.get() if routing.use_local and refusal is None else None
     key = (id(block), routing.model, routing.model_role, routing.cached_captions_only)
     if memo is not None and key in memo:
         return memo[key][1]
-    existing = _usable_existing_caption(str(block.get("_caption") or ""))
-    caption, failure = (existing, "") if existing else _caption_for_block(
+    caption, failure = _caption_for_block(  # ``_caption`` is the label its message gives a picture, no description
         block,
         ctx=routing,
         llm=routing.llm,
@@ -900,7 +1056,6 @@ def _caption_or_marker(block: Dict[str, Any], routing: VisionRoutingContext, rea
     if caption:
         result = f"[image caption: {caption}]", 'caption'
     elif failure:
-        # A failure is reported as one, never presented as a caption.
         result = f"[image caption unavailable: {failure}]", 'caption_failed'
     else:
         result = f"[image omitted: {reason}; no caption route is available]", 'caption_unavailable'
@@ -922,13 +1077,25 @@ def _refused_marker(block: Dict[str, Any], refused: Mapping[str, Dict[str, Any]]
         return None
     facts["projected"] = "marker"
     return (f"[image omitted: {refusal_words(facts)}; Inline mode keeps this image out of this "
-            "route's requests for the rest of the task]")
+            f"route's {_refused_requests(facts)} for the rest of the task]")
 
 
 def _refused_caption(block: Dict[str, Any], routing: VisionRoutingContext,
                      refused: Mapping[str, Dict[str, Any]]) -> Optional[tuple[str, str]]:
     facts = refused.get(_image_digest(block))
     return None if facts is None else _caption_or_marker(block, routing, refusal_words(facts), facts)
+
+
+def _unshared_form(block: Dict[str, Any], routing: VisionRoutingContext, why: str, mode: str) -> Optional[tuple[str, str]]:
+    """A frame or a page of the owner's file for a server engine without Media sharing (``why``): under Auto a caption
+    from a route that may have it, else a marker. None for any other picture."""
+    from ouroboros.tools.view_media import picture_source
+
+    if not picture_source(block).get("owner_file"):
+        return None
+    text, form = _caption_or_marker(block, routing, why) if mode == "auto" else (f"[image omitted: {why}]", "")
+    return (text, form) if form == "caption" else (
+        text if why in text else f"{text} [{why}]", "remote_media_unconfirmed")
 
 
 def _project(messages: List[Dict[str, Any]], routing: VisionRoutingContext, purpose: str) -> List[Dict[str, Any]]:
@@ -938,23 +1105,26 @@ def _project(messages: List[Dict[str, Any]], routing: VisionRoutingContext, purp
     if mode == "off":
         return _rewrite(messages, lambda _block: (_OFF_MARKER, 'images_off'))
     # A VLM or caption model was chosen past the routes that refused its image.
-    refused = refused_images(routing) if purpose == "main" and not lane else {}
-    if mode == "inline":
-        if lane:
-            return _rewrite(messages, lambda block: (_lane_marker(lane, block), 'transport_marker'))
-        if refused:
-            messages = _rewrite(messages, lambda block: (text, 'refusal_marker') if (text := _refused_marker(block, refused)) is not None else None)
-        messages = prepare_route_images(messages, routing.model)
-        return _rewrite(messages, lambda block: (text, 'refusal_marker') if (text := _refused_marker(block, refused))
-                        is not None else None) if refused else messages
-    if mode == "auto" and not lane:
-        verdict = _image_input_verdict(routing.model, model_role=routing.model_role, use_local=routing.use_local,
-                                       model_account_override=routing.model_account_override)
-        if verdict is not False:
+    refused = {**_refused_beside_original(routing, messages), **refused_images(routing)} if purpose == "main" and not lane else {}
+    if lane and mode == "inline":
+        return _rewrite(messages, lambda block: (_lane_marker(lane, block), 'transport_marker'))
+    if not lane and mode in {"auto", "inline"}:
+        def refused_form(block):
+            if mode == "auto":
+                return _refused_caption(block, routing, refused)
+            return (text, 'refusal_marker') if (text := _refused_marker(block, refused)) is not None else None
+
+        from ouroboros.tools.vision_media_recipient import media_consent_refusal
+
+        if unshared := media_consent_refusal(routing.model, routing.model_role):
+            messages = _rewrite(messages, lambda block: _unshared_form(block, routing, unshared, mode))
+        if mode == "inline" or _image_input_verdict(
+                routing.model, model_role=routing.model_role, use_local=routing.use_local,
+                model_account_override=routing.model_account_override) is not False:
             if refused:
-                messages = _rewrite(messages, lambda block: _refused_caption(block, routing, refused))
+                messages = _rewrite(messages, refused_form)
             messages = prepare_route_images(messages, routing.model)
-            return _rewrite(messages, lambda block: _refused_caption(block, routing, refused)) if refused else messages
+            return _rewrite(messages, refused_form) if refused else messages
         reason = _metadata_says_no(routing.model)
     elif lane:
         reason = f"our {lane} transport lane cannot carry images"
@@ -973,11 +1143,10 @@ def withhold_images(messages: List[Dict[str, Any]], error: BaseException, *,
     The marker discloses the failure.
     """
     mode = get_image_input_mode() if purpose == "main" else "inline"
-    if mode == "inline":
-        return messages
     marker = (f"[image omitted: image preparation failed ({type(error).__name__}); "
               f"not sent under the {mode} image mode]")
-    return _rewrite(messages, lambda _block: (marker, 'preparation_failed'))
+    return _rewrite(messages, lambda block: (marker, 'preparation_failed')
+                    if mode != "inline" or block.get("type") == TOOL_IMAGE_TYPE else None)
 
 
 def priced_as_sent(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -1010,16 +1179,26 @@ def prepare_messages_for_send(
     (``tools/vision_media.project_media_originals``).
     """
     if purpose == "main":
+        from ouroboros.store import StoreBusy
         from ouroboros.tools.vision_media import project_media_originals
 
-        messages = project_media_originals(messages, routing.model, routing.use_local, routing.accumulated_usage)
+        try:
+            messages = project_media_originals(messages, routing.model, routing.use_local, routing.accumulated_usage,
+                                               role=routing.model_role, account=routing.model_account_override)
+        except StoreBusy as error:  # a control read failed before dispatch; never continue without the files
+            from ouroboros.llm_attempt import _PhysicalSendNotStarted
+
+            raise _PhysicalSendNotStarted("owner_launch_authority_unavailable") from error
     if not _has_image(messages):
         return messages
     try:
         return _project(messages, routing, purpose)
     except Exception as error:
         from ouroboros.llm_claudexor import propagate_model_error
+        from ouroboros.tools.vision_media import MediaRecipientChanged
 
+        if isinstance(error, MediaRecipientChanged):
+            raise
         propagate_model_error(error)
         log.warning("image projection failed; images withheld per the image mode", exc_info=True)
         return withhold_images(messages, error, purpose=purpose)
@@ -1033,7 +1212,7 @@ def withhold_media_for_fit(usage: Dict[str, Any], refused: Any) -> str:
     return MEDIA_FIT_STEP if withhold_for_fit(usage, refused) else ""
 
 
-# --- The one same-round retry after a Main image refusal ------------------------
+# --- The same-round retry after a Main refusal: without its unread originals, then without its images ---
 
 # The round's error stamps a retry that never left the host gives back unchanged.
 _ROUND_ERROR_KEYS = ("_last_llm_error", "_last_llm_error_kind", "_last_llm_retry_same_request", "_last_llm_status_code",
@@ -1057,6 +1236,23 @@ def _round_capture(ctx: Any, failed: Any) -> bool:
     return str(getattr(failed, "model", "") or "") == str(target.get("usage_model") or target.get("resolved_model") or "")
 
 
+def _round_image_binding(ctx: Any) -> Optional[Tuple[str, str, Optional[str]]]:
+    """This round's own role and account as its next send takes them (``image_route_key``'s arguments), or None once that
+    role's saved account belongs to another source or engine than this route: no retry can be this round's own."""
+    from ouroboros.llm_attempt import ConnectionUnavailable
+    from ouroboros.model_slots import task_model_binding
+    from ouroboros.model_wait import current_model_wait
+
+    slot, waiter = ctx.tools._ctx, current_model_wait()
+    try:
+        return (ctx.active_model, *task_model_binding({"model_role": getattr(ctx, "model_role", ""),
+            "task_metadata": getattr(slot, "task_metadata", {})},
+            context_fit_plan=getattr(ctx, "context_fit_plan", None) or getattr(slot, "context_fit_plan", None),
+            overrides=waiter.overrides if waiter else None, send_route=(ctx.active_model, ctx.active_use_local)))
+    except ConnectionUnavailable:
+        return None
+
+
 def _without_refused_images(failed: Any, refused: frozenset) -> Callable[[Any], bool]:
     """Admit only the retry this refusal earned: no refused image in the physical candidate, the same
     model, route and account, round, and at most its reply allowance (a wait onto another route is not it)."""
@@ -1073,88 +1269,239 @@ def _without_refused_images(failed: Any, refused: frozenset) -> Callable[[Any], 
     return predicate
 
 
-def _disclose_refusal_retry(ctx: Any, facts: Mapping[str, Any], count: int, mode: str, outcome: str,
-                            pending: Mapping[str, Mapping[str, Any]], retry: Optional[Dict[str, Any]]) -> None:
+def _disclose_refusal_retry(ctx: Any, facts: Mapping[str, Any], mode: str, outcome: str,
+                            pending: Optional[Mapping[str, Mapping[str, Any]]], retry: Optional[Dict[str, Any]],
+                            files: int = 0) -> None:
+    """One typed row and one line for a retry that replaced images (``pending``; the last one ``files`` too) or, without
+    them, attached ``files``."""
     from ouroboros import loop
 
-    replaced = sorted({str(item.get("projected") or "") for item in pending.values()} - {""})
+    if pending is None:
+        sign, replaced, counts = "📎", ["note"], {"refused_files": files}
+        said, some, place = "refused a request with an attached file", "", "its place, and that file stays"
+    else:
+        sign, replaced = "🖼", sorted({str(item.get("projected") or "") for item in pending.values()} - {""})
+        counts = {"request_images": facts["images"], "left_out_images": len(pending), "new_since_last_answer": facts["new"],
+                  **({"refused_files": files} if files else {})}
+        said = _unattributed_failure(facts) or f"refused a request with {_images(facts)}"
+        new = {True: " (new since its last answer)", False: " (none new since its last answer)"}.get(facts["new"], "")
+        some = "" if facts["images"] == 1 else f"{len(pending)} of them{new}"
+        place = f"place of {some}, left" if some else "its place, and that image stays"
     loop._emit_checkpoint_event(ctx.event_queue, ctx.task_id, ctx.drive_logs, {
-        "checkpoint_kind": "image_refusal_retry", "round": ctx.round_idx, "model": facts.get("model"),
+        "checkpoint_kind": "media_refusal_retry" if pending is None else "image_refusal_retry",
+        "round": ctx.round_idx, "model": facts.get("model"),
         "image_mode": mode, "error_kind": facts.get("kind"), "status_code": facts.get("status"),
         "provider_code": facts.get("code"), "provider_message": str(facts.get("message") or "")[:_REFUSAL_WORDS_MAX],
-        "refused_images": count, "outcome": outcome, "replaced_by": replaced, **({"retry_error": retry} if retry else {}),
+        **counts, "outcome": outcome, "replaced_by": replaced, **({"retry_error": retry} if retry else {}),
     })
     emit = getattr(ctx, "emit_progress", None)
     if callable(emit) and outcome != "not_sent":
-        head = f"🖼 {facts.get('model')} refused a request with an image ({_refusal_answer(facts)})"
-        emit(f"{head}; this round was retried with {'a caption' if 'caption' in replaced else 'a note'} in its "
-             "place, and that image stays out of this route's requests for the rest of the task." if outcome == "answered"
-             else f"{head}; the retry without it failed too ({(retry or {}).get('error_kind') or 'an error'}).")
+        head = f"{sign} {facts.get('model')} {said} ({_refusal_answer(facts)})"
+        emit(f"{head}; this round was retried with {'a caption' if 'caption' in replaced else 'a note'} in {place} "
+             f"out of this route's {_refused_requests(facts)} for the rest of the task." if outcome == "answered" else
+             f"{head}; the retry without {some or 'it'} failed too ({(retry or {}).get('error_kind') or 'an error'}).")
 
 
-def retry_refused_image_round(ctx: Any, failed: Any) -> Optional[Tuple[Any, Any]]:
-    """The one same-round retry after the route refused a Main request that carried images.
+def _note_answered_images(ctx: Any, capture: Any) -> None:
+    """Note an answered Main request's images as passing on its route. An answer beside an original shows it for such
+    requests and for the images alone, but replaces what is known of those only when it adds an image."""
+    if not (seen := candidate_images(capture)) or not _round_capture(ctx, capture) or not (binding := _round_image_binding(ctx)):
+        return
+    route, media = image_route_key(*binding), _candidate_media(capture)
+    known = ctx.accumulated_usage.setdefault(ANSWERED_IMAGES_KEY, {})
+    if media and media[1]:
+        known[route + _BESIDE_ORIGINAL] = sorted(seen)
+        if seen <= set(known.get(route) or ()):
+            return
+    known[route] = sorted(seen)
 
-    ``ctx`` is the round's call context, ``failed`` the capture taken right after its
-    dispatch. None when that is no such refusal (``image_refusal``) or the retry could
-    not leave the host: the round then recovers exactly as before. Otherwise the retry's
-    ``(message, cost)``. Auto and Inline only: Caption and Off never send pixels.
-    The refused images are task memory, ephemeral while the retry runs: the projection
-    replaces only them (Auto: a caption from a route that did not refuse them, else a
-    marker; Inline: a marker) and quotes the provider. The retry re-measures the fit and
-    dispatches one semantic attempt that ``_without_refused_images`` admits (request-wire
-    recovery may still add physical attempts). Success keeps the memory under the route's
-    key: the same model goes on, without a fallback route, a cooldown or any
-    ``capability_evidence.json`` write. Failure keeps both errors and learns nothing.
-    """
-    usage = ctx.accumulated_usage
-    mode = get_image_input_mode()
-    refusal = image_refusal(usage, failed) if mode in ("auto", "inline") else None
-    if refusal is None or not _round_capture(ctx, failed):
-        return None
+
+def settle_round_images(ctx: Any, msg: Any, capture: Any) -> Optional[Tuple[Any, Any]]:
+    """After a round's own send, with its capture: an answered request's images are noted as passing on its route; an
+    unanswered one may earn the same-round retry, whose result this returns (``retry_refused_image_round``)."""
+    if msg is None:
+        return retry_refused_image_round(ctx, capture)
+    _note_answered_images(ctx, capture)
+    return None
+
+
+def _dispatch_refusal_retry(ctx: Any, failed: Any, refused: frozenset) -> Tuple[Any, Any, str, Optional[Dict[str, Any]]]:
+    """Re-measure the refused round's fit and dispatch the one semantic attempt ``_without_refused_images`` admits
+    (request-wire recovery may still add physical attempts): ``(message, cost, outcome, retry facts)``, the outcome
+    "answered", "failed" or "not_sent"."""
     from ouroboros import loop
     from ouroboros.loop_llm_call import REFUSED_CANDIDATE_KEY, RETRY_ATTEMPTS_SPENT_KEY, RETRY_WALL_EXHAUSTED_KEY
     from ouroboros.usage_accounting import PhysicalAttemptPreconditionFailed
 
-    from ouroboros.model_slots import task_model_binding
-    from ouroboros.model_wait import current_model_wait
-
-    digests, waiter = refusal.pop("digests"), current_model_wait()  # the round's own role and account binding:
-    role, pin = task_model_binding({"model_role": getattr(ctx, "model_role", ""), "task_metadata": getattr(  # as sent
-        ctx.tools._ctx, "task_metadata", {})}, context_fit_plan=getattr(ctx, "context_fit_plan", None) or getattr(
-        ctx.tools._ctx, "context_fit_plan", None), overrides=waiter.overrides if waiter else None)
-    route, facts = image_route_key(ctx.active_model, role, pin), {**refusal, "via": "main", "model": str(ctx.active_model or "")}
-    keys = (*_ROUND_ERROR_KEYS, RETRY_WALL_EXHAUSTED_KEY, RETRY_ATTEMPTS_SPENT_KEY)
+    usage, keys = ctx.accumulated_usage, (*_ROUND_ERROR_KEYS, RETRY_WALL_EXHAUSTED_KEY, RETRY_ATTEMPTS_SPENT_KEY)
     first = {key: usage[key] for key in keys if key in usage}  # the first error, before the retry overwrites it
-    usage[_PENDING_REFUSALS_KEY] = {route: {digest: dict(facts) for digest in digests}}
-    sent, retry = True, None
     try:
         fit = loop._measure_round_main_fit(ctx, automatic_pass_used=False)
         msg, cost = loop._dispatch_round_model(
-            ctx, fit, attempt_cap=1, candidate_predicate=_without_refused_images(failed, digests),
+            ctx, fit, attempt_cap=1, candidate_predicate=_without_refused_images(failed, refused),
             max_tokens=int(getattr(failed, "max_completion_tokens", 0) or 0) or None)
     except PhysicalAttemptPreconditionFailed:
         # A refused image was still there, or a wait moved the round to another route:
         # nothing left the host, so the first error stands as it was.
-        msg, cost, sent = None, None, False
         for key in keys:
             usage.pop(key, None)
         usage.update(first)
-    finally:
-        pending = (usage.pop(_PENDING_REFUSALS_KEY, None) or {}).get(route) or {}
+        return None, None, "not_sent", None
     if msg is not None:
-        usage.setdefault(REFUSED_IMAGES_KEY, {}).setdefault(route, {}).update(pending)
-    elif usage.get(REFUSED_CANDIDATE_KEY):
+        return msg, cost, "answered", None
+    if usage.get(REFUSED_CANDIDATE_KEY):
         # Main admission refused this candidate before sending. Keep its size
         # facts for the common recovery path, without claiming an executed retry.
-        sent = False
-        retry = {"error_kind": "context_overflow", "cause": "pre_send_admission"}
-    elif sent:
-        capture = loop.last_physical_attempt_capture()
-        own = capture is not None and getattr(capture, "attempt_id", None) != getattr(failed, "attempt_id", None)
-        retry = {"error_kind": str(usage.get("_last_llm_error_kind") or ""),
-                 "status_code": getattr(capture, "provider_status_code", None) if own else None,
-                 "provider_message": str(usage.get("_last_llm_provider_message") or "")[:_REFUSAL_WORDS_MAX]}
-    _disclose_refusal_retry(ctx, facts, len(digests), mode, "answered" if msg is not None else "failed" if sent
-                            else "not_sent", pending, retry)
-    return (msg, cost) if sent else None
+        return None, None, "not_sent", {"error_kind": "context_overflow", "cause": "pre_send_admission"}
+    capture = loop.last_physical_attempt_capture()
+    own = capture is not None and getattr(capture, "attempt_id", None) != getattr(failed, "attempt_id", None)
+    return None, cost, "failed", {
+        "error_kind": str(usage.get("_last_llm_error_kind") or ""),
+        "status_code": getattr(capture, "provider_status_code", None) if own else None,
+        "provider_message": str(usage.get("_last_llm_provider_message") or "")[:_REFUSAL_WORDS_MAX]}
+
+
+def _withhold_named(usage: dict, model: str, facts: Mapping[str, Any], *, every: bool = False) -> list:
+    """Leave out the original this refusal names; when it names none here, or for ``every``, all it is about: a provider's
+    speaks of those no earlier answer read. The file at fault keeps its own reason (``input_refusal_reason``)."""
+    from ouroboros.tools.vision_media import input_refusal_reason, withhold_refused
+
+    engine, named = bool(facts.get("model_input")), str(facts.get("refused_input") or "")
+    who = f"the Claudexor engine of {model} did not take" if engine else f"the provider of {model} refused"
+    why = f"{who} the request that carried it ({_refusal_answer(facts)})"
+    said = input_refusal_reason(facts["code"]) if engine else "media_refused"
+    left = withhold_refused(usage, why, carried=True, reason_code=said, sha256=named) if named else []
+    if every or not left:
+        left += withhold_refused(usage, why, carried=engine, reason_code="media_refused" if left else said)
+    return left
+
+
+def _retry_without_originals(ctx: Any, failed: Any, refusal: Mapping[str, Any],
+                             held: "list | None" = None) -> Optional[Tuple[Any, Any, str, list]]:
+    """The refused request once more, images as they were, without the attached originals no earlier answer read
+    (``tools/vision_media.withhold_refused``): ``(message, cost, outcome, held for an image retry)``, or None when it carried none. An answer
+    keeps them out for the rest of the task; any other end gives them back. A refusal of the inline originals
+    themselves (``model_input_refusal``) leaves out the one it names, and when that request is refused too, by the
+    engine or its provider (``held``: the first), or none is named, every one, an answered one's too."""
+    from ouroboros import loop
+    from ouroboros.tools.vision_media import release_withheld
+
+    usage, again, outcome = ctx.accumulated_usage, None, ""
+    next_images = False
+    facts, named = {**refusal, "via": "main", "model": str(ctx.active_model or "")}, refusal.get("refused_input")
+    left = _withhold_named(usage, facts["model"], facts, every=held is not None)
+    if not left and facts["code"] != "remote_media_unconfirmed":  # the next projection leaves those pictures out itself
+        return None
+    held = [*(held or ()), *left]
+    try:
+        msg, cost, outcome, retry = _dispatch_refusal_retry(ctx, failed, frozenset())
+        other = loop.last_physical_attempt_capture()
+        if outcome == "failed" and named and len(held) == len(left) and _round_capture(ctx, other):
+            again = model_input_refusal(usage, other) or round_refusal(
+                usage, other, engine_status=usage.get("_last_llm_status_code"))
+            if again and again.get("refused_images"):
+                next_images, again = True, None
+    finally:
+        if outcome != "answered" and not (again or next_images):
+            release_withheld(usage, held)
+    _disclose_refusal_retry(ctx, facts, get_image_input_mode(), outcome, None, retry, files=len(held))
+    if again:
+        if last := _retry_without_originals(ctx, other, again, held):
+            return last[0], float(cost or 0.0) + float(last[1] or 0.0), last[2], last[3]
+        release_withheld(usage, held)
+    return msg, cost, outcome, held if next_images else []
+
+
+def _images_to_leave_out(usage: Mapping[str, Any], route: str, scope: str, status: Optional[int],
+                         images: frozenset) -> Tuple[frozenset, Optional[bool]]:
+    """The refused request's images not known to pass on this route, and whether one of them is new (None: nothing is
+    known there). All of them instead: when each is known, when a 404 speaks for the route (no endpoint of it takes
+    such a request any more), after a server error, which speaks of no image, and when a number of images it never
+    answered since may be the reason, not the newest one, which the mind has just opened to see."""
+    known = () if status == 404 or (status or 0) >= 500 else (usage.get(ANSWERED_IMAGES_KEY) or {}).get(route + scope) or ()
+    refused = usage.get(REFUSED_IMAGES_KEY) or {}
+    if known and any(item.get("new") and (item["status"] or 0) < 500 and len(known) < item["images"]
+                     for key in {route, route + scope} for item in (refused.get(key) or {}).values()):
+        known = ()  # an earlier refusal here had more images than this route has answered with since
+    new = images.difference(known)
+    return new or images, bool(new) if known else None
+
+
+def retry_refused_image_round(ctx: Any, failed: Any) -> Optional[Tuple[Any, Any]]:
+    """The same-round retry after the route refused a Main request that carried images or attached originals.
+
+    ``ctx`` is the round's call context, ``failed`` the capture taken right after its
+    dispatch. None when that is no such refusal (``round_refusal``) or the retry could
+    not leave the host: the round then recovers exactly as before. Otherwise the retry's
+    ``(message, cost)``. Originals no earlier answer read are left out first, in every
+    image mode (``_retry_without_originals``), unless the engine named a picture. What is refused after that speaks about its
+    images (``image_refusal``), and the image retry keeps any files the engine already named out. When it refuses that one too, before
+    any provider read it, the round goes a last time without any file or picture.
+
+    Images: Auto and Inline only, Caption and Off never send pixels. Left out are those not
+    known to pass on this route, or all of them (``_images_to_leave_out``). What is left out
+    is task memory, ephemeral while the retry runs: the projection replaces only it (Auto: a
+    caption from a route that did not refuse it, else a marker; Inline: a marker) and quotes
+    the provider. Success keeps the memory under the route's key (its own for images refused
+    beside an original): the same model goes on, without a fallback route, a cooldown or any
+    ``capability_evidence.json`` write. Failure keeps both errors and learns nothing; images
+    refused again are only no longer known to pass.
+    """
+    usage = ctx.accumulated_usage
+    refusal = model_input_refusal(usage, failed) or round_refusal(
+        usage, failed, engine_status=usage.get("_last_llm_status_code"))
+    if refusal is None or not _round_capture(ctx, failed) or _round_image_binding(ctx) is None:
+        return None  # no such refusal, or not the account used by this round: its original refusal stands
+    from ouroboros import loop
+    from ouroboros.tools.vision_media import release_withheld
+
+    spent, mode = None, get_image_input_mode()
+    held_originals = []
+    if without := None if refusal.get("refused_image") else _retry_without_originals(ctx, failed, refusal):
+        msg, spent, outcome, held_originals = without
+        again = loop.last_physical_attempt_capture()
+        if outcome == "answered":
+            _note_answered_images(ctx, again)  # it went with every image, only without the file
+        if outcome != "failed" or getattr(again, "attempt_id", None) == failed.attempt_id or not _round_capture(ctx, again):
+            return None if outcome == "not_sent" else (msg, spent)
+        failed = again
+    refusal = image_refusal(usage, failed, after_series=bool(without) and refusal["kind"] == "provider_transient"
+                            ) if mode in ("auto", "inline") else None
+    binding = _round_image_binding(ctx) if refusal is not None else None  # anew: a wait in the retry above can move the account
+    if binding is None:
+        release_withheld(usage, held_originals)
+        return (None, spent) if without else None
+    route, images = image_route_key(*binding), refusal.pop("digests")
+    refusal.pop("refused_images", None)  # used to select digests, not part of the saved refusal facts
+    scope = _BESIDE_ORIGINAL if refusal.get("beside_original") else ""
+    left_out, new = _images_to_leave_out(usage, route, scope, refusal["status"], images)
+    held, outcome = None, "failed"
+    while outcome == "failed" and refusal is not None:
+        facts = {**refusal, "via": "main", "model": str(ctx.active_model or ""), "images": len(images), "new": new}
+        usage[_PENDING_REFUSALS_KEY], msg = {route + scope: {digest: dict(facts) for digest in left_out}}, None
+        retry_more = False
+        try:
+            msg, cost, outcome, retry = _dispatch_refusal_retry(ctx, failed, left_out)
+            refusal = model_input_refusal(usage, loop.last_physical_attempt_capture()) if held is None and outcome == "failed" else None
+            retry_more = refusal is not None
+        finally:
+            pending = (usage.pop(_PENDING_REFUSALS_KEY, None) or {}).get(route + scope) or {}
+            if held_originals and outcome != "answered" and not retry_more:
+                release_withheld(usage, held_originals)
+            if msg is None:
+                release_withheld(usage, held or [])
+        _disclose_refusal_retry(ctx, facts, mode, outcome, pending, retry, files=len(held or ()))
+        spent = cost if spent is None else float(spent) + float(cost or 0.0)
+        if outcome == "failed" and refusal:  # its engine refuses the inputs one by one: once more without any of them
+            images = left_out = candidate_images(failed)
+            new, held = None, _withhold_named(usage, facts["model"], refusal, every=True)
+            refusal.pop("refused_images", None)
+    if msg is not None:
+        usage.setdefault(REFUSED_IMAGES_KEY, {}).setdefault(route + scope, {}).update(pending)
+    elif outcome == "failed" and retry["status_code"] and (
+            refused := image_refusal(usage, loop.last_physical_attempt_capture())):
+        answered = usage.get(ANSWERED_IMAGES_KEY) or {}  # it refused images it had answered with: no longer known to pass
+        answered.pop(route + _BESIDE_ORIGINAL, None)
+        if not (scope and refused.get("beside_original")):  # two refusals beside an original say nothing of them alone
+            answered.pop(route, None)
+    return None if outcome == "not_sent" and held is None and not without else (msg, spent)

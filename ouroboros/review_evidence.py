@@ -3,8 +3,7 @@
 Commit review freezes the task's browser/vision records once
 (``capture_commit_review_evidence``) and reads them back for a reconciled attempt;
 ``collect_review_evidence`` projects the durable commit review record of a
-task or checkout. Status renderers and the shared section helpers live in their
-leaves and are re-exported here.
+task or checkout.
 """
 
 from __future__ import annotations
@@ -16,37 +15,14 @@ import logging
 import pathlib
 from typing import Any, Dict, Optional
 
+from ouroboros.review_evidence_sections import _ACCEPT_NOTES_CAP
 from ouroboros.utils import truncate_within_limit
 log = logging.getLogger(__name__)
 
 
-# Commit-review status renderers: extracted to the ``review_status_projection``
-# leaf (module size gate); re-exported here so every historical import site keeps
-# resolving. The private ``_review_status_*`` renderers are part of that surface
-# — they are imported by name from this module today.
-from ouroboros.review_status_projection import (
-    build_review_projection as build_review_projection,
-)
-from ouroboros.review_status_projection import (
-    build_review_status_payload as build_review_status_payload,
-)
-from ouroboros.review_status_projection import (
-    _review_status_attempt_payload as _review_status_attempt_payload,
-)
-from ouroboros.review_status_projection import (
-    _review_status_attempt_to_dict as _review_status_attempt_to_dict,
-)
-from ouroboros.review_status_projection import (
-    _review_status_actor_summary as _review_status_actor_summary,
-)
-from ouroboros.review_status_projection import (
-    _review_status_message as _review_status_message,
-)
-
-
 def _commit_source_payload(ctx: Any, ref: dict, *, manifest: bool = False) -> dict:
     """Read an exact selected redacted source, never scan the observability store."""
-    from ouroboros.observability import read_blob_ref
+    from ouroboros.observability import read_blob_ref, read_call_manifest_ref
     from ouroboros.tool_access import canonical_data_root
 
     errors = []
@@ -54,17 +30,8 @@ def _commit_source_payload(ctx: Any, ref: dict, *, manifest: bool = False) -> di
         try:
             source = ref
             if manifest:
-                path = pathlib.Path(str(ref.get("path") or "")).resolve(strict=True)
-                path.relative_to(pathlib.Path(root).resolve() / "observability" / "calls")
-                raw = path.read_bytes()
-                if hashlib.sha256(raw).hexdigest() != ref.get("sha256"):
-                    raise ValueError("call manifest digest mismatch")
-                record = json.loads(raw)
-                if record.get("task_id") != ctx.task_id or record.get("call_id") != ref.get("call_id"):
-                    raise ValueError("call manifest identity mismatch")
-                if record.get("call_type") != "llm_response":
-                    raise ValueError("selected model response is unavailable or failed")
-                source = record["redacted_projection_ref"]
+                source = read_call_manifest_ref(pathlib.Path(root), ref, task_id=ctx.task_id,
+                                                call_types=("llm_response",))["redacted_projection_ref"]
             payload = read_blob_ref(pathlib.Path(root), source, task_id=ctx.task_id)
             if not isinstance(payload, dict):
                 raise ValueError("selected source is not an object")
@@ -88,7 +55,7 @@ def capture_commit_review_evidence(ctx: Any) -> dict:
     from ouroboros.tool_capabilities import STATEFUL_BROWSER_TOOLS
 
     trace = getattr(ctx, "_execution_trace", None) or {}
-    visual = STATEFUL_BROWSER_TOOLS | {"view_image", "vlm_query", "analyze_screenshot"}
+    visual = STATEFUL_BROWSER_TOOLS | {"view_image", "view_media", "vlm_query", "analyze_screenshot"}
     selected = [row for row in trace.get("tool_calls", []) if isinstance(row, dict)
                 and (row.get("tool") in visual or row.get("image_attachment"))]
     if not selected:
@@ -453,20 +420,6 @@ def _continuation_to_dict(item: Any) -> Dict[str, Any]:
         "readiness_warnings": [str(x) for x in (getattr(item, "readiness_warnings", []) or [])],
     })
     return data
-
-
-# v7next F2.3a (D06): moved spans live in their owner leaves; re-exported
-# here so this facade stays the single import surface for callers and tests.
-from ouroboros.review_evidence_sections import (  # noqa: E402, F401 -- intentional public re-exports
-    _ACCEPT_NOTES_CAP,
-    _accept_effective_claims,
-    _accept_owner_directives,
-    _accept_receipt_exhibits,
-    _accept_cap,
-    _accept_task_contract,
-    _accept_verification_summary,
-    _owner_content_projection,
-)
 
 
 def evidence_material(deliveries: tuple) -> list:

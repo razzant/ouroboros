@@ -295,6 +295,40 @@ def test_stray_scan_reads_the_known_groups_once(tmp_path, monkeypatch):
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX pgrep/getuid semantics")
+def test_a_worker_that_enters_custody_during_the_scan_is_no_stray(tmp_path, monkeypatch):
+    """On Linux a pool child shows a command line that names its server's file. It records itself and then leaves the
+    server's process group: a scan that read the ledger just before asks it again, and names only what nobody recorded."""
+    import json
+
+    from ouroboros import agent_startup_checks as checks
+
+    env = SimpleNamespace(drive_root=str(tmp_path))
+    ledger = tmp_path / "state" / "process_ledger.jsonl"
+    ledger.parent.mkdir(parents=True)
+    ledger.write_text(json.dumps({"pid": 7001}) + "\n", encoding="utf-8")
+    python, server = "/opt/o/python/bin/python3", "/opt/o/Ouroboros/repo/server.py"
+    rows = {201: f"{python} {server}",
+            202: f"{python} -c from multiprocessing.forkserver import main; main(6, 7, ['__main__'], main_path='{server}')"}
+
+    def fake_run(cmd, **kwargs):
+        if cmd[0] == "pgrep":
+            return SimpleNamespace(stdout="201\n202\n", returncode=0)
+        with ledger.open("a", encoding="utf-8") as out:  # between the scan's reading of the ledger and of the groups
+            out.write(json.dumps({"pid": 202, "purpose": "worker:3"}) + "\n")
+        return SimpleNamespace(stdout="".join(f"{pid} {command}\n" for pid, command in rows.items()), returncode=0)
+
+    monkeypatch.setattr("subprocess.run", fake_run)
+    monkeypatch.setattr("ouroboros.platform_layer.process_command", lambda pid: "")
+    monkeypatch.setattr("ouroboros.platform_layer.process_group_id", lambda pid: pid)
+    result, issues = checks.check_stray_server_processes(env)
+    assert issues == 1 and [row["pid"] for row in result["processes"]] == [201]
+
+    rows.pop(201)  # the other server ended: the worker alone leaves nothing to report
+    ledger.write_text("", encoding="utf-8")
+    assert checks.check_stray_server_processes(env) == ({"status": "ok"}, 0)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX pgrep/getuid semantics")
 def test_stray_server_check_ok_when_clean(tmp_path, monkeypatch):
     from ouroboros import agent_startup_checks as checks
 
@@ -400,8 +434,8 @@ def test_access_blocked_message_has_single_period(tmp_path):
 def test_start_task_description_carries_ground_truth_probe():
     from ouroboros.tools.control import _START_TASK_DESCRIPTION
 
-    assert "ground-truth its existence with one cheap probe" in _START_TASK_DESCRIPTION
-    assert "memory of past work is not evidence" in _START_TASK_DESCRIPTION
+    assert "Memory of past work is not evidence that an artifact still exists" in _START_TASK_DESCRIPTION
+    assert "one cheap probe (list_skills, list_files) shows it" in _START_TASK_DESCRIPTION
 
 
 def test_redaction_filter_ssot_is_observability():

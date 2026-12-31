@@ -10,6 +10,7 @@ import math
 import threading
 from collections import Counter
 from dataclasses import asdict
+from itertools import accumulate
 from pathlib import Path
 from typing import List
 
@@ -273,7 +274,7 @@ def _standing_unit_ids(units, standing: dict, named=()) -> list:
 
 
 def record_context_view(ctx, messages, tool_schemas, *, physical_capture=_CANONICAL_OBSERVATION,
-                        fit_measurement=None, answer=None) -> None:
+                        fit_measurement=None, answer=None, cache_read=None) -> None:
     """Capture a usable turn's canonical source; prospective pricing never calls this.
 
     Nothing is added to the prompt or cache identity. Inspect pins this one
@@ -282,6 +283,8 @@ def record_context_view(ctx, messages, tool_schemas, *, physical_capture=_CANONI
     Physical vision/provider projections remain in the existing request artifacts.
     ``answer`` is that turn's message and its operation's route: on Claudexor
     only it names the recipient of a view Max may return to (``answered_recipient``).
+    ``cache_read``: ``answer_cache_read`` of this very answer, from a caller that observes
+    without a capture; a captured send's own is bound to its round here (``_cache_read``).
     """
     from ouroboros.context_compaction import context_reclaim_transcript_sha256
     from ouroboros.section_floor import shown_core
@@ -307,8 +310,7 @@ def record_context_view(ctx, messages, tool_schemas, *, physical_capture=_CANONI
 
         ref = getattr(physical_capture, "candidate_manifest_ref", None)
         observation["chronicle_lead_rule"] = ref.get("chronicle_lead_rule") if isinstance(ref, dict) else None
-        if (read := _cache_read(ctx, physical_capture)) is not None:
-            observation["cache_read"] = read  # the provider's counts of this very send (inspect's ``cached_prefix``)
+        cache_read = _cache_read(ctx, physical_capture)
         observation.update(exposed_units=[], exposure_version=PHYSICAL_EXPOSURE_VERSION, physical_source_status="unavailable")
         sent_mode = getattr(getattr(physical_capture, "physical_context", None), "rendered_mode", None)
         if memory and sent_mode == mode:  # whom this very view went to: a Max asked on it is theirs (``max_recipient``)
@@ -321,52 +323,85 @@ def record_context_view(ctx, messages, tool_schemas, *, physical_capture=_CANONI
             observation.update(exposed_units=list(exposed), exposure_basis=basis, physical_carriers=carriers,
                                physical_source_status="observed_projection",
                                physical_attempt_id=physical_capture.attempt_id, physical_source_ref=ref)
+    if cache_read is not None:
+        observation["cache_read"] = cache_read  # the provider's counts of this very send (inspect's ``cached_prefix``)
     publish_context_observation(ctx, observation)
 
 
-def _cache_read(ctx, capture) -> dict | None:
-    """The provider's own counts of the usable send ``capture`` records, as the loop kept them when it accepted that
-    answer (``_last_round_cache_usage``): its input and what of it was read from cache. None where the last accepted
-    call is another round's or the provider reported either count as unknown. ``part_of_input`` says whether the
-    cached count is known to lie inside the input count: only then can a place be derived from the two
-    (``capability_evidence`` owns which providers report an inclusive total and what a doubled gateway row looks like)."""
-    from ouroboros.capability_evidence import _CACHE_INCLUSIVE_PROMPT_TOKEN_PROVIDERS, gateway_double_counted_cache
-    from ouroboros.event_usage import event_token_counts
+def rebound_view_sha256(observed: list, messages: list) -> str:
+    """How a fold of ``observed`` still binds once the answering account's rebind rewrote its memory frame in place
+    (``context_compaction._authored_view``): the digest of those rows exactly as that rebind left them. "" where a row
+    outside the frame (the system row, the program history) changed or moved: unit ids are positions, so it refuses."""
+    from ouroboros.context_budget import HOST_CONTEXT_KIND_KEY, PROGRAM_HISTORY_KIND
+    from ouroboros.context_compaction import _view_source_messages, context_reclaim_transcript_sha256
 
+    prefix = messages[:len(observed)]
+    if len(prefix) != len(observed) or observed == prefix:
+        return ""  # the ordinary binding suffices
+    for index, (old, new) in enumerate(zip(observed, prefix)):
+        if old == new or (index == 0 and old.get("role") == new.get("role") == "system"):
+            continue
+        if old.get(HOST_CONTEXT_KIND_KEY) != PROGRAM_HISTORY_KIND or new.get(HOST_CONTEXT_KIND_KEY) != PROGRAM_HISTORY_KIND:
+            return ""
+    return context_reclaim_transcript_sha256(_view_source_messages(prefix))
+
+
+def _cache_read(ctx, capture) -> dict | None:
+    """``answer_cache_read`` of the usable send ``capture`` records, from what the loop kept when it accepted that
+    answer (``_last_round_cache_usage``); None where the last accepted call is another round's."""
     usage, physical = getattr(ctx, "_accumulated_usage", None) or {}, getattr(capture, "physical_context", None)
     last, record = usage.get("_last_llm_call_meta") or {}, usage.get("_last_round_cache_usage") or {}
     if not last.get("usable_solve_response") or last.get("round_id") != getattr(physical, "round_id", None):
         return None
-    counts = event_token_counts(record)
+    return answer_cache_read(record, record.get("round"), getattr(getattr(ctx, "context_fit_plan", None), "provider", ""))
+
+
+def answer_cache_read(usage, round_idx, provider="") -> dict | None:
+    """The provider's own counts of one answer, from that answer's ``usage``, never a running total: its input and what
+    of it was read from cache. None where either count is unreported, which no zero may stand for (a send that brought
+    no answer reports neither). ``part_of_input`` says whether the cached count is known to lie inside the input count
+    (``capability_evidence`` owns which providers report an inclusive total and what a doubled gateway row looks like),
+    ``one_request`` whether the two are known to describe one provider request. A Claude Code launch can hold several
+    and reports their sum: it was one only where its engine states that whole sum as the input of its first response.
+    A place or a cost is derived only where both hold. ``provider``: the route's, for a usage that names none."""
+    from ouroboros.capability_evidence import _CACHE_INCLUSIVE_PROMPT_TOKEN_PROVIDERS, gateway_double_counted_cache
+    from ouroboros.event_usage import event_token_counts
+
+    counts = event_token_counts(usage)
     given, cached = counts["prompt_tokens"], counts["cached_tokens"]
     if not given or cached is None:
         return None
-    provider = str(record.get("provider") or getattr(getattr(ctx, "context_fit_plan", None), "provider", "") or "")
+    provider = str(usage.get("provider") or provider or "")
     inside = (0 <= cached <= given and provider.strip().lower() in _CACHE_INCLUSIVE_PROMPT_TOKEN_PROVIDERS
               and not gateway_double_counted_cache(given, cached))
-    return {"round": record.get("round"), "input_tokens": given, "cached_tokens": cached, "part_of_input": inside}
+    # Only a Claude Code answer carries this key (``density_identity.engine_reply_facts``); None: it states none.
+    first = usage.get("_density_input_tokens", usage.get("density_input_tokens", given))  # raw, or as the loop keeps it
+    return {"round": round_idx, "input_tokens": given, "cached_tokens": cached, "part_of_input": inside,
+            "one_request": first == given}
 
 
 def cached_prefix(observed: dict, units) -> dict | str:
     """Where the provider's cache read of the observed send ended among the listed units: a fact, never advice.
 
-    ``cache_read`` holds that send's own provider counts (``_cache_read``); they are exact. The place is a host
+    ``cache_read`` holds that send's own provider counts (``answer_cache_read``); they are exact. The place is a host
     estimate: the tool schemas and each row, sized by the request estimator and scaled to sum to the provider's input,
     are counted back from the request's end until they hold the uncached tail. ``first_uncached_unit`` is the first
     listed unit that read did not hold whole (None: it held them all) and ``uncached_units`` how many stand from it
     on; all of them says the read ended before the first one, in the schemas, the system row or the start's rows.
     ``"unknown"``: this view's observation holds no such counts (the send reported none, or its caller keeps none).
     Where the cached count is not known to be a part of the input count (``part_of_input``: a provider that reports
-    them apart, a gateway row that adds the read on top) the two counts stand as given and the place is unknown."""
+    them apart, a gateway row that adds the read on top), or the two to describe one request (``one_request``: a launch
+    can sum several), both counts stand as given and the place is unknown."""
     from ouroboros.context_measurement import estimate_context_prompt_tokens, tool_schema_tokens
 
     read = observed.get("cache_read")
     if not isinstance(read, dict):
         return "unknown"
-    if not read.get("part_of_input"):
+    if not (read.get("part_of_input") and read.get("one_request")):
+        gap = ("the two are not known to describe one request (a launch can sum several)" if read.get("part_of_input")
+               else "this route's cached count is not known to be a part of its input count")
         return {**read, "first_uncached_unit": "unknown", "uncached_units": "unknown",
-                "basis": "provider counts of the observed send, as given; this route's cached count is not known to be "
-                         "a part of its input count, so no place is derived"}
+                "basis": f"provider counts of the observed send, as given; {gap}, so no place is derived"}
     rows = observed["messages"]
     sizes = [estimate_context_prompt_tokens([row]) for row in rows]
     whole = tool_schema_tokens(observed["tool_schemas"]) + sum(sizes)
@@ -406,9 +441,16 @@ def residue_by_kind(messages: list) -> dict:
     return {kind: {"units": units_, "tokens": tokens} for kind, (units_, tokens) in sorted(residue.items())}
 
 
+def note_name(meta: dict | None, unit_id: str) -> str:
+    """The name a note keeps: the ``view:…`` id its own fold gave it, which no later fold moves; a note without one
+    (written before those ids, or by a helper) has only the unit id of its place. ``replace_note_ids`` takes both."""
+    given = str((meta or {}).get("unit_id") or "")
+    return given if given.startswith("view:") else unit_id
+
+
 def view_notes(messages: list, *, own: bool = False) -> list:
     """The working-view notes in ``messages``, in transcript order: ``{id, written, first_line}`` for every capsule
-    except a host source view, under the unit id inspect shows and ``replace_note_ids`` takes; ``own``: only the notes
+    except a host source view, under the name it keeps (``note_name``), which ``replace_note_ids`` takes; ``own``: only the notes
     the mind authored (``authorship`` actor, as the round facts count its own notes), never a helper's or one whose
     author is not recorded. ``written`` is ``context_compaction.note_written``: the note's own write time, or "not
     recorded" for a note older than that. The one reader of notes for a fold receipt and an arrival line."""
@@ -421,18 +463,20 @@ def view_notes(messages: list, *, own: bool = False) -> list:
             continue
         unit = _unit_from_slice(messages, index, index, trace_refs_by_tool_call_id={}, capsule_meta=meta)
         if unit is not None:
-            notes.append({"id": unit.unit_id, "written": note_written(meta), "first_line": _first_line(message)})
+            notes.append({"id": note_name(meta, unit.unit_id), "written": note_written(meta), "first_line": _first_line(message)})
     return notes
 
 
 def _body_source(messages: list, unit) -> str:
-    """What a removed unit was, as inspect names its kind; a tool unit adds each call's name and argument head."""
+    """What a removed unit was, as inspect names its kind; a tool unit adds each call's name and argument head, pictures
+    a tool attached their captions."""
     from ouroboros.context_compaction import _BODY_ARGUMENT_CHARS, unit_kind
+    from ouroboros.context_images import attached_captions
     from ouroboros.tools.tool_discovery import unwrap_tool_call_function
 
     kind = unit_kind(messages, unit)
     if kind != "tool":
-        return kind
+        return " ".join([kind, *attached_captions(messages[unit.start])])
     calls = []
     for call in messages[unit.start].get("tool_calls") or ():
         function = call.get("function") if isinstance(call.get("function"), dict) else {}
@@ -593,11 +637,14 @@ def publish_context_observation(ctx, observation, connection_ctx=None):
 
 
 def _ordinary_memory(ctx, observed, *, continuation_page):
-    """Retain one on-demand metadata source, independent of transcript pagination and later tool pairs."""
+    """Retain one on-demand metadata source, independent of transcript pagination and later tool pairs. It opens with my
+    memory by room at the gate's level, a room a line, before the map of the ordinary view."""
     from ouroboros.artifacts import read_actor_source_bytes, store_actor_source_bytes
+    from ouroboros.context_view_facts import ROOMS_BASIS, gate_ledger, heaviest_rooms
     from ouroboros.memory_view_job import view_sha256
     from ouroboros.memory_form_facts import ordinary_composition
     from ouroboros.memory_floor import FORMS_VERSION
+    from ouroboros.tool_capabilities import tool_result_limit
 
     plan = getattr(ctx, "context_fit_plan", None)
     snapshot = getattr(getattr(plan, "core", None), "memory_view", None)
@@ -637,7 +684,7 @@ def _ordinary_memory(ctx, observed, *, continuation_page):
     snapshot_sha = (saved["identity"]["snapshot_sha256"] if saved and
                     saved["identity"]["core_sha256"] == plan.core_sha256 else
                     view_sha256(snapshot))
-    identity = {**frame, "snapshot_sha256": snapshot_sha, "map_version": 2}
+    identity = {**frame, "snapshot_sha256": snapshot_sha, "map_version": 3}
     if saved and all(saved["identity"].get(key) == value for key, value in identity.items()):
         if not continuation_page:
             try:
@@ -663,16 +710,24 @@ def _ordinary_memory(ctx, observed, *, continuation_page):
                       "allowance": max_room.get("allowance") if isinstance(max_room, dict) else None,
                       "basis": "Raw story/room and room identity only; calibrated need is not compared."}
         identity.update(role=snapshot.spec.role, room_id=snapshot.spec.room_id)
-        document = {"schema_version": identity["map_version"], "identity": identity, "captured_max_room": max_room,
-                    "max_room_comparison": comparison, **composition}
-        data = (json.dumps(document, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+        rooms = (gate_ledger(plan.core, snapshot) or ((), (), None))[2]  # None: not measured, never an empty table
+        document = {"rooms_basis": ROOMS_BASIS, "schema_version": identity["map_version"], "identity": identity,
+                    "captured_max_room": max_room, "max_room_comparison": comparison, **composition}
+        table, rest = ([json.dumps(row, ensure_ascii=False, separators=(",", ":")) for row in rooms or ()],
+                       json.dumps(document, ensure_ascii=False, separators=(",", ":")))
+        data = (('{"rooms":[\n' + ",\n".join(table) + "\n]," + rest[1:] if table else rest) + "\n").encode("utf-8")
         roots = dict.fromkeys((Path(getattr(ctx, "budget_drive_root", None) or ctx.drive_root).resolve(),
                                Path(ctx.drive_root).resolve()))
         for root in roots:
             source = store_actor_source_bytes(root, ctx.task_id, category="context_checkpoints",
                                              source_id="ordinary-memory", data=data, extension="json")
         read_actor_source_bytes(Path(ctx.drive_root), ctx.task_id, source)
-        result = {"identity": identity, "blocks": totals, "largest": largest, "estimated_tokens": composition["estimated_tokens"],
+        page = sum(size <= tool_result_limit("compact_context") for size in accumulate(map(len, table)))  # rows one page holds
+        read = {"tool": "read_file", "arguments": {**source["read"]["arguments"], "start_line": 2, "max_lines": max(1, page)}}
+        by_room = {"count": sum(row["room_id"] is not None for row in rooms), "table_lines": [2, 1 + len(table)],
+                   "heaviest": heaviest_rooms(rooms), "basis": ROOMS_BASIS, "read": read} if table else {"status": "unavailable"}
+        result = {"identity": identity, "rooms": by_room,
+                  "blocks": totals, "largest": largest, "estimated_tokens": composition["estimated_tokens"],
                   "max_room_comparison": comparison, "source": source,
                   "basis": "ordinary; additive escaped chars, two block roundings, no floor note or savings estimate"}
         publish(result)
@@ -818,8 +873,8 @@ def max_return_refusal(plan, mode: str) -> str:
     if mode == "low":
         return ""
     return {"max": "this view already runs in Max",
-            "nano": "this view runs in Nano; only a Low the window took returns"}.get(
-                mode, "this view does not run in a temporary Low")
+            "nano": "this view runs in Nano, for the window; the host returns it to Low itself, and that Low can ask"}.get(
+                mode, "this view does not run in Low")
 
 
 def _max_recipient(observed: dict, plan, mode: str) -> tuple:
@@ -894,6 +949,7 @@ def _inspect(ctx, observed: dict, *, offset: int, not_applied=()) -> str:
     ``not_applied`` names the note and selectors this call carried: inspection lists the view and applies none."""
     from ouroboros.context_compaction import (_capsule_metadata, _first_line, context_units, note_written,
                                               owner_protected_unit_ids, unit_kind)
+    from ouroboros.context_images import attached_captions
     from ouroboros.context_review_menu import bounded_review_menu
     from ouroboros.context_renewal import native_visible_source_rows
     from ouroboros.review_history_view import attachment_transfer_options, review_note_options
@@ -961,10 +1017,13 @@ def _inspect(ctx, observed: dict, *, offset: int, not_applied=()) -> str:
         if kind == "capsule":
             meta = _capsule_metadata(messages[unit.start])[1]
             row.update(authorship=meta.get("authorship") or "unrecorded", first_line=_first_line(messages[unit.start]),
-                       **({} if meta.get("retention") == "source_view" else {"written": note_written(meta)}))
+                       **({} if meta.get("retention") == "source_view" else {
+                           "written": note_written(meta), "note_id": note_name(meta, unit.unit_id)}))
         elif kind == "tool":  # one model turn: how many calls it made, of which tools (fold_last_n counts turns)
             names = turn_calls(messages, unit.start)
             row.update(calls=len(names), tools=turn_shape(names))
+        elif captions := attached_captions(messages[unit.start]):  # a row of its own: naming its turn does not keep it
+            row["pictures"] = captions
         if exposed is not None:
             row["exposed"] = (unit.unit_id, unit.raw_sha256) in exposed
             if field := exposed.get((unit.unit_id, unit.raw_sha256)):  # a prior reasoning carrier not plainly replayed
@@ -1011,12 +1070,13 @@ def _inspect(ctx, observed: dict, *, offset: int, not_applied=()) -> str:
         # Every note standing in the view in one place, whichever page its unit row lands on (a host source view
         # is no note), and where the observed send's cache read ended among the listed units: facts, no advice.
         "notes": {"count": len(notes), "tokens": sum(row["tokens"] for row in notes),
-                  "listed": [{key: row[key] for key in ("unit_id", "tokens", "written")} for row in notes]},
+                  "listed": [{key: row[key] for key in ("note_id", "tokens", "written")} for row in notes]},
         "cached_prefix": cached_prefix(observed, units),
         "origin_totals": origin,
         "schema_names": [s["function"]["name"] for s in observed["tool_schemas"]],
         "rule": ("This revision names the observed messages; schemas are listed separately. Units are complete tool "
-                 "units, earlier records, your own completed replies (kind assistant) and completed prose rows (kind user; "
+                 "units, earlier records, your own completed replies (kind assistant), completed prose rows and pictures a "
+                 "tool attached, apart from its turn (both kind user; "
                  "eligibility distinguishes governing owner words); a unit with eligible=false carries protected dialogue "
                  "and stays whole, or stands (stands says why) until an explicit keep_unit_ids list omits it or its note is replaced. units is one page in transcript order (offset, total; next_offset while more remain: "
                  "call inspect again with that offset; a later page repeats only view_revision, restore_checkpoint and "
@@ -1029,11 +1089,11 @@ def _inspect(ctx, observed: dict, *, offset: int, not_applied=()) -> str:
                  "one. A large menu lists counts and sample addresses. "
                  "Select complete unit IDs to keep and write a local working_note; "
                  "a restore_unit_refs entry is {checkpoint_ref: restore_checkpoint, unit_id, raw_sha256}. Earlier notes "
-                 "stay unless replace_note_ids names them (notes lists every note in view by unit_id, tokens and when "
+                 "stay unless replace_note_ids names them (notes lists every note in view by note_id, tokens and when "
                  "it was written; capsule rows add authorship and first_line). cached_prefix is the provider's count of "
                  "the observed send's input and cache read and, by host estimate, the first listed unit that read did "
                  "not hold whole; unknown where this view holds no such counts, its place also where the cached count "
-                 "is not known to be a part of the input count. Restored "
+                 "is not known to be a part of the input count, or the two to describe one request. Restored "
                  "sources and host emergency records follow keep_unit_ids; keep_last_n keeps all unnamed capsules. "
                  "view_address selects listed memory forms from this snapshot; a note's restore_view_address restores it whole. Core, governing words, the assignment "
                  "and newer owner/tool messages stay whole."),
@@ -1154,7 +1214,8 @@ def _compact_context(ctx, keep_last_n: object = _UNSET, *, inspect: bool = False
             observed = last
     if not isinstance(observed, dict) or expected_view_revision and observed.get("revision") != expected_view_revision:
         return _publish_tool_result(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR",
-            text="Context view mismatch: call compact_context(inspect=true) and use its view_revision. Current context is unchanged."))
+            text="Context view mismatch: call compact_context(inspect=true) and use its view_revision (a receipt's view:... id "
+                 "names a note, for replace_note_ids). Current context is unchanged."))
     if (not isinstance(working_note, str)
             or any(values is not None and (not isinstance(values, list)
                    or not all(isinstance(v, str) and v for v in values))
@@ -1173,16 +1234,27 @@ def _compact_context(ctx, keep_last_n: object = _UNSET, *, inspect: bool = False
     from ouroboros.review_history_view import resolve_observed_review_notes
     review_notes = resolve_observed_review_notes(review_notes or [], observed)
     named = list(replace_note_ids or ())
-    if named:
-        notes = {unit.unit_id for unit in context_units(observed["messages"], scope="dialogue")
-                 if unit_kind(observed["messages"], unit) == "capsule"}
-        conflict = sorted(set(named) & set(keep_unit_ids or ()))
+    if named or any(unit_id.startswith("view:") for unit_id in keep_unit_ids or ()):
+        # Each note by inspect's unit id and by the name it keeps (``note_name``); a copy restored beside it is a source
+        # view, whatever its record holds: the name stays the note's.
+        own = {unit.unit_id: _note_meta(observed["messages"][unit.start]) or {}
+               for unit in context_units(observed["messages"], scope="dialogue")
+               if unit_kind(observed["messages"], unit) == "capsule"}
+        notes = {**{note_name(meta, unit_id): unit_id for unit_id, meta in own.items() if meta.get("retention") != "source_view"},
+                 **{key: key for key in own}}
         unknown = [unit_id for unit_id in named if unit_id not in notes]
+        named = list(dict.fromkeys(notes.get(unit_id, unit_id) for unit_id in named))
+        keep_unit_ids = None if keep_unit_ids is None else [notes.get(unit_id, unit_id) for unit_id in keep_unit_ids]
+        conflict = sorted(set(named) & set(keep_unit_ids or ()))
         if conflict or unknown:
             return _publish_tool_result(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR", text=(
                 f"keep_unit_ids and replace_note_ids both name {conflict}: a note is either kept or replaced."
                 if conflict else f"replace_note_ids names earlier notes of the observed view (inspect kind capsule); "
                 f"these are not: {unknown}.") + " Current context is unchanged."))
+    if keep_last_n is not None and keep_unit_ids is not None and fold_last_n is None:
+        return _publish_tool_result(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR", text=(
+            "keep_last_n and keep_unit_ids both say what stays raw (keep_unit_ids=[] names no step); use one. "
+            "Current context is unchanged.")))
     if fold_last_n is not None and (isinstance(fold_last_n, bool) or not isinstance(fold_last_n, int)
                                     or fold_last_n < 1 or keep_unit_ids is not None or keep_last_n is not None):
         return _publish_tool_result(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR", text=(
@@ -1254,7 +1326,9 @@ def _compact_context(ctx, keep_last_n: object = _UNSET, *, inspect: bool = False
         wish = getattr(ctx, "_max_wish", None)
     ctx._max_wish = None
     ctx._pending_compaction = {
-        "observed": observed, "working_note": working_note, "review_transfers": list(review_transfers or []),
+        "observed": observed,  # half a surrogate pair a model escaped in its note: a view that holds it cannot encode
+        "working_note": working_note.encode("utf-8", "backslashreplace").decode("utf-8"),
+        "review_transfers": list(review_transfers or []),
         "review_notes": list(review_notes or []),
         "view_address": tuple(forms),
         "expected_view_revision": observed["revision"],
@@ -1287,49 +1361,65 @@ def get_tools() -> List[ToolEntry]:
             schema={
                 "name": "compact_context",
                 "description": (
-                    'Fold older units via compact_context(working_note=..., keep_last_n=N); no selector, no fold. '
-                    'Inspect needs no note; native restore takes an empty note. No helper summarizes for you. '
-                    'Core, assignment, owner words and their Reply sources, typed owner-directed dialogue and kept tail stay whole. '
-                    'Atomic call/result pairs go to CAS before replacement; raw evidence remains retrievable. Notes stay '
-                    'unless replace_note_ids names them; restored sources and emergency records follow keep selection. '
-                    'A rewrite loses signed reasoning '
-                    "from the earliest change. Through Main folds stand first-request host rows and each clean fold's call, "
-                    'result, receipt, facts and clock unless a handed-over account or roster note arrived. A typed mark-change '
-                    'ends standing where it lands; later clean folds still stand. Replaced notes release their rows. '
-                    'Native review keeps no fold rows, ignores schema_names/review_notes/review_transfers and reports window '
-                    'evidence, serialized chars and prior input, never free tokens.'
+                    "Puts a note of mine in place of finished steps to make room: compact_context(working_note=..., "
+                    "keep_last_n=N) keeps my newest N tool turns and folds what can fold before them. Without "
+                    "keep_last_n, fold_last_n or keep_unit_ids no step folds and the note just stays. No helper "
+                    "summarizes for me. The assignment, my human's words with what they cite and messages I sent them "
+                    "stay whole; so do my earlier notes until replace_note_ids names them. Raw evidence remains "
+                    "retrievable: it is saved first. My next request is read without cache from the earliest change "
+                    "on and loses my signed reasoning after it."
                 ),
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "view_address": {"type": "array", "items": {"type": "string"}, "description": "Exact inspected memory forms (none in native review); restore_view_address: whole note; next boundary. mode:max asks Max back from a window's Low. Main: no note with selectors except fold_last_n/untold owner duties. Receipt estimates reread; later uncached input."},
-                        "inspect": {"type": "boolean", "description": "Pin view_revision; counts/tokens by kind, one page of unit IDs/eligibility, restore_checkpoint, schema names; no mutation."},
-                        "offset": {"type": "integer", "minimum": 0, "description": "Inspection page's zero-based start; next_offset has more."},
-                        "expected_view_revision": {"type": "string", "description": "Exact inspected revision; omitted binds this call's send."},
-                        "working_note": {"type": "string", "description": "Comes back into your window, signed as your note; no card or chat shows it as your words. For a future reader without sources: keep situation/purpose, who decided what and its status within those sources, scope, changes, corrections, open work; label inference and gaps, invent no detail. Later grants/cancellations supersede only their scope, not unaffected branches; proposals are not approvals; superseded restrictions do not survive scoped approval."},
-                        "keep_unit_ids": {"type": "array", "items": {"type": "string"}, "description": "Exact raw units override keep_last_n; nonempty is literal; empty folds eligible exposed units outside standing rows; no selector keeps all."},
-                        "replace_note_ids": {"type": "array", "items": {"type": "string"}, "description": "Capsule IDs this working_note replaces; new note keeps their source addresses, receipt names their first lines; an ID in keep_unit_ids is refused."},
+                        "working_note": {"type": "string", "description": (
+                            "My account of what leaves the view, kept there as my own note; no card or chat shows it "
+                            "as my words. A future reader, my later self, has it without its sources: situation and "
+                            "purpose, who decided what and its status within those sources, scope, changes, "
+                            "corrections, open work, inference and gaps labelled; I invent no detail. Within its "
+                            "scope a later grant or cancellation replaces the earlier word, an old ban included; "
+                            "unaffected branches stay as they were; a proposal is no approval.")},
+                        "keep_last_n": {"type": "integer", "description": (
+                            "My newest N tool turns stay, 0 to 20; 0 folds all that can fold. A turn is one reply of "
+                            "mine with all its calls and results. Notes and restored sources stay.")},
+                        "fold_last_n": {"type": "integer", "minimum": 1, "description": (
+                            "The reverse: my newest N foldable tool turns fold with all after the first; the older "
+                            "part and its cache stay, replaced notes aside. Not with keep_last_n or keep_unit_ids.")},
+                        "keep_unit_ids": {"type": "array", "items": {"type": "string"}, "description": (
+                            "Besides my notes only these parts stay, by unit_id from inspect; every other that can "
+                            "fold does, restored sources too.")},
+                        "replace_note_ids": {"type": "array", "items": {"type": "string"}, "description": (
+                            "Earlier notes (their fold calls may go too) or restored sources this note now covers and "
+                            "replaces, keeping their addresses; by receipt id (view:...) or inspect unit_id.")},
                         "restore_unit_refs": {"type": "array", "items": {"type": "object", "properties": {
                             "checkpoint_ref": {"type": "object"}, "unit_id": {"type": "string"}, "raw_sha256": {"type": "string"}},
-                            "required": ["checkpoint_ref", "unit_id", "raw_sha256"]},
-                            "description": "Restore sources, no protocol replay; checkpoint_ref is restore_checkpoint (emergency records list members). Main: no note alone; native: explicit working_note (empty ok); selectors need note."},
-                        "schema_names": {"type": "array", "items": {"type": "string"}, "description": "Select resident schemas in Nano; grants no permissions."},
+                            "required": ["checkpoint_ref", "unit_id", "raw_sha256"]}, "description": (
+                            "Folded parts to show again as text; nothing runs again. checkpoint_ref: "
+                            "restore_checkpoint from an earlier inspect, or in the file receipt_source names. "
+                            "Alone it needs no note.")},
+                        "inspect": {"type": "boolean", "description": (
+                            "Only list my view: its parts with unit_id, size and whether they can fold, my notes, my "
+                            "memory by room and its forms.")},
+                        "offset": {"type": "integer", "minimum": 0, "description": (
+                            "With inspect: the first row to list.")},
+                        "expected_view_revision": {"type": "string", "description": (
+                            "The view_revision this choice is about; omitted: this call's own view.")},
+                        "view_address": {"type": "array", "items": {"type": "string"}, "description": (
+                            "Forms of my resident memory that inspect lists: a part in its short form, a note whole "
+                            "again, or mode:max, my human's Max after the window chose Low.")},
+                        "schema_names": {"type": "array", "items": {"type": "string"}, "description": (
+                            "Nano: tools whose schemas stay beside the standing ones; grants nothing.")},
                         "review_notes": {"type": "array", "items": {"type": "object", "properties": {
                             "bound_decision": {"anyOf": [{"type": "object"}, {"type": "string"}]},
                             "bound_decisions": {"type": "array", "items": {"anyOf": [{"type": "object"}, {"type": "string"}]}},
                             "remark": {"type": "string"}, "reason": {"type": "string"}},
-                            "required": ["remark", "reason"], "additionalProperties": False},
-                            "description": "With working_note, observed decision_refs note a decision, a finding (decision_ref#n), closed history or ended answers as one; empty words withdraw; verdicts, contracts, open facts, gaps, stale refs stay whole."},
+                            "required": ["remark", "reason"], "additionalProperties": False}, "description": (
+                            "With working_note: short accounts of review decisions inspect lists, by its rule.")},
                         "review_transfers": {"type": "array", "items": {"type": "object", "properties": {
                             "source": {"type": "object"}, "operative_spec_sha256": {"type": "string"},
                             "decision_ids": {"type": "array", "items": {"type": "string"}}},
-                            "required": ["source", "operative_spec_sha256", "decision_ids"]},
-                            "description": "With working_note, declare attachment decisions/reasons transferred to named current plan decisions by inspected source/spec identity; completeness is not inferred; stale ones stay whole."},
-                        "keep_last_n": {
-                            "type": "integer",
-                            "description": "With working_note, no keep_unit_ids: recent tool turns kept raw (0-20; 0 folds all eligible).",
-                        },
-                        "fold_last_n": {"type": "integer", "minimum": 1, "description": "Nonblank working_note, alone: fold from Nth newest eligible tool turn (one model turn with all calls and results) on."},
+                            "required": ["source", "operative_spec_sha256", "decision_ids"]}, "description": (
+                            "With working_note: an earlier plan's attachments, by the rule inspect gives.")},
                     },
                     "required": [],
                 },

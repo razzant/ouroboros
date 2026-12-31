@@ -37,6 +37,7 @@ from ouroboros import (
 from ouroboros.store import open_store
 from ouroboros.task_results import load_task_result
 from tests._store_shared import remove_store_tree, seed_result
+from tests._workspace_git import stub_switch_target
 from tests.test_storage_free import _init_repo
 
 
@@ -288,7 +289,7 @@ def test_maintenance_job_order_and_one_promotion_run_attempts_every_member(tmp_p
         })
 
     monkeypatch.setattr("ouroboros.obligations.members", lambda *_a, **_k: candidates)
-    monkeypatch.setattr("ouroboros.child_promotion_retry.retention_memo", lambda *_a, **_k: {})
+    monkeypatch.setattr("ouroboros.child_promotion_retry.retention_memo", lambda *_a, **_k: SimpleNamespace(logged={}, observed={}))
     monkeypatch.setattr("ouroboros.child_promotion_retry.unchanged_unavailable_retry", lambda *_a, **_k: False)
     monkeypatch.setattr("ouroboros.child_promotion_retry.remember_unavailable_retry", lambda *_a, **_k: None)
     monkeypatch.setattr("ouroboros.child_promotion_retry.log_retention_change", lambda *_a, **_k: None)
@@ -299,7 +300,7 @@ def test_maintenance_job_order_and_one_promotion_run_attempts_every_member(tmp_p
 
     monkeypatch.setattr("ouroboros.child_promotion_retry._retry_pending_child_ref_promotion", fake_retry)
 
-    # A cursor an earlier body left is read by nothing: one run attempts every member, in the set's order.
+    # A cursor an earlier body left is read by nothing: one run attempts every member, equal histories in the set's order.
     cursor_file = parent / "state" / "child_ref_promotion_cursor.json"
     cursor_file.parent.mkdir(parents=True, exist_ok=True)
     cursor_file.write_text(json.dumps({"cursor": "t-a"}), encoding="utf-8")
@@ -687,7 +688,7 @@ def test_large_stream_capture_bounded_memory_and_prepare_false_no_writes(tmp_pat
     assert peak < 8 * 1024 * 1024
 
 
-def test_child_settlement_merges_container_and_store_switch_downgrade(tmp_path):
+def test_child_settlement_merges_container_and_store_switch_downgrade(tmp_path, monkeypatch):
     canonical, repo = tmp_path / "data", tmp_path / "repo"
     _init_repo(repo)
     canonical.mkdir()
@@ -721,28 +722,15 @@ def test_child_settlement_merges_container_and_store_switch_downgrade(tmp_path):
     assert tss.get_source_bytes(canonical, tid, "workspace_residual/copy-1/manifest.json") == b'{"ok":true}'
 
     # A failed container export at switch_or_reset is recorded and never refuses the switch.
-    res_err = None
-    orig_exp = tse.export_for_older_body
-    orig_needs = store_switch.switch_needs
-    orig_wake = store_switch.lacks_wake_chain_reader
-    orig_bind = store_switch.lacks_bindings_reader
-    try:
-        def _boom(*_a, **_k):
-            raise OSError("disk full")
+    def _boom(*_a, **_k):
+        raise OSError("disk full")
 
-        tse.export_for_older_body = _boom
-        store_switch.switch_needs = lambda *_a: {"facts": False, "money": False, "handles": False, "threads": False, "dialogue": False}
-        store_switch.lacks_wake_chain_reader = lambda *_a: False
-        store_switch.lacks_bindings_reader = lambda *_a: False
-        res_err = store_switch.switch_or_reset(
-            canonical, repo, target_sha=_git(repo, "rev-parse", "HEAD").strip(), target_ref="HEAD",
-            reason="test", door="ui_rollback", reset=lambda: (True, "ok"),
-        )
-    finally:
-        tse.export_for_older_body = orig_exp
-        store_switch.switch_needs = orig_needs
-        store_switch.lacks_wake_chain_reader = orig_wake
-        store_switch.lacks_bindings_reader = orig_bind
+    monkeypatch.setattr(tse, "export_for_older_body", _boom)
+    stub_switch_target(monkeypatch, {"ouroboros/task_source_store.py": None})
+    res_err = store_switch.switch_or_reset(
+        canonical, repo, target_sha=_git(repo, "rev-parse", "HEAD").strip(), target_ref="HEAD",
+        reason="test", door="ui_rollback", reset=lambda: (True, "ok"),
+    )
     assert res_err[0] is True, res_err
     sup = (canonical / "logs" / "supervisor.jsonl").read_text(encoding="utf-8")
     assert "source_containers_export_failed" in sup and "disk full" in sup
@@ -869,9 +857,7 @@ def test_backslash_branch_seat_retirement_and_custody_safety(tmp_path, monkeypat
     tss.put_source(data, "t-sw-both", "source_handles/context_checkpoints/cp.json", b'{"c":1}', category="context_checkpoints", source_id="cp1")
     tss.put_source(data, "t-sw-both", "workspace_residual/res.json", b'{"w":1}', category="workspace_residual", source_id="w1")
     store_switch.record_switch_intent(data, target_sha=head_sha, target_ref="HEAD", reason="rollback", door="ui_rollback")
-    monkeypatch.setattr(store_switch, "switch_needs", lambda *_a: {"facts": False, "money": False, "handles": True, "threads": False, "dialogue": False})
-    monkeypatch.setattr(store_switch, "lacks_wake_chain_reader", lambda *_a: False)
-    monkeypatch.setattr(store_switch, "lacks_bindings_reader", lambda *_a: False)
+    stub_switch_target(monkeypatch, {"ouroboros/evidence_packs.py": None, "ouroboros/task_source_store.py": None})
     seam_res = store_switch.run_switch_seam(data, repo_dir=repo, owner=lambda _i: (True, "ok"), restore_handles=lambda _r: {"status": "restored", "packs": 0, "handles": 0, "bytes": 0})
     assert seam_res["status"] == "switched"
     sw_dir = artifacts.task_artifacts_dir(data, "t-sw-both", create=False)
@@ -1283,8 +1269,8 @@ def test_residual_staged_assume_unchanged_and_hostile_config(tmp_path: Path, mon
     real_materialize = review_checking._materialize
     tripped = []
 
-    def _keep_during_materialize(staging, source):
-        facts = real_materialize(staging, source)
+    def _keep_during_materialize(staging, source, *watch):
+        facts = real_materialize(staging, source, *watch)
         if not tripped:
             tripped.append(True)
             res = owner_keep.set_owner_keep(data, "t-race", keep=True, source={"basis": "test"})

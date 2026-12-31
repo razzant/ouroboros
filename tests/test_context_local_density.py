@@ -131,9 +131,11 @@ def _start(env, core, task, route_fp, *, mode="nano", window=80_000, model=MODEL
                                           tool_schemas=list(tools), reasoning_effort=effort)
 
 
-def _cold_plan(tmp_path, route_fp, provider="local"):
+def _cold_plan(tmp_path, route_fp, provider="local", *, metadata=None):
     env, memory, _rooms = world(tmp_path / "world")
     task = {"type": "task", "text": "Привет, мир. " * 2_000, "id": "cold-local", "chat_id": 1}
+    if metadata is not None:
+        task["metadata"] = metadata
     core = context._capture_context_core(env, memory, task, None, None)
     return _start(env, core, task, route_fp, provider=provider)
 
@@ -231,6 +233,65 @@ def test_a_cold_local_start_counts_its_request_once_and_plans_at_that_density(ro
                           task_id="cold-local", round_idx=1)
     measured = loop._measure_round_main_fit(ctx, automatic_pass_used=False).measurement
     assert measured.measurement_basis == "fresh_route_usage" and measured.measurement_density == pytest.approx(density)
+
+
+@pytest.mark.parametrize("case", ["matched", "different-artifact", "different-port", "changed-in-slot", "withdrawn", "unruled"])
+def test_cold_nano_opening_count_respects_the_ruled_local_lead(routes, monkeypatch, tmp_path, case):
+    from ouroboros import local_model, model_concurrency, route_choice, route_rules, routing_policy
+
+    local, _remote, _foreign = routes
+    selected = [MODEL, "approved/example", MODEL]
+    route = {"model": MODEL, "use_local": True}
+    recipient = {"local": routing_policy._sha(selected)}
+    metadata = {} if case == "unruled" else {
+        route_choice.LEAD_KEY: {"source": route_rules.SOURCE, **route},
+        route_rules.APPROVAL_KEY: routing_policy._approval(route, recipient),
+    }
+    monkeypatch.setattr(routing_policy, "_settings", lambda _: {})
+    monkeypatch.setattr(routing_policy, "_lead_grant", lambda *_: None if case == "withdrawn" else recipient)
+    monkeypatch.setattr(model_concurrency, "_chosen_cap", lambda: 1)
+    counts, slot_events = [], []
+    exact = _exact(_uniform(counts))
+
+    def measure(payload, *, expected_port):
+        assert expected_port == 1 and slot_events == (["acquired"] if case == "unruled" else ["acquired", "guarded"])
+        slot_events.append("counted")
+        return exact(payload)
+
+    _instance(monkeypatch, measure)
+    manager = local_model.get_manager()
+    other = [MODEL, "previous/example", MODEL]  # same display name, different launched artifact
+    launch = {"selection": other if case in ("different-artifact", "unruled") else selected,
+              "port": 2 if case == "different-port" else 1}
+
+    def serving_artifact(*, for_routing=False):
+        # Reply-limit lookup reads the ordinary launch before the routing guard runs.
+        artifact = {"model_path": f"/synthetic/{launch['selection'][1]}/fixture.gguf", "port": launch["port"]}
+        if for_routing:
+            assert slot_events == ["acquired"]
+            slot_events.append("guarded")
+            artifact["selection"] = launch["selection"]
+        return artifact
+
+    manager.serving_artifact = serving_artifact
+    monkeypatch.setattr(local_model, "get_manager", lambda **_: manager)
+
+    def acquire(_model, queue):
+        assert queue["base_url"] == "http://127.0.0.1:1/v1"
+        slot_events.append("acquired")
+        if case == "changed-in-slot":
+            launch["selection"] = other
+        return SimpleNamespace(close=lambda: slot_events.append("closed"))
+
+    monkeypatch.setattr(model_concurrency, "_attempt_measurement_slot", acquire)
+    plan = _cold_plan(tmp_path, local, metadata=metadata)()
+    counted = case in ("matched", "unruled")
+    assert bool(plan.cold_sample) == counted
+    assert len(counts) == int(counted)
+    assert slot_events == ["acquired", *([] if case in ("withdrawn", "unruled") else ["guarded"]),
+                           *(["counted"] if counted else []), "closed"]
+    assert plan.projection("nano").calibration_ratio == pytest.approx(1.5 if counted else 1.0, abs=0.02)
+    assert plan.model == MODEL and plan.provider == "local"
 
 
 @pytest.mark.parametrize("provider,answer", [
@@ -391,15 +452,15 @@ def _cyrillic_beside_tools(counted):
 
 
 @pytest.mark.parametrize("mode", ["max", "low"])
-def test_a_max_or_low_start_on_128k_keeps_low_with_every_tool_as_the_development_branch_does(routes, monkeypatch,
-                                                                                            tmp_path, mode):
+def test_a_max_or_low_start_on_128k_stays_low_with_its_story_whether_or_not_a_count_could_open(routes, monkeypatch,
+                                                                                              tmp_path, mode):
     """Neon r35 (finding 3): a cold sample is counted on a dense uncut request (a gibberish chronicle up to what the
     start can send) and was applied as a multiplier to a folded view of another make-up (an English task and the tool
-    schemas). On a 128k window with a free slot the development branch keeps Low with 45 tools (82 009 Gemma tokens
-    under 96 000) where the count's 1.54 lowered the start to Nano with 13 and folded its memory; by the code an
-    inflated estimate could even raise ``MinimumViewUnfit`` with nothing sent. A Max or Low start takes no count
+    schemas). On a 128k window with a free slot the count's 1.54 lowered the start to Nano and folded its memory; by the
+    code an inflated estimate could even raise ``MinimumViewUnfit`` with nothing sent. A Max or Low start takes no count
     (r36b, four reviewers of four): with its slot free it plans exactly as with its slot busy, where no count could
-    ever open, which is the development branch's plan: Low, every tool, the cold estimate."""
+    ever open: Low at the cold estimate. This chronicle does not fit beside 49 definitions, so in a window this small they
+    step aside for it (``start_frames``): each note keeps its opening at least, and each tool its name."""
     from ouroboros import model_concurrency
     from ouroboros.tool_policy import initial_tool_schemas
     from ouroboros.tools.registry import ToolRegistry
@@ -425,7 +486,10 @@ def test_a_max_or_low_start_on_128k_keeps_low_with_every_tool_as_the_development
     plan = start()  # its slot free
     names = plan.start_schema_names(plan.initial_mode)
     assert not counted and plan.cold_sample is None and not _start_witnesses(tmp_path)
-    assert (plan.initial_mode, len(names)) == ("low", len(tools)) and len(tools) > 3 * len(nano)  # 51 and 13 today
+    assert (plan.initial_mode, plan.tool_frame, len(names)) == ("low", "names", len(nano)) and len(tools) > 3 * len(nano)
+    assert set(plan.projection("low").memory_facts["floor"]["steps"]) == {"F8"}  # the notes' openings, nothing below
+    prompt = _flat(plan.messages_for("low"))
+    assert all(schema["function"]["name"] in prompt for schema in tools if schema["function"]["name"] not in names)
     shown, as_there = plan.projection("low"), there.projection("low")
     assert names == there.start_schema_names("low") and shown.calibration_ratio == 1.0
     assert (shown.system_content_json, shown.user_content_json, shown.estimated_tokens) == (
@@ -694,15 +758,17 @@ def test_an_estimate_refusing_the_minimum_nano_view_by_a_little_leaves_it_to_one
     assert "[Exact task input source]" not in _flat(plan.messages_for("nano"))
 
 
-@pytest.mark.parametrize("role,switch,start", [("subagent:reader", {}, "whole"),
+@pytest.mark.parametrize("role,switch,start", [("light", {}, "whole"),
+                                               ("subagent:reader", {"enable_thinking": True}, "pointer"),
                                                ("main", {"enable_thinking": True}, "pointer")])
 def test_a_local_start_is_counted_with_the_template_switch_of_the_work_it_sends(
         routes, monkeypatch, tmp_path, role, switch, start):
     """Astra r30: since the merge of #4711 both planning counts rendered Main's switch (``enable_thinking``) for every
-    start, while a configured local API subagent's send at effort medium hands its template ``{}`` (``llm_local``). On
-    her test template, whose reasoning line adds 2 048 tokens, the planner counted 73 009 where the send's own arguments
-    give 70 963, and the work the development branch sends whole went out as its pointer (on the stock Gemma 4
-    template: 71 807 admitted where the sender's arguments give 71 809). Both counts take the role of the work sent."""
+    start, while a send without the switch hands its template ``{}`` (``llm_local``: a helper's then, a service call's
+    now, ``work_of_the_mind``). On her test template, whose reasoning line adds 2 048 tokens, the planner counted 73 009
+    where the send's own arguments give 70 963, and the work the development branch sends whole went out as its pointer
+    (on the stock Gemma 4 template: 71 807 admitted where the sender's arguments give 71 809). Both counts take the
+    role of the work sent."""
     from ouroboros.local_model_server import template_arguments
 
     _local, _remote, _foreign = routes
@@ -728,9 +794,10 @@ def test_a_local_start_is_counted_with_the_template_switch_of_the_work_it_sends(
 @pytest.mark.parametrize("restored", [False, True], ids=["fresh", "restored"])
 def test_a_fallback_rows_start_is_counted_with_its_sends_work_role_and_a_restored_one_not_at_all(
         routes, monkeypatch, tmp_path, restored):
-    """Astra r31: a Consciousness focus on a local ``fallback:0`` row. The queue record holds its facts under
+    """Astra r31: a focus on a local ``fallback:0`` row whose work sends no reasoning switch (Consciousness then, a
+    service role now: ``llm_local.work_of_the_mind``). The queue record holds its facts under
     ``metadata``, and the send resolves the fallback row's work role from that same object (``ToolContext.task_metadata``
-    through ``send_processing_options``): ``consciousness``, no reasoning switch. r31 resolved the plan's role from the
+    through ``send_processing_options``). r31 resolved the plan's role from the
     record's absent ``task_metadata`` (``main``): the count rendered Main's switch, 71 807 admitted where the send gives
     71 809 on the stock Gemma 4 template, and a later focus got the pointer where the target sends the whole task. Her
     focus was a restored one, whose route question carries the work's metadata (``owner_wait._continuation_fit_route``):
@@ -738,13 +805,13 @@ def test_a_fallback_rows_start_is_counted_with_its_sends_work_role_and_a_restore
     answered on such a row is still counted as its send goes."""
     from ouroboros.context_fit import RouteQuestion
     from ouroboros.held_notes import restored_capture
-    from ouroboros.llm_local import MAIN_WORK_ROLES, carry_template_effort
+    from ouroboros.llm_local import carry_template_effort, work_of_the_mind
     from ouroboros.local_model_server import template_arguments
     from ouroboros.model_slots import send_processing_options
 
     local, _remote, _foreign = routes
     env, core, task, _refusals, view, usable = _refused_by_its_estimate(monkeypatch, tmp_path)
-    task = {**task, "metadata": {**(task.get("metadata") or {}), "model_role": "consciousness"}}  # an ordinary record
+    task = {**task, "metadata": {**(task.get("metadata") or {}), "model_role": "light"}}  # an ordinary record
     counted, density = [], (usable + 100) / view
     under, asked = _dense_first(counted, density, density * 0.98), []
 
@@ -765,8 +832,8 @@ def test_a_fallback_rows_start_is_counted_with_its_sends_work_role_and_a_restore
                                   route_resolver=question)
     work = send_processing_options(sent_metadata, MODEL, True, "fallback:0")["work_role"]
     payload = {}
-    carry_template_effort(payload, "medium", keeps_reasoning=work in MAIN_WORK_ROLES)
-    assert work == "consciousness"
+    carry_template_effort(payload, "medium", keeps_reasoning=work_of_the_mind(work))
+    assert work == "light"
     assert asked == ([] if restored else [template_arguments(payload)] * 2)  # the cold sample and the view, or none
     assert (plan.cold_sample is None) == restored
     assert plan.projection("nano").user_content_json is None  # the whole task, as the development branch sends it

@@ -68,7 +68,6 @@ from tests.system_e2e.harness import (
     MOCK_SLUG,
     PROXY_ENV_KEYS,
     REPO_ROOT,
-    REVIEWER_SLOT_MARKER,
     SCENARIOS,
     TWO_PART_SURFACE,
     STRIPPED_PROVIDER_ENV_KEYS,
@@ -192,7 +191,7 @@ def _agent_body(text: str = "keep going", *, tools: bool = True) -> dict:
 def test_stub_classification_review_branch_beats_finalization():
     """Roast F22: the review-organ branch sits BEFORE the finalization-turn check.
 
-    A triad/scope/reviewer-slot packet that happens to QUOTE a finalization marker
+    A review packet that happens to QUOTE a finalization marker
     (review of a stopped task's transcript) must still be answered as a review."""
     from ouroboros.review_native_episode import native_episode_prompt
 
@@ -205,13 +204,8 @@ def test_stub_classification_review_branch_beats_finalization():
         {"role": "system", "content": [{"type": "text", "text": "triad pack [FINALIZE_NOW] quoted"}]},
         {"role": "user", "content": "Review the staged diff and context provided in the instructions above."},
     ]}
-    slot_body = {"messages": [
-        {"role": "system", "content": REVIEWER_SLOT_MARKER + "\nSurface: plan_review\n [OWNER_STOP]"},
-        {"role": "user", "content": "Subject: ..."},
-    ]}
     assert classify_call(two_part_body) == "two_part_review"
     assert classify_call(triad_body) == "triad_review"
-    assert classify_call(slot_body) == "reviewer_slot"
     assert classify_call({"messages": [{"role": "user", "content": "[FINALIZE_NOW] wrap up"}]}) == "finalization"
     assert classify_call({"messages": [{"role": "user", "content": "hi"}],
                           "response_format": {"type": "json_object"}}) == "safety"
@@ -245,11 +239,6 @@ def test_stub_verdicts_satisfy_the_trees_own_parsers():
     _kind, triad_message = scripted_completion(
         {"messages": [{"role": "user", "content": TRIAD_USER_MARKER}]}, 1, lambda _b: None, "x")
     assert empty_array_is_verified_clean(triad_message["content"])
-
-    _kind, slot_message = scripted_completion(
-        {"messages": [{"role": "system", "content": REVIEWER_SLOT_MARKER}]}, 1, lambda _b: None, "x")
-    verdict = json.loads(slot_message["content"])
-    assert verdict["verdict"] == "PASS" and verdict["findings"] == []
 
 
 @pytest.mark.parametrize("scripted", [False, True])

@@ -7,6 +7,7 @@ import argparse
 import json
 import subprocess
 import sys
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -22,6 +23,7 @@ from devtools.benchmarks.common.run_roots import (
     run_root,
     safe_benchmark_id,
 )
+from devtools.benchmarks.swe_bench_pro.run_records import duplicate_assignments, patch_digest, read_rows
 
 
 CAPTURE = Path(__file__).resolve().parent / "capture_patch.sh"
@@ -29,7 +31,11 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 
 
 def _rows(path: Path) -> list[dict[str, Any]]:
-    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    rows = read_rows(path)
+    ids = [str(row.get("instance_id") or "").strip() for row in rows]
+    if twice := duplicate_assignments(ids):
+        raise ValueError(f"duplicate assignment: {twice[0]}")
+    return rows
 
 
 def _capture_patch(repo_dir: Path, base_commit: str, out_path: Path) -> str:
@@ -43,7 +49,7 @@ def _capture_patch(repo_dir: Path, base_commit: str, out_path: Path) -> str:
     )
     if proc.returncode != 0:
         raise RuntimeError(f"capture_patch.sh failed for {repo_dir}: {proc.stderr or proc.stdout}")
-    patch = out_path.read_text(encoding="utf-8", errors="replace")
+    patch = out_path.read_bytes().decode("utf-8", "replace")
     if not patch.strip():
         raise RuntimeError(f"capture_patch.sh produced an empty patch for {repo_dir}")
     return patch
@@ -140,6 +146,8 @@ def main() -> int:
     )
     patch_dir = Path(args.patch_dir).expanduser() if args.patch_dir else run_root("swe_bench_pro") / "patches"
     assert_outside_repo(patch_dir, REPO_ROOT)  # `_capture_patch` creates it when it writes
+    if any(path.exists() for path in (output, errors_output, ledger_output, manifest_output)):
+        parser.error("a capture output already exists; name new output files")
     predictions: list[dict[str, str]] = []
     errors: list[dict[str, Any]] = []
     ledger_rows: list[dict[str, Any]] = []
@@ -193,7 +201,8 @@ def main() -> int:
                 base_commit = str(item.get("base_commit") or "").strip()
                 if not instance_id or not repo_dir.is_dir() or not base_commit:
                     raise RuntimeError("each row must include instance_id, repo_dir/workspace_root, and base_commit")
-                patch_out = patch_dir / f"{safe_instance_id}.diff"
+                attempt_id = uuid.uuid4().hex
+                patch_out = patch_dir / f"{safe_instance_id}-{attempt_id}.diff"
                 patch_path = str(patch_out)
                 patch = _capture_patch(repo_dir, base_commit, patch_out)
             except Exception as exc:
@@ -235,7 +244,10 @@ def main() -> int:
                     prediction_written=True,
                     official_eval_status="pending",
                     output_paths={"prediction_jsonl": str(output), "patch": patch_path},
-                    details={"patch_bytes": len(patch.encode("utf-8", errors="replace"))},
+                    details={"attempt_id": attempt_id, "patch": patch_digest(patch),
+                             "patch_bytes": len(patch.encode("utf-8", errors="replace")),
+                             "model_name_or_path": args.model_name, "base_commit": base_commit,
+                             "source": "prepared_workspace_capture"},
                 )
             )
         if first_error is not None and not args.continue_on_error:

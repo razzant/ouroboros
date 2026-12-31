@@ -151,6 +151,28 @@ def test_exact_pause_event_without_durable_row_is_refused(tmp_path, monkeypatch)
     assert "ghost" in workers.RUNNING  # nothing moved without a record
 
 
+def test_a_pause_leaves_the_slot_of_a_worker_that_died_after_it_to_the_reaper(tmp_path, monkeypatch):
+    """The process ended right after it sent its pause, and the health look reserved its slot first. Let go here as well,
+    the slot had no owner left: the reaper's job knows it by its task, and nobody replaced the process."""
+    from ouroboros import budget_pause
+    from supervisor import worker_health
+    from supervisor.events import _handle_budget_pause
+
+    queue, _state, workers = _install_queue(tmp_path, monkeypatch)
+    ctx, _limit, pause = _pause(tmp_path, monkeypatch, scope="root")
+    budget_pause.end_dispatch_fence(ctx.task_id)
+    task = {"id": ctx.task_id, "type": "task", "chat_id": 3, "root_task_id": ctx.task_id, "_attempt": 1}
+    worker = SimpleNamespace(busy_task_id=ctx.task_id, reaping=True, proc=SimpleNamespace(is_alive=lambda: False))
+    meta = workers.RUNNING[ctx.task_id] = {"task": task, "worker_id": 0, "attempt": 1}
+    workers.WORKERS[0] = worker
+    job = {"worker": worker, "worker_id": 0, "task_id": ctx.task_id, "meta": meta, "task": dict(task), "attempt": 1,
+           "drive_root": str(workers.DRIVE_ROOT)}
+    _handle_budget_pause({**budget_pause.pause_event(task, pause), "worker_id": 0},
+                         _supervisor_ctx(tmp_path, workers, queue, [], []))
+    assert workers.RUNNING == {} and workers.PENDING[0]["id"] == ctx.task_id
+    assert worker.busy_task_id == ctx.task_id and worker_health._ending_left_the_dead_slot(job)
+
+
 def test_worker_death_during_pausing_completes_the_park_not_a_retry(tmp_path, monkeypatch):
     from ouroboros import budget_pause
     from supervisor import worker_health
@@ -1014,7 +1036,7 @@ def test_resume_consumes_grant_restores_cognition_and_never_reexecutes(tmp_path,
     # delegated run at Resume time, so the pause row's stale "run-1" must NOT resurface.
     assert "Delegated runs this task holds (re-observed at this Resume):\n- none" in notice
     assert "run-1" not in notice
-    assert "never start a second writer" in notice
+    assert "never start a second writer" not in notice, "nothing runs, so there is no writer to keep clear of"
     fresh = budget_pause.budget_pause_row(tmp_path, "loop-1")["external_runs"]
     assert fresh["custody_read"] == "ok" and fresh["runs"] == []
     consumed = budget_pause.budget_pause_row(tmp_path, "loop-1")
@@ -1053,8 +1075,8 @@ def test_resume_labels_a_pause_time_run_list_as_not_re_observed(tmp_path, monkey
                                    budget_remaining_usd=5.0)
     notice = messages[-1]["content"]
     assert "(as recorded at the pause, NOT re-observed)" in notice
-    assert "run-1: stop_requested" in notice
-    assert "never start a second writer" in notice
+    assert ("run-1: stop_requested (stop outcome: requested); it may still be running; never start a second writer over it"
+            in notice)
 
 
 def test_load_refuses_foreign_or_missing_grant(tmp_path, monkeypatch):

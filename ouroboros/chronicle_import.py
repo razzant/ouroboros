@@ -22,12 +22,11 @@ row carries lineage yet, the epoch is the chain end: nothing proves that the row
 already written came from a version that recorded a child's lineage, so their
 outgoing rows are attributed by task results, never assumed to be my own words.
 
-Once an activation exists the import is a no-op: the legacy files are not read again,
-so a later change to them writes neither a record nor a copy. A busy
-``.consolidation.lock`` (another importer, or the old writer of a process still
-running an earlier version during an update) answers ``import_pending``; nothing
-is lost and the next caller imports. Each memory tool activates first and waits
-for a busy lock (``wait=True``), so it never reads or writes before the import.
+Once activated, the importer leaves the legacy files alone. Later changes add neither
+a record nor a copy. Another importer or an older writer may hold ``.consolidation.lock``.
+Outside Live, ``memory_mark`` and ``chronicle_write`` retry a busy probe (``import_pending``)
+within the call's shared wait. Live and reads that need activation use ``wait=True`` to
+wait on the lock itself. A failed lock operation refuses the import.
 
 A **transfer** brings words written elsewhere (another installation's or agent's biography)
 into this chronicle as ``legacy`` records, with no tool, table or model call of its own: an
@@ -166,7 +165,7 @@ def legacy_frontier(store: Any) -> Dict[str, Any]:
         return read_frontier()
 
 
-def row_lineage(root: Any) -> Dict[str, Any]:
+def row_lineage(root: Any, *, store: Optional[ChronicleStore] = None) -> Dict[str, Any]:
     """``row_author`` keywords for one pass: the places' current owner accounts (read once, absent
     when unreadable) and, from the activation receipt, its lineage epoch (a data fact) and a strict
     task-result lookup — none before activation, nor where the chain was empty then; a reader never
@@ -179,7 +178,7 @@ def row_lineage(root: Any) -> Dict[str, Any]:
         keywords: Dict[str, Any] = {"owner_accounts": place_owner_accounts(root)}
     except PlaceError:
         keywords = {}
-    store = ChronicleStore(root)
+    store = store or ChronicleStore(root)
     receipt = (store.activation() if store.log_path.exists() else None) or {}
     epoch = (receipt.get("metadata") or {}).get("lineage_epoch")
     if not isinstance(epoch, dict) or type(epoch.get("pos")) is not int:
@@ -193,8 +192,8 @@ def ensure_activated(store: Any, *, wait: bool = False) -> Dict[str, Any]:
     Returns the receipt, ``{"kind": "import_pending", ...}`` while the legacy lock is
     held elsewhere, or ``{"kind": "import_refused", ...}`` with the store's typed refusal.
     ``wait=True`` blocks on a busy lock until the other importer finishes, then finds
-    its receipt (or imports when it left none); ``import_pending`` then means only that
-    the wait itself failed. A caller that must not act before the import uses it.
+    its receipt (or imports when it left none). A writer with a bounded wait uses
+    the nonblocking form and waits only on actual lock contention.
     """
     active = store.activation()
     if active:
@@ -206,8 +205,10 @@ def ensure_activated(store: Any, *, wait: bool = False) -> Dict[str, Any]:
     try:
         try:
             (file_lock_exclusive if wait else file_lock_exclusive_nb)(fd)
-        except OSError:
+        except BlockingIOError:
             return {"kind": "import_pending", "reason": "legacy_memory_lock_busy"}
+        except OSError as exc:
+            return {"kind": "import_refused", "reason": "legacy_memory_lock_failed", "detail": str(exc)}
         try:
             from ouroboros.store import StoreMigrating, StoreError
             try:
@@ -324,7 +325,8 @@ def _import(store: Any) -> Dict[str, Any]:
     if not result.ok:
         return {"kind": "import_refused", "reason": result.reason, "detail": result.detail,
                 "conflict_ids": list(result.conflict_ids)}
-    return store.activation()
+    # The activation is the transaction's last record. The stored receipt omits its index sequence.
+    return {key: value for key, value in result.record.items() if key != "sequence"}
 
 
 # --- sources ---------------------------------------------------------------------------------------

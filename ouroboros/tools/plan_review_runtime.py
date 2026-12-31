@@ -206,6 +206,7 @@ async def run_plan_review_slots(
     rest themselves. Returns one raw row per slot, in slot order, carrying the id
     the substrate RAN under, its route, text/error, refs, usage and the
     ``host_file_read_attestation`` fact."""
+    from ouroboros.delegate_registration_policy import current_operator_review_root, operator_review_scope
     from ouroboros.review_substrate import ReviewRequest, run_review_request
     from ouroboros.model_wait import copy_wait_context
     from ouroboros.tools.plan_packet import plan_user_stable_len
@@ -238,13 +239,14 @@ async def run_plan_review_slots(
     )
     loop = asyncio.get_running_loop()
     wait_context = copy_wait_context()
+    operator_root = current_operator_review_root()
     parent_usage = current_usage_scope() or UsageScope()
     operations = dict(reserved_operations or {})
 
     def run():
         # Carry the admitted root wallet and live wait owner, but no parent
         # Main physical capture/context into the reviewer's separate attempts.
-        with usage_scope(parent_usage):
+        with usage_scope(parent_usage), operator_review_scope(operator_root):
             return run_review_request(
                 request, slots=list(slots), drive_root=pathlib.Path(ctx.drive_root),
                 llm=LLMClient(), usage_ctx=ctx, reserved_operations=operations,
@@ -299,16 +301,18 @@ def _reserved_address_only(ask: Mapping[str, Any], seat: Mapping[str, Any]) -> b
 
 
 def collect_plan_participant(root: pathlib.Path, task_id: str, ask: Mapping[str, Any], participant: Mapping[str, Any],
-                             *, usage_ctx: Any, unattended: bool = False, on_external_pending=None,
-                             decide_claim: bool = False) -> tuple[Optional[Dict[str, Any]], Mapping[str, Any]]:
+                             *, usage_ctx: Any, unattended: bool = False, on_external_pending=None, decide_claim: bool = False,
+                             stop: Any = None, silent: Optional[dict] = None) -> tuple[Optional[Dict[str, Any]], Mapping[str, Any]]:
     """Return the observation and the exact seat used to read it, including any checkpoint refresh.
-    An unreadable call leaves this seat owed, not its siblings; `StoreBusy` asks for another pass."""
+    An unreadable call leaves this seat owed, not its siblings; `StoreBusy` asks for another pass.
+    The pass's ``stop`` and ``silent`` reach the seat's own reader."""
     from types import SimpleNamespace
 
     from ouroboros import plan_record
     from ouroboros.review_execution import ReviewRouteKind
     from ouroboros.review_operation import collect_recorded_review_actor, controller_state
     from ouroboros.review_records import actor_held_before_send
+    from ouroboros.review_session_usage import pending_run_reference
 
     seat_id = str(participant.get("seat_id") or "")
     if _missing_plan_checkpoint(participant):
@@ -352,7 +356,8 @@ def collect_plan_participant(root: pathlib.Path, task_id: str, ask: Mapping[str,
             decide_claim = opted_in(saved) and not first_handoff(saved)
         actor = collect_recorded_review_actor(root, task_id=task_id, surface="plan_review", row=row,
                                               retry_key=str(ask.get("retry_key") or ""), usage_ctx=usage_ctx,
-                                              unattended=unattended, decide_claim=decide_claim, raise_source_busy=True)
+                                              unattended=unattended, decide_claim=decide_claim, raise_source_busy=True,
+                                              stop=stop, silent=silent)
     except PLAN_CALL_READ_ERRORS as exc:
         raise_review_read_contention(exc)
         actor = asdict(unread_outcome_actor(slot, str(participant["operation_id"]), row, exc))
@@ -376,7 +381,15 @@ def collect_plan_participant(root: pathlib.Path, task_id: str, ask: Mapping[str,
         if ((participant.get("room_delivery") or {}).get("conversation_inline_rows")
                 and _actor_prompt_paged(usage, slot_is_session(slot))):
             delivery["prompt_paged"] = True
-        if (run := str(usage.get("delegated_run_id") or "")) and run != str(participant.get("delegated_run_id") or ""):
+        run = str(usage.get("delegated_run_id") or "")
+        if run and not plan_record.observes_bound_run(participant, run):
+            return None, participant
+        if run and isinstance(usage.get("cost_final"), bool):
+            # A terminal observation can price the seat before the final text reads.
+            if not pending_run_reference(participant, actor, ask.get("retry_key")):
+                return None, participant
+            delivery.update(delegated_run_id=run, **_plan_cost_observation(_plan_row_from_actor(actor, slot)))
+        elif run and not participant.get("delegated_run_id"):
             delivery["delegated_run_id"] = run
         elif usage.get("engine_claim") == "unknown" and actor.get("error"):
             delivery["error"] = actor["error"]
@@ -423,7 +436,7 @@ def _plan_row_from_actor(actor: Dict[str, Any], slot: Any) -> dict:
     route = "agent_session" if session else "api_chat"
     request_model = str(getattr(slot, "model", "") or actor.get("model") or "")
     sent = api_review_dispatch_evidence(usage, operation_state=actor.get("operation_state") or "")
-    observed = None if sent is False else {
+    observed = {"source": actor.get("operation_state")} if sent is False else {
         "route": route, "provider": usage.get("provider"),
         "physical_dispatch_observed": sent is True or bool(usage.get("delegated_run_id") or api_reply_model(usage)),
     }
@@ -477,6 +490,7 @@ def _plan_row_from_actor(actor: Dict[str, Any], slot: Any) -> dict:
         "tokens_in": usage.get("prompt_tokens", 0),
         "tokens_out": usage.get("completion_tokens", 0),
         "cost": cash["cost_usd"], "cost_kind": cash["cost_kind"], "cost_incomplete": incomplete,
+        **({"cost_unread": True} if usage.get("cost_unread") else {}),
         # Presentation-only receipt from the actor's RETURNED usage. Requested
         # slot route/model, money, profile and raw telemetry never enter it.
         "executions": review_executions_from_actor_usage([actor]),
@@ -582,6 +596,12 @@ _PARTICIPANT_RECEIPT_KEYS = ("applied_profile", "profile_continuity_receipt", "a
                              "review_turn_id", "review_thread_receipt")
 
 
+def _plan_cost_observation(row: Mapping[str, Any]) -> dict:
+    """A failed bill read supersedes an earlier price, whether or not the answer has arrived."""
+    return {"cost": row.get("cost"), "cost_incomplete": row.get("cost_incomplete") is True,
+            **{key: row[key] for key in ("cost_kind", "cost_unread") if key in row}}
+
+
 def plan_participant_observation(row: Mapping[str, Any]) -> Dict[str, Any]:
     """Project the actor's receipts, or a pending read gap with only the facts it observed."""
     if row.get("delivery_only"):
@@ -591,14 +611,14 @@ def plan_participant_observation(row: Mapping[str, Any]) -> Dict[str, Any]:
         return {**{key: row[key] for key in ("operation_id", "operation_state", "late_result_pending", "error", "failure_code")},
                 "status": "pending", "unresolved": True}
     return {
-        "model": str(row.get("model") or ""), "cost": row.get("cost"), "cost_incomplete": row.get("cost_incomplete") is True,
+        "model": str(row.get("model") or ""), **_plan_cost_observation(row),
         "error": str(row.get("error") or ""), "failure_code": str(row.get("failure_code") or ""),
         "reset_at": str(row.get("reset_at") or ""), "review_thread_id": str(row.get("review_thread_id") or ""),
         "prompt_ref": row.get("prompt_ref") or {}, "response_ref": row.get("response_ref") or {},
         **({"held_before_send": True} if row.get("held_before_send") is True else {}),
         **{k: v for k, v in plan_row_typed_facts(dict(row)).items() if k in _PARTICIPANT_FACT_KEYS},
         **{k: row[k] for k in _PARTICIPANT_RECEIPT_KEYS if row.get(k)},
-        **{k: row[k] for k in ("reported_model", "resolved_model", "executions", "cost_kind") if k in row},
+        **{k: row[k] for k in ("reported_model", "resolved_model", "executions") if k in row},
         **({"review_controller": dict(row["review_controller"])} if isinstance(row.get("review_controller"), dict) and row["review_controller"] else {}),
         "earlier_report": row.get("earlier_report") or "", "earlier_report_gap": row.get("earlier_report_gap") or "",
     }
@@ -824,6 +844,15 @@ def effective_plan_slots(slots: list) -> list:
     return [apply_review_model_override(slot, waiter.overrides) for slot in slots] if waiter else list(slots)
 
 
+def packet_input_limits(slots: list) -> dict:
+    """Each packet row's calibrated input cap in tokens, by seat (Capability Evidence windows)."""
+    from ouroboros.tools.review_synthesis import per_slot_input_token_limits
+
+    packets = [slot for slot in slots if not slot_retrieves(slot)]
+    return per_slot_input_token_limits([str(getattr(slot, "model", "") or "") for slot in packets],
+                                       output_reserve=PLAN_REVIEW_MAX_TOKENS, tokenizer_margin=155_000, slots=packets)
+
+
 def plan_slot_fit(slots: list, *, prompt_chars: int, slot_prompt_chars: Optional[dict] = None,
                   packet_sizing: Optional[dict] = None) -> tuple[list, list[dict]]:
     """``(callable_slots, oversize_rows)`` for one ask fanned across mixed-window slots —
@@ -832,7 +861,6 @@ def plan_slot_fit(slots: list, *, prompt_chars: int, slot_prompt_chars: Optional
     each participant's estimated tokens. An excluded slot is a typed `preflight_oversize`
     row (ok=False, $0) so it is REPORTED as not participating; an ask nobody can take is
     the caller's typed refusal (``PLAN_ASK_NOTHING_SENDABLE``)."""
-    from ouroboros.tools.review_synthesis import per_slot_input_token_limits
     slots = effective_plan_slots(slots)
 
     # Only api_chat rows are sized: a RETRIEVING (agent_session) row's model id is an opaque
@@ -850,9 +878,7 @@ def plan_slot_fit(slots: list, *, prompt_chars: int, slot_prompt_chars: Optional
             limits[str(slot.slot_id)] = limit
         else:
             unread.append(slot)
-    limits.update(per_slot_input_token_limits(
-        [str(getattr(slot, "model", "") or "") for slot in unread], output_reserve=PLAN_REVIEW_MAX_TOKENS,
-        tokenizer_margin=155_000, slots=unread))
+    limits.update(packet_input_limits(unread))
     callable_slots, oversize = [], []
     for slot in slots:
         estimated = max(1, (int((slot_prompt_chars or {}).get(str(slot.slot_id), prompt_chars)) + 3) // 4)

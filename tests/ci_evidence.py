@@ -13,8 +13,9 @@ its first session's projection where it was; each retry round has its own in
 
 `durations` turns one run's projections into the weight table the next runs shard
 by (tests/default_lane.py, tests/browser_lane.py); `run-verdict` lists every flaky,
-accepted, failed and never-run test of a run, completely. Both, and the readers of a
-verdict and of a session's export, live in the stdlib module tests/ci_verdicts.py.
+accepted, failed and never-run test of a run and each planned pass that left no verdict.
+Both, and the readers of a verdict and of a session's export, live in the stdlib module
+tests/ci_verdicts.py.
 """
 from __future__ import annotations
 
@@ -39,7 +40,7 @@ if str(Path(__file__).resolve().parents[1]) not in sys.path:
 from tests.ci_verdicts import (  # noqa: E402 -- stdlib only, as everything above `import pytest` below
     DURATIONS_ENV, PHASES as _PHASES, ROUND_DIR as _ROUND_DIR, SECTIONS as _SECTIONS, SESSION_UNAVAILABLE,
     TEST_DURATIONS_ENV,
-    attempt_text as _attempt, case_key, cell as _cell, durations_command, error_text as _error,
+    attempt_text as _attempt, cell as _cell, durations_command, error_text as _error,
     expected_failures as _expected_failures, final as _final, journal_projection as _journal_projection,
     journal_rows as _journal_rows, record_session_durations, run_verdict_command, system_of as _system,
     valid as _valid, verdict_counts as _verdict_counts, verdict_file as _verdict_file,
@@ -593,6 +594,11 @@ def _main(argv=None) -> int:
         verdicts.add_argument(flag, type=Path, required=True)
     verdicts.add_argument("--required-lanes", nargs="*", default=[], metavar="PATTERN",
                           help="Label patterns (fnmatch) that must each have a verdict")
+    for flag in ("--run-id", "--sha", "--scope", "--legs", "--persist"):
+        verdicts.add_argument(flag, default="", help="The run's plan: tests/ci_verdicts.py `planned_passes`")
+    verdicts.add_argument("--run-attempt", default="", help="The summary job's GitHub workflow attempt")
+    verdicts.add_argument("--download", action="append", default=[], metavar="NAME=OUTCOME",
+                          help="An evidence download step's outcome; one that did not succeed is disclosed")
     argv = sys.argv[1:] if argv is None else list(argv)
     try:
         args = parser.parse_args(argv)
@@ -687,9 +693,6 @@ def pytest_configure(config):
         config.pluginmanager.register(_Results(config), "ci_safe_results")
     elif getattr(config.option, "ci_listed", None):
         raise pytest.UsageError("--ci-listed needs --ci-evidence-dir: the ids it finds no test for are exported there")
-    # The original controller owns the key and destination, not any pytest it starts.
-    os.environ.pop("OUROBOROS_PRECOMMIT_SESSION_DIR", None)
-    os.environ.pop("OUROBOROS_PRECOMMIT_CASE_SALT", None)
 
 
 @pytest.hookimpl(optionalhook=True)
@@ -764,18 +767,8 @@ class _Results:
         self.durations = os.environ.get(TEST_DURATIONS_ENV, "")  # the owner's table; the env is dropped at collection
         self.secrets = tuple(os.environ[key] for key in MASKED_SECRET_SETTING_KEYS if os.environ.get(key))
         self.safe_text = {}
-        directory = os.environ.get("OUROBOROS_PRECOMMIT_SESSION_DIR")
-        # Only the exact outer pytest pass may emit local attempt facts, not nested pytest or CI.
-        self.case_salt = b""
-        if directory and output_dir(config) == Path(directory):
-            raw_salt = os.environ.get("OUROBOROS_PRECOMMIT_CASE_SALT", "")
-            try:
-                self.case_salt = bytes.fromhex(raw_salt) if len(raw_salt) == 32 else b""
-            except ValueError:
-                pass  # Incomplete local evidence cannot fail pytest.
         self.started_at = monotonic()
         self.journal = None
-        self.started_workers, self.finished_workers = set(), set()
         self.lanes = {}  # Lane blocks an xdist worker handed over at collection.
         self.listed, self.unmatched = None, None  # `--ci-listed`: the ids, then those no collected test matched
         self.unsettled = []  # with `--ci-listed`: the collectors that did not collect, as the projection spells them
@@ -858,8 +851,6 @@ class _Results:
             # A parametrized nodeid can carry a secret: every value is redacted before its first write.
             row = {"event": event, "nodeid": nodeid,
                    "elapsed_seconds": monotonic() - self.started_at, **facts}
-            if self.case_salt and event in ("report", "start", "finish"):
-                row["case_key"] = case_key(nodeid, self.case_salt)
             for key, value in row.items():
                 if isinstance(value, str):  # Only approved numeric timing facts bypass redaction.
                     row[key] = self._public(value)
@@ -951,27 +942,6 @@ class _Results:
     def pytest_runtest_logfinish(self, nodeid):
         self._event("finish", nodeid)
 
-    @pytest.hookimpl(optionalhook=True)
-    def pytest_configure_node(self, node):
-        if self.case_salt:
-            self.started_workers.add(node.gateway.id)
-
-    @pytest.hookimpl(optionalhook=True)
-    def pytest_testnodedown(self, node, error):
-        worker_status = (getattr(node, "workeroutput", None) or {}).get("exitstatus")
-        if self.case_salt and error is None and worker_status in (0, 1, 5):
-            self.finished_workers.add(node.gateway.id)
-
-    def _close_start_coverage(self, session):
-        # xdist forwards starts/finishes to this controller. A clean controller's
-        # EOF does not cover a worker that never delivered its own terminal event.
-        if (self.case_salt and self.journal is not None and session.exitstatus in (0, 1, 5)
-                and self.started_workers == self.finished_workers):
-            try:
-                self._write_journal({"event": "starts_complete", "session": self.config._ci_evidence_session})
-            except Exception as error:
-                self._journal_off(error)
-
     @pytest.hookimpl(hookwrapper=True)
     def pytest_runtest_makereport(self, item, call):
         outcome = yield
@@ -1049,13 +1019,11 @@ class _Results:
             row["worker"] = cause["worker"] = getattr(getattr(getattr(report, "node", None), "gateway", None), "id", "")
         seconds = _timeout_callback(output_dir(self.config), report) if crashed else None
         if seconds is not None:  # A fact about this test only; the worker's end stays unexplained beyond it.
-            row["timeout_callback_seconds"] = cause["timeout_callback_seconds"] = seconds
+            row["timeout_callback_seconds"] = cause["timeout_callback_seconds"] = report.ci_timeout_callback = seconds
             reporter = self.config.pluginmanager.get_plugin("terminalreporter")
             if reporter is not None:  # For readers, on its own line after xdist's "F"; this row is the record.
                 reporter.write_line(f"\n[{report.node.gateway.id}] pytest-timeout callback invoked ({seconds:g}s) "
                                     f"while running {report.nodeid!r}; worker subsequently lost")
-        if self.case_salt:
-            row["case_key"] = case_key(report.nodeid, self.case_salt)
         self.reports.append(row)
         self._event("report", row["nodeid"], phase=row["phase"], outcome=row["outcome"],
                     error_type=row["error_type"], duration_seconds=row["duration_seconds"],
@@ -1082,8 +1050,6 @@ class _Results:
     def pytest_collectreport(self, report):
         if report.failed:
             self.collection_failures.append({"nodeid": report.nodeid, "outcome": "failed"})
-            if self.case_salt:
-                self._event("collection_error", report.nodeid)
         elif report.skipped:
             self.collection_skips.append(report.nodeid)
         if not report.passed and self.listed is not None:  # reported before the items reach modifyitems
@@ -1095,7 +1061,6 @@ class _Results:
         if hasattr(self.config, "workerinput"):
             return  # xdist's controller receives the worker reports.
         try:
-            self._close_start_coverage(session)
             if not self._can_export:
                 return  # Do not replace a previous export we could not retain.
             facts = {
@@ -1114,9 +1079,6 @@ class _Results:
             facts.update({**self.lanes, **_lanes(self.config)})
             if self.selected_nodeids is not None:  # an xdist controller collects nothing: its selection stays unknown
                 facts["selected_nodeids"] = self.selected_nodeids
-                if self.case_salt:
-                    facts["precommit_assignment"] = [
-                        [case_key(node, self.case_salt), node] for node in self.selected_nodeids]
             if self.unmatched is not None:  # this process collected (never an xdist controller)
                 facts["listed"] = {"unmatched": self.unmatched}
             crash = getattr(self.config, "_ouroboros_worker_crash", None)

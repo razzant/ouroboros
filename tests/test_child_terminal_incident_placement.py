@@ -7,18 +7,13 @@ it reaches the stored chat row, history replay, the live frame and the owed
 outbox row through the plumbing every other card row already uses.
 """
 
-from tests import _dialogue as dialogue_test
-
 import asyncio
 import json
-from collections import deque
-from types import SimpleNamespace
 
 import pytest
 
-from ouroboros.gateway.history import make_chat_history_endpoint
-from ouroboros.utils import append_jsonl
-from supervisor import events_chat_delivery as delivery, message_bus
+from ouroboros.memory_inventory import terminal_status
+from supervisor import events_chat_delivery as delivery
 from supervisor.terminal_delivery import (
     delivery_id_for,
     pending_deliveries,
@@ -26,18 +21,19 @@ from supervisor.terminal_delivery import (
     register_pending_delivery,
     replay_pending_deliveries,
 )
+from tests import _dialogue as dialogue_test
 from tests._store_shared import seed_result
-
-
-RAW = "RAW INTERMEDIATE OUTPUT " * 40
-SALVAGE_ENGLISH = (
-    "⚠️ A model-provider outage stopped this task before Ouroboros produced "
-    "a complete answer. The full intermediate output and technical details are preserved in the task details."
+from tests._terminal_incident import (
+    CHILD_TASK,
+    LINEAGE,
+    RAW,
+    SALVAGE_ENGLISH,
+    SALVAGE_NOTICE,
+    _replayed_rows,
+    _wire,
+    _worker_final,
 )
-SALVAGE_NOTICE = {"code": "host_salvage", "template": SALVAGE_ENGLISH, "values": {}}
-LINEAGE = {"delegation_role": "subagent", "parent_task_id": "root-1", "root_task_id": "root-1",
-           "subagent_role": "researcher"}
-CHILD_TASK = {"id": "kid-1", "chat_id": 1, **LINEAGE}
+
 ROW_ID = delivery_id_for("kid-1", RAW) + ":terminal_incident"
 
 
@@ -84,45 +80,9 @@ def test_only_the_salvage_receipt_of_a_subagent_is_placed(origin):
     assert "system_type" not in event
 
 
-def _wire(tmp_path, monkeypatch):
-    bridge = message_bus.LocalChatBridge({})
-    frames, published = [], []
-    bridge._broadcast_fn = frames.append
-    monkeypatch.setattr(message_bus, "DATA_DIR", tmp_path)
-    monkeypatch.setattr(message_bus, "get_bridge", lambda: bridge)
-    monkeypatch.setattr(message_bus, "load_state", lambda: {"owner_id": 7})
-    monkeypatch.setattr(message_bus, "publish_event", lambda _topic, event: published.append(dict(event)))
-    monkeypatch.setattr(delivery, "_DELIVERED_MESSAGE_IDS", deque(maxlen=256))
-    host = SimpleNamespace(DRIVE_ROOT=tmp_path, RUNNING={}, append_jsonl=append_jsonl,
-                           send_with_budget=message_bus.send_with_budget)
-    return host, frames, published
-
-
 def _stored_rows(tmp_path):
     lines = dialogue_test.log_text(tmp_path / "logs" / "chat.jsonl").splitlines()
     return [json.loads(line) for line in lines]
-
-
-def _replayed_rows(tmp_path):
-    response = asyncio.run(
-        make_chat_history_endpoint(tmp_path)(SimpleNamespace(query_params={"chat_id": "1"}))
-    )
-    return json.loads(response.body)["messages"]
-
-
-def _worker_final(tmp_path, task, *, origin="host_salvage", text=RAW, **usage):
-    """The worker's own terminal frame, as ``emit_task_results`` builds it."""
-    from ouroboros.subagent_messages import subagent_message_meta
-    from ouroboros.task_finalization import prepare_terminal_send_event
-
-    send_event = {"type": "send_message", "chat_id": task["chat_id"], "text": text, "log_text": text,
-                  "format": "markdown", "task_id": task["id"], "ts": "2026-09-20T00:00:00Z"}
-    meta = subagent_message_meta(task, task_id=task["id"])
-    if meta:
-        send_event["progress_meta"] = dict(meta)
-    return prepare_terminal_send_event(
-        tmp_path, task, text, {"terminal_origin": origin, **usage}, send_event, presence=False,
-    )
 
 
 def test_placement_reaches_the_stored_row_history_the_live_frame_and_the_skill_event(tmp_path, monkeypatch):
@@ -169,6 +129,32 @@ def test_placement_reaches_the_stored_row_history_the_live_frame_and_the_skill_e
     assert localized["notice"]["line"] == translated and localized["text"] == SALVAGE_ENGLISH
 
 
+@pytest.mark.parametrize(("task", "origin", "own"), [
+    (CHILD_TASK, "model_final", True), (CHILD_TASK, "host_notice", False), (CHILD_TASK, "host_salvage", False),
+    (CHILD_TASK, "", False), ({"id": "root-1", "chat_id": 1}, "model_final", False),
+], ids=["child", "host-notice", "host-salvage", "no-origin", "root"])
+def test_only_a_childs_own_final_says_so_live_stored_and_on_replay(tmp_path, monkeypatch, task, origin, own):
+    """The origin makes the row the report an ending's notice may name (#1698); host words, a final whose author is not
+    recorded and a root's answer stay as they were, and the custody fact split off an answer is the host's own row.
+    An attempt the host ends later says so on that row, and the words keep their author."""
+    host, frames, _published = _wire(tmp_path, monkeypatch)
+    event = _worker_final(tmp_path, task, origin=origin, text="Found it.")
+    delivery._handle_send_message({**event, "terminal_custody_notice": "Open delegated execution: run-x."}, host)
+
+    live = [frame for frame in frames if frame.get("type") == "chat"]
+    for rows in (live, _stored_rows(tmp_path), _replayed_rows(tmp_path)):
+        assert [row.get("terminal_origin") for row in rows] == (["model_final", None] if own else [None, None])
+        assert (rows[0].get("system_type") or rows[0].get("type")) != "custody_notice"
+    assert [row.get("delivery_id") for row in _replayed_rows(tmp_path)] == [event["delivery_id"] if own else None, None]
+    if own:
+        report = _stored_rows(tmp_path)[0]
+        unmarked = {key: value for key, value in report.items() if key != "terminal_origin"}
+        assert terminal_status(report) is terminal_status(unmarked) is None, "memory reads the row as it did without the mark"
+        seed_result(tmp_path, task["id"], {**LINEAGE, "chat_id": 1, "status": "failed", "terminal_origin": "host_notice"})
+        ended = _replayed_rows(tmp_path)[0]
+        assert (ended["task_terminal_status"], ended["terminal_origin"]) == ("failed", "model_final")
+
+
 def test_root_salvage_row_stays_an_ordinary_system_row_end_to_end(tmp_path, monkeypatch):
     host, frames, _published = _wire(tmp_path, monkeypatch)
 
@@ -182,7 +168,7 @@ def test_root_salvage_row_stays_an_ordinary_system_row_end_to_end(tmp_path, monk
 
 
 @pytest.mark.parametrize("task", [CHILD_TASK, {"id": "root-1", "chat_id": 1}], ids=["child", "root"])
-@pytest.mark.parametrize("status, phase", [("failed", "error"), ("cancelled", "cancelled"), ("completed", "done")])
+@pytest.mark.parametrize("status, phase", [("failed", "cancelled"), ("cancelled", "cancelled"), ("completed", "done")])
 def test_a_host_notice_ends_its_task_on_replay_as_the_stored_result_did(tmp_path, monkeypatch, task, status, phase):
     """The host's own final (``host_notice``) is the one untyped System row a task's terminal producer writes, and with no
     other row of that task on the page it is the row that ends it: as the stored result ended, never a bare Done (#4549)."""
@@ -291,23 +277,27 @@ def test_a_host_notice_beside_a_salvaged_child_answer_yields_no_second_row(tmp_p
     assert notice not in receipt["text"]
 
 
-def test_telegram_holds_a_child_row_only_while_its_root_is_unfinished(tmp_path):
-    """The bot has no cards: a child's card row waits for its root, a root's does not.
+def test_telegram_holds_a_child_row_until_its_root_is_known_to_have_finished(tmp_path):
+    """The bot has no cards: a child's card row stays out until its root has finished, a root's own does not.
 
-    Both directions matter. The hold must fire for a child under a live root and
-    stay quiet for the root's own placed row, which is an ordinary progress note
-    there and follows the owner's progress toggle.
+    Both directions matter. The hold must fire for a child under a live or
+    missing root and stay quiet for the root's own placed row, which is an ordinary
+    progress note there and follows the owner's progress toggle.
     """
     from tests.test_telegram_health_tasks import _api_with_data, _load_plugin
 
-    held = _load_plugin()._child_row_held_for_root
+    plugin = _load_plugin()
     api, data = _api_with_data(tmp_path)
+
+    def held(event):
+        return asyncio.run(plugin._child_row_held_for_root(api, event))
+
     child = {"delegation_role": "subagent", "root_task_id": "root-one", "card_row": "timeline"}
-    assert held(api, child), "an unreadable root counts as unfinished"
-    assert held(api, {**child, "card_row": "", "system_type": "terminal_incident"})
+    assert held(child), "a root without a stored result is not known to have finished"
+    assert held({**child, "card_row": "", "system_type": "terminal_incident"})
     seed_result(data, "root-one", {"status": "running"})
-    assert held(api, child)
+    assert held(child)
     seed_result(data, "root-one", {"status": "completed"})
-    assert not held(api, child)
-    assert not held(api, {"card_row": "timeline", "is_progress": True}), "a root's own row is never held"
-    assert not held(api, {**child, "card_row": ""}), "an ordinary child message is not a card row"
+    assert not held(child)
+    assert not held({"card_row": "timeline", "is_progress": True}), "a root's own row is never held"
+    assert not held({**child, "card_row": ""}), "an ordinary child message is not a card row"

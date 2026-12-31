@@ -9,6 +9,7 @@ import logging
 import os
 import re
 import sys
+import threading
 import types
 
 import pytest
@@ -232,6 +233,8 @@ def test_the_finder_never_reads_the_custody_ledger():
     """Missing ledger entries are the defect being repaired, so consulting the
     ledger would spare exactly the strays that matter."""
     source = inspect.getsource(reaper)
+    source = source[source.index("def _path_forms("):]  # the finder and its reap; the close finalizer above reads it
+    assert "def find_same_install_server_pids(" in source and "def reap_same_install_strays(" in source
     assert "process_ledger" not in source
     assert "process_custody" not in source
 
@@ -239,6 +242,15 @@ def test_the_finder_never_reads_the_custody_ledger():
 # ---------------------------------------------------------------------------
 # Reap: kill mechanics
 # ---------------------------------------------------------------------------
+
+@pytest.fixture(autouse=True)
+def synthetic_tree(monkeypatch):
+    # No live table or process descriptors, including on the native Linux path.
+    monkeypatch.setattr(reaper._pl, "linux_process_children", lambda: {})
+    monkeypatch.setattr(reaper._pl.HeldPid, "acquire", lambda target: target)
+    monkeypatch.setattr(reaper._pl.HeldPid, "runs", lambda target: True)
+    monkeypatch.setattr(reaper._pl, "deliver_signal", lambda *_a, **_kw: pytest.fail("unexpected native signal"))
+
 
 def _spy_kill(monkeypatch):
     killed = []
@@ -249,7 +261,7 @@ def _spy_kill(monkeypatch):
         "ouroboros.platform_layer.collect_descendant_pids", lambda pid: [],
     )
     # The proven root and the descendants captured before it are signalled directly.
-    monkeypatch.setattr(reaper, "_signal_pid", lambda pid: killed.append(pid))
+    monkeypatch.setattr(reaper, "_signal_pid", lambda pid: killed.append(pid) or True)
     # Confirmed-dead follows the signal: liveness is answered from the spy so
     # no test outcome depends on which real pids exist on this machine.
     monkeypatch.setattr(reaper, "_pid_gone", lambda pid: pid in killed)
@@ -327,6 +339,7 @@ def test_a_fork_between_passes_is_caught_by_the_rescan(monkeypatch):
         live.pop(pid, None)
         if pid == 9990801:
             live[9990802] = OURS  # the fork inherits everything
+        return True
 
     monkeypatch.setattr(reaper, "_signal_pid", forking_signal)
     survivors = reaper.reap_same_install_strays(REPO, DATA)
@@ -495,7 +508,7 @@ def test_a_signalled_pid_still_alive_is_a_survivor_not_a_kill(monkeypatch, caplo
     monkeypatch.setattr(
         "ouroboros.platform_layer.collect_descendant_pids", lambda pid: [],
     )
-    monkeypatch.setattr(reaper, "_signal_pid", lambda pid: signalled.append(pid))
+    monkeypatch.setattr(reaper, "_signal_pid", lambda pid: signalled.append(pid) or True)
     monkeypatch.setattr(reaper, "_pid_gone", lambda pid: False)
     monkeypatch.setattr(reaper, "_SETTLE_SEC", 0)
     monkeypatch.setattr(reaper, "_CONFIRM_DEADLINE_SEC", 0)
@@ -549,11 +562,92 @@ def test_without_proc_a_same_install_candidate_is_named_and_never_signalled(monk
     assert signalled == [] and listings == ["ps", "ps"], "nothing proven: no second pass lists again"
 
 
+@pytest.mark.parametrize("case", ["launch", "already reaped", "unheld", "recorded", "root reused", "table unreadable"])
+def test_linux_server_stop_uses_only_the_launch_and_held_descendants(monkeypatch, case):
+    """A PID that changed parents between enumeration and hold is never asked. Refusing a hold
+    spares its whole branch. The captured stop does not poll a Popen that may be in wait()."""
+    from ouroboros import launcher_bootstrap
+
+    pl = reaper._pl
+    server, child, stranger, missing, below = range(9991111, 9991116)
+    opened, sent, released = [], [], []
+    monkeypatch.setattr(pl, "IS_LINUX", True)
+    monkeypatch.setattr(pl, "IS_WINDOWS", False)
+    monkeypatch.setattr(launcher_bootstrap, "stop_bootstrap_commands", lambda: [])
+    monkeypatch.setattr(pl, "linux_process_children", lambda: None if case == "table unreadable" else {
+        server: [child, stranger, missing], missing: [below]})
+    monkeypatch.setattr(pl, "linux_process_stat", lambda pid: (1, [b"S", 1 if pid == stranger else server]))
+
+    def acquire(target):
+        opened.append(int(target))
+        target.held = None if target == missing else int(target)
+        return target
+
+    def request(target, *, graceful):
+        if target != server or case == "recorded":
+            assert isinstance(target, pl.HeldPid) and target.held == target
+        sent.append(int(target))
+        return pl.SIGNAL_SENT
+
+    monkeypatch.setattr(pl.HeldPid, "acquire", acquire)
+    monkeypatch.setattr(pl.HeldPid, "runs", lambda target: target.held is not None and
+                        not (target == server and case == "root reused"))
+    monkeypatch.setattr(pl.HeldPid, "__exit__", lambda target, *_: released.append(int(target)))
+    monkeypatch.setattr(pl, "deliver_signal", request)
+    notes = []
+    if case in {"recorded", "root reused"}:
+        assert reaper.stop_recorded_linux_server(server, set(), lambda: server in opened) is (case == "recorded")
+    else:
+        raw = types.SimpleNamespace(pid=server, stdin=None, stdout=None, returncode=0 if case == "already reaped" else None)
+        proc = raw if case == "unheld" else pl.LinuxChild(raw)
+        reaper.request_captured_stops(lambda: (proc, None), notes)
+        assert any("unconfirmed" in line for line, _ in notes)
+    assert sent == ([] if case in {"root reused", "already reaped", "unheld"} else
+                    [server] if case == "table unreadable" else [server, child])
+    assert below not in opened
+    assert sorted(released) == sorted(opened)
+
+
+@pytest.mark.parametrize("exited", [False, True])
+def test_linux_panic_during_a_poll_without_pidfds_or_wnowait(monkeypatch, exited):
+    """Panic in the gap between waitpid and returncode neither waits nor signals a recycled number."""
+    import launcher
+
+    pl = reaper._pl
+    raw = types.SimpleNamespace(pid=9991151, returncode=None, stdin=None, stdout=None, args=["server"])
+    sent, notes = [], []
+    for module in (launcher, pl):
+        monkeypatch.setattr(module, "IS_LINUX", True)
+        monkeypatch.setattr(module, "IS_WINDOWS", False)
+    monkeypatch.delattr(os, "WNOWAIT", raising=False)
+    monkeypatch.setattr(launcher.subprocess, "Popen", lambda *a, **kw: raw)
+    monkeypatch.setattr(pl, "deliver_signal", lambda pid, **kw: sent.append((pid, kw["graceful"])) or pl.SIGNAL_SENT)
+    proc = launcher._hidden_popen(raw.args)
+
+    def poll():
+        assert not proc.owns_pid()
+        reaper.stop_linux_server(proc, set(), notes)
+        assert not sent
+        if exited:
+            raw.returncode = 42
+
+    raw.poll = poll
+    assert proc.poll() == (42 if exited else None)
+    assert sent == ([] if exited else [(raw.pid, False)])
+    assert notes and "unconfirmed" in notes[0][0]
+    raw.poll = lambda: setattr(raw, "returncode", 42)
+    assert proc.wait() == 42
+    proc.terminate()
+    reaper.stop_linux_server(proc, set(), notes)
+    assert sent == ([] if exited else [(raw.pid, False)])
+
+
 def test_descendants_are_captured_before_the_root_signal(monkeypatch):
     """SIGKILLing the root reparents its children to init, after which no
     parent-walk can find them: capture must precede the signal, and the
     captured children must be signalled too."""
     order = []
+    monkeypatch.setattr(reaper._pl, "IS_LINUX", False)  # Linux parent and descriptor proof is exercised above
     monkeypatch.setattr(
         "ouroboros.platform_layer.collect_descendant_pids",
         lambda pid: order.append(("enum", pid)) or [9990902],
@@ -583,3 +677,122 @@ def test_descendant_discovery_uses_the_shared_platform_seam():
     source = inspect.getsource(reaper)
     assert "_pl.collect_descendant_pids(pid," in source
     assert "def _descendants(" not in source
+
+
+def _saved_panic_watch(monkeypatch, tmp_path, *, at_start, server=None, lifecycle=None, begun=True, before=lambda _flag: None):
+    """``watch_saved_panic`` over a real data folder: ``(what it did, its events)``; the stop and the exit are recorders."""
+    from ouroboros import config, launcher_bootstrap, platform_layer, server_control
+
+    done, written, shutdown, exiting = [], [], threading.Event(), reaper.PanicExit()
+
+    def stop(_mind, *, data_dir, panic_exit_code, log):
+        done.append((data_dir, panic_exit_code, shutdown.is_set()))
+        assert server_control._panic_input_saved(data_dir)  # as the real one does before its exit
+
+    flag = tmp_path / "state" / "panic_stop.flag"
+    flag.parent.mkdir(exist_ok=True)
+    before(flag)
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(reaper, "SAVED_PANIC_GRACE_SEC", 0.05)
+    monkeypatch.setenv("OUROBOROS_PANIC_AT_START", at_start(flag))
+    monkeypatch.setattr(platform_layer, "kill_process_tree", lambda proc: done.append(("server", proc.pid)))
+    monkeypatch.setattr(reaper, "stop_linux_server", lambda proc, *args: done.append(("server", proc.pid))
+                        if proc.poll() is None else None)
+    monkeypatch.setattr(platform_layer, "request_process_tree_kill", lambda proc, **_kw: done.append(("server", proc.pid)))
+    monkeypatch.setattr(launcher_bootstrap, "stop_bootstrap_commands", lambda **_kw: done.append("bootstrap") or [])
+    monkeypatch.setattr(server_control, "_PANIC_INPUTS", {})
+    monkeypatch.setattr(server_control, "_write_panic_flag", written.append)
+    monkeypatch.setattr(server_control, "execute_panic_stop", stop)
+    starting = lifecycle and threading.Thread(target=lifecycle, args=(shutdown, done), daemon=True)
+    if starting and begun:
+        starting.start()
+    watch = reaper.watch_saved_panic(shutdown, lambda: (server, None), exiting, lambda: starting)
+    return types.SimpleNamespace(done=done, written=written, shutdown=shutdown, exiting=exiting, flag=flag, watch=watch,
+                           starting=starting)
+
+
+def _place_panic(flag):
+    """As ``core-control panic`` and ``installation_stop.write_panic_input`` do: a new file takes the name."""
+    placing = flag.with_name(".placing")
+    placing.write_bytes(b"panic")
+    os.replace(placing, flag)
+
+
+def _as_start_saw_it(flag):
+    entry = os.stat(flag)
+    return f"{entry.st_ino} {int(entry.st_mtime)}"
+
+
+@pytest.mark.parametrize("state", ["core hangs", "app is built", "build never ends", "build not begun", "nothing yet"])
+def test_a_stop_saved_beside_a_launcher_without_a_tray_is_carried_out_there(monkeypatch, tmp_path, state):
+    """Android's Stop while the core starts, or hangs: nothing answers it, and its file alone reaches the launcher. The
+    build of the phone's app before the core sees the latch by itself, so its tree is ended first, in a bounded time."""
+    let_go = threading.Event()
+
+    def build(shutdown, done):
+        shutdown.wait(20)
+        let_go.wait(20 if state == "build never ends" else 0.8)
+        done.append("app build")
+
+    if state == "build never ends":
+        monkeypatch.setattr(reaper, "BUILD_STOP_WAIT_SEC", 0.05)
+    phone = _saved_panic_watch(monkeypatch, tmp_path, at_start=lambda _flag: "none", begun=state != "build not begun",
+                               lifecycle=build if "buil" in state else None,
+                               server=types.SimpleNamespace(pid=71, poll=lambda: None) if state == "core hangs" else None)
+    _place_panic(phone.flag)
+    phone.watch.join(10)
+    let_go.set()
+    if phone.starting and phone.starting.ident:
+        phone.starting.join(10)
+    built = {"app is built": ["app build", (tmp_path, 0, True)], "build never ends": [(tmp_path, 0, True), "app build"]}
+    assert phone.done == [*([("server", 71)] if state == "core hangs" else []), "bootstrap",
+                          *built.get(state, [(tmp_path, 0, True)])]
+    assert phone.exiting.is_set(), "every other end of this launcher yields to it"
+    assert phone.written == [], "a Start pressed meanwhile knows this very file; another one would stop it"
+
+
+@pytest.mark.parametrize("told", [True, False], ids=["start-says", "launcher-looks"])
+def test_the_stop_a_start_answers_ends_nothing_and_a_later_one_does(monkeypatch, tmp_path, told):
+    """Start after a Stop: its file still stands, boot then empties it in place. A press after Start is another file,
+    also when it gets the first one's inode number back."""
+    phone = _saved_panic_watch(monkeypatch, tmp_path, before=_place_panic, at_start=_as_start_saw_it if told else lambda _f: "")
+    assert not phone.watch.join(1.3) and phone.watch.is_alive() and phone.done == []
+    phone.flag.write_bytes(b"")  # received
+    assert not phone.watch.join(1.3) and phone.watch.is_alive() and phone.done == []
+    phone.flag.write_bytes(b"panic")  # a new file with the same inode number
+    os.utime(phone.flag, (1, 1))
+    phone.watch.join(10)
+    assert phone.done == ["bootstrap", (tmp_path, 0, True)]
+
+
+@pytest.mark.parametrize("received", [False, True])
+def test_a_stop_pressed_between_start_and_the_launchers_first_look_counts(monkeypatch, tmp_path, received):
+    """Also when the core that was starting took it for the one its Start answers and emptied it: then it is saved again."""
+    seen = []
+
+    def pressed_twice(flag):
+        _place_panic(flag)
+        os.utime(flag, (1, 1))
+        seen.append(_as_start_saw_it(flag))
+        _place_panic(flag)  # seconds later, this process still loading
+        if received:
+            flag.write_bytes(b"")
+
+    phone = _saved_panic_watch(monkeypatch, tmp_path, before=pressed_twice, at_start=lambda _flag: seen[0])
+    phone.watch.join(10)
+    assert phone.done == ["bootstrap", (tmp_path, 0, True)]
+    assert phone.written == ([tmp_path] if received else [])
+
+
+@pytest.mark.parametrize("end", ["panic", "quit"])
+def test_a_launcher_that_is_already_ending_is_not_stopped_twice(monkeypatch, tmp_path, end):
+    """The server took the same press and ended: its launcher's own Panic exit is the one. A Quit ends the watch."""
+    phone = _saved_panic_watch(monkeypatch, tmp_path, at_start=lambda _flag: "none",
+                               server=types.SimpleNamespace(pid=71, poll=lambda: None))
+    if end == "panic":
+        monkeypatch.setattr(reaper, "SAVED_PANIC_GRACE_SEC", 30)
+        assert phone.exiting.claim()  # the lifecycle thread's
+        _place_panic(phone.flag)
+    phone.shutdown.set()
+    phone.watch.join(10)
+    assert not phone.watch.is_alive() and phone.done == []

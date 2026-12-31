@@ -4,6 +4,7 @@ whose browse keeps sorting and the place being read, the rooms' real unread beyo
 reads its room."""
 import json
 import re
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from urllib.parse import parse_qs, urlparse
 from zoneinfo import ZoneInfo
@@ -16,7 +17,9 @@ from tests.test_project_pin_browser import (
     reads_of, refresh, row, seed_archive, settle, shown_ids, until,
 )
 from tests._dialogue import advance_room_revision
+from tests._project_list_requests import is_full, is_page
 from tests._shared import producer_evidence_dir
+from tests._subscription_browser_shared import PREVIEW_SCOPE
 pytest_plugins = ("tests.test_project_pin_browser", "tests.test_subscription_setup_browser")
 
 pytestmark = pytest.mark.ui_browser
@@ -53,8 +56,44 @@ def is_state(request):
     return urlparse(request.url).path == '/api/state'
 
 
-def is_list(request):
-    return parse_qs(urlparse(request.url).query).get('all') == ['1']
+def expect_full(ui):
+    """Allow one full GET for this action. pins_ui counts every attempt, including failures."""
+    control = ui["control"]
+    assert control["full_reads"] == control["expected_full"]
+    control["expected_full"] += 1
+    wait = ui["page"].expect_request if control["hold_lists"] else ui["page"].expect_response
+    return wait(is_full)
+
+
+@contextmanager
+def expect_whole_browse(ui):
+    """Show all and returns to it read the whole list once. Parked rows can reappear before the answer."""
+    page, pages = ui["page"], ui["control"]["page_reads"]
+    before = len(pages)
+    with expect_full(ui) as read:
+        yield
+    assert read.value.status == 200 and read.value.json()["complete"] is True
+    expect()(page.locator('#nav-projects-list > :is(.nav-projects-more, .nav-projects-note)')).to_have_count(0)
+    expect()(page.locator('#nav-projects-list > .nav-project-item')).to_have_count(499)
+    assert len(pages) == before, "a full browse also requested a page"
+
+
+def show_all(ui, *, initial=51):
+    page = ui["page"]
+    expect()(page.locator('#nav-projects-list > .nav-project-item')).to_have_count(initial)
+    with page.expect_response(is_page) as search:
+        page.locator('.nav-find-input').fill("no such name")
+    assert len(search.value.request.post_data_json["keep"]) == 51
+    command = page.locator('.nav-projects-more', has_text="Show all projects")
+    expect()(command).to_be_visible()
+    with expect_whole_browse(ui):
+        command.click()
+
+
+def show_more(page):
+    expect()(page.locator('.nav-project-item')).to_have_count(51)
+    page.locator('.nav-projects-more', has_text="Show 50 more").click()
+    expect()(page.locator('.nav-project-item')).to_have_count(101)
 
 
 def is_cursors(response):
@@ -62,8 +101,7 @@ def is_cursors(response):
 
 
 def changed(control, pid):
-    """The registry's `projects_changed` on the page's socket: a forced state read, and a complete list read while a
-    find or a browse is open."""
+    """Force a state read and refresh an open find or browse through the page's socket."""
     control["sockets"][-1].send(json.dumps({"type": "projects_changed", "project_id": pid}))
 
 
@@ -76,50 +114,54 @@ def reopen(page, control):
 
 def test_reads_meet_in_either_order_by_request_time_and_a_deleted_room_stays_gone(pins_ui):
     """Reads are ordered by their requests, whichever answer lands first. A state read requested before a rename and a
-    deletion lands after the complete list read that saw them: the list's facts stand (the old feed renames nothing
-    back and brings no deleted room back). A complete list requested before another rename lands after the state read
-    that saw it: the feed's name stands, while the list still speaks for a room only it renamed."""
+    deletion lands after the search that saw them. A search requested before another rename lands after the state
+    read that saw it: the feed's name stands, while the search still speaks for a room only it renamed."""
     ui, page, root, control = pins_ui, pins_ui["page"], pins_ui["root"], pins_ui["control"]
     seed_archive(root)
     refresh(page)
     find = page.locator('#primary-sidebar .nav-find-input')
     status = page.locator('.nav-find-status')
-    find.fill("Recent project")
-    expect()(status).to_have_text("1 project found")  # the first complete read settled
-    control["unread"].add("newer")  # the old feed's own mark: the header's count says when it has landed
+    find.fill("project")
+    expect()(status).to_have_text("2 projects found")  # both rows are known before one leaves and one is renamed
+    control["unread"].add("newer")
     control["hold"] = True
     with page.expect_request(is_state):
-        refresh(page)  # requested now, answered only after the changes below
+        read_state(ui, page)  # requested now, answered only after the changes below
+    until(page, lambda: bool(control["held"]))
     ui["client"].post('/api/projects/newer/update', json={"name": "Renamed freshly"}).raise_for_status()
     registry.begin_project_deletion(root, "older")
     registry.complete_project_deletion(root, "older")
-    with page.expect_response(lambda response: is_list(response.request)):
+    with page.expect_response(is_page):
         changed(control, "newer")
-    expect()(status).to_have_text('No project names contain “Recent project”.')  # that list is applied
+    expect()(status).to_have_text('No project names contain “project”.')
     stale_route, stale_body = control["held"].pop(0)
     with page.expect_request(is_state):  # the forced read queued behind it starts once it settles, and is held
         stale_route.fulfill(content_type="application/json", body=stale_body)
     expect()(page.locator('#nav-projects-count')).to_have_count(0)  # Projects has no aggregate unread total
     expect()(row(page, "newer")).to_have_count(0)  # the renamed room is outside this find, so its row is not painted
+    expect()(row(page, "older")).to_have_count(0)
     find.fill("Renamed freshly")
     expect()(row(page, "newer").locator('.nav-row-label')).to_have_text("Renamed freshly")
+    expect()(status).to_have_text("1 project found")
     find.fill("Old project")
     expect()(status).to_have_text('No project names contain “Old project”.')
     expect()(row(page, "older")).to_have_count(0)
-    # The other order: a complete list requested before a rename lands after the state read that saw the rename.
+    # The other order: the next search starts before a rename and lands after the newer state read.
     follow_route, follow_body = control["held"].pop(0)
     control["hold"] = False
     with page.expect_response(lambda response: is_state(response.request)):
         follow_route.fulfill(content_type="application/json", body=follow_body)
-    ui["client"].post('/api/projects/archive-200/update', json={"name": "Archive renamed for the list"}).raise_for_status()
     find.fill("renamed")
+    expect()(status).to_have_text("1 project found")
     expect()(row(page, "newer").locator('.nav-row-label')).to_have_text("Renamed freshly")
+    ui["client"].post('/api/projects/archive-200/update', json={"name": "Archive renamed for the list"}).raise_for_status()
     control["hold_lists"] = True
-    with page.expect_request(is_list):
+    with page.expect_request(is_page):
         changed(control, "archive-200")
+    until(page, lambda: len(control["held_lists"]) == 1)
     ui["client"].post('/api/projects/newer/update', json={"name": "Renamed again"}).raise_for_status()
-    with page.expect_response(lambda response: is_state(response.request)):
-        refresh(page)
+    with page.expect_response(is_state):
+        read_state(ui, page)
     expect()(row(page, "newer").locator('.nav-row-label')).to_have_text("Renamed again")
     list_route, list_body = control["held_lists"].pop()
     control["hold_lists"] = False
@@ -138,23 +180,24 @@ def test_reads_in_one_millisecond_keep_their_request_order(pins_ui):
     ui, page, root, control = pins_ui, pins_ui["page"], pins_ui["root"], pins_ui["control"]
     label = lambda pid: row(page, pid).locator('.nav-row-label')  # noqa: E731
     seed_archive(root)
+    registry.update_project(root, "archive-000", name="Name for the pin")
     refresh(page)
-    page.locator('.nav-find-input').fill("no such name")
-    page.locator('.nav-projects-more', has_text="Show all projects").click()
-    expect()(page.locator('#nav-projects-list > .nav-project-item')).to_have_count(499)
+    page.locator('.nav-find-input').fill("name")
+    expect()(label("archive-000")).to_have_text("Name for the pin")
     page.clock.set_fixed_time(page.evaluate("Date.now()"))  # every read from here starts in the same millisecond
     ui["client"].post('/api/projects/newer/update', json={"name": "Name one"}).raise_for_status()
-    with page.expect_response(lambda response: is_list(response.request)):
+    with page.expect_response(is_page):
         changed(control, "newer")
     expect()(label("newer")).to_have_text("Name one")
     # A list read waits; a state read requested after it carries a newer name; the list then lands, older.
     control["hold_lists"] = True
     ui["client"].post('/api/projects/archive-300/update', json={"name": "Archive renamed for the list"}).raise_for_status()
-    with page.expect_request(is_list):
+    with page.expect_request(is_page):
         changed(control, "archive-300")
+    until(page, lambda: len(control["held_lists"]) == 1)
     ui["client"].post('/api/projects/newer/update', json={"name": "Name two"}).raise_for_status()
-    with page.expect_response(lambda response: is_state(response.request)):
-        refresh(page)
+    with page.expect_response(is_state):
+        read_state(ui, page)
     expect()(label("newer")).to_have_text("Name two")
     list_route, list_body = control["held_lists"].pop()
     list_route.fulfill(content_type="application/json", body=list_body)
@@ -162,8 +205,9 @@ def test_reads_in_one_millisecond_keep_their_request_order(pins_ui):
     expect()(label("newer")).to_have_text("Name two")
     # A list read requested before a confirmed pin lands after it: the pin stands.
     ui["client"].post('/api/projects/archive-301/update', json={"name": "Archive renamed before the pin"}).raise_for_status()
-    with page.expect_request(is_list):
+    with page.expect_request(is_page):
         changed(control, "archive-301")
+    until(page, lambda: len(control["held_lists"]) == 1)
     # Pin by the row's own menu, opened and pressed from the keyboard.
     target = row(page, "archive-000").locator('.nav-project-row')
     target.focus()
@@ -178,7 +222,7 @@ def test_reads_in_one_millisecond_keep_their_request_order(pins_ui):
     expect()(label("archive-301")).to_have_text("Archive renamed before the pin")  # that list is applied
     expect()(row(page, "archive-000")).to_have_attribute("data-pinned", "")
     ui["client"].post('/api/projects/newer/update', json={"name": "Name three"}).raise_for_status()
-    with page.expect_response(lambda response: is_list(response.request)):
+    with page.expect_response(is_page):
         changed(control, "newer")
     expect()(label("newer")).to_have_text("Name three")
 
@@ -187,10 +231,8 @@ def test_browse_keeps_the_row_in_view_when_rooms_above_it_come_or_go_and_says_a_
     page, root, control = pins_ui["page"], pins_ui["root"], pins_ui["control"]
     seed_archive(root)
     refresh(page)
-    page.locator('#primary-sidebar .nav-find-input').fill("no such name")
-    page.locator('#nav-projects-list > .nav-projects-more', has_text="Show all projects").click()
+    show_all(pins_ui)
     items = page.locator('#nav-projects-list > .nav-project-item')
-    expect()(items).to_have_count(499)
     page.locator('#nav-projects-list').evaluate("list => { list.scrollTop = list.scrollHeight / 2; }")
     first_visible = """() => {
         const list = document.getElementById('nav-projects-list'), top = list.getBoundingClientRect().top;
@@ -202,42 +244,47 @@ def test_browse_keeps_the_row_in_view_when_rooms_above_it_come_or_go_and_says_a_
     above = shown_ids(page)[5]
     registry.begin_project_deletion(root, above)
     registry.complete_project_deletion(root, above)
-    with page.expect_response(lambda response: 'all=1' in response.url):
-        control["sockets"][-1].send(json.dumps({"type": "projects_changed", "project_id": above}))
+    with expect_full(pins_ui):
+        changed(control, above)
     expect()(row(page, above)).to_have_count(0)
     registry.create_project(root, "brand-new-room", name="Brand new room", origin="owner_ui")
-    refresh(page)
+    read_state(pins_ui, page)
     expect()(row(page, "brand-new-room")).to_have_count(1)
     assert shown_ids(page).index("brand-new-room") == 1
     current, top = page.evaluate(first_visible)
     assert current == pid and top == pytest.approx(y, abs=1)
     # A failed read again keeps the rows and says so, with the time of the list shown and a way to try again.
     control["fail_list"] = True
-    with page.expect_response(lambda response: 'all=1' in response.url):
-        control["sockets"][-1].send(json.dumps({"type": "projects_changed", "project_id": "newer"}))
+    with expect_full(pins_ui):
+        changed(control, "newer")
     note = page.locator('#nav-projects-list > .nav-projects-note')
     expect()(note).to_contain_text("Could not read all projects again: Synthetic list outage. Older rows are as read at")
     expect()(items).to_have_count(499)
     control["fail_list"] = False
-    page.locator('#nav-projects-list > .nav-projects-more', has_text="Try again").click()
+    with expect_full(pins_ui):
+        page.locator('#nav-projects-list > .nav-projects-more', has_text="Try again").click()
     expect()(note).to_have_count(0)
     expect()(items).to_have_count(499)
 
 
-def test_slow_complete_list_fails_explicitly_and_retry_keeps_the_feed(pins_ui):
+def test_slow_find_fails_explicitly_and_retry_keeps_the_feed(pins_ui):
     page, root, control = pins_ui["page"], pins_ui["root"], pins_ui["control"]
     seed_archive(root)
     refresh(page)
     expect()(page.locator('.nav-project-item')).to_have_count(51)
     control["hold_lists"] = True
-    page.locator('.nav-find-input').fill("archive 000")
+    with page.expect_request(is_page):
+        page.locator('.nav-find-input').fill("archive 000")
     until(page, lambda: len(control["held_lists"]) == 1)
+    assert control["page_reads"][0]["query"] == "archive 000"
+    control["sockets"][-1].send(json.dumps({"type": "heartbeat"}))
     page.clock.fast_forward(30_001)
     note = page.locator('#nav-projects-list > .nav-projects-note')
     expect()(note).to_contain_text("Project list did not arrive within 30 seconds")
     expect()(page.locator('#nav-projects-list > .nav-project-item')).to_have_count(0)
     control["hold_lists"] = False
-    page.locator('#nav-projects-list > .nav-projects-more', has_text="Try again").click()
+    with page.expect_response(is_page):
+        page.locator('#nav-projects-list > .nav-projects-more', has_text="Try again").click()
     expect()(row(page, "archive-000")).to_be_visible()
     page.locator('.nav-find-input').fill("")
     expect()(page.locator('#nav-projects-list > .nav-project-item')).to_have_count(51)
@@ -249,6 +296,31 @@ def test_unknown_listable_count_uses_reserved_room_fallback(pins_ui):
     control["null_project_count"] = True
     refresh(page)
     expect()(page.locator('#nav-projects-list > .nav-projects-more')).to_have_text("Show more")
+
+
+@pytest.mark.parametrize("status,mode", [(404, "find"), (405, "browse")])
+def test_an_older_core_without_the_page_route_still_reaches_older_rooms(pins_ui, status, mode):
+    page = pins_ui["page"]
+    seed_archive(pins_ui["root"])
+    refresh(page)
+    expect()(page.locator('.nav-project-item')).to_have_count(51)
+    # Only this route is absent. The full GET still goes through the gateway.
+    reason = "Not Found" if status == 404 else "Method Not Allowed"
+    page.route("**/api/projects/page", lambda route: route.fulfill(status=status, body=reason))
+    with expect_full(pins_ui), page.expect_response(is_page) as missing:
+        if mode == "find":
+            page.locator('.nav-find-input').fill("archive 000")
+        else:
+            page.locator('.nav-projects-more', has_text="Show 50 more").click()
+    assert missing.value.status == status and missing.value.request.method == "POST"
+    assert missing.value.request.post_data_json["mode"] == mode
+    if mode == "find":
+        expect()(row(page, "archive-000")).to_be_visible()
+        assert shown_ids(page) == ["archive-000"]
+    else:
+        expect()(page.locator('.nav-project-item')).to_have_count(101)
+        assert "archive-400" in shown_ids(page)
+    assert no_read_acknowledged(pins_ui)
 
 
 def test_open_room_closes_when_registry_deletes_it_on_projects_changed(pins_ui):
@@ -275,25 +347,39 @@ def test_show_more_reaches_every_room_once_read_and_keeps_its_rows(pins_ui, tmp_
     page.on("request", lambda request: reads.append(request.url))
     refresh(page)
     expect()(page.locator('.nav-project-item')).to_have_count(51)  # the pin and the 50 most recent others
-    assert reads_of(reads, "/api/projects", all="1") == []  # the complete list is read only when asked for
+    pages = control["page_reads"]
+    assert not pages
     more = page.locator('#nav-projects-list > .nav-projects-more')
     expect()(more).to_have_text("Show 50 more")
     page.locator('#primary-sidebar').screenshot(path=str(evidence / f"resting-{ui['tag']}.png"), animations="disabled")
-    shown = 51
-    while more.count():
-        more.click()
+    ordered = ["archive-100"] + [pid for pid in eligible if pid != "archive-100"]
+    shown, cursor = 51, None
+    while shown < len(eligible):
+        before = len(pages)
+        expect()(more).to_have_text(f"Show {min(50, len(eligible) - shown)} more")
+        with page.expect_response(is_page) as response:
+            more.click()
         shown = min(shown + 50, len(eligible))
         expect()(page.locator('#nav-projects-list > .nav-project-item')).to_have_count(shown)
+        assert shown_ids(page) == ordered[:shown]
+        assert len(pages) == before + 1
+        request, answer = pages[-1], response.value.json()
+        assert request["mode"] == "browse" and request["after"] == cursor
+        assert answer["complete"] and answer["total"] == len(eligible)
+        cursor = answer["next_key"]
+        assert bool(cursor) == (shown < len(eligible))
+        assert answer["remaining"] == len(eligible) - shown
+    expect()(more).to_have_count(0)
     ids = shown_ids(page)
     assert sorted(ids) == sorted(eligible) and len(set(ids)) == len(ids)  # every id, once, the oldest included
     assert "archive-000" in ids and "archive-004" not in ids  # a tombstone is never listed
     assert row(page, "archive-003").locator('.nav-project-row').is_disabled()  # deleting: shown, not openable
-    assert len(reads_of(reads, "/api/projects", all="1")) == 1
     # State polls go on; the list is not read again on a timer, and nothing is read or acknowledged by browsing.
+    asked = len(pages)
     for _ in range(2):
-        with page.expect_response(lambda response: urlparse(response.url).path == '/api/state'):
-            refresh(page)
-    assert len(reads_of(reads, "/api/projects", all="1")) == 1
+        with page.expect_response(is_state):
+            read_state(ui, page)
+    assert len(pages) == asked and not control["writes"]
     assert not reads_of(reads, "/api/chat/history", chat_id="40200") and no_read_acknowledged(ui)
     expect()(page.locator('#nav-projects-list > .nav-project-item')).to_have_count(499)  # a snapshot keeps the browse
     # A registry change announced on the socket re-reads the list; a row takes its new name in its own node.
@@ -303,18 +389,56 @@ def test_show_more_reaches_every_room_once_read_and_keeps_its_rows(pins_ui, tmp_
     control["sockets"][-1].send(json.dumps({"type": "projects_changed", "project_id": "archive-200", "chat_id": 40200}))
     expect()(row(page, "archive-200").locator('.nav-row-label')).to_have_text("Archive 200 · renamed elsewhere")
     assert page.evaluate("savedRow.isConnected && savedRow === document.querySelector('[data-nav-project-id=archive-200]')")
-    assert len(reads_of(reads, "/api/projects", all="1")) == 2
+    assert len(pages) == asked + 1 and 40200 in pages[-1]["keep"]
     # The browse keeps its scroll through a snapshot that repaints the rows (a feed row turns unread).
     page.locator('#nav-projects-list').evaluate("list => { list.scrollTop = 2400; }")
     before = page.locator('#nav-projects-list').evaluate("list => list.scrollTop")
     control["unread"].add("older")
-    refresh(page)
+    read_state(ui, page)
     expect()(row(page, "older").locator('.nav-project-row')).to_have_attribute("data-unread", "")
     assert abs(page.locator('#nav-projects-list').evaluate("list => list.scrollTop") - before) <= 1
     expect()(page.locator('#nav-projects-list > .nav-project-item')).to_have_count(499)
     page.locator('#primary-sidebar').screenshot(path=str(evidence / f"browse-{ui['tag']}.png"), animations="disabled")
     # The approved list stays browsable; there is no collapse step to discard the snapshot.
     expect()(page.locator('#nav-projects-list > .nav-project-item')).to_have_count(499)
+
+
+def test_escape_rechecks_the_browse_and_show_more_adds_fifty_past_the_overlap(pins_ui):
+    page, root = pins_ui["page"], pins_ui["root"]
+    seed_archive(root)
+    refresh(page)
+    show_more(page)
+    before = shown_ids(page)
+    rows = registry.projects_summary(root, limit=100, include_pinned=True, by_message=True)
+    assert [p["id"] for p in rows] == before
+    chats = [p["chat_id"] for p in rows]
+    row(page, "archive-430").evaluate("el => el.scrollIntoView({block: 'start'})")
+    first, y = page.evaluate(FIRST_IN_VIEW)
+    find = page.locator('.nav-find-input')
+    with page.expect_response(is_page) as search:
+        find.fill("archive 000")
+    expect()(row(page, "archive-000")).to_be_visible()
+    assert shown_ids(page) == ["archive-000"]
+    # Only the feed travels with a new search. Escape rechecks the entire parked browse.
+    assert sorted(search.value.request.post_data_json["keep"]) == sorted(chats[:51])
+    with page.expect_response(is_page) as resumed:
+        find.press("Escape")
+    fresh = resumed.value.request.post_data_json
+    assert (fresh["mode"], fresh["after"], fresh["limit"]) == ("browse", None, 50)
+    assert sorted(fresh["keep"]) == sorted(chats)
+    more = page.locator('.nav-projects-more', has_text="Show 50 more")
+    expect()(more).to_be_visible()
+    assert shown_ids(page) == before
+    expect()(find).to_be_focused()
+    assert page.evaluate(FIRST_IN_VIEW) == [first, pytest.approx(y, abs=1)]
+    with page.expect_response(is_page) as following:
+        more.click()
+    step = following.value.request.post_data_json
+    assert step["after"] and step["after"] == resumed.value.json()["next_key"]
+    assert step["limit"] == 100 and "keep" not in step  # skip the fifty already shown in this slice
+    expect()(page.locator('.nav-project-item')).to_have_count(151)
+    assert shown_ids(page) == before + [f"archive-{i:03}" for i in range(399, 349, -1)]
+    assert [p["mode"] for p in pins_ui["control"]["page_reads"]] == ["browse", "find", "browse", "browse"]
 
 
 def test_find_matches_every_name_in_any_case_or_accent_and_never_claims_a_room_is_missing(pins_ui, tmp_path):
@@ -327,48 +451,96 @@ def test_find_matches_every_name_in_any_case_or_accent_and_never_claims_a_room_i
     expect()(page.locator('.nav-project-item')).to_have_count(51)
     find = page.locator('#primary-sidebar .nav-find-input')
     note = page.locator('#nav-projects-list > .nav-projects-note')
+    # The first page checks saved addresses in this profile, even outside the search and the feed.
+    previews = page.evaluate("""async () => {
+        const { documentScope, PREVIEW_KEY, PREVIEW_RECORD, previewEntryKey } = await import('/static/modules/chat_preview.js');
+        localStorage.setItem(PREVIEW_KEY, PREVIEW_RECORD);
+        const here = documentScope(document), other = 'fedcba9876543210';
+        return [[here, '200'], [here, '004'], [other, '004'], [other, '201']].map(([scope, id]) => {
+            const key = previewEntryKey(scope, [40000 + Number(id), 'archive-' + id]);
+            localStorage.setItem(key, JSON.stringify({read: 1, ...JSON.parse(PREVIEW_RECORD), rows: []}));
+            return key;
+        });
+    }""")
+    present = "keys => keys.map(key => localStorage.getItem(key) !== null)"
     # An unreadable list is said as such: never "no match", with a way to try again.
     control["fail_list"] = True
     find.fill("archive 000")
     expect()(note).to_contain_text("Could not search all projects")
     expect()(page.locator('#nav-projects-list > .nav-projects-more', has_text="Try again")).to_be_visible()
     assert "No project names contain" not in page.locator('#nav-projects-list').inner_text()
+    assert page.evaluate(present, previews) == [True, True, True, True]
     control["fail_list"] = False
-    page.locator('#nav-projects-list > .nav-projects-more', has_text="Try again").click()
+    with page.expect_response(is_page) as retried:
+        page.locator('#nav-projects-list > .nav-projects-more', has_text="Try again").click()
+    request = retried.value.request.post_data_json
+    assert request["query"] == "archive 000" and {40200, 40004} <= set(request["keep"]) and 40201 not in request["keep"]
+    assert retried.value.json()["complete"] is True
     # The oldest room, beyond the feed and the plain list's 200, by a fragment of its name.
     shown = page.locator('#nav-projects-list > .nav-project-item')
     expect()(shown).to_have_count(1)
     expect()(row(page, "archive-000")).to_be_visible()
+    assert page.evaluate(present, previews) == [True, False, True, True]
     # Any case or accent, the words in any order; closed rooms are found, deleting ones are shown and not openable.
     for query, expected in (("café плановые", "archive-001"), ("РАБОТЫ unicode cafe", "archive-001"),
                             ("ARCHIVE 010", "archive-010"), ("archive 003", "archive-003")):
-        find.fill(query)
+        with page.expect_response(is_page):
+            find.fill(query)
+        expect()(page.locator('.nav-find-status')).to_have_text("1 project found")
         expect()(shown).to_have_count(1)
         expect()(row(page, expected)).to_be_visible()
     assert row(page, "archive-003").locator('.nav-project-row').is_disabled()
     page.locator('#primary-sidebar').screenshot(path=str(evidence / f"found-{ui['tag']}.png"), animations="disabled")
-    # Many matches: the pin leads, then a page of the rest and Show N more.
-    find.fill("archive")
+    # Widening directly from 003: a provisional match cannot displace one of the first fifty.
+    with page.expect_response(is_page) as first:
+        find.fill("archive")
     expect()(page.locator('#nav-projects-list > .nav-projects-more')).to_have_text("Show 50 more")
     expect()(shown).to_have_count(51)
-    assert shown_ids(page)[0] == "archive-100"
+    first_ids = shown_ids(page)
+    assert first_ids == ["archive-100"] + [f"archive-{i:03}" for i in range(497, 447, -1)]
+    first_page = first.value.json()
+    key = first_page["next_key"]
+    assert key and first_page["profile_scope"] == PREVIEW_SCOPE and first_page["total"] == 496
+    assert first.value.request.post_data_json["mode"] == "find"
+    expect()(page.locator('.nav-find-status')).to_have_text(f"{first_page['total']} projects found")
     # A snapshot while finding keeps the query, the results and the caret where the owner left them.
     find.focus()
     find.evaluate("input => input.setSelectionRange(2, 2)")
     control["unread"].add("newer")
-    refresh(page)
+    read_state(ui, page)
     expect()(page.locator('#nav-projects-count')).to_have_count(0)  # a hidden room has no Projects total to speak for it
     expect()(row(page, "newer")).to_have_count(0)  # its mark appears only when this find matches the room
     assert find.evaluate("input => [document.activeElement === input, input.value, input.selectionStart]") == [True, "archive", 2]
     expect()(shown).to_have_count(51)
+    with page.expect_response(is_page) as more:
+        page.locator('.nav-projects-more', has_text="Show 50 more").click()
+    request = more.value.request.post_data_json
+    assert (request["mode"], request["query"], request["after"]) == ("find", "archive", key)
+    expect()(shown).to_have_count(101)
+    ids = shown_ids(page)
+    assert ids[:51] == first_ids and len(set(ids)) == 101
+    assert ids[51:] == [f"archive-{i:03}" for i in range(447, 397, -1)]
+    # A late page of these matches cannot replace the answer to the next query.
+    control["hold_lists"] = True
+    page.locator('.nav-projects-more', has_text="Show 50 more").click()
+    until(page, lambda: len(control["held_lists"]) == 1)
+    route, body = control["held_lists"].pop()
+    control["hold_lists"] = False
+    assert route.request.post_data_json["after"] == more.value.json()["next_key"]
     # No match: said of the names, with Clear search and Show all projects; a tombstone is never found.
-    find.fill("archive 004")
+    with page.expect_response(is_page) as empty:
+        find.fill("archive 004")
+    assert empty.value.request.post_data_json["after"] is None
+    expect()(note).to_have_text("No project names contain “archive 004”.")
+    route.fulfill(content_type="application/json", body=body)
+    settle(page)
     expect()(note).to_have_text("No project names contain “archive 004”.")
     expect()(shown).to_have_count(0)
     page.locator('#primary-sidebar').screenshot(path=str(evidence / f"no-match-{ui['tag']}.png"), animations="disabled")
-    page.locator('#nav-projects-list > .nav-projects-more', has_text="Show all projects").click()
+    with expect_whole_browse(ui):
+        page.locator('#nav-projects-list > .nav-projects-more', has_text="Show all projects").click()
     expect()(find).to_have_value("")
-    expect()(shown).to_have_count(499)
+    assert page.evaluate(present, previews) == [True, False, True, True]
     # Keys: ↓ from the field to the first result, ↑ back, Escape clears and keeps the drawer or the room.
     find.fill("archive 000")
     expect()(shown).to_have_count(1)
@@ -376,7 +548,8 @@ def test_find_matches_every_name_in_any_case_or_accent_and_never_claims_a_room_i
     expect()(row(page, "archive-000").locator('.nav-project-row')).to_be_focused()
     page.keyboard.press("ArrowUp")
     expect()(find).to_be_focused()
-    find.press("Escape")
+    with expect_whole_browse(ui):
+        find.press("Escape")
     expect()(find).to_have_value("")
     if ui["width"] < 720:
         expect()(page.locator('#primary-sidebar.open')).to_have_count(1)
@@ -387,8 +560,61 @@ def test_find_matches_every_name_in_any_case_or_accent_and_never_claims_a_room_i
     expect()(shown).to_have_count(1)
     find.press("Enter")
     expect()(page.locator('#project-panel-title')).to_have_text("Archive 000 · garden irrigation")
-    assert len(reads_of(reads, "/api/projects", all="1")) == 2 and reads_of(reads, "/api/projects", id="archive-000")
+    assert reads_of(reads, "/api/projects", id="archive-000")
     until(page, lambda: bool(reads_of(reads, "/api/chat/history", chat_id="40000")))
+
+
+def test_changed_catalog_restarts_the_search_without_merging_different_revisions(pins_ui):
+    page, root = pins_ui["page"], pins_ui["root"]
+    seed_archive(root)
+    refresh(page)
+    expect()(page.locator('.nav-project-item')).to_have_count(51)
+    with page.expect_response(is_page) as first:
+        page.locator('.nav-find-input').fill("archive")
+    more = page.locator('.nav-projects-more', has_text="Show 50 more")
+    expect()(more).to_be_visible()
+    assert "archive-480" in shown_ids(page)
+    # No socket notice: the gateway first tells the reader of the change at the old page boundary.
+    pins_ui["control"]["hold"] = True
+    registry.begin_project_deletion(root, "archive-480")
+    registry.complete_project_deletion(root, "archive-480")
+    with page.expect_response(lambda r: is_page(r) and r.status == 409) as conflict, \
+            page.expect_response(lambda r: is_page(r) and r.status == 200) as restarted:
+        more.click()
+    assert conflict.value.request.post_data_json["after"] == first.value.json()["next_key"]
+    assert conflict.value.json()["error_code"] == "project_catalog_changed"
+    request = restarted.value.request.post_data_json
+    assert (request["mode"], request["query"], request.get("after")) == ("find", "archive", None)
+    assert 40480 in request["keep"] and restarted.value.json()["catalog_revision"] != first.value.json()["catalog_revision"]
+    expect()(page.locator('.nav-project-item')).to_have_count(101)
+    assert shown_ids(page) == ["archive-100"] + [f"archive-{i:03}" for i in range(497, 396, -1) if i != 480]
+
+
+def test_find_keeps_an_unreadable_match_until_a_complete_retry_answers_for_it(pins_ui):
+    page, root = pins_ui["page"], pins_ui["root"]
+    seed_archive(root)
+    refresh(page)
+    page.locator('.nav-find-input').fill("archive 200")
+    expect()(row(page, "archive-200")).to_be_visible()
+    path = root / "state/projects.json"
+    data = json.loads(path.read_text())
+    room = next(p for p in data["projects"] if p["id"] == "archive-200")
+    room["chat_id"] = 0  # an unreadable registry entry, alongside healthy rows
+    path.write_text(json.dumps(data))
+    with page.expect_response(is_page) as partial:
+        changed(pins_ui["control"], "archive-200")
+    assert partial.value.json()["complete"] is False
+    retry = page.locator('.nav-projects-more', has_text="Try again")
+    expect()(retry).to_be_visible()
+    expect()(row(page, "archive-200")).to_be_visible()
+    expect()(page.locator('.nav-find-status')).not_to_contain_text("No project names contain")
+    room.update(chat_id=40200, lifecycle="tombstoned")
+    path.write_text(json.dumps(data))
+    with page.expect_response(is_page) as retried:
+        retry.click()
+    assert retried.value.json()["complete"] and 40200 in retried.value.request.post_data_json["keep"]
+    expect()(row(page, "archive-200")).to_have_count(0)
+    expect()(page.locator('.nav-find-status')).to_have_text('No project names contain “archive 200”.')
 
 
 def test_reference_beyond_both_caps_opens_its_own_room_and_a_superseded_or_failed_one_keeps_the_view(pins_ui):
@@ -470,7 +696,7 @@ def test_reference_beyond_both_caps_opens_its_own_room_and_a_superseded_or_faile
 
 @pytest.mark.parametrize("fate,words", [("deleted", "is no longer available"), ("deleting", "is being deleted")])
 def test_a_reference_keeps_the_room_when_a_newer_list_took_its_room_away_from_an_old_feed(pins_ui, fate, words):
-    """The compact feed the page holds still calls the room active; a complete list requested after the change no
+    """The compact feed the page holds still calls the room active; a search requested after the change no
     longer does. A reference (its id and name only) reads the room by its id, so the room on screen, its draft and its
     history reads stay."""
     page, root, control = pins_ui["page"], pins_ui["root"], pins_ui["control"]
@@ -488,11 +714,12 @@ def test_a_reference_keeps_the_room_when_a_newer_list_took_its_room_away_from_an
     page.on("request", lambda request: reads.append(request.url))
     control["hold"] = True
     with page.expect_request(is_state):
-        refresh(page)  # requested before the change and never answered: the feed stays the old one
+        read_state(pins_ui, page)  # requested before the change and never answered: the feed stays the old one
+    until(page, lambda: bool(control["held"]))
     registry.begin_project_deletion(root, "older")
     if fate == "deleted":
         registry.complete_project_deletion(root, "older")
-    with page.expect_response(lambda response: is_list(response.request)):
+    with page.expect_response(is_page):
         changed(control, "older")
     if fate == "deleted":
         expect()(row(page, "older")).to_have_count(0)  # that list is applied
@@ -520,7 +747,8 @@ def test_a_reference_opens_what_its_read_answers_over_an_older_feed_row_and_a_cl
     page.on("request", lambda request: reads.append(request.url))
     control["hold"] = True
     with page.expect_request(is_state):
-        refresh(page)  # the feed stays the one that still has the old name
+        read_state(ui, page)  # the feed stays the one that still has the old name
+    until(page, lambda: bool(control["held"]))
     ui["client"].post('/api/projects/older/update', json={"name": "Renamed after that read"}).raise_for_status()
     click_reference(page, {"id": "older", "name": LONG})
     expect()(title).to_have_text("Renamed after that read")
@@ -566,7 +794,7 @@ def test_an_unread_room_beyond_the_feed_counts_while_a_find_shows_it_and_another
     assert page.locator('#nav-projects-list [data-unread]').count() == 1  # the old room alone
     ui["client"].post('/api/ui/preferences', json={"project_seen_revision": {"archive-200": revision}}).raise_for_status()
     with page.expect_response(is_cursors):
-        refresh(page)  # an ordinary state read: Main and the feed show nothing unread, the old room shown here does
+        read_state(ui, page)  # only the older room shown here is unread
     expect()(mark).not_to_have_attribute("data-unread", "")
     expect()(count).to_have_count(0)
     expect()(nav).to_have_attribute("aria-label", "Open navigation")
@@ -580,29 +808,27 @@ def test_an_unread_room_beyond_the_feed_counts_while_a_find_shows_it_and_another
 def test_an_old_unread_room_no_find_shows_counts_nowhere_and_no_complete_list_is_read_for_it(pins_ui):
     """Only a shown room's mark contributes to navigation's unread dot; Projects has no total. Finding another old
     room must not leak an unseen room's unread fact. A registry change refreshes an open find, while ending the find
-    stops complete-list reads until the next find or browse. A reconnect respects that same boundary. No room is read."""
+    stops page reads until the next find or browse. A reconnect respects that same boundary. No room is read."""
     page, root, control = pins_ui["page"], pins_ui["root"], pins_ui["control"]
     seed_archive(root)
     dialogue_store.append(root, "chat", {"ts": "2025-01-03T00:00:00Z", "direction": "out", "chat_id": 40200,
                                          "text": "An old reply this sidebar does not show"})
     advance_room_revision(root, project_id="archive-200")
     control["shared_cursors"] = True
-    reads, posts = [], []
-    page.on("request", lambda request: reads.append(request.url))
+    pages, posts = control["page_reads"], []
     page.on("request", lambda request: posts.append(request.post_data or "")
             if request.method == "POST" and urlparse(request.url).path == "/api/ui/preferences" else None)
-    lists = lambda: len(reads_of(reads, "/api/projects", all="1"))  # noqa: E731
     count, nav = page.locator('#nav-projects-count'), page.locator('#page-chat [data-mobile-nav-toggle]')
     find, status = page.locator('.nav-find-input'), page.locator('.nav-find-status')
     refresh(page)
     expect()(page.locator('.nav-project-item')).to_have_count(51)
-    # A find that does not match the unread room: its list holds that room, which no row here shows.
+    # A find that does not match the unread room.
     find.fill("archive 201")
     expect()(status).to_have_text("1 project found")  # that list is applied, and the number said after it
     expect()(row(page, "archive-201")).to_be_visible()
     expect()(count).to_have_count(0)
     expect()(nav).to_have_attribute("aria-label", "Open navigation")
-    with page.expect_response(is_list):  # while a find is open, a registry change reads its list again
+    with page.expect_response(is_page):  # while a find is open, a registry change reads its list again
         changed(control, "archive-201")
     find.fill("archive 200")
     expect()(row(page, "archive-200").locator('.nav-project-row')).to_have_attribute("data-unread", "")
@@ -615,27 +841,27 @@ def test_an_old_unread_room_no_find_shows_counts_nowhere_and_no_complete_list_is
     expect()(page.locator('#nav-projects-toggle')).to_have_count(0)
     expect()(page.locator('#nav-projects-list > .nav-project-item')).to_have_count(51)
     expect()(find).to_have_value("")
-    with page.expect_response(is_list):  # the next find reads the list as it starts
+    with page.expect_response(is_page):  # the next find reads the list as it starts
         find.fill("archive 200")
     expect()(count).to_have_count(0)
     find.fill("")  # clearing it ends it the same way
     expect()(row(page, "archive-200")).to_have_count(0)
     expect()(count).to_have_count(0)
     expect()(nav).to_have_attribute("aria-label", "Open navigation")
-    before = lists()
+    before = len(pages)
     with page.expect_response(lambda response: is_state(response.request)):
         changed(control, "archive-200")
     with page.expect_response(lambda response: is_state(response.request)):
         reopen(page, control)
     settle(page)
-    assert lists() == before, "a list was read again for unread no row shows"
+    assert len(pages) == before, "a list was read again for unread no row shows"
     expect()(count).to_have_count(0)
     more = page.locator('#nav-projects-list > .nav-projects-more')
     expect()(more).to_have_text("Show 50 more")
-    with page.expect_request(is_list):  # the next browse reads the list as it starts
+    with page.expect_request(is_page):  # the next browse reads the list as it starts
         more.click()
     expect()(page.locator('#nav-projects-list > .nav-project-item')).to_have_count(101)
-    with page.expect_request(is_list):  # and a socket reopened while it is open reads it again
+    with page.expect_response(is_page):  # and a socket reopened while it is open reads it again
         reopen(page, control)
     expect()(row(page, "archive-200")).to_have_count(0)
     expect()(count).to_have_count(0)
@@ -643,7 +869,7 @@ def test_an_old_unread_room_no_find_shows_counts_nowhere_and_no_complete_list_is
 
 
 def test_a_no_match_is_not_repeated_while_its_list_is_read_again(pins_ui):
-    """A registry change restarts the complete read under a shown no-match: the answer that may be out of date is no
+    """A registry change restarts the search under a shown no-match: the answer that may be out of date is no
     longer said, both ways on stay with the keyboard, a failed read says so, and a failure stands with its Try again
     until the next read answers."""
     ui, page, root, control = pins_ui, pins_ui["page"], pins_ui["root"], pins_ui["control"]
@@ -657,7 +883,7 @@ def test_a_no_match_is_not_repeated_while_its_list_is_read_again(pins_ui):
     page.evaluate("window.savedCommand = document.activeElement")
     ui["client"].post('/api/projects/archive-200/update', json={"name": "Later name"}).raise_for_status()
     control["hold_lists"] = True
-    with page.expect_request(is_list):
+    with page.expect_request(is_page):
         changed(control, "archive-200")
     expect()(note).to_have_text("Searching all projects…")
     expect()(status).to_have_text("Searching all projects…")
@@ -669,7 +895,7 @@ def test_a_no_match_is_not_repeated_while_its_list_is_read_again(pins_ui):
     expect()(note).to_have_text("Could not search all projects again: Synthetic list outage.")
     retry = page.locator('.nav-projects-more', has_text="Try again")
     retry.focus()
-    with page.expect_request(is_list):
+    with page.expect_request(is_page):
         changed(control, "archive-200")
     expect()(note).to_have_text("Could not search all projects again: Synthetic list outage.")
     expect()(retry).to_be_focused()
@@ -693,17 +919,15 @@ def test_a_pointer_collapse_of_a_browse_leaves_the_keyboard_on_the_toggle(pins_u
     expect()(page.locator('#nav-projects-count, #nav-projects-toggle')).to_have_count(0)
     expect()(row(page, "newer").locator('.nav-project-row')).to_have_attribute("data-unread", "")
     find = page.locator('.nav-find-input')
-    find.fill("no such name")
-    page.locator('.nav-projects-more', has_text="Show all projects").click()
-    expect()(page.locator('#nav-projects-list > .nav-project-item')).to_have_count(499)
+    show_all(pins_ui)
     find.fill("archive 000")
     deep = row(page, "archive-000").locator('.nav-project-row')
     expect()(deep).to_be_visible()
     deep.focus()
-    page.locator(press).click()
-    if press == ".nav-find-input":
-        page.keyboard.press("Escape")
-    expect()(page.locator('#nav-projects-list > .nav-project-item')).to_have_count(499)
+    with expect_whole_browse(pins_ui):
+        page.locator(press).click()
+        if press == ".nav-find-input":
+            page.keyboard.press("Escape")
     expect()(find).to_have_value("")
     expect()(find).to_be_focused()
 
@@ -714,20 +938,15 @@ def test_a_collapse_leaves_the_keyboard_on_a_pinned_row_and_takes_it_from_any_ot
     seed_archive(root)
     refresh(page)
 
-    def browse():
-        page.locator('.nav-find-input').fill("no such name")
-        page.locator('.nav-projects-more', has_text="Show all projects").click()
-        expect()(page.locator('#nav-projects-list > .nav-project-item')).to_have_count(499)
-
-    browse()
+    show_all(pins_ui)
     pinned = row(page, "archive-100").locator('.nav-project-row')
     pinned.focus()
     expect()(page.locator('#nav-projects-toggle')).to_have_count(0)
     expect()(pinned).to_be_visible()
     expect()(pinned).to_be_focused()
     page.locator('.nav-find-input').fill("")
-    expect()(page.locator('#nav-projects-list > .nav-project-item')).to_have_count(499)
-    browse()
+    # The new search parks the whole list. Show all reads it again.
+    show_all(pins_ui, initial=499)
     row(page, "archive-000").locator('.nav-project-row').focus()
     expect()(row(page, "archive-000")).to_be_visible()
     assert page.evaluate("document.activeElement.dataset.projectId") == "archive-000"
@@ -787,31 +1006,36 @@ def test_find_field_is_a_row_high_capsule_on_the_rows_columns(pins_ui, tmp_path)
 
 
 @pytest.mark.parametrize("case", ["fresh-name", "failed-refresh"])
-def test_complete_list_refresh_is_not_hidden_by_a_stale_feed(pins_ui, case, tmp_path):
+def test_find_refresh_is_not_hidden_by_a_stale_feed(pins_ui, case, tmp_path):
     ui, page, control = pins_ui, pins_ui["page"], pins_ui["control"]
     seed_archive(ui["root"])
     refresh(page)
     find = page.locator('.nav-find-input')
     find.fill("Recent project")
     expect()(page.locator('#nav-projects-list > .nav-project-item')).to_have_count(1)
-    expect()(page.locator('.nav-find-status')).to_have_text("1 project found")  # The first full read settled.
-    control["hold"] = True  # Keep the compact feed older than the following full-list read.
+    status = page.locator('.nav-find-status')
+    expect()(status).to_have_text("1 project found")
+    control["hold"] = True  # Keep the compact feed older than the following search.
     if case == "fresh-name":
         ui["client"].post('/api/projects/newer/update', json={"name": "Renamed freshly"}).raise_for_status()
     else:
         control["fail_list"] = True
-    with page.expect_response(lambda response: 'all=1' in response.url):
-        control["sockets"][-1].send(json.dumps({"type": "projects_changed", "project_id": "newer"}))
-    find.fill("Renamed freshly" if case == "fresh-name" else "not in the old list")
-    page.evaluate("new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))")
-    evidence = producer_evidence_dir(tmp_path, 'project-freshness', env='OUROBOROS_BROWSER_EVIDENCE_OUT')
-    page.locator('#primary-sidebar').screenshot(path=str(evidence / f'{case}-{ui["tag"]}.png'))
+    with page.expect_response(is_page):
+        changed(control, "newer")
+    if case == "fresh-name":
+        expect()(status).to_have_text('No project names contain “Recent project”.')
+    else:
+        expect()(status).to_contain_text("Could not search all projects")
+    with page.expect_response(is_page):
+        find.fill("Renamed freshly" if case == "fresh-name" else "not in the old list")
     if case == "fresh-name":
         expect()(row(page, "newer").locator('.nav-row-label')).to_have_text("Renamed freshly")
     else:
+        expect()(page.locator('.nav-projects-more', has_text="Try again")).to_be_visible()
         text = page.locator('#nav-projects-list').inner_text()
         assert "Could not" in text and "No project names contain" not in text, text
-        expect()(page.locator('.nav-projects-more', has_text="Try again")).to_be_visible()
+    evidence = producer_evidence_dir(tmp_path, 'project-freshness', env='OUROBOROS_BROWSER_EVIDENCE_OUT')
+    page.locator('#primary-sidebar').screenshot(path=str(evidence / f'{case}-{ui["tag"]}.png'))
 
 
 def test_the_list_follows_the_newest_message_and_a_closure_or_unread_never_lifts_a_room(pins_ui):
@@ -843,43 +1067,42 @@ def test_a_focused_row_a_message_moves_keeps_the_keyboard_and_the_place_being_re
     seed_archive(root)
     spread(root)
     refresh(page)
-    page.locator('.nav-find-input').fill("no such name")
-    page.locator('.nav-projects-more', has_text="Show all projects").click()
-    expect()(page.locator('#nav-projects-list > .nav-project-item')).to_have_count(499)
+    show_more(page)
     page.mouse.move(ui["width"] - 1, 1)  # No hover hold: the keyboard owns this place.
-    row(page, "archive-250").evaluate("el => el.scrollIntoView({block: 'start'})")
+    row(page, "archive-430").evaluate("el => el.scrollIntoView({block: 'start'})")
     first, y = page.evaluate(FIRST_IN_VIEW)
-    target = row(page, "archive-248").locator('.nav-project-row')
+    target = row(page, "archive-428").locator('.nav-project-row')
     target.focus()
-    say(root, 40248, "News for the focused room", ts=LATER(1))
-    refresh(page)
-    until(page, lambda: shown_ids(page)[1] == "archive-248", rounds=3000)  # after the pin: the newest message
+    # Delete a browsed row above the reader, outside the feed. Only the page can confirm its absence.
+    registry.begin_project_deletion(root, "archive-440")
+    registry.complete_project_deletion(root, "archive-440")
+    with page.expect_response(is_page) as deleted:
+        read_state(ui, page)
+    assert 40440 in deleted.value.request.post_data_json["keep"]
+    expect()(row(page, "archive-440")).to_have_count(0)
     expect()(target).to_be_focused()
     assert page.evaluate(FIRST_IN_VIEW) == [first, pytest.approx(y, abs=1)]
+    say(root, 40428, "News for the focused room", ts=LATER(1))
+    with page.expect_response(is_page):
+        read_state(ui, page)
+    until(page, lambda: shown_ids(page)[1] == "archive-428", rounds=3000)  # after the pin: the newest message
+    expect()(target).to_be_focused()
+    assert page.evaluate(FIRST_IN_VIEW) == [first, pytest.approx(y, abs=1)]
+    assert len(ui["control"]["page_reads"]) == 3
 
 
 def test_show_more_keeps_sorting_and_holds_the_place_and_reads_again_when_an_older_room_moves(pins_ui):
     """Owner 2026-11-07, Show more option 1: the browse keeps every row it showed and keeps sorting; the first row in
     view whose place holds keeps the place being read, also when the row in view is the one a message moves; and a
-    loaded room beyond the feed that a late message moves among the older rows is placed by the complete list read
+    loaded room beyond the feed that a late message moves among the older rows is placed by the page read
     again on the moved revision (Astra), never on a timer."""
     ui, page, root = pins_ui, pins_ui["page"], pins_ui["root"]
-
-    def read_state():
-        # Advancing a quiet fixture's clock must not simulate a lost heartbeat. Exercise a real reconnect below,
-        # where its complete-list response can be awaited independently of the server-side socket acceptance.
-        ui["control"]["sockets"][-1].send(json.dumps({"type": "heartbeat"}))
-        refresh(page)
-
     seed_archive(root)
     spread(root)
-    reads = []
-    page.on("request", lambda request: reads.append(request.url))
-    read_state()
+    pages = ui["control"]["page_reads"]
+    read_state(ui, page)
     items = page.locator('#nav-projects-list > .nav-project-item')
-    expect()(items).to_have_count(51)
-    page.locator('#nav-projects-list > .nav-projects-more').click()
-    expect()(items).to_have_count(101)
+    show_more(page)
     assert shown_ids(page)[:3] == ["archive-100", "archive-497", "archive-496"]
     page.mouse.move(ui["width"] - 1, 1)
     row(page, "archive-430").evaluate("el => el.scrollIntoView({block: 'start'})")
@@ -887,40 +1110,40 @@ def test_show_more_keeps_sorting_and_holds_the_place_and_reads_again_when_an_old
     assert first.startswith("archive-4") and first != "archive-420", (first, shown_ids(page)[:4])
     # A room further down gets a message and goes to the top; the place being read stays.
     say(root, 40420, "News further down", ts=LATER(1))
-    read_state()
-    until(page, lambda: shown_ids(page)[1] == "archive-420", rounds=3000)  # behind a complete list being read again
+    with page.expect_response(is_page):
+        read_state(ui, page)
+    until(page, lambda: shown_ids(page)[1] == "archive-420", rounds=3000)
     assert page.evaluate(FIRST_IN_VIEW) == [first, pytest.approx(y, abs=1)]
     # The row holding the place moves itself: the next one keeps the place, the view does not follow it up.
     after = shown_ids(page)[shown_ids(page).index(first) + 1]
     after_y = row(page, after).bounding_box()["y"]
     say(root, 40000 + int(first.split("-")[1]), "News in view", ts=LATER(2))
-    read_state()
+    with page.expect_response(is_page):
+        read_state(ui, page)
     until(page, lambda: shown_ids(page)[1] == first, rounds=3000)
     assert row(page, after).bounding_box()["y"] == pytest.approx(after_y, abs=1)
     assert len(shown_ids(page)) == 101  # every row the browse showed stays
-    # A loaded room's late message, older than the feed's fifty: the browse reads the complete list again for it
-    # (as it did for each message above: a moved revision, never progress or a timer).
-    lists = len(reads_of(reads, "/api/projects", all="1"))
+    # A loaded room's late message, older than the feed's fifty: a moved revision, never progress or a timer.
     say(root, 40410, "A late answer", ts=SPREAD(415.5))
-    read_state()
-    until(page, lambda: len(reads_of(reads, "/api/projects", all="1")) > lists)
+    with page.expect_response(is_page):
+        read_state(ui, page)
     until(page, lambda: shown_ids(page).index("archive-416") < shown_ids(page).index("archive-410")
-          < shown_ids(page).index("archive-415"), rounds=5000)  # the complete list's answer, however slow
-    lists = len(reads_of(reads, "/api/projects", all="1"))
+          < shown_ids(page).index("archive-415"), rounds=5000)
+    lists = len(pages)
     for _ in range(2):  # an unchanged revision reads nothing more on a healthy connection
         with page.expect_response(is_state) as refreshed:
-            read_state()
+            read_state(ui, page)
         refreshed.value.finished()
         page.evaluate("() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)))")
-    assert len(reads_of(reads, "/api/projects", all="1")) == lists
+    assert len(pages) == lists
     # Acceptance of the replacement socket precedes the client's open handler and its list request. Wait for
     # that request's answer, then require exactly one read, preserving the reconnect assertion on slower engines.
     sockets = len(ui["control"]["sockets"])
-    with page.expect_response(is_list) as reconnected:
+    with page.expect_response(is_page) as reconnected:
         reopen(page, ui["control"])
     reconnected.value.finished()
     assert len(ui["control"]["sockets"]) == sockets + 1
-    assert len(reads_of(reads, "/api/projects", all="1")) == lists + 1
+    assert len(pages) == lists + 1
     expect()(items).to_have_count(101)
     assert shown_ids(page)[:3] == ["archive-100", first, "archive-420"]
 
@@ -934,7 +1157,8 @@ def test_keyboard_browse_handoff_finishes_and_never_steals_later_composer_focus(
         expect()(page.locator('.nav-find-status')).to_have_text('No project names contain “no such name”.')
         command = page.locator('.nav-projects-more', has_text="Show all projects")
         command.focus()
-        page.keyboard.press("Enter")
+        with expect_full(ui):
+            page.keyboard.press("Enter")
         expect()(find).to_be_focused()  # No extra rows exist: the hand-off still ends.
     else:
         seed_archive(ui["root"])
@@ -951,7 +1175,8 @@ def test_keyboard_browse_handoff_finishes_and_never_steals_later_composer_focus(
     composer.fill("Keep writing here")
     control["fail_list"] = False
     registry.create_project(ui["root"], "later-room", name="Later room", origin="owner_ui")
-    control["sockets"][-1].send(json.dumps({"type": "projects_changed", "project_id": "later-room"}))
+    with expect_full(ui) if action == "show-all" else page.expect_response(is_page):
+        changed(control, "later-room")
     expect()(row(page, "later-room")).to_have_count(1)
     expect()(composer).to_be_focused()
     expect()(composer).to_have_value("Keep writing here")
@@ -982,18 +1207,16 @@ def test_newer_feed_metadata_survives_leaving_the_recent_subset(pins_ui):
     ui, page, control = pins_ui, pins_ui["page"], pins_ui["control"]
     seed_archive(ui["root"])
     refresh(page)
-    page.locator('.nav-find-input').fill("no such name")
-    page.locator('.nav-projects-more', has_text="Show all projects").click()
-    expect()(page.locator('.nav-project-item')).to_have_count(499)
+    show_more(page)
     registry.update_project(ui["root"], "newer", name="New name from the feed")
-    refresh(page)
+    read_state(ui, page)
     expect()(row(page, "newer").locator('.nav-row-label')).to_have_text("New name from the feed")
     registry.update_project(ui["root"], "newer", last_active_at="1900-01-01T00:00:00Z")
     control["unread"].add("archive-497")
     with page.expect_response(lambda response: urlparse(response.url).path == '/api/state'
             and any(p['id'] == 'archive-497' and p.get('visible_revision') == 2
                     for p in response.json().get('projects', []))):
-        refresh(page)
+        read_state(ui, page)
     expect()(row(page, "archive-497").locator('.nav-project-row')).to_have_attribute("data-unread", "")
     assert "newer" not in {p["id"] for p in registry.projects_summary(ui["root"], include_pinned=True)}
     expect()(row(page, "newer").locator('.nav-row-label')).to_have_text("New name from the feed")
@@ -1003,11 +1226,10 @@ def test_pin_outside_recent_feed_survives_an_older_full_read_and_unpins_in_place
     ui, page, control = pins_ui, pins_ui["page"], pins_ui["control"]
     seed_archive(ui["root"])
     refresh(page)
-    page.locator('.nav-find-input').fill("no such name")
-    page.locator('.nav-projects-more', has_text="Show all projects").click()
-    expect()(page.locator('.nav-project-item')).to_have_count(499)
+    show_all(ui)
     control["hold_lists"] = True
-    control["sockets"][-1].send(json.dumps({"type": "projects_changed", "project_id": "archive-000"}))
+    with expect_full(ui):
+        changed(control, "archive-000")
     until(page, lambda: len(control["held_lists"]) == 1)
     choose(page, "archive-000", "Pin")
     expect()(row(page, "archive-000")).to_have_attribute("data-pinned", "")
@@ -1050,12 +1272,11 @@ def test_a_new_find_starts_at_its_first_match_in_view_and_enter_opens_that_one(p
     seed_archive(ui["root"])
     refresh(page)
     find = page.locator('#primary-sidebar .nav-find-input')
-    find.fill("no such name")
-    page.locator('#nav-projects-list > .nav-projects-more', has_text="Show all projects").click()
-    expect()(page.locator('#nav-projects-list > .nav-project-item')).to_have_count(499)
+    show_all(ui)
     row(page, "archive-250").scroll_into_view_if_needed()  # the owner reads deep in the browse, a future match
     find.click()
     page.keyboard.type("archive")
+    expect()(page.locator('.nav-find-status')).to_have_text("496 projects found")
     expect()(page.locator('#nav-projects-list > .nav-project-item')).to_have_count(51)
     first = page.evaluate(FIRST_MATCH)
     assert first["top"] >= first["headBottom"] - 1 and first["bottom"] <= first["height"], first
@@ -1075,10 +1296,8 @@ def test_escape_with_the_field_scrolled_away_in_a_crowded_column_returns_to_the_
     seed_archive(ui["root"])
     refresh(page)
     find = page.locator('#primary-sidebar .nav-find-input')
-    find.fill("no such name")
-    page.locator('#nav-projects-list > .nav-projects-more', has_text="Show all projects").click()
+    show_all(ui)
     items = page.locator('#nav-projects-list > .nav-project-item')
-    expect()(items).to_have_count(499)
     sidebar = page.locator('#primary-sidebar')
     assert sidebar.evaluate("el => el.hasAttribute('data-bars-crowd')"), "the head scrolls with the list here"
     find.click()
@@ -1087,13 +1306,14 @@ def test_escape_with_the_field_scrolled_away_in_a_crowded_column_returns_to_the_
     assert not find.evaluate(SHOWS), "the unpinned head left the view with the field"
     saved = page.evaluate(FIRST_IN_VIEW)
     page.keyboard.type("archive")
+    expect()(page.locator('.nav-find-status')).to_have_text("496 projects found")
     expect()(items).to_have_count(51)
     sidebar.evaluate("el => { el.scrollTop += 600; }")  # the owner reads on through the matches
     assert not find.evaluate(SHOWS)
     expect()(find).to_be_focused()
-    page.keyboard.press("Escape")
+    with expect_whole_browse(ui):
+        page.keyboard.press("Escape")
     expect()(find).to_have_value("")
-    expect()(items).to_have_count(499)
     current, top = page.evaluate(FIRST_IN_VIEW)
     assert current == saved[0] and top == pytest.approx(saved[1], abs=1), (saved, current, top)
     assert not find.evaluate(SHOWS)
@@ -1113,27 +1333,28 @@ def test_short_window_clear_and_escape_return_to_the_browse_row_with_visible_foc
     seed_archive(ui["root"])
     refresh(page)
     find = page.locator('#primary-sidebar .nav-find-input')
-    find.fill("no such name")
-    page.locator('#nav-projects-list > .nav-projects-more', has_text="Show all projects").click()
+    show_all(ui)
     items = page.locator('#nav-projects-list > .nav-project-item')
-    expect()(items).to_have_count(499)
     sidebar = page.locator('#primary-sidebar')
     assert sidebar.evaluate("el => el.scrollHeight > el.clientHeight")  # the whole column scrolls here
     row(page, "archive-250").scroll_into_view_if_needed()  # the owner reads deep in the browse
     find.click()
     saved = page.evaluate(FIRST_IN_VIEW)
     page.keyboard.type("zzz no such" if how == "clear-command" else "archive")
+    expect()(page.locator('.nav-find-status')).to_have_text(
+        'No project names contain “zzz no such”.' if how == "clear-command" else "496 projects found")
     expect()(items).to_have_count(0 if how == "clear-command" else 51)
     if how == "escape":
         sidebar.evaluate("el => { el.scrollTop += 600; }")
         assert find.evaluate(SHOWS)  # the column's first row stays pinned while the matches scroll under it
-        page.keyboard.press("Escape")
-    elif how == "clear-button":
-        page.locator('#primary-sidebar .nav-find-clear').click()
-    else:
-        page.locator('#nav-projects-list > .nav-projects-more', has_text="Clear search").click()
+    with expect_whole_browse(ui):
+        if how == "escape":
+            page.keyboard.press("Escape")
+        elif how == "clear-button":
+            page.locator('#primary-sidebar .nav-find-clear').click()
+        else:
+            page.locator('#nav-projects-list > .nav-projects-more', has_text="Clear search").click()
     expect()(find).to_have_value("")
-    expect()(items).to_have_count(499)
     current, top = page.evaluate(FIRST_IN_VIEW)
     assert current == saved[0] and top == pytest.approx(saved[1], abs=1), (saved, current, top)
     expect()(find).to_be_focused()
@@ -1143,8 +1364,7 @@ def test_short_window_clear_and_escape_return_to_the_browse_row_with_visible_foc
 
 
 def read_state(ui, page):
-    """A state read as the 20s poll makes it. A heartbeat first: advancing a quiet fixture's clock must not simulate a
-    lost one, whose reconnect would read the complete list for a reason of its own."""
+    """Advance the poll clock after a heartbeat, so a reconnect cannot trigger a list read."""
     ui["control"]["sockets"][-1].send(json.dumps({"type": "heartbeat"}))
     refresh(page)
 
@@ -1156,7 +1376,7 @@ DAY_TIME = """async (at) => (await import('/static/modules/utils.js')).dayTime(a
 def test_a_first_message_in_its_rooms_creation_second_says_last_message_in_an_open_browse(pins_ui):
     """T3 beyond the feed (owner 28.11; the implementation council's finding): a room an open browse lists past the
     feed says its time is its creation while it has none. Its first message, stamped in its creation's very second,
-    keeps that time and so its place, yet moves the revision the browse reads by: the complete list is read again and
+    keeps that time and so its place, yet moves the revision the browse reads by: its page is read again and
     the row's name and menu say Last message, with no history read, its node, the keyboard on it and the place being
     read kept."""
     ui, page, root = pins_ui, pins_ui["page"], pins_ui["root"]
@@ -1165,12 +1385,9 @@ def test_a_first_message_in_its_rooms_creation_second_says_last_message_in_an_op
     reads = []
     page.on("request", lambda request: reads.append(request.url))
     read_state(ui, page)
-    items = page.locator('#nav-projects-list > .nav-project-item')
-    expect()(items).to_have_count(51)
-    page.locator('#nav-projects-list > .nav-projects-more').click()
-    expect()(items).to_have_count(101)
+    show_more(page)
     pid, chat = "archive-490", 40490
-    assert pid in shown_ids(page)[51:], shown_ids(page)  # beyond the feed: only the complete list carries it
+    assert pid in shown_ids(page)[51:], shown_ids(page)  # beyond the feed
     created = registry.get_project(root, pid)["created_at"]
     words = page.evaluate(DAY_TIME, created)
     item, button = row(page, pid), row(page, pid).locator('.nav-project-row')
@@ -1181,11 +1398,11 @@ def test_a_first_message_in_its_rooms_creation_second_says_last_message_in_an_op
     time, place = item.locator('.nav-project-time').text_content(), shown_ids(page).index(pid)
     assert time, "a room with no message shows when it was made"
     expect()(button).to_have_attribute("title", re.compile(re.escape(f" · Created {words}") + "$"))
-    lists, sockets = len(reads_of(reads, "/api/projects", all="1")), len(ui["control"]["sockets"])
+    sockets = len(ui["control"]["sockets"])
     say(root, chat, "First words", ts=created)  # in the very second its room was made
     assert room_messages.read(root)[0][chat] == created, "the same time: only what it is changes"
-    read_state(ui, page)
-    until(page, lambda: len(reads_of(reads, "/api/projects", all="1")) > lists, rounds=3000)
+    with page.expect_response(is_page):
+        read_state(ui, page)
     for name in ("title", "aria-label"):
         expect()(button).to_have_attribute(name, re.compile(re.escape(f" · Last message {words}") + "$"))
     assert len(ui["control"]["sockets"]) == sockets, "read for the moved revision, not a reconnect"
@@ -1255,7 +1472,7 @@ def test_midnight_under_an_open_window_turns_the_times_in_place(pins_ui):
     expect()(focused).to_be_focused()
     assert page.evaluate(FIRST_IN_VIEW) == [first, pytest.approx(y, abs=1)]
     later = reads[already:]
-    assert not reads_of(later, "/api/chat/history") and not reads_of(later, "/api/projects", all="1"), later
+    assert not reads_of(later, "/api/chat/history") and not reads_of(later, "/api/projects/page"), later
 
 
 HEIGHTS = """() => Object.fromEntries([...document.querySelectorAll('#nav-projects-list > .nav-project-item')]
@@ -1281,7 +1498,7 @@ def test_midnight_under_an_open_find_keeps_the_place_being_read_while_found_rows
         if project["id"] in stamps:
             project["name"] = f"Found {project['id'][-3:]} · {WORDS}"[:lengths[project["id"]]].rstrip()
     path.write_text(json.dumps(data))
-    # Each room's message through the one writer seam: the feed and the complete list say the same times. Its work
+    # Each room's message through the one writer seam: the feed and the search say the same times. Its work
     # runs, so its line stands under its name and a name of one line more takes the row a line taller.
     date_history(root)
     for pid, at in stamps.items():
@@ -1294,6 +1511,7 @@ def test_midnight_under_an_open_find_keeps_the_place_being_read_while_found_rows
     page.on("request", lambda request: reads.append(request.url))
     read_state(ui, page)
     page.locator('#primary-sidebar .nav-find-input').fill("found")
+    expect()(page.locator('.nav-find-status')).to_have_text("48 projects found")
     expect()(page.locator('#nav-projects-list > .nav-project-item')).to_have_count(48)
     times = lambda: page.evaluate(TIMES, list(stamps))  # noqa: E731
     until(page, lambda: times() == [said(at, before) for at in stamps.values()], rounds=400)
@@ -1317,7 +1535,7 @@ def test_midnight_under_an_open_find_keeps_the_place_being_read_while_found_rows
     assert shown_ids(page) == ids, "the find's rows stand where they were"
     assert page.evaluate(FIRST_IN_VIEW) == [first, pytest.approx(y, abs=1)], (above, first, y)
     later = reads[already:]
-    assert not reads_of(later, "/api/chat/history") and not reads_of(later, "/api/projects", all="1"), later
+    assert not reads_of(later, "/api/chat/history") and not reads_of(later, "/api/projects/page"), later
 
 
 # An artificial language for the menu's own words (no real translation, no generator): a memory that holds some
@@ -1340,8 +1558,8 @@ MENU_FACTS = """() => { const menu = document.querySelector('body > .project-row
 def test_a_menu_open_in_a_find_says_a_first_message_in_place_in_the_interface_language(pins_ui, tmp_path):
     """A find shows a room beyond the feed that has no message yet: its name for readers and its menu, opened from the
     keyboard, say its time is its creation, in the interface language's words, the room's name and the day as they
-    are. Its first message, stamped in its creation's very second, moves the revision the find reads by: the complete
-    list is read again once, and the open menu says Last message in place, the keyboard still on its item, with no
+    are. Its first message, stamped in its creation's very second, moves the revision the find reads by: the search
+    runs again once, and the open menu says Last message in place, the keyboard still on its item, with no
     history read; work that starts then says its state at the menu's top, in place too. The page never asks its memory
     for a string holding the room's name or a day."""
     ui, root, control = pins_ui, pins_ui["root"], pins_ui["control"]
@@ -1357,11 +1575,12 @@ def test_a_menu_open_in_a_find_says_a_first_message_in_place_in_the_interface_la
     name = registry.get_project(root, pid)["name"]
     created = registry.get_project(root, pid)["created_at"]
     words = page.evaluate(DAY_TIME, created)  # English day words: this engine holds no calendar for the language
-    lists = len(reads_of(reads, "/api/projects", all="1"))
+    pages = control["page_reads"]
+    lists = len(pages)
     page.locator('#primary-sidebar .nav-find-input').fill("archive 490")
     item, button = row(page, pid), row(page, pid).locator('.nav-project-row')
     expect()(item).to_have_count(1)
-    assert len(reads_of(reads, "/api/projects", all="1")) == lists + 1, "the find read the complete list as it started"
+    assert len(pages) == lists + 1 and pages[-1]["query"] == "archive 490"
     expect()(button).to_have_attribute("title", f"{name} · Çrëåtëð {words}")
     page.mouse.move(ui["width"] - 1, 1)  # no hover: the keyboard owns this place
     button.focus()
@@ -1375,8 +1594,8 @@ def test_a_menu_open_in_a_find_says_a_first_message_in_place_in_the_interface_la
     evidence = producer_evidence_dir(tmp_path, "project-row-menu-first-message", env="OUROBOROS_BROWSER_EVIDENCE_OUT")
     page.screenshot(path=str(evidence / f"created-{ui['tag']}.png"), animations="disabled")
     say(root, chat, "First words", ts=created)  # in the very second its room was made
-    read_state(ui, page)
-    until(page, lambda: len(reads_of(reads, "/api/projects", all="1")) > lists + 1, rounds=3000)
+    with page.expect_response(is_page):
+        read_state(ui, page)
     until(page, lambda: (page.evaluate(MENU_FACTS) or {}).get("when") == f"Läšt mëššåǧë {words}", rounds=3000)
     assert page.evaluate(MENU_FACTS) == {"name": f"Ačtïöñš fõr {name} · Läšt mëššåǧë {words}",
                                          "when": f"Läšt mëššåǧë {words}", "head": [f"Läšt mëššåǧë {words}", "Pin"],
@@ -1393,7 +1612,7 @@ def test_a_menu_open_in_a_find_says_a_first_message_in_place_in_the_interface_la
     assert page.evaluate(MENU_FACTS) == {"name": f"Ačtïöñš fõr {name} · Working · Läšt mëššåǧë {words}",
                                          "when": f"Läšt mëššåǧë {words}", "head": ["Working", f"Läšt mëššåǧë {words}"],
                                          "rename": "Rëñåmë…", "kept": True, "focus": "pin"}
-    assert len(reads_of(reads, "/api/projects", all="1")) == lists + 2
+    assert len(pages) == lists + 2
     assert not reads_of(reads, "/api/chat/history", chat_id=str(chat)), "no history is read to say it"
     page.keyboard.press("Escape")
     expect()(menu(page)).to_have_count(0)
@@ -1470,6 +1689,7 @@ def test_midnight_in_a_short_windows_find_keeps_the_row_shown_under_the_pinned_h
     page.on("request", lambda request: reads.append(request.url))
     read_state(ui, page)
     page.locator('#primary-sidebar .nav-find-input').fill("found")
+    expect()(page.locator('.nav-find-status')).to_have_text("48 projects found")
     expect()(page.locator('#nav-projects-list > .nav-project-item')).to_have_count(48)
     times = lambda: page.evaluate(TIMES, list(stamps))  # noqa: E731
     until(page, lambda: times() == [said(at, before) for at in stamps.values()], rounds=400)
@@ -1511,7 +1731,7 @@ def test_midnight_in_a_short_windows_find_keeps_the_row_shown_under_the_pinned_h
         ("the first row shown whole stays where it was", shown, now, moved)
     assert shown_ids(page) == ids, "the find's rows stand where they were"
     later = reads[already:]
-    assert not reads_of(later, "/api/chat/history") and not reads_of(later, "/api/projects", all="1"), later
+    assert not reads_of(later, "/api/chat/history") and not reads_of(later, "/api/projects/page"), later
 
 
 # Two artificial languages and English for the menu's words (no real translation, no generator); the room is named
@@ -1804,7 +2024,7 @@ def test_an_open_row_menu_says_a_name_another_window_gave_and_its_shown_command_
     page = ui["make_page"]()
     writes = []
     page.on("request", lambda request: request.method == "POST" and urlparse(request.url).path.startswith("/api/projects/")
-            and writes.append([urlparse(request.url).path, request.post_data_json]))
+            and not is_page(request) and writes.append([urlparse(request.url).path, request.post_data_json]))
     read_state(ui, page)
 
     def rename_from_menu(at, words):
@@ -1845,3 +2065,36 @@ def test_an_open_row_menu_says_a_name_another_window_gave_and_its_shown_command_
     page.keyboard.press("Enter")
     until(page, lambda: registry.get_project(root, "newer")["name"] == "Garden notes, spring")
     assert writes == [["/api/projects/newer/update", {"name": "Garden notes, spring"}]], writes
+
+
+def test_rename_can_adopt_the_shown_fallback_without_resending_an_ordinary_name(pins_ui):
+    from ouroboros.project_admission import named_project_view
+
+    ui, root, control = pins_ui, pins_ui["root"], pins_ui["control"]
+    title = ("Планы для сада и яблоневого участка " * 3).strip()
+    pid = named_project_view(root, title)["project_id"]
+    registry.create_project(root, pid, name=title, chosen_from=title, origin="owner_ui")
+    display = title[:79].rstrip() + "…"
+    page = ui["make_page"]()
+    read_state(ui, page)
+    expect()(row(page, pid).locator('.nav-row-label')).to_have_text(display)
+
+    def confirm_display():
+        row(page, pid).locator('.nav-project-row').focus()
+        settle(page)
+        page.keyboard.press("Shift+F10")
+        expect()(menu(page)).to_have_count(1)
+        page.keyboard.press("ArrowDown")
+        page.keyboard.press("Enter")
+        expect()(page.locator('.confirm-dialog [data-confirm-input]')).to_have_value(display)
+        page.keyboard.press("Enter")
+        expect()(page.locator('.confirm-dialog')).to_have_count(0)
+
+    confirm_display()
+    until(page, lambda: not registry.get_project(root, pid)["name_is_fallback"])
+    assert "name_key" not in registry.get_project(root, pid)
+    assert named_project_view(root, title)["project"] is None
+    read_state(ui, page)
+    confirm_display()
+    settle(page)
+    assert control["writes"] == [{"name": display}]

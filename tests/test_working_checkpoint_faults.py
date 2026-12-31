@@ -111,6 +111,7 @@ def test_a_reused_loop_context_cannot_acknowledge_an_unsaved_previous_turn(tmp_p
 
 @pytest.mark.parametrize("receipt", ["owed", "delivered_without_source", "corrupt"])
 def test_final_delivery_ownership_prevents_recovery_without_losing_checkpoint(tmp_path, receipt):
+    from ouroboros.utils import JsonDamaged
     from supervisor import terminal_delivery as td
 
     write_task_result(tmp_path, "pause-task", "running")
@@ -131,7 +132,11 @@ def test_final_delivery_ownership_prevents_recovery_without_losing_checkpoint(tm
     else:
         assert td.register_delivery(tmp_path, did, emitted=event if receipt == "delivered" else None)
 
-    assert wc.prepare_recovery(tmp_path, "pause-task", from_attempt=1, cause="app_stop") == {}
+    if receipt == "corrupt":  # whether an answer is owed is unknown then, never "nothing to continue"
+        with pytest.raises(JsonDamaged):
+            wc.prepare_recovery(tmp_path, "pause-task", from_attempt=1, cause="app_stop")
+    else:
+        assert wc.prepare_recovery(tmp_path, "pause-task", from_attempt=1, cause="app_stop") == {}
     assert path.read_bytes() == exact, "refused recovery keeps its source intact"
 
 
@@ -402,7 +407,7 @@ def test_finalization_drains_defer_content_ack_until_saved(tmp_path, monkeypatch
     else:
         ctx._completion_request = {"action": "stop", "answer": "retained answer", "rationale": "done",
             "observation": {"owner_source_sha256": owner_source_sha256(ctx), "tool_count": 0}}
-        monkeypatch.setattr(loop, "_arm_delivery_control", fail_after_drain)
+        monkeypatch.setattr(loop_delivery, "_arm_delivery_control", fail_after_drain)
         call = lambda: loop_delivery.finish_completed_stop(limit.tools, limit, lambda *a, **k: None, None, None)
 
     with pytest.raises(RuntimeError, match="finalization source consumer interrupted"):

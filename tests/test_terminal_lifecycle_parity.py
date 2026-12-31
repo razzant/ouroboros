@@ -200,7 +200,7 @@ def test_a_view_job_that_died_mid_read_is_an_unrecorded_death_and_any_other_exce
     runner = SimpleNamespace(env=SimpleNamespace(drive_root=tmp_path, drive_path=lambda name: tmp_path / name))
     worker_process._record_task_exception(runner, {"id": "lost", "type": "task"}, ViewJobFailed("its job ended"), tmp_path)
     assert load_task_result(tmp_path, "lost") is None
-    worker_process._record_task_exception(runner, {"id": "last", "type": "task", "_attempt": 2},
+    worker_process._record_task_exception(runner, {"id": "last", "type": "task", "_attempt": 2, "_worker_crashes": 1},
                                           ViewJobFailed("its job ended (MemoryError: no room)"), tmp_path)
     assert "MemoryError: no room" in json.dumps(load_task_result(tmp_path, "last"))  # no retry is owed: named, its end
     stopped = ViewJobFailed("its job was stopped")

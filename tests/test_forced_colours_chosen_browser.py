@@ -98,8 +98,8 @@ def test_the_chosen_place_underlines_its_name_and_nothing_beside_it(forced_ui):
     """Main's card, a Project row, the rail and Settings in the real SPA: the place in front underlines its name alone
     (Main's name and Main Chat; a Project's name, never its time or its line of words); a section's chosen row beside
     its page underlines its title, never its answer; a chosen filter on Agents underlines its words, never its count; a
-    chosen choice on Permissions underlines its label, never the badge beside it or its note; the rail's chosen glyph
-    is edged in the highlight and the others are not."""
+    chosen choice on Permissions underlines its label, never the badge beside it or its note; an open place chooses no
+    glyph of the rail."""
     first = PROJECTS[0]["id"]
     page, _sync = open_app(forced_ui, 1230, 838, snapshot(work=[first]))
     try:
@@ -118,7 +118,7 @@ def test_the_chosen_place_underlines_its_name_and_nothing_beside_it(forced_ui):
         assert not page.evaluate(EDGE, settings)
         open_settings(page, "agents")
         rest(page)
-        assert page.evaluate(EDGE, settings) and not page.evaluate(EDGE, files)
+        assert not page.evaluate(EDGE, settings) and not page.evaluate(EDGE, files)
         chosen = '#page-settings .section-row[aria-current="page"]'
         other = '#page-settings .section-row:not([aria-current="page"])'
         assert page.locator(f"{chosen} .section-row-answer").inner_text().strip(), "the chosen row says its answer"

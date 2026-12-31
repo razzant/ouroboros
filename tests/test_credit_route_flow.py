@@ -36,6 +36,7 @@ from ouroboros.llm_routing import resolve_target
 from ouroboros.model_slots import MODEL_ACCOUNTS_KEY, task_model_binding
 from ouroboros.settings_integrity import task_settings_snapshot
 from ouroboros.task_results import write_task_result
+from ouroboros.transport_custody import lost_answer_words
 from ouroboros.utils import utc_now_iso
 from tests._agent_entry_helpers import task_entry_agent
 from tests._native_model_testing import (
@@ -574,10 +575,13 @@ def test_forced_credit_veto_retains_live_directive_without_refresh(tmp_path, mon
 
 
 def test_fallback_credit_veto_restores_prior_unknown_attempt(main_call, monkeypatch):
-    from ouroboros import loop, loop_llm_call, loop_transport
+    """A lost answer, a reachable endpoint, a new attempt refused with a 400, then a fallback the credit rule withholds.
+    Two requests left. The round ends on the lost one: still unresolved, counted in the last notice, its cost no number."""
+    from ouroboros import loop_llm_call, loop_transport
     from ouroboros.credit_admission_evidence import HOST_REFUSAL
     from ouroboros.store import StoreBusy
     from tests._native_model_testing import _BAD, _LOST
+    from tests.test_denial_route_edits import _network_waits
 
     ctx, gateway, owner, events, _, _ = main_call
     root = ctx.drive_root
@@ -589,9 +593,8 @@ def test_fallback_credit_veto_restores_prior_unknown_attempt(main_call, monkeypa
     monkeypatch.setattr(loop_transport, "upstream_transport_reachable",
                         lambda *_a, **_kw: {"kind": "upstream_http", "status_code": 200})
     monkeypatch.setattr(loop_llm_call, "_sleep_within_deadline", lambda *_a, **_kw: True)
-    complete, reconcile = wire.complete, loop._reconcile_transport_wait
-    transition = money._transition
-    cleared, frozen, release_refusals = [], [], []
+    complete, transition = wire.complete, money._transition
+    outstanding, frozen, release_refusals = [], [], []
 
     def primary_reply(*args, **kwargs):
         reply, dispatch = (_LOST, _BAD)[len(wire.posts) - 1]
@@ -599,13 +602,6 @@ def test_fallback_credit_veto_restores_prior_unknown_attempt(main_call, monkeypa
         gateway.results[-1] = {**deepcopy(reply), "route": route}
         gateway.dispatch[-1] = dispatch
         return complete(*args, **kwargs)
-
-    def observed_reconcile(episode, tool_ctx, **kwargs):
-        result = reconcile(episode, tool_ctx, **kwargs)
-        if episode is not None and episode.continuation_granted and kwargs["error_kind"] == "bad_request":
-            assert result is None and not tool_ctx._accumulated_usage.get("_pending_transport_outcome")
-            cleared.append(episode.outcome_custody["physical_attempt_id"])
-        return result
 
     spend = money.reserve_attempt(money.AttemptRequest(model="priced-fixture", provider="openai", reservation_usd=1.0,
                                                        allow_live_fetch=False))
@@ -618,6 +614,7 @@ def test_fallback_credit_veto_restores_prior_unknown_attempt(main_call, monkeypa
             payload, key = gateway.uploads[-1]
             assert payload["account"]["profileId"] == "account-a" and len(wire.posts) == 2
             frozen.append(key)
+            outstanding.append(tools._ctx._accumulated_usage.get("_pending_transport_outcome"))
             money.settle_attempt(spend, cost_usd=1.0, cost_final=True)
         return saved
 
@@ -629,15 +626,17 @@ def test_fallback_credit_veto_restores_prior_unknown_attempt(main_call, monkeypa
         return transition(reservation, state, **kwargs)
 
     monkeypatch.setattr(wire, "complete", primary_reply)
-    monkeypatch.setattr(loop, "_reconcile_transport_wait", observed_reconcile)
     monkeypatch.setattr(llm_claudexor, "update_call_manifest_metadata", settle_on_frozen_fallback)
     monkeypatch.setattr(money, "_transition", refuse_fallback_release)
     with money.usage_scope(replace(money.current_usage_scope(), root_cost_ceiling_usd=1.0)):
         _, usage, trace = _run_denial_loop(ctx, tools, events)
 
     lost, bad, veto = [key for _, key in gateway.uploads]
-    assert cleared == [lost] and frozen == release_refusals == [veto]
     assert wire.create_keys == list(gateway.accepted_operations) == [lost, bad]
+    assert frozen == release_refusals == [veto]
+    assert outstanding == [None]  # the new attempt's grant took the lost one out of custody: only the ending restores it
+    assert _network_waits(main_call)[-2:] == [
+        ("recovered", "new_attempt_after_unknown_outcome"), ("ended", loop_llm_call.HOST_DISPATCH_WITHHELD)]
     lost_row, bad_row, veto_row = usage["llm_call_refs"]
     assert [(row["physical_attempt_id"], row["failure_code"]) for row in (lost_row, bad_row, veto_row)] == [
         (lost, "provider_outcome_unknown"), (bad, "bad_request"), (veto, loop_llm_call.HOST_DISPATCH_WITHHELD)]
@@ -648,9 +647,10 @@ def test_fallback_credit_veto_restores_prior_unknown_attempt(main_call, monkeypa
     assert pending["attempt_end_known"] is False
     assert pending == usage["transport_recovery"]["previous_attempt"]
     rows = {row["attempt_id"]: row for row in attempt_rows_in_start_order(root)}
-    assert rows[lost]["state"] == rows[veto]["state"] == "unresolved"
+    assert rows[lost]["state"] == rows[veto]["state"] == "unresolved" and rows[lost].get("cost_usd") is None
     assert rows[veto]["physical_failure"][HOST_REFUSAL] == veto and not gateway.cancels
     assert usage["terminal_provider_cause"] == "provider_outcome_unknown"
+    assert lost_answer_words(1) in usage["terminal_provider_notice"].split("\n", 1)[0]
     assert trace["forced_finalization"]["source"] == "provider_outcome_unknown_no_resend"
 
 

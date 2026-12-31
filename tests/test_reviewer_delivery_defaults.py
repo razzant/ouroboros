@@ -706,23 +706,28 @@ def test_an_install_whose_saved_3_reads_as_not_set_hears_it_once(notice_world, m
                         "app reaches it directly, take one request at a time") in texts[0]
 
 
-@pytest.mark.parametrize("document, view, owed", [
-    ({"OUROBOROS_MAX_ACTIVE_SUBAGENTS_PER_ROOT": 6}, {"OUROBOROS_MAX_ACTIVE_SUBAGENTS_PER_ROOT": ""}, True),
-    ({"OUROBOROS_MAX_ACTIVE_SUBAGENTS_PER_ROOT": "6"}, {}, True),
-    ({"OUROBOROS_MAX_ACTIVE_SUBAGENTS_PER_ROOT": 6, "_subagent_cap_format": 1}, {}, False),  # the owner's own 6
-    ({"OUROBOROS_MAX_ACTIVE_SUBAGENTS_PER_ROOT": 64}, {}, False),  # any other saved number stays and is not news
-    ({"OUROBOROS_MAX_ACTIVE_SUBAGENTS_PER_ROOT": ""}, {}, False),
-    ({"OUROBOROS_MAX_ACTIVE_SUBAGENTS_PER_ROOT": 6}, {"OUROBOROS_MAX_ACTIVE_SUBAGENTS_PER_ROOT": 4}, False),
-    ({}, {}, False),  # a document that never saved the key
-    (None, {}, False),  # a fresh install
+@pytest.mark.parametrize("key, shipped, marker, name, place", [
+    ("OUROBOROS_MAX_ACTIVE_SUBAGENTS_PER_ROOT", 6, "_subagent_cap_format", "subagent_cap", "At once, for one task."),
+    ("OUROBOROS_BG_WAKEUP_MAX", 14400, "_wake_max_format", "wake_max", "Dashboard › Consciousness › Wakes every."),
 ])
-def test_an_install_whose_saved_6_helpers_read_as_no_number_hears_it_once(notice_world, monkeypatch, document, view,
-                                                                         owed):
-    """Owner 21.11.2026: the 6 every earlier release saved in "At once, for one task" reads as no number on existing
-    installs too, and the install hears one sentence about it once, in the same place as the model-limit notice."""
+@pytest.mark.parametrize("saved, marked, viewed, owed", [
+    (int, False, "", True), (str, False, None, True),
+    (int, True, None, False),  # the owner's own: a number typed since the format marker
+    (64, False, None, False),  # any other saved number stays and is not news
+    ("", False, None, False), (int, False, 4, False),
+    (None, False, None, False),  # a document that never saved the key
+    ("fresh", False, None, False),
+])
+def test_an_install_whose_saved_shipped_number_reads_as_none_hears_it_once(
+        notice_world, monkeypatch, key, shipped, marker, name, place, saved, marked, viewed, owed):
+    """Owner 21.11 and 22.12.2026: the 6 of "At once, for one task" and the four hours of the longest wait, which every
+    earlier release saved by itself, read as no number on existing installs too, and the install hears one sentence
+    about it once, in the same place as the model-limit notice."""
+    value = saved(shipped) if saved in (int, str) else saved
+    document = None if saved == "fresh" else {} if saved is None else {key: value, **({marker: 1} if marked else {})}
     monkeypatch.setattr(notice_world.notices, "_raw_settings_document", lambda: document)
-    notice_world.notices.startup_upgrade_notices(view)
-    notice_world.notices.startup_upgrade_notices(view)
-    texts = [text for _chat, text, kw in notice_world.sent if kw["system_type"] == "subagent_cap_notice"]
-    assert len(texts) == (1 if owed else 0) and ("subagent_cap_notified" in notice_world.state) is owed
-    assert not owed or ("is lifted" in texts[0] and "At once, for one task." in texts[0])
+    for _start in range(2):
+        notice_world.notices.startup_upgrade_notices({} if viewed is None else {key: viewed})
+    texts = [text for _chat, text, kw in notice_world.sent if kw["system_type"] == f"{name}_notice"]
+    assert len(texts) == (1 if owed else 0) and (f"{name}_notified" in notice_world.state) is owed
+    assert not owed or ("is lifted" in texts[0] and place in texts[0])

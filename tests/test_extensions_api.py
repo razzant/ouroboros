@@ -13,12 +13,14 @@ from __future__ import annotations
 from tests import _dialogue as dialogue_test
 
 import json
+import os
 import pathlib
 import asyncio
 
 import pytest
 
 
+from tests._extension_dispatch_harness import _make_client, _stop_patches
 from tests._room_history_lifespan import own_room_history_generations
 from tests._shared import clean_extension_runtime_state
 
@@ -64,45 +66,6 @@ def _write_ext(
     )
     (skill_dir / "plugin.py").write_text(plugin, encoding="utf-8")
     return skill_dir
-
-
-def _make_client(tmp_path: pathlib.Path, monkeypatch):
-    """Return ``(client, drive_root, patches)`` — Starlette TestClient with drive_root pinned.
-
-    Tests that prefer the auto-cleanup variant should use the ``client_env``
-    fixture below instead of calling this directly.
-    """
-    from unittest.mock import patch
-    from starlette.testclient import TestClient
-
-    import server as srv
-
-    monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "advanced")
-    drive_root = tmp_path / "drive"
-    drive_root.mkdir()
-    # ``srv.app`` is the NetworkAuthGate wrapper; the inner Starlette is at
-    # ``srv.app.app``. Pin ``drive_root`` / ``repo_dir`` on the inner state.
-    srv.app.app.state.drive_root = drive_root  # type: ignore[attr-defined]
-    srv.app.app.state.repo_dir = tmp_path / "repo"  # type: ignore[attr-defined]
-
-    patches = [
-        patch.object(srv, "_start_supervisor_if_needed", lambda *_a, **_k: None),
-        patch.object(srv, "_apply_settings_to_env", lambda *_a, **_k: None),
-        patch.object(srv, "apply_runtime_provider_defaults", lambda s: (s, False, [])),
-        patch("ouroboros.server_auth.get_configured_network_password", return_value=""),
-    ]
-    for p in patches:
-        p.start()
-    client = TestClient(srv.app)
-    return client, drive_root, patches
-
-
-def _stop_patches(patches):
-    for p in patches:
-        try:
-            p.stop()
-        except RuntimeError:
-            pass
 
 
 class _FakeUvicornServer:
@@ -218,17 +181,20 @@ def test_testclient_lifespan_reload_all_uses_app_state_drive_root(tmp_path, monk
         request,
     )
     monkeypatch.setattr("ouroboros.config.get_skills_repo_path", lambda: str(repo_root))
-    calls: list[tuple[pathlib.Path, str | None]] = []
+    calls: list[tuple] = []
     monkeypatch.setattr(
         extension_loader,
         "reload_all",
         lambda root, _reader, *, repo_path=None: calls.append((pathlib.Path(root), repo_path)) or {},
     )
+    monkeypatch.setattr("ouroboros.extension_import_staging.retire_extension_import_trees",
+                        lambda root: calls.append(("older copies", root, srv._extensions_ready.is_set())))
 
     with TestClient(srv.app) as client:
         _boot_step_ended(client, "extensions")
 
-    assert calls == [(drive_root, str(repo_root))]
+    # The older staged copies leave once, after the server's own load and before a worker may start.
+    assert calls == [(drive_root, str(repo_root)), ("older copies", drive_root, False)]
 
 
 def test_testclient_settings_hot_reload_uses_app_state_drive_root(tmp_path, monkeypatch, request):
@@ -314,6 +280,16 @@ def test_api_extensions_index_lists_extension_skills(tmp_path, monkeypatch):
         )
     finally:
         _stop_patches(patches)
+
+
+def test_the_server_opens_to_extensions_the_methods_that_the_contract_names(tmp_path):
+    """A method named by the contract alone would register and then answer 405."""
+    from ouroboros.contracts.plugin_api import VALID_EXTENSION_ROUTE_METHODS
+    from ouroboros.gateway.router import collect_routes
+
+    (dispatch,) = [route for route in collect_routes(data_dir=tmp_path)
+                   if getattr(route, "path", "") == "/api/extensions/{skill}/{rest:path}"]
+    assert set(dispatch.methods) == VALID_EXTENSION_ROUTE_METHODS
 
 
 def test_retired_presence_runtime_is_absent_from_cards_and_routes(tmp_path, monkeypatch):
@@ -414,6 +390,7 @@ def test_extensions_index_collision_row_skips_lifecycle_projections(
     import ouroboros.skill_review_runner as skill_review_runner
     import ouroboros.tools.github as github_tools
     from ouroboros import extension_companion as companion
+    from ouroboros.platform_layer import process_start_time
 
     drive_root = tmp_path / "drive"
     roots = drive_root / "skills"
@@ -425,6 +402,8 @@ def test_extensions_index_collision_row_skips_lifecycle_projections(
         retiring=waiting["beta"], death_known=False,
         descriptor=SimpleNamespace(skill_name="alpha", name="beta", skill_dir=str(skill_dir.resolve())),
     )
+    supervisor._left_apart["alpha"] = {os.getpid(): process_start_time(os.getpid())}  # whose of the two?
+    assert supervisor.left_running("alpha")
     monkeypatch.setattr(companion, "is_server_process", lambda: True)
     monkeypatch.setattr(companion, "_GLOBAL_SUPERVISOR", supervisor)
 
@@ -455,7 +434,7 @@ def test_extensions_index_collision_row_skips_lifecycle_projections(
         }
     by_source = {row["source"]: row for row in rows}
     assert by_source["clawhub"]["retained_companions"] == waiting
-    assert "retained_companions" not in by_source["external"]
+    assert "retained_companions" not in by_source["external"] and all("left_running" not in row for row in rows)
     assert len({row["collision_row_id"] for row in rows}) == 2
     supervisor._runtimes.clear()  # the monitor proved exit; no durable state is needed to refresh
     settled = extensions_api._build_extensions_index(drive_root, repo_path="")["skills"]
@@ -537,9 +516,22 @@ def test_extensions_index_rows_carry_publication_receipt_fields(tmp_path, monkey
         assert row["manifest_file"] == "SKILL.md"  # a parsed manifest names itself, apart from the payload hash
         assert row["published"] is None
         assert row["published_malformed"] is False
+        assert "left_running" not in row
+        with monkeypatch.context() as patch:  # what a stopped companion had set apart is this row's while it runs
+            def survivors(name, pending):
+                if name == "alpha":
+                    pending["bridge"] = "stop_unconfirmed"
+                    return {"812": "node"}
+                return {}
+
+            patch.setattr("ouroboros.extension_liveness.left_running", survivors)
+            listing = _row()
+            assert listing["left_running"] == {"812": "node"}
+            assert listing["retained_companions"]["bridge"] == "stop_unconfirmed"
 
         write_publication_record(drive_root, "alpha", published)
         row = _row()
+        assert "retained_companions" not in row
         assert row["published"] == published
         assert row["published_malformed"] is False
 

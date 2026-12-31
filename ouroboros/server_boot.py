@@ -25,10 +25,12 @@ from typing import Any, Callable, Optional
 import uvicorn
 
 from ouroboros import store_switch
+from ouroboros.config import RESTART_NOTICE_SAVE_POLL_SEC, RESTART_NOTICE_SAVE_WAIT_SEC
 from ouroboros.contracts.chat_id_policy import WEB_UI_CHAT_ID
 from ouroboros.host_notice import SAVED_QUEUE_WORDS as _SAVED_QUEUE_WORDS
+from ouroboros.launch_roots import packaged_body
 from ouroboros.server_entrypoint import bound_service_socket, finish_admitted_start
-from ouroboros.server_liveness import BOOT, BootDocument
+from ouroboros.server_liveness import BOOT, HELD_WORDS, BootDocument
 from ouroboros.server_process import _embedded_uvicorn_server, log
 
 
@@ -269,10 +271,8 @@ def start_background_services(settings: dict, *, local_model: bool, boot_managed
     only once the marker is gone (``_finish_boot_update``); after a body adoption it is left to the first real
     caller, since the adoption's finalizer archives outcomes it did not accept before that verdict. So the host's
     own speculative start never raises the engine's data floor for a version about to be rolled back. That holds
-    back this start only: a task that needs the engine before the verdict still starts it. A managed execution domain's
-    dedicated containers are measured for Panic, also off the startup path (``execution_domain``). A sign-in
-    entry naming a copy of the app that is gone is re-pointed at this one (``desktop_autostart.follow_moved_app``,
-    fail-soft)."""
+    back this start only: a task that needs the engine before the verdict still starts it. A sign-in entry naming a copy
+    of the app that is gone is re-pointed at this one (``desktop_autostart.follow_moved_app``, fail-soft)."""
     try:
         if local_model and settings.get("LOCAL_MODEL_SOURCE"):
             from ouroboros.local_model_autostart import auto_start_local_model
@@ -296,9 +296,9 @@ def start_background_services(settings: dict, *, local_model: bool, boot_managed
 
         if not pending:
             warm_owned_daemon()
-    from ouroboros.execution_domain import measure_generation_identity
+    from ouroboros.execution_domain import say_what_panic_leaves
 
-    measure_generation_identity()  # a managed domain's dedicated containers, for this generation's Panic
+    say_what_panic_leaves()
     from ouroboros.provider_models import configured_kinds
 
     if warm_daemon and "openrouter" in configured_kinds(settings):  # any OpenRouter key, built-in or added, that serves
@@ -419,11 +419,12 @@ def background_update_check(restarting: Callable[[], bool], *, repo: Optional[pa
     return ""
 
 
-async def serve_host_service(root: pathlib.Path, boot: Any) -> None:
+async def serve_host_service(root: pathlib.Path, boot: Any, *, startup_owner_command: Any = None) -> None:
     """Start the shared extension loop, then the companions' Host Service on the ASGI loop.
 
     Supervised tasks and async subscribers use the extension loop. The Host Service
     task, server and bound socket stay on this loop and land on ``boot`` for teardown.
+    ``startup_owner_command``: what a phone's Panic reaches before the chat opens.
     """
     from ouroboros.event_bus import init_global_event_bus
     from ouroboros.extension_companion import init_global_supervisor
@@ -432,6 +433,7 @@ async def serve_host_service(root: pathlib.Path, boot: Any) -> None:
     init_global_event_bus().start_loop()
     init_global_supervisor(root)
     host_service_app = create_host_service_app(root, managed_queue=True)
+    host_service_app.state.startup_owner_command = startup_owner_command
     host_port = host_service_port()
     # Bind before starting the asyncio task: uvicorn's bind-error SystemExit otherwise escapes
     # run_forever and kills the main server. Keep that socket, removing the former
@@ -527,13 +529,12 @@ def reconcile_review_jobs(root: pathlib.Path) -> None:
 
 
 def mcp_startup() -> None:
-    from ouroboros.config import load_settings
     from ouroboros.mcp_client import get_manager, configuration_changed
 
     get_manager().become_lister()
     # Read the saved document when the step runs, never the early boot snapshot,
     # and without waiting for a Save: one that changes MCP applies its own event.
-    configuration_changed(load_settings(), reason="startup")
+    configuration_changed(reason="startup")
 
 
 def hold_interrupted_reset(root: pathlib.Path, document: BootDocument) -> bool:
@@ -544,10 +545,15 @@ def hold_interrupted_reset(root: pathlib.Path, document: BootDocument) -> bool:
 
     if reset_status(root)["status"] != "interrupted":
         return False
-    reason = "Reset was interrupted. Open Settings → Host computer → About and confirm Reset all data again."
-    document.step_ended("reset", error=reason)
+    return hold_boot(root, document, "reset", HELD_WORDS["reset"])
+
+
+def hold_boot(root: pathlib.Path, document: BootDocument, step: str, reason: str) -> bool:
+    """A start that opens no store and begins nothing, until a restart: its failed ``step`` says why, the pages stay,
+    and only the stops the generation before it still owes are retried."""
+    document.step_ended(step, error=reason)
     document.fail(reason)
-    threading.Thread(target=_retry_previous_stops, args=(root,), name="reset-hold-custody", daemon=True).start()
+    threading.Thread(target=_retry_previous_stops, args=(root,), name=f"{step}-hold-custody", daemon=True).start()
     return True
 
 
@@ -563,7 +569,7 @@ def _retry_previous_stops(root: pathlib.Path) -> None:
         finish_unconfirmed_stops(root)
         reap_orphaned_processes(root, running_task_ids=set(), retained_purposes={CUSTODY_PURPOSE})
     except Exception:
-        log.warning("The boot held for Reset could not retry the previous generation's stops", exc_info=True)
+        log.warning("The held boot could not retry the previous generation's stops", exc_info=True)
 
 
 def wait_init_outcome(done: Any, stopping: Callable[[], bool]) -> bool:
@@ -647,6 +653,15 @@ def colab_update_bootstrap(ready: threading.Event, done: threading.Event, error:
             log.warning("Colab bootstrap could not smoke the providerless checkout", exc_info=True)
 
 
+def begin_settings_tier_boot(root: pathlib.Path, body_stop: threading.Event) -> None:
+    """Sample the update marker once, before boot or Settings writes any settings bytes."""
+    from ouroboros.server_process import server_source_baseline
+    from ouroboros.settings_tier_boot import begin, read_marker
+
+    status, transaction = read_marker()
+    begin(root, body_stop, status, transaction, server_source_baseline())
+
+
 def finalize_boot_update(server, finalize, *, colab, body_stop, stopping) -> Optional[tuple]:
     """Use only this lifespan's init outcome and store handoff. Colab also requires its entry source witness;
     providerless smoke can qualify Update, never adoption. Missing evidence spends no update attempt."""
@@ -685,6 +700,10 @@ def finalize_boot_update(server, finalize, *, colab, body_stop, stopping) -> Opt
         return result
 
     result = observe_boot(finish, ready=ready, bootstrap_ok=bootstrap_ok, body_stop=body_stop, halted=stopping)
+    if not stopping():
+        from ouroboros.settings_tier_boot import confirm
+
+        confirm(body_stop, result or {})
     return None if stopping() else (result, handoff, ready, bootstrap_ok, adopted)
 
 
@@ -734,19 +753,55 @@ def _finish_assisted_or_smoke(server, finalize, ready, body_stop, stopping):
         assisted_boot.reset(token)
 
 
-def publish_boot_stash_notice(result: dict, *, stopping=lambda: False) -> None:
-    """A conflicted restore keeps the stash; tell the owner its exact recovery command."""
+def publish_boot_stash_notice(result: dict, *, stopping=lambda: False) -> bool:
+    """A conflicted restore keeps the stash; tell the owner its exact recovery command. Return whether a rollback's
+    restart follows (its marker is still there): this one reading decides the exit too. Before that restart a connector
+    saves the rollback notice for the next process, waiting on no network. When it carries a command, a subscriber
+    without that ability gets only the phrase, even without a restart. Other notices go out whole, a finished
+    update's command included. The app's own row is a separate write, which can fail. A reading that fails sends
+    the notice at once and is raised after it, as before."""
+    from supervisor.update_merge import active_update_tx
+
+    try:
+        restarts, unreadable = result.get("rolled_back") is True and bool(active_update_tx()), None
+    except Exception as exc:
+        restarts, unreadable = False, exc
     if result.get("stash_note") and not stopping():
         try:
+            from ouroboros.event_bus import saving_for_restart
+            from ouroboros.host_notice import phrase_only
             from supervisor.message_bus import send_with_budget
             from supervisor.state import load_state
             from supervisor.update_merge import boot_outcome_notice
 
             owner_chat = int((load_state() or {}).get("owner_chat_id") or 0)
             if owner_chat and not stopping():
-                send_with_budget(owner_chat, **boot_outcome_notice(result), role="system", system_type="managed_update_notice")
+                notice = boot_outcome_notice(result)
+                said = notice["progress_meta"]["notice"]
+                rollback = said.get("code") == "managed_update_rolled_back"
+                with saving_for_restart(keep=restarts and rollback,
+                                        legacy_view=phrase_only if rollback and said.get("instruction") else None) as saves:
+                    send_with_budget(owner_chat, **notice, role="system", system_type="managed_update_notice")
+                _wait_restart_saves(saves, stopping)
         except Exception:
             log.debug("stash note owner notification failed", exc_info=True)
+    if unreadable is not None:
+        raise unreadable
+    return restarts
+
+
+def _wait_restart_saves(saves: list, stopping: Callable[[], bool], timeout: float = RESTART_NOTICE_SAVE_WAIT_SEC) -> None:
+    """Wait briefly for connector-local saves, yielding to Stop or Panic; app history is written separately."""
+    deadline = time.monotonic() + timeout
+    while saves and not stopping() and time.monotonic() < deadline:
+        if not wait(saves, timeout=RESTART_NOTICE_SAVE_POLL_SEC).not_done:
+            break
+    for save in saves:
+        saved = save.result() if save.done() and not save.cancelled() and save.exception() is None else False
+        if saved:
+            log.info("The rollback's recovery notice is saved for the next start to send.")
+        elif saved is not None:
+            log.warning("The rollback's recovery notice was not confirmed as saved for the next start.")
 
 
 def publish_boot_update_status(update_status: dict, broadcast_ws_sync: Callable[[dict], Any], *, stopping) -> None:
@@ -778,6 +833,8 @@ def run_boot_update_check(fetch: bool, broadcast_ws_sync: Callable[[dict], Any],
     reason = result.get("reason")
     if reason in {"unknown_assisted_state", "colab_boot_source_mismatch", "foreign_colab_checkout", "managed update lock unavailable"}:
         status = {"check_ok": None if reason == "unknown_assisted_state" else False}
+    elif packaged_body(git_ops.current_repo_dir()):  # its installer updates it: nothing to check or to warn about
+        status = {"check_ok": None}
     else:
         repo = git_ops.current_repo_dir()
         refusal = (result.get("msg") or "Git checkout could not be verified") if reason == "git_checkout_unverified" else boot_checkout_refusal(repo)
@@ -975,9 +1032,9 @@ def _defer_update_for_saved_queue(stopping: Callable[[], bool], *, body_stop: th
 def _owner_step(code: str, held: str = "") -> str:
     """The owner's step for ``code``, asked at each look. A newer queue under a pending update cannot take Update: its
     door refuses while the transaction is active, and only this boot's restore would finish that transaction; a
-    deployment its administrator replaces asks them for the newer version, as the engine floor does. A failed read
+    program another owner replaces names that owner's way, as the engine floor does. A failed read
     keeps ``held``, the step already said (#5136)."""
-    from ouroboros.deployment_policy import body_replacement_refusal
+    from ouroboros.deployment_policy import newer_version_step
     from supervisor.update_merge import active_update_tx
 
     step = _SAVED_QUEUE_WORDS[code][1]
@@ -986,7 +1043,7 @@ def _owner_step(code: str, held: str = "") -> str:
     try:
         if active_update_tx():
             return "restore_saved_queue"
-        return "deploy_newer_ouroboros" if body_replacement_refusal() else step
+        return newer_version_step()
     except Exception:
         return held or step
 

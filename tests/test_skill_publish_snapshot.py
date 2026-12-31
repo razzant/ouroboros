@@ -342,11 +342,20 @@ def test_snapshot_captures_credential_like_names_and_fails_closed_on_unreadable_
             raise OSError("fixture read failure")
         return real_open(path, *args, **kwargs)
 
-    monkeypatch.setattr(pathlib.Path, "open", fail_selected)
-    with pytest.raises(SkillPublishSnapshotError) as caught:
-        capture_skill_publish_snapshot(loaded)
-    assert caught.value.reason_code == "snapshot_payload_unreadable"
-    assert str(caught.value) == "snapshot_payload_unreadable"
+    real_scandir = os.scandir
+
+    def closed_folder(path):  # closed after the skill was loaded
+        if pathlib.Path(path) == unreadable.resolve():
+            raise PermissionError(13, "fixture folder refused")
+        return real_scandir(path)
+
+    for owner, name, fails in ((pathlib.Path, "open", fail_selected), (os, "scandir", closed_folder)):
+        with monkeypatch.context() as patch:
+            patch.setattr(owner, name, fails)
+            with pytest.raises(SkillPublishSnapshotError) as caught:
+                capture_skill_publish_snapshot(loaded)
+        assert caught.value.reason_code == "snapshot_payload_unreadable"
+        assert str(caught.value) == "snapshot_payload_unreadable"
 
 
 @pytest.mark.skipif(os.name == "nt", reason="symlink creation is not portable on Windows")

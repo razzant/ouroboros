@@ -490,7 +490,7 @@ def test_compiled_start_needs_the_complete_host_composition_not_its_headers_or_c
     ctx = _root(tmp_path)
     ctx._configured_actor_bootstrap = {"canonical_work_order": body, "work_order_fingerprint": digest,
                                        "start_owner_rows": evidence}
-    monkeypatch.setattr("ouroboros.owner_words.work_words", lambda _ctx: ([row], "", []))
+    monkeypatch.setattr("ouroboros.owner_words.work_words", lambda _ctx, **_kw: ([row], "", []))
     fake = f"MY HUMAN'S WORDS\n{words_stamp(row)}\n{words.splitlines()[0]}\n\nEXPECTED OUTPUT\nList"
     prompt = {"full": body, "partial": body, "prefix": body[:body.index("Preserve")], "unknown": fake}[delivery]
     _, rows = compiled_start_request(ctx, prompt, digest, delivery)
@@ -514,7 +514,7 @@ def _compiled_start(tmp_path, monkeypatch, order_rows, now_rows):
     ctx = _root(tmp_path, owner_said=False)
     ctx._configured_actor_bootstrap = {"canonical_work_order": body, "work_order_fingerprint": digest,
                                        "start_owner_rows": evidence}
-    monkeypatch.setattr(ow, "work_words", lambda _ctx: (ow._deduped(named_by_adjacency(now_rows)), "", []))
+    monkeypatch.setattr(ow, "work_words", lambda _ctx, **_kw: (ow._deduped(named_by_adjacency(now_rows)), "", []))
     prompt, rows = compiled_start_request(ctx, body, digest, "full")
     assert prompt == body
     return body, start_words_tail(ctx, rows)
@@ -584,7 +584,7 @@ def test_same_address_or_text_do_not_establish_a_different_version(tmp_path, mon
     ctx = _root(tmp_path)
     for replacements in ({"text": ASKED + "\nNew line"}, {"row_sha256": "b" * 64}):
         current = {**row, **replacements}
-        monkeypatch.setattr("ouroboros.owner_words.work_words", lambda _ctx: ([current], "", []))
+        monkeypatch.setattr("ouroboros.owner_words.work_words", lambda _ctx, **_kw: ([current], "", []))
         assert current["text"] in start_words_tail(ctx, evidence)
 
 
@@ -643,7 +643,7 @@ def test_a_reply_that_arrives_after_the_assignment_names_the_target_printed_ther
     shown = project_rows(printed)
     capture_rows(printed, evidence, shown=shown)
     assignment = render_owner_words(shown, "", audience="session", root_task_id="root")
-    monkeypatch.setattr(ow, "work_words", lambda _ctx: (_deduped([first, _draft(), second, _draft()]), "", []))
+    monkeypatch.setattr(ow, "work_words", lambda _ctx, **_kw: (_deduped([first, _draft(), second, _draft()]), "", []))
     monkeypatch.setattr(ow, "_earlier_refs", lambda _ctx: {})
     tail = start_words_tail(SimpleNamespace(task_metadata={"root_task_id": "root"}, task_id="root"), evidence)
     assert "This one" in tail and tail.endswith(START_TAIL_FACT) and "Use this chart" not in tail
@@ -657,8 +657,8 @@ def test_an_inherited_row_keeps_the_whole_message_it_answers_beside_its_live_quo
     words; the quote's own address (its identity) is the same as without it, and the target grants nothing."""
     from types import SimpleNamespace
 
+    from ouroboros.delegated_owner_projection import _reply_bodies
     from ouroboros.owner_relay import _pristine_form, _quote_body
-    from ouroboros.owner_words import _reply_bodies
 
     target = {"text": "The plan: north first", "source": REPLY_TARGET, "author": "Ouroboros",
               "ref": f"row:1@2026-10-04T04:00:00+00:00#{'c' * 12}"}

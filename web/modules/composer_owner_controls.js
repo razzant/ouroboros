@@ -13,7 +13,7 @@ import { createComposerFold } from './composer_fold.js';
 import { onPageActivated } from './layout.js';
 import { createModelControl } from './composer_model.js';
 import { createSubagentsControl } from './composer_subagents.js';
-import { CONTEXT_LABELS, CONTEXT_MODES, UNKNOWN_CONTEXT, contextShown, lowMissedOf, observeContext } from './context_observation.js';
+import { CONTEXT_LABELS, CONTEXT_MODES, UNKNOWN_CONTEXT, contextShown, lineOf, lowMissedOf, observeContext } from './context_observation.js';
 
 const N = OWNER_TIERS.length - 1;
 const HANDLES = ['min', 'rec', 'max'];
@@ -93,7 +93,7 @@ function contextModeMarkup() {
 /** Inline primary/helper effort controls. Gesture-end saves serialize; refusal restores
  * the last server value. A stored `minimal` renders at Low until that handle moves. */
 export function createEffortRangeControl({
-    row, saveEffortRange, showToast, refreshState = () => {}, onLayout = () => {}, onSettled = () => {},
+    row, effortHint = () => '', readEffortSource, saveEffortRange, showToast, refreshState = () => {}, onLayout = () => {}, onSettled = () => {},
     win = globalThis.window, doc = globalThis.document,
 }) {
     const el = doc.createElement('div');
@@ -208,7 +208,8 @@ export function createEffortRangeControl({
     const say = () => {
         const s = snapRange(state.view || state.shown);
         const level = (i) => effortText(OWNER_TIERS[i]);
-        return { word: level(s.rec), text: fmt('Primary effort; subagents between {min} and {max}.', { min: level(s.min), max: level(s.max) }) };
+        const text = fmt('Primary effort; subagents between {min} and {max}.', { min: level(s.min), max: level(s.max) });
+        return { word: level(s.rec), text: lineOf(effortHint(OWNER_TIERS[s.rec]), text) };
     };
 
     /* --- the model: drag preview, commit on gesture end, serialized saves --- */
@@ -274,7 +275,7 @@ export function createEffortRangeControl({
                 if (state.destroyed) return false;
                 ok = false;
                 state.queued = null;  // later edits were built on the refused draft
-                showToast(error?.message || 'Could not change the effort range.', 'error');
+                showToast(error?.message || 'Could not change the effort range.', 'error', { translate: error?.status === undefined || 'server' });
                 applyServer(state.stored);  // the server's value, never the unsaved preview
             }
         }
@@ -300,7 +301,11 @@ export function createEffortRangeControl({
 
     capsule = createCapsule({
         el, row, kind: 'effort', strip, segs, render, focusTarget: () => handles.rec, say, onLayout, onSettled, win, doc,
-        busy: () => Boolean(state.drag), onClosed: () => { if (state.drag) cancelDrag(); }, afterOpen: () => revealHandle('rec'),
+        busy: () => Boolean(state.drag), onClosed: () => { if (state.drag) cancelDrag(); },
+        afterOpen: () => {
+            revealHandle('rec');
+            readEffortSource?.(true);
+        },
         afterOverflow: () => revealHandle(HANDLES.find((which) => handles[which] === doc.activeElement) || 'rec'),
     });
 
@@ -365,6 +370,11 @@ export function createEffortRangeControl({
         isPinned: () => capsule.isPinned(),
         shown: () => ({ ...state.shown }),
         stored: () => ({ ...state.stored }),
+        /** The room's state was read: another model may be under the open capsule. Its old words go at once and its
+         *  own come with its read (`readEffortSource`); the same model asks and says nothing again. */
+        followSource() {
+            if (!state.destroyed && capsule.isOpen() && readEffortSource?.(false)) capsule.sayHint();
+        },
         /** The containing composer supplies only its room's authoritative value. */
         syncState(data) {
             const range = data?.effort_range;
@@ -462,7 +472,7 @@ function createContextModeControl({ el, row, chatId, saveContextMode, showToast,
             } catch (e) {
                 if (destroyed) return false;
                 lastOk = false;
-                showToast(e.message || 'Could not change context mode.', 'error');
+                showToast(e.message || 'Could not change context mode.', 'error', { translate: e.status === undefined || 'server' });
             } finally {
                 saving = null;
                 if (!destroyed) {
@@ -552,7 +562,7 @@ function createContextModeControl({ el, row, chatId, saveContextMode, showToast,
  * @param {(body: object) => Promise<object>} [deps.saveSubagentsMode]  the room's subagents mode writer
  * @param {(body: object) => Promise<object>} [deps.saveChatModel]  the room's model writer (`apiClient.ownerChatModel`)
  * @param {(path: string) => void} [deps.openSettings]  a Settings page: Agents, where subagents are turned on; Accounts
- *   and keys (`accounts`), where a model source is added
+ *   and keys (`accounts`), where a model source is added; the model rules (`models/rules`)
  * @param {(message: string, tone?: string) => void} deps.showToast
  * @param {(force?: boolean) => Promise<void>|void} deps.refreshState  a forced `/api/state` re-read
  * @param {() => void} [deps.onLayout]  a strip opened or closed on its own line
@@ -561,7 +571,7 @@ function createContextModeControl({ el, row, chatId, saveContextMode, showToast,
  * @param {() => boolean} [deps.readingBack]  the owner's own gesture took the room off its newest row (composer_fold.js)
  * @param {object} [deps.modelDeps]  the Model capsule's own seams (its catalog store, its confirming sheet)
  */
-export function createComposerOwnerControls({ row, byId, apiFetch, saveEffortRange, saveSubagentsMode, saveChatModel, openSettings = () => {}, showToast, refreshState, onLayout, projectId = '', chatId = projectId ? null : 1, box = null, win = globalThis.window, doc = globalThis.document, readingBack, modelDeps = {} }) {
+export function createComposerOwnerControls({ row, byId, apiFetch, saveEffortRange, saveSubagentsMode, saveChatModel, openSettings = () => {}, showToast, refreshState, onLayout, projectId = '', chatId = projectId ? null : 1, box = null, win = globalThis.window, doc = globalThis.document, readingBack, waiting = null, modelDeps = {} }) {
     let destroyed = false;
     const scoped = body => projectId ? { ...body, project_id: projectId } : body;
     const readback = reply => {
@@ -573,7 +583,7 @@ export function createComposerOwnerControls({ row, byId, apiFetch, saveEffortRan
             method: 'POST', headers: { 'Content-Type': 'application/json', ...APP_SETTINGS_ORIGIN }, body: JSON.stringify(scoped({ mode })),
         });
         const reply = await response.json();
-        if (!response.ok) throw new Error(reply?.error || 'Could not change context mode.');
+        if (!response.ok) throw Object.assign(new Error(reply?.error || 'Could not change context mode.'), { status: response.status });
         return readback(reply);
     };
     const saveRoomEffort = async range => readback(await saveEffortRange(scoped(range)));
@@ -719,7 +729,9 @@ export function createComposerOwnerControls({ row, byId, apiFetch, saveEffortRan
     const shared = { showToast, refreshState, onLayout, onSettled: () => { fitNames(); fold?.sync(); }, win, doc };
     const contextEl = byId('context-mode');
     const context = contextEl ? createContextModeControl({ el: contextEl, row: row || contextEl.parentElement, chatId, saveContextMode, ...shared }) : null;
-    const effort = row ? createEffortRangeControl({ row, saveEffortRange: saveRoomEffort, ...shared }) : null;
+    let model;
+    const effort = row ? createEffortRangeControl({ row, saveEffortRange: saveRoomEffort, effortHint: (tier) => model?.effortHint(tier),
+        readEffortSource: (opened) => model?.readEffortSource(opened), ...shared }) : null;
     const subagentsEl = row && saveSubagentsMode ? byId('subagents-mode') : null;
     const saveRoomSubagents = async ({ mode }) => {
         const reply = await saveSubagentsMode(scoped({ mode }));
@@ -729,12 +741,14 @@ export function createComposerOwnerControls({ row, byId, apiFetch, saveEffortRan
         save: saveRoomSubagents, openSettings: () => openSettings('agents'), ...shared }) : null;
     // The room's Model, first in the row. Its endpoint answers the room's own choice, so it scopes and checks itself.
     const modelEl = row && saveChatModel ? byId('model-mode') : null;
-    const model = modelEl ? createModelControl({ el: modelEl, row, projectId, chatId, save: saveChatModel,
-        openSettings: () => openSettings('accounts'), ...shared, ...modelDeps }) : null;
+    model = modelEl ? createModelControl({ el: modelEl, row, projectId, chatId, save: saveChatModel,
+        onEffortSourceChange: () => { if (effort?.isOpen()) effort.capsule.sayHint(); },
+        openSettings: (path = 'accounts') => openSettings(path), ...shared, ...modelDeps }) : null;
     const controls = [model, subagents, context, effort].filter(Boolean);
     for (const control of controls) capsules.push(control.capsule);
-    // One capsule is open at a time.
-    for (const capsule of capsules) capsule.peers = capsules.filter((other) => other !== capsule);
+    // One of the row is open at a time, the list of what waits (`waiting`, main_waiting.js `control`) with the capsules.
+    const openable = [...capsules, ...(waiting ? [waiting] : [])];
+    for (const one of openable) one.peers = openable.filter((other) => other !== one);
     win?.addEventListener?.('resize', fitNames);
     const stopObserving = observeLayout(win, [row], fitNames);
     // A draft that grows lifts the row with its open capsule: the capsule's hint finds its place again.
@@ -782,6 +796,7 @@ export function createComposerOwnerControls({ row, byId, apiFetch, saveEffortRan
             const values = projectId ? data?.projects?.find(project => project.id === projectId)?.cognition : data;
             subagents?.syncState(values, data?.subagents_availability);
             model?.syncState(data);
+            effort?.followSource();
             context?.observe(data);
             if (!values) return;
             context?.syncState(values); effort?.syncState(values); fitNames();

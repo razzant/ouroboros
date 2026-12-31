@@ -11,6 +11,7 @@ from types import SimpleNamespace
 import pytest
 
 from ouroboros import remote_placement as placement
+from ouroboros.route_choice import processing_carrier
 from ouroboros.route_spec import RouteSpec
 from tests._safety_fixtures import supervisor as supervisor_fixture
 
@@ -40,6 +41,17 @@ def _settings(*rows, computers=None, default=""):
 def _reads(monkeypatch, settings):
     """The placement levels a start reads now (``_read`` of the live document), from ``settings``."""
     monkeypatch.setattr(placement, "_read", lambda _settings, key: settings.get(key))
+
+
+def _trust(monkeypatch, settings, name="vps"):
+    """A real connection and trust pair in an in-memory settings view."""
+    ref = {"kind": "remote", "connection": name, "ssh_host": "unit.example", "engine_home": "/home/test/engine",
+           "store": "11111111-2222-4333-8444-555555555555", "principal": "uid:1001"}
+    settings["OUROBOROS_ENGINE_CONNECTIONS"] = [
+        {"name": name, "trusted": True, "ssh_host": ref["ssh_host"], "engine_home": ref["engine_home"]}]
+    settings["OUROBOROS_ENGINE_TRUST"] = {name: {"store": ref["store"], "principal": ref["principal"]}}
+    monkeypatch.setattr("ouroboros.route_choice.route_settings_view", lambda: (settings, {}))
+    return ref
 
 
 # --- the rule ------------------------------------------------------------------------------------------------------
@@ -117,6 +129,9 @@ def _start(monkeypatch, row, *, computers=None, default="", computer=None):
     from ouroboros.subagent_runtime import select_subagent_snapshot
 
     settings = _settings(row, computers=computers, default=default)
+    if row.get("processing_preference") == "fast":
+        _trust(monkeypatch, settings)
+        placement.bind_agent_fast(settings, row["subagent_id"], {})
     _reads(monkeypatch, settings)
     snapshot = select_subagent_snapshot(settings, subagent_id=row["subagent_id"])[0]
     return snapshot, placement.place_delegated(SimpleNamespace(project_id="p"), snapshot, computer=computer)
@@ -144,12 +159,122 @@ def test_a_subscription_model_moves_with_its_agent_and_a_key_stays_direct(monkey
             assert placed == frozen and placed["route"]["target_id"] == route["target_id"]
 
 
+@pytest.mark.parametrize("route", [SESSION, SUBSCRIPTION])
+@pytest.mark.parametrize("computer,default,requested,expected", [
+    ("", "", None, "fast"),
+    ("", "vps", None, ""),
+    ("vps", "", None, "fast"),
+    ("vps", "", "local", ""),
+    ("local", "vps", None, "fast"),
+    ("local", "", "vps", ""),
+])
+def test_the_rows_own_fast_stays_on_its_engine_after_placement(monkeypatch, route, computer, default, requested, expected):
+    from ouroboros.subagent_runtime import run_processing
+    from ouroboros.supervisor_route import actor_processing, with_work_tier
+
+    row = _row("builder", route, processing_preference="fast")
+    computers = {"builder": computer} if computer else {}
+    settings = _settings(row, computers=computers, default=default)
+    _, placed = _start(monkeypatch, row, computers=computers, default=default, computer=requested)
+    selected = with_work_tier(SimpleNamespace(), placed, settings)
+    assert selected["processing_preference"] == "fast"
+    assert run_processing(selected) == expected
+    # A different profile or model on the original engine is still the same subscription.
+    home = REMOTE if computer == "vps" else SUBSCRIPTION["target_id"]
+    assert actor_processing(selected, (home + "-other", False, "other")) == "fast"
+    assert actor_processing(selected, ("claudexor::claude=other", False)) == ""
+    assert actor_processing(selected, ("openai::paid", False)) == ""
+    assert run_processing(selected) == expected
+
+
+@pytest.mark.parametrize("destination,kept", [
+    ({"target_id": "codex=other"}, True),
+    ({"credential_profile_id": "other"}, True),
+    ({"target_id": "another=other"}, False),
+    ({"computer": "vps"}, False),
+])
+def test_saving_an_agent_leaves_fast_with_its_own_program_and_engine(destination, kept):
+    from ouroboros.remote_recipients import judge_settings_write
+
+    def settings(route, computer="local"):
+        return _settings(_row("worker", route, processing_preference="fast"),
+                         _row("reader", OPENROUTER, processing_preference="economy"),
+                         computers={"worker": computer})
+
+    stored = settings(SESSION)
+    placement.bind_agent_fast(stored, "worker", {})
+    prepared = settings({**SESSION, **{k: v for k, v in destination.items() if k != "computer"}},
+                        destination.get("computer", "local"))
+    judge_settings_write(stored, prepared)
+    worker, reader = json.loads(prepared["OUROBOROS_SUBAGENTS"])["items"]
+    assert worker["processing_preference"] == ""  # an older reader has no permission to request Fast
+    assert reader["processing_preference"] == "economy"
+    assert placement.agent_fast_status(prepared) == {"worker": "active" if kept else "held"}
+    returned = settings(SESSION)
+    judge_settings_write(prepared, returned)
+    assert returned == stored
+    assert placement.agent_fast_status(returned) == {"worker": "active"}
+
+
+def test_an_old_fast_row_cannot_grant_itself_a_subscription_on_load_or_an_ordinary_save(monkeypatch):
+    from ouroboros.remote_recipients import judge_settings_write
+    from ouroboros.subagent_runtime import run_processing, select_subagent_snapshot
+
+    stored = _settings(_row("worker", SESSION, processing_preference="fast"))
+    proposed = {**stored, placement.AGENT_FAST: {"worker": {"processing_chosen_on": [SUBSCRIPTION["target_id"], False]}}}
+    judge_settings_write(stored, proposed)
+    assert proposed == stored
+    assert placement.agent_fast_status(proposed) == {"worker": "unbound"}
+    snapshot = select_subagent_snapshot(proposed, subagent_id="worker")[0]
+    assert snapshot["processing_preference"] == "fast" and run_processing(snapshot) == ""
+    _trust(monkeypatch, proposed)
+    proposed[placement.COMPUTERS_KEY] = json.dumps({"worker": "vps"})
+    placement.bind_agent_fast(proposed, "worker", {})
+    assert placement.agent_fast_status(proposed) == {"worker": "active"}
+    proposed["OUROBOROS_ENGINE_TRUST"]["vps"]["principal"] = "uid:1010"
+    assert placement.agent_fast_status(proposed) == {"worker": "held"}
+
+
+def test_an_old_agent_record_keeps_its_choice_but_cannot_supply_a_missing_source():
+    from ouroboros.supervisor_route import actor_processing
+
+    old = {"processing_preference": "fast", "route": SUBSCRIPTION}
+    assert actor_processing(old) == "fast"
+    for chosen in (None, [], [SUBSCRIPTION["target_id"]], [SUBSCRIPTION["target_id"], None]):
+        assert actor_processing({**old, "processing_chosen_on": chosen}, (SUBSCRIPTION["target_id"], False)) == ""
+    assert actor_processing({**old, "work_processing": "standard"}, (REMOTE, False)) == "standard"
+
+
+@pytest.mark.parametrize("tier", ["fast", "ultrafast", "standard", "economy"])
+def test_the_open_engine_must_still_be_the_one_the_session_was_placed_on(tier, monkeypatch):
+    from ouroboros.delegate_start_claims import _recipient_digest
+
+    ref = _trust(monkeypatch, {})
+    actor = {"route": SimpleNamespace(engine="", route_id="codex"), "processing_preference": tier,
+             "processing_source": {"processing_chosen_on": ["claudexor@vps::codex=auto", False],
+                                   "processing_recipient": _recipient_digest(ref)}}
+    here = {"engine_ref": ref}
+    for other in ({}, {"engine_ref": {"kind": "work"}}, {"engine_ref": {**ref, "connection": "lab"}},
+                  {"engine_ref": {**ref, "store": "other"}}, {"engine_ref": {**ref, "ssh_host": "other.invalid"}}):
+        effective = placement.session_on_engine(actor, other)
+        assert effective["processing_preference"] == ("" if tier in ("fast", "ultrafast") else tier)
+    assert placement.session_on_engine(actor, here)["processing_preference"] == tier
+
+
+def test_session_processing_on_auto_for_a_reviewer_and_a_helper_requires_the_same_engine_and_program():
+    chosen = ["claudexor::codex=auto", False]
+    assert placement.session_processing("fast", "codex", {}, chosen_on=chosen) == "fast"
+    assert placement.session_processing("fast", "codex", {}, chosen_on=[]) == ""
+    assert placement.session_processing("fast", "claude", {}, chosen_on=chosen) == ""
+    assert placement.session_processing("fast", "codex", {"engine_ref": {"kind": "work"}}, chosen_on=chosen) == ""
+
+
 def test_a_continuation_asks_what_its_predecessor_asked_where_it_ran(monkeypatch):
     from ouroboros import delegate_custody, delegate_custody_current
 
     prior = SimpleNamespace(engine_ref={"kind": "remote", "connection": "vps"}, profile_id="")
     monkeypatch.setattr(delegate_custody, "custody_root", lambda ctx: "custody")
-    monkeypatch.setattr(delegate_custody_current, "runs", lambda root, where="", params=(), **kw: {params[0]: prior})
+    monkeypatch.setattr(delegate_custody_current, "run", lambda root, token: prior)
     overlaid = {"selected_subagent_id": "builder", "route": {**SESSION, "engine": "vps"}}
     placed = placement.place_delegated(SimpleNamespace(), overlaid, "run-1")
     assert placed["route"]["engine"] == "vps" and placed["route"]["credential_profile_id"] == ""
@@ -301,6 +426,35 @@ def test_a_review_seat_runs_where_its_agent_runs_on_that_computers_auto_account(
         "", "mac-pin")
 
 
+@pytest.mark.parametrize("route", [SESSION, {**SESSION, "target_id": "codex"}, SUBSCRIPTION])
+def test_review_and_delegation_apply_only_the_saved_computers_fast(monkeypatch, route):
+    from ouroboros.configured_subagents import parse_configured_subagents, roster_handles
+    from ouroboros.reviewer_slot_config import catalog_review_row, review_pool_rows
+    from ouroboros.supervisor_route import actor_processing, row_processing
+
+    settings = _settings(_row("critic", route, review_eligible=True, processing_preference="fast"),
+                         computers={"critic": "vps"})
+    _trust(monkeypatch, settings)
+    assert review_pool_rows(settings)[0].processing_preference == ""
+    placement.bind_agent_fast(settings, "critic", {})
+    roster = placement.with_computers(parse_configured_subagents(settings["OUROBOROS_SUBAGENTS"]), settings)
+    assert roster.items[0].processing_preference == ""  # normalized row, original choice beside it
+    intent = row_processing(roster.items[0], settings)
+    handle = roster_handles(roster, settings)["critic"]
+    row = catalog_review_row(settings, handle)
+    assert row.processing_preference == "fast"
+    options = {}
+    assert actor_processing(intent, (REMOTE, False), options=options, settings=settings) == "fast"
+    assert options == {"processing_connection": ("remote:" + placement.processing_recipient("vps", settings), "")}
+    if not row.is_session:
+        assert row.held_processing.revision == options["processing_connection"][0]
+    settings["OUROBOROS_ENGINE_TRUST"]["vps"]["principal"] = "uid:1002"
+    assert review_pool_rows(settings)[0].processing_preference == ""
+    options = {}
+    assert actor_processing(intent, (REMOTE, False), options=options, settings=settings) == ""
+    assert options == {}
+
+
 def test_a_seat_whose_placement_cannot_be_read_is_refused_never_run_here():
     from ouroboros.reviewer_slot_config import catalog_review_row
 
@@ -361,13 +515,14 @@ def test_the_second_check_reads_here_on_this_macs_engine_or_a_key(supervisor):
 
 def test_processing_tiers_come_from_the_engine_that_serves_the_call(monkeypatch):
     from ouroboros import llm_claudexor, remote_engines
+    from ouroboros.gateways import claudexor_metadata
 
     asked = []
     proven = {"ssh_host": "build.invalid", "engine_home": "~/.claudexor/v3", "store": "srv-store",
               "engine_version": "6.4.0", "engine_build_sha": "same-build"}
     published = {"vps": proven}
     monkeypatch.setattr(llm_claudexor, "_PROCESSING_PREFERENCES", {})
-    monkeypatch.setattr(llm_claudexor, "current_engine", lambda: ("6.4.0", "same-build"))  # the same build as vps
+    monkeypatch.setattr(claudexor_metadata, "current_engine", lambda: ("6.4.0", "same-build"))  # the same build as vps
     monkeypatch.setattr(remote_engines, "published", lambda name: published.get(name))
     monkeypatch.setattr(llm_claudexor, "model_sources",
                         lambda *, processing_view=False, engine="": (asked.append(engine), CATALOGS[engine])[1])
@@ -479,20 +634,32 @@ def test_no_factory_or_wizard_row_follows_a_role_onto_another_computer():
     assert _row_binding(local_main, "main")["route"]["target_id"] == "claudexor::codex=gpt-6"
 
 
-def test_a_named_supervisor_thinks_where_its_agent_runs(monkeypatch):
+@pytest.mark.parametrize("own,source,expected", [
+    ("fast", "", "fast"), ("", REMOTE, "fast"), ("", SUBSCRIPTION["target_id"], ""),
+])
+def test_a_named_supervisor_thinks_where_its_agent_runs(monkeypatch, own, source, expected):
     from ouroboros.subagent_runtime import SubagentSelectionError
-    from ouroboros.supervisor_route import capture_cognitive_route
+    from ouroboros.supervisor_route import actor_processing, capture_cognitive_route
     from tests.test_available_subagents_runtime import _session_row
 
-    settings = {**_settings(_session_row(), _row("cognition", SUBSCRIPTION, effort="high"),
+    settings = {**_settings(_session_row(), _row("cognition", SUBSCRIPTION, effort="high", processing_preference=own),
                             computers={"cognition": "vps"}),
                 "OUROBOROS_ENGINE_CONNECTIONS": [{"name": "vps", "ssh_host": "build.invalid"}]}
+    _trust(monkeypatch, settings)
+    if own == "fast":
+        placement.bind_agent_fast(settings, "cognition", {})
     _reads(monkeypatch, settings)
     leaf = {"route": {"kind": "agent_session", "target_id": "codex=gpt-5.6-sol"}}
     parent = SimpleNamespace(task_metadata={}, active_model="claudexor::codex=gpt-6", active_effort="high",
                              active_use_local=False)
+    if source:
+        parent.task_metadata["processing"] = processing_carrier(
+            "owner", "fast", [source, False], recipient=placement.processing_recipient("vps", settings) if source == REMOTE else None)
     route = capture_cognitive_route(parent, leaf, settings, supervisor="cognition")
     assert route["model"] == REMOTE and route["credential_profile_id"] == ""
+    assert route["processing_preference"] == expected
+    assert actor_processing(route, (SUBSCRIPTION["target_id"], False)) == ""
+    assert actor_processing(route, (REMOTE, False)) == expected
     assert route["selected_supervisor_snapshot"]["placement"] == {"by": "agent", "engine": "vps",
                                                                    "row_account": "mac-pin"}
     settings[placement.COMPUTERS_KEY] = "{not json"
@@ -502,7 +669,7 @@ def test_a_named_supervisor_thinks_where_its_agent_runs(monkeypatch):
 
 
 
-def _one_request_setup(monkeypatch, tmp_path):
+def _one_request_setup(monkeypatch, tmp_path, *, tier=""):
     from ouroboros import engine_facts, execution_domain, remote_engines, settings_integrity, subagent_runtime
     from ouroboros.task_results import write_task_result
     from ouroboros.tools import control
@@ -510,8 +677,12 @@ def _one_request_setup(monkeypatch, tmp_path):
 
     repo, root = tmp_path / "repo", tmp_path / "data"
     repo.mkdir()
-    settings = _settings(_row("builder", {**SESSION, "target_id": "some-route=weak-model"}, access="readonly"),
+    settings = _settings(_row("builder", {**SESSION, "target_id": "some-route=weak-model"},
+                              access="readonly", processing_preference=tier),
                          computers={"builder": "local"})
+    _trust(monkeypatch, settings)
+    if tier == "fast":
+        placement.bind_agent_fast(settings, "builder", {})
     _reads(monkeypatch, settings)
     monkeypatch.setattr(execution_domain, "native_gateway", lambda **_kw: pytest.fail("no live engine is available"))
     monkeypatch.setattr(engine_facts, "engine_pool_line", lambda *_a: "test pool")
@@ -542,6 +713,53 @@ def _approve_one_request(ctx, root, result):
     assert record_answered(root, ctx.task_id, quiz_id=quiz, option_index=0, request_id="button-press")["ok"]
     ctx._owner_wait_requested = ""
     return quiz
+
+
+@pytest.mark.parametrize("door", ["delegate_start", "schedule_subagent"])
+def test_a_computer_answer_does_not_approve_a_different_tier(monkeypatch, tmp_path, door):
+    from ouroboros import subagent_runtime
+
+    registry, root, _ = _one_request_setup(monkeypatch, tmp_path)
+    ctx = registry._ctx
+    ctx.task_metadata["processing"] = processing_carrier("owner", "standard")
+    args = {"subagent_id": "builder", "computer": "vps", "access": "readonly"}
+
+    def attempt():
+        if door == "schedule_subagent":
+            return registry.execute(door, {**args, "objective": "Read a synthetic note.", "expected_output": "A count."})
+        return subagent_runtime.delegate_start_entry(ctx, "Read a synthetic note.", **args).text
+
+    args["computer_confirmation"] = _approve_one_request(ctx, root, attempt())
+    ctx.task_metadata["processing"] = processing_carrier("owner", "economy")
+    assert "computer_selection_changed" in attempt()
+    assert not any(event["type"] == "schedule_subagent" for event in ctx.pending_events)
+
+
+def test_same_fast_on_a_different_payer_needs_a_new_computer_answer(monkeypatch, tmp_path):
+    from ouroboros.delegate_start_claims import ComputerRefusal, confirm_computer
+
+    registry, root, _ = _one_request_setup(monkeypatch, tmp_path)
+    ctx, args = registry._ctx, {"computer": "vps", "objective": "Read a synthetic note."}
+    actor = {"selected_subagent_id": "builder", "route": SESSION, "placement": {"recipient_digest": "approved"},
+             "processing_preference": "fast", "processing_chosen_on": ["claudexor@vps::codex=auto", False]}
+    supervisor = {"processing_preference": "fast", "processing_chosen_on": ["openai/helper", False],
+                  "processing_connection": "api:openrouter#" + "a" * 32}
+
+    def confirm(child=actor, parent=supervisor):
+        return confirm_computer(ctx, child, "Test Linux", door="schedule_subagent", args=args,
+                                geometry=("",), supervisor=parent)
+
+    with pytest.raises(ComputerRefusal) as offer:
+        confirm()
+    args["computer_confirmation"] = _approve_one_request(ctx, root, offer.value.delegate_result().text)
+    for child, parent in (
+        ({**actor, "processing_chosen_on": ["claudexor::codex=auto", False]}, supervisor),
+        (actor, {**supervisor, "processing_connection": "api:openrouter#" + "b" * 32}),
+    ):
+        with pytest.raises(ComputerRefusal) as refused:
+            confirm(child, parent)
+        assert refused.value.code == "computer_selection_changed"
+    assert confirm({**actor, "selected_at": "later"}) is not None
 
 
 def test_schedule_uses_saved_engine_and_one_confirmed_override_keeps_one_child(monkeypatch, tmp_path):
@@ -589,12 +807,24 @@ def test_a_consumed_confirmations_readback_repeats_the_gap_its_recorded_start_ke
     assert ("run_id" if state == "started" else "pending_invocation_id") in refusal.facts
 
 
-def test_delegate_start_on_confirmed_recipient_records_one_ordinary_start(monkeypatch, tmp_path):
+@pytest.mark.parametrize("door", ["delegate_start", "schedule_subagent"])
+@pytest.mark.parametrize("own,chosen,expected", [
+    ("fast", "", ""),  # row chosen on this computer
+    ("", "claudexor::some-route=other", ""),
+    ("", "claudexor@vps::some-route=other", "fast"),
+    ("economy", "claudexor@vps::some-route=other", "economy"),
+])
+def test_delegate_start_on_confirmed_recipient_records_one_ordinary_start(
+        monkeypatch, tmp_path, door, own, chosen, expected):
     from ouroboros import execution_domain, subagent_runtime
     from tests._delegate_documents_shared import DocumentEngine
+    from tests._delegated_transport_shared import _plain_ctx
 
-    registry, root, trust = _one_request_setup(monkeypatch, tmp_path)
+    registry, root, trust = _one_request_setup(monkeypatch, tmp_path, tier=own)
     engine = DocumentEngine(store=trust["trusted_store"])
+    capabilities = engine.agent_capabilities()
+    capabilities["harnesses"][0]["processingPreferences"] = ["fast", "economy"]
+    monkeypatch.setattr(engine, "agent_capabilities", lambda **kw: capabilities)
     engine.engine_ref = {"kind": "remote", "connection": "vps", "ssh_host": trust["ssh_host"],
                          "engine_home": trust["engine_home"], "store": trust["trusted_store"],
                          "principal": trust["trusted_principal"]}
@@ -606,12 +836,32 @@ def test_delegate_start_on_confirmed_recipient_records_one_ordinary_start(monkey
 
     monkeypatch.setattr(execution_domain, "native_gateway", gateway)
     ctx = registry._ctx
+    if chosen:
+        ctx.task_metadata["processing"] = processing_carrier(
+            "owner", "fast", [chosen, False],
+            recipient=placement.processing_recipient("vps") if chosen.startswith("claudexor@vps::") else None)
     args = {"subagent_id": "builder", "computer": "vps", "access": "readonly"}
-    offer = subagent_runtime.delegate_start_entry(ctx, "Count the words in this prompt.", **args)
-    quiz = _approve_one_request(ctx, root, offer.text)
-    approved = {**args, "computer_confirmation": quiz}
-    result = json.loads(subagent_runtime.delegate_start_entry(ctx, "Count the words in this prompt.", **approved).text)
+    prompt = "Count the words in this prompt."
+    if door == "schedule_subagent":
+        args.update(objective=prompt, expected_output="A count.")
+        quiz = _approve_one_request(ctx, root, registry.execute(door, args))
+        approved = {**args, "computer_confirmation": quiz}
+        assert registry.execute_result(door, approved).status == "ok"
+        assert "computer_already_claimed" in registry.execute(door, approved)
+        event, = [event for event in ctx.pending_events if event["type"] == "schedule_subagent"]
+        frozen = json.loads(json.dumps(event["configured_subagent"]))
+        assert subagent_runtime.run_processing(frozen) == expected
+        result = json.loads(subagent_runtime.exact_start(_plain_ctx(root), prompt, {"snapshot": frozen}).text)
+    else:
+        offer = subagent_runtime.delegate_start_entry(ctx, prompt, **args)
+        quiz = _approve_one_request(ctx, root, offer.text)
+        approved = {**args, "computer_confirmation": quiz}
+        result = json.loads(subagent_runtime.delegate_start_entry(ctx, prompt, **approved).text)
+        again = json.loads(subagent_runtime.delegate_start_entry(ctx, prompt, **approved).text)
+        assert again["reason"] == "computer_already_claimed" and again["run_id"] == result["run_id"], again
     assert result["run_id"] == "run-1", result
-    again = json.loads(subagent_runtime.delegate_start_entry(ctx, "Count the words in this prompt.", **approved).text)
-    assert again["reason"] == "computer_already_claimed" and again["run_id"] == result["run_id"], again
     assert reached == ["vps"] and len(engine.of("run")) == 1
+    body = engine.of("run")[0][2]
+    assert body.get("processingPreference", "") == expected
+    assert body["authPreference"] == "subscription" and not body.get("credentialProfileId")
+    assert body["access"] == "readonly"

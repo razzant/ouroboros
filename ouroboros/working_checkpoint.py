@@ -14,7 +14,7 @@ CAS parts shared with request views, and the task-qualified ``working_parts`` ma
 Its ``{"$shared": <sha256>}`` tokens name exact JSON bytes; other elements stay inline, and a state carrying
 a token-shaped dict is written whole. A matching legacy manifest only seeds the union.
 Parts are listed before the checkpoint names them; a crash before listing leaves an orphan observability blob.
-The older reader refuses this wrapper on identity mismatch and keeps its original-prompt path.
+A frozen copy can be this file itself, as a later body is to write it (#4507): the queue checks its facts, the start its parts.
 ``read_working`` expands verified parts in bounded groups. ``SharedValueMissing`` means no copy holds the part;
 a contended read is not loss. Frozen recovery and pauses completed from it hold the expanded whole.
 One live file per attempt retires after a durable result, owed final or exact pause, or after the successor loads its frozen copy.
@@ -62,7 +62,7 @@ RESUMED = "resumed"
 _MODEL_CALL = contextvars.ContextVar("working_model_call", default=None)
 HOLD_UNWRITABLE = "working_checkpoint_unwritable"
 _TRANSIENT_USAGE = ("_quota_round", "execution_status", "reason_code", "_best_effort_extracted", "budget_pause_hold",
-                    "_llm_round_started", "working_checkpoint", "_round_refusals")  # the last: ``ROUND_REFUSALS_KEY``
+                    "_llm_round_started", "working_checkpoint", "_round_refusals", "_rewrite_sends")  # ``ROUND_REFUSALS_KEY``; ``_SENDS_KEY``: the dead process may have sent more
 
 
 def _working_dir(root: Any, task_id: str, *, create: bool = False) -> pathlib.Path:
@@ -144,7 +144,7 @@ def _write(ctx: Any, limit_ctx: Any, boundary: str, *, model_call: Any = None,
         {key: value for key, value in usage.items() if key not in _TRANSIENT_USAGE},
         int(limit_ctx.round_idx), list(limit_ctx.tool_schemas or []), set(limit_ctx.owner_msg_seen or ()))
     if model_call is not None:  # a provisional alternative can checkpoint before route adoption
-        from ouroboros.lead_fact import fallback_cause, fallback_trial_choice
+        from ouroboros.lead_fact import fallback_cause, fallback_trial_choice, primary_snapshot
 
         state["messages"] = list(model_call.messages)  # retain dated selection facts, not the mutable fit handle
         state["tool_schemas"] = list(model_call.tool_schemas or [])
@@ -156,7 +156,7 @@ def _write(ctx: Any, limit_ctx: Any, boundary: str, *, model_call: Any = None,
         if (primary := getattr(model_call, "fallback_is_primary", None)) is not None:
             state["route"].update(route_choice=fallback_trial_choice(ctx, model_call), _route_facts_pending="",
                                   _lead_role=role, _lead_cause=fallback_cause(model_call.fallback_entry_failure or {}),
-                                  _lead_return_from=None, _lead_episode=None)
+                                  _lead_return_from=None, _lead_episode=None if primary else {"primary": primary_snapshot(ctx)})
             if not primary:
                 state["route"]["route_wait_on_primary"] = False
     if resumed_from is not None:  # before rebind on either Resume boundary; the plan is still the new worker's
@@ -175,8 +175,8 @@ def _write(ctx: Any, limit_ctx: Any, boundary: str, *, model_call: Any = None,
         degraded.append(type(value).__name__)
         return {"__unserializable__": type(value).__name__}
 
-    def encode(value: Any) -> bytes:
-        return json.dumps(value, ensure_ascii=False, default=opaque).encode("utf-8")
+    def encode(value: Any) -> bytes:  # half a surrogate pair in anything the state holds stays its JSON escape, not a hold
+        return json.dumps(value, ensure_ascii=False, default=opaque).encode("utf-8", "backslashreplace")
 
     data, whole_bytes, parts_written = working_checkpoint_encoding.encode_working(ctx, _root(ctx), state, encode)
     if degraded:
@@ -270,8 +270,8 @@ def flush_content_acks(ctx: Any) -> None:
         try:
             ack()
         except Exception:
-            log.warning("Owner mail ACK unwritten for %s; it will be delivered again", getattr(ctx, "task_id", ""),
-                        exc_info=True)
+            log.warning("Deferred content ACK failed for %s; what it left unsaved is delivered again",
+                        getattr(ctx, "task_id", ""), exc_info=True)
 
 
 def save_ready(limit_ctx: Any) -> None:
@@ -414,7 +414,7 @@ def read_working(root: Any, task_id: str, attempt: int, *, expected_sha256: str 
             if not retain_unavailable:
                 raise
             return b"", {**state, "_pending_rolling_sha256": digest}
-        data = json.dumps(state, ensure_ascii=False).encode("utf-8")
+        data = json.dumps(state, ensure_ascii=False).encode("utf-8", "backslashreplace")
     return data, {**state, "_pending_rolling_sha256": digest} if retain_unavailable else state
 
 
@@ -452,10 +452,10 @@ def live_park(root: Any, task_id: str, attempt: Optional[int] = None, *, verify_
     return kind
 
 
-def registered_answer(root: Any, task_id: str, *, attempt: int | None = None) -> dict:
+def registered_answer(root: Any, task_id: str, *, attempt: int | None = None, registry: Any = None) -> dict:
     from ouroboros.terminal_outbox import registered_answer as read_registered_answer
 
-    return read_registered_answer(root, task_id, attempt=attempt)
+    return read_registered_answer(root, task_id, attempt=attempt, registry=registry)
 
 
 def final_answer_registered(root: Any, task_id: str, *, strict: bool = False) -> bool:
@@ -464,11 +464,14 @@ def final_answer_registered(root: Any, task_id: str, *, strict: bool = False) ->
     A legacy delivered id proves no exact answer bytes, but still prevents a
     second generation. An unreadable registry also cannot authorize a replay.
     """
+    from ouroboros.terminal_outbox import answered_registry
+    from ouroboros.utils import JsonDamaged
     from supervisor.terminal_delivery import terminal_answer_receipts
 
-    receipts = terminal_answer_receipts(root, task_id)
+    document = answered_registry(root) if strict else None
+    receipts = terminal_answer_receipts(root, task_id, registry=(lambda: document) if strict else None)
     if strict and receipts.get("registry") == "unreadable":
-        raise OSError("the terminal delivery registry cannot answer now")
+        raise JsonDamaged("the terminal delivery registry holds rows nobody can use")
     return (receipts.get("state") in {"delivered", "owed", "exhausted"}
             or bool(receipts.get("unverified_delivery_ids")) or receipts.get("registry") == "unreadable")
 
@@ -486,7 +489,7 @@ def delivered_answer_cause(record: Dict[str, Any], reason: str = REASON_FINALIZA
 
 
 def adopt_registered_answer(root: Any, task: Dict[str, Any], task_id: str, *, attempt: int, cause: str,
-                            registry_root: Any = None) -> Optional[Dict[str, Any]]:
+                            registry_root: Any = None, registry: Any = None) -> Optional[Dict[str, Any]]:
     """Finalize a dead attempt whose answer the host already holds, instead of running its prompt again.
 
     Reap and dead-worker recovery check this before retry, cancellation custody before a direct boot fence.
@@ -496,8 +499,10 @@ def adopt_registered_answer(root: Any, task: Dict[str, Any], task_id: str, *, at
     Returns the stored ending (possibly already settled by the monotonic writer), or None only for no registered
     answer. A failed store write propagates; once stored, binding its delivery is settlement's to retry, never a
     reason for a caller to write another ending. A registered answer cannot authorize a new model run.
+    ``registry``: the caller's own read of the outbox, which then is the only one the ending rests on.
     """
-    answer = registered_answer(registry_root if registry_root is not None else root, task_id, attempt=attempt)
+    answer = registered_answer(registry_root if registry_root is not None else root, task_id, attempt=attempt,
+                               registry=registry)
     if not answer:
         return None
     from ouroboros.outcomes import EXECUTION_INFRA_FAILED, terminal_outcome_axes
@@ -606,7 +611,7 @@ def prepare_recovery(root: Any, task_id: str, *, from_attempt: int, cause: str, 
 
     data, state = read(_recovery_bytes, root, task_id, from_attempt, retain_unavailable=retain_unavailable,
                        expected_sha256=expected_sha256)
-    if (not state or read(final_answer_registered, root, task_id, strict=read is not _read_once)
+    if (not state or read(final_answer_registered, root, task_id, strict=True)
             or read(live_park, root, task_id, from_attempt)):
         return {}
     working = state["working"]
@@ -680,7 +685,7 @@ def _carry_recovery(root: Any, prior: Dict[str, Any], target_id: str, task_id: s
     if (prior.get("id") != task_id or prior.get("_attempt") != attempt
             or not read(recovery_source_for_task, root, prior)
             or read(checkpoint_path(root, task_id, attempt).exists)
-            or read(final_answer_registered, root, task_id, strict=read is not _read_once)):
+            or read(final_answer_registered, root, task_id, strict=True)):
         return {}
     stored = read(load_task_result, pathlib.Path(root), task_id, strict=True) or {}
     mark = stored.get("admitted_dispatch_attempt")
@@ -740,7 +745,7 @@ def complete_pause_from_working(root: Any, task_id: str, row: Dict[str, Any], at
         return None
     ref = store_actor_source_bytes(pathlib.Path(root), str(task_id), category="context_checkpoints",
                                    source_id="budget-pause-" + str(row.get("pause_id") or ""),
-                                   data=json.dumps(source, ensure_ascii=False).encode("utf-8"), extension="json")
+                                   data=json.dumps(source, ensure_ascii=False).encode("utf-8", "backslashreplace"), extension="json")
     completed = {**row, "source_ref": ref, "resume_point": point, "external_runs": external,
                  "local_producers": local, "paused_at": paused_at or time.time(), "execution_drive_root": str(root),
                  "cost_ceiling": state.get("cost_ceiling"), "physical_calls": None, "exact_continuation": True,
@@ -757,17 +762,22 @@ def complete_pause_from_working(root: Any, task_id: str, row: Dict[str, Any], at
     return completed
 
 
-def load_recovery(ctx: Any, handoff: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-    """The loop side: the frozen source named by this start's ``_working_recovery``."""
+def load_recovery(ctx: Any, handoff: Optional[Dict[str, Any]] = None, *, whole: bool = True) -> Dict[str, Any]:
+    """The loop side: the frozen source named by this start's ``_working_recovery``, made for this very attempt. ``whole``
+    False leaves the parts of a copy that is the rolling file itself unread: the queue decides by the facts in it."""
     from ouroboros.artifacts import read_actor_source_bytes
     from ouroboros.runtime_limits import explicit_execution_timeout_sec
 
-    handoff = handoff or getattr(ctx, "working_recovery", None)
+    own, handoff = handoff is None, handoff or getattr(ctx, "working_recovery", None)
     if not isinstance(handoff, dict) or not handoff.get("source_ref"):
         return {}
+    if own and getattr(ctx, "task_attempt", None) not in (None, handoff.get("target_attempt") or int(handoff.get("from_attempt") or 0) + 1):
+        raise ValueError("working recovery belongs to an earlier attempt")  # kept by a failed relay; a lane retry meets no queue
     source_task = str(handoff.get("source_task_id") or ctx.task_id)
     kind = str(handoff.get("source_kind") or SOURCE_WORKING)
     state = json.loads(read_actor_source_bytes(_root(ctx), source_task, handoff["source_ref"]))
+    if kind == SOURCE_WORKING and state.get("format") == WORKING_SHARED_FORMAT:  # the file itself, not its expansion
+        state = expand_working(_root(ctx), state, source_task) if whole else state["state"]
     if (kind not in {SOURCE_WORKING, SOURCE_OWNER_WAIT} or state.get("task_id") != source_task
             or int(state.get("task_attempt") or 0) != int(handoff.get("from_attempt") or -1)):
         raise ValueError("working recovery identity mismatch")
@@ -825,7 +835,7 @@ def recovery_source_for_task(root: Any, task: Dict[str, Any]) -> Dict[str, Any]:
                                        and task.get("timeout_retry_from") == predecessor):
         return {}
     return load_recovery(SimpleNamespace(task_id=task_id, drive_root=root,
-                                         budget_drive_root=task.get("budget_drive_root") or root), handoff)
+                                         budget_drive_root=task.get("budget_drive_root") or root), handoff, whole=False)
 
 
 def consume_recovery(ctx: Any, handoff: Dict[str, Any]) -> None:
@@ -871,15 +881,14 @@ def close_unanswered_calls(messages: List[Dict[str, Any]], kind: str) -> List[st
         messages.append({"role": "tool", "tool_call_id": call_id, "content": (
             f"[HOST NOTICE] No result for this tool call was recorded before the {kind}. "
             "Its execution state is UNKNOWN: it may have run and produced effects, or not run at all. "
-            "It was NOT re-executed. Verify from authoritative state (files, git, services, custody) "
-            "before repeating it.")})
+            "It was NOT re-executed. Files, git, services or custody may show what happened.")})
     return pending
 
 
 _CAUSES = {"worker_crash": "its worker process ended unexpectedly",
            "idle_timeout": "its stalled attempt was stopped and retried",
-           "restart": "the application restarted", "app_stop": "the application stopped",
-           "update_aborted": "the managed update was aborted before restart"}
+           "restart": "its worker was stopped for a planned restart", "app_stop": "the application stopped",
+           "update_aborted": "an update or a Restore was refused before its restart"}
 
 
 def resume_from_working(tools: Any, state: Dict[str, Any], messages: list, trace: dict,
@@ -893,6 +902,7 @@ def resume_from_working(tools: Any, state: Dict[str, Any], messages: list, trace
     here (spend stays on the ledger's tree), and it borrows no review or delivery authority
     from the attempt it continues. Nothing is re-executed; runs are disclosed.
     """
+    from ouroboros.attachment_access import earlier_usage
     from ouroboros.budget_pause import observe_task_runs
     from ouroboros.owner_wait import rebind_restored_route, restore_continuation_state
     from ouroboros.transport_custody import LEGACY_RESUME_SEND_KEY, RESTORED_UNKNOWN_ROUND_KEY, legacy_resume_send
@@ -901,26 +911,24 @@ def resume_from_working(tools: Any, state: Dict[str, Any], messages: list, trace
     handoff = state.get("_working_handoff") or {}
     source_task = str(handoff.get("source_task_id") or ctx.task_id)  # load_recovery verified the frozen source's identity
     same_id = source_task == str(ctx.task_id)
+    saved = state.get("usage") or {}
     restore_continuation_state(tools, state if same_id else {
-        **state, "usage": {}, "delivery": {key: value for key, value in state.get("delivery", {}).items()
+        **state, "usage": earlier_usage(saved, state.get("trace")),
+        "delivery": {key: value for key, value in state.get("delivery", {}).items()
             if key in {"_delivery_candidate_revision", "_delivery_evidence_revision", "_delivery_evidence_fingerprint",
-                       "_delivery_effective_criteria", "_delivery_material_tool_indices", "_delivery_repair",
+                       "_delivery_effective_criteria", "_delivery_repair",
                        "_display_checked"}},  # the kept version already checked: its selection checks nothing again
         "acceptance": {}}, messages, trace, usage, seen, context_source_task_id=source_task)
-    # A new ID inherits an armed Resume fence, never a grant. A timeout repeat keeps its remaining allowance, caption memo and failure owners, not old spend.
-    saved = state.get("usage") or {}
-    if not same_id:
-        from ouroboros.tools.vision_media import restore_media_seen
-
-        restore_media_seen(usage, saved)
-        if legacy_resume_send(saved, state["round_idx"]) is not None:
-            usage.update({key: saved[key] for key in (LEGACY_RESUME_SEND_KEY, RESTORED_UNKNOWN_ROUND_KEY) if key in saved})
+    # A new ID inherits an armed Resume fence, never a grant. A timeout repeat keeps its remaining allowance and failure owners, not old spend.
+    if not same_id and legacy_resume_send(saved, state["round_idx"]) is not None:
+        usage.update({key: saved[key] for key in (LEGACY_RESUME_SEND_KEY, RESTORED_UNKNOWN_ROUND_KEY) if key in saved})
     from ouroboros.loop_llm_call import TIMEOUT_REPEAT_KEY
     if record := saved.get(TIMEOUT_REPEAT_KEY):
         usage[TIMEOUT_REPEAT_KEY] = {**record, "recovered": True, **({} if same_id else {
             row: {"task_id": source_task, **record[row]} for row in ("first", "repeat") if isinstance(record.get(row), dict)})}
-        if not same_id:
-            usage.setdefault("_vision_caption_memo", dict(state["usage"].get("_vision_caption_memo") or {}))
+    if not same_id:  # paid descriptions and unresolved sends survive; older generic failures do not
+        usage.setdefault("_vision_caption_memo", {key: words for key, words in (
+            saved.get("_vision_caption_memo") or {}).items() if not key.startswith("cut_failure|")})
     from ouroboros.loop_output_exhaustion import RECORD_KEYS as OUTPUT_RECOVERY_KEYS
     for key in OUTPUT_RECOVERY_KEYS:
         if record := saved.get(key):
@@ -965,28 +973,22 @@ def resume_from_working(tools: Any, state: Dict[str, Any], messages: list, trace
                                  reason="working_recovery_disclosure", request_stop=False)
     except Exception:
         runs = {"custody_read": "failed", "runs": []}
-    run_lines = "".join(f"\n- run {run.get('run_id') or run.get('invocation_id')}: {run.get('state')}"
-                        for run in runs.get("runs") or [] if isinstance(run, dict)) or (
-        "\n- none" if runs.get("custody_read") == "ok" else "\n- custody unreadable: treat every run as possibly live")
+    from ouroboros.external_runs import held_run_lines
+    from ouroboros.pause_notices import COUNTERS_STAND, EFFECTS_STAND, FILES_MAY_DIFFER, TOOLS_ENDED
     boundary = str(handoff.get("boundary") or "")
     opaque = (state.get("working") or {}).get("opaque_values") or []
-    question = (" It was waiting for the owner's answer to its question; that question stays open and an "
-                "answer that arrives is delivered to this task as a message — never assume one you have not "
-                "received." if handoff.get("source_kind") == SOURCE_OWNER_WAIT else "")
+    question = (" It was waiting for the owner's answer to its question; that question stays open, and an answer "
+                "arrives here as a message." if handoff.get("source_kind") == SOURCE_OWNER_WAIT and boundary != "review_wait" else "")
     messages.append({"role": "user", "content": (
         f"[SYSTEM NOTICE]\nThis task continued from its working checkpoint ({boundary}, saved "
         f"{handoff.get('saved_at') or 'earlier'}) because {_CAUSES.get(str(handoff.get('cause') or ''), 'it was interrupted')}"
-        + ("" if same_id else f"; this is a new execution of task {handoff.get('source_task_id')} — its earlier "
-           "review state does not carry over")
-        + ". Work after that point may be lost. Cumulative spend, rounds and elapsed time were NOT reset; prior "
-        "tool results remain recorded; do not repeat completed effects. The previous browser process and "
-        "task-local services ended; their recorded results are evidence, not proof they still run. Re-read "
-        "files before building on them."
-        + (f" {len(pending)} tool call(s) of the interrupted batch have no recorded result and were NOT "
-           "re-executed (host rows above); their execution state is unknown." if pending else "")
+        + ("" if same_id else f"; this is a new execution of task {handoff.get('source_task_id')}: rounds and working time go "
+           "on, its own spend counts from here while the tree's stays counted, and its earlier review state does not carry over")
+        + f". Work after that point may be lost. {COUNTERS_STAND + ' ' if same_id else ''}{EFFECTS_STAND} {TOOLS_ENDED} {FILES_MAY_DIFFER}"
+        + (f" {len(pending)} tool call(s) of the interrupted batch have no recorded result (host rows above)." if pending else "")
         + (f" Live-only objects ({', '.join(opaque)}) could not be saved with it." if opaque else "") + question
-        + f"\nDelegated runs of this task:{run_lines}\nAn unknown or merely requested stop is not proof of "
-        "termination: never start a second writer over such a run; the host never continues one by itself."
+        + f"\nDelegated runs of {'this task' if same_id else f'task {source_task}'}:{held_run_lines(runs)}"
+        + ("\nThe host continues none of them by itself." if runs.get("runs") else "")
         + held_review_notice((canonical_data_root(ctx), ctx.drive_root), str(getattr(ctx, "task_id", "") or "")))})
     # A batch rejoins its tool tail; a no-tool post_batch advances to the next
     # round's no-tool tail; ready state repeats its logical round. A candidate

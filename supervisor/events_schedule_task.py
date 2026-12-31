@@ -4,7 +4,7 @@ One owner for the facts the dispatch parent's schedule handler needs: the
 chat-target gate, the depth and worker-pool gates, the active-child cap, the
 composed queue payload, and every refusal path including worktree cleanup for
 a rejected subagent. An acting child's workspace preparation runs these same
-gates on the preparation FIFO (``supervisor/workspace_preparation.py``).
+gates on a preparation lane (``supervisor/workspace_preparation.py``).
 """
 
 from __future__ import annotations
@@ -246,7 +246,7 @@ def _remove_refused_child_drive(ctx: Any, tid: str) -> None:
 def _gate_view(ctx: Any, preparation: Any) -> Any:
     """The live maps on the event loop; off it, one copy taken under Q.
 
-    A preparation runs this owner on its FIFO thread while the loop and HTTP
+    A preparation runs this owner on its lane's thread while the loop and HTTP
     handlers mutate PENDING/RUNNING, so its gate reads never iterate the live
     maps; the final enqueue still revalidates under the same lock.
     """
@@ -347,11 +347,11 @@ def _admitted_child_project(evt: Dict[str, Any], ctx: Any, preparation: Any,
     record, read strictly, names its room by a positive id (its own or its basis's) or, attested by its host
     (``host_unscoped``), none; a record that only lacks one proves no scope. A parent's basis is the child's only
     for the same room and only when admitted: a legacy stamp of an ancestor's recaptured room proves no admission
-    for new work, and an absence it recorded gives way to the room a binding of this lineage names now (the
-    parent's lease stays). The lineage is the parent's own: its retry ids, parent and root from its running row or
-    stored record. Its actual ancestor IDs are returned separately for event ordering. Without a record
-    only the parent id is known; an event's suggested root establishes no room."""
-    from ouroboros.project_admission import ProjectAdmissionError, host_unscoped, lineage_project
+    for new work, and an absence it recorded is nothing to lend: what the registry says of that id is read anew (the
+    parent's lease stays). The lineage is the parent's own, as ``_child_project`` reads it: its parent and root from
+    its running row or stored record. Its actual ancestor IDs are returned separately for event ordering. Without a
+    record only the parent id is known; an event's suggested root establishes no room."""
+    from ouroboros.project_admission import ProjectAdmissionError, child_project_lineage, host_unscoped, lineage_project
     from ouroboros.projects_registry import project_admission_view, validate_project_admission
     from ouroboros.task_results import load_task_result
 
@@ -367,10 +367,7 @@ def _admitted_child_project(evt: Dict[str, Any], ctx: Any, preparation: Any,
         facts = parent or (gated(load_task_result, str(parent_id), strict=True) if parent_id else None) or {}
         ancestors = admitted_child_progress_ancestors(parent_id, facts, running)
         meta = facts.get("metadata") if isinstance(facts.get("metadata"), dict) else {}
-        own = [facts.get(key) if facts.get(key) not in (None, "") else meta.get(key) for key in (
-            "original_task_id", "timeout_retry_from", "parent_task_id", "root_task_id")]  # as its worker reads them
-        if facts:
-            lineage = [parent_id, *own[:3], own[3] or parent_id]
+        lineage = child_project_lineage(parent_id, meta, row=facts)
         bound = gated(lineage_project, lineage)
         basis = facts.get("_project_admission") if isinstance(facts.get("_project_admission"), dict) else {}
         # The parent's room now, as its producer read it: a binding of its lineage, else its own assigned one.
@@ -384,7 +381,7 @@ def _admitted_child_project(evt: Dict[str, Any], ctx: Any, preparation: Any,
         if "_project_admission" in facts:
             validate_project_admission(inherited)
         if (isinstance(inherited, dict) and inherited.get("project_id") == project_id
-                and not inherited.get("legacy_basis") and not (inherited["project"] is None and bound == project_id)):
+                and not inherited.get("legacy_basis") and inherited["project"] is not None):
             return project_id, dict(inherited), None, lineage, ancestors
         return project_id, project_admission_view(ctx.DRIVE_ROOT, project_id, allow_unregistered=bound != project_id,
                                                   frozen=True), None, lineage, ancestors

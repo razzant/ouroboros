@@ -9,7 +9,7 @@ from ouroboros.presence_runner import build_presence_result_event
 from ouroboros.tools.control_routing import _finish_swarm_handoff
 
 
-@pytest.mark.parametrize("status", ["scheduled", "unconfirmed", "rejected"])
+@pytest.mark.parametrize("status", ["queued", "scheduled", "unconfirmed", "rejected"])
 def test_presence_handoff_writer_feeds_terminal_consumer_and_preserves_first_receipt(status):
     ctx = SimpleNamespace(
         task_metadata={"presence": {"binding_id": "presence-binding"}},
@@ -35,8 +35,9 @@ def test_presence_handoff_writer_feeds_terminal_consumer_and_preserves_first_rec
     assert first["task_id"] == "managed-presence-work" and first["status"] == status
     task = {"id": "presence-turn", "metadata": dict(ctx.task_metadata)}
     terminal = build_presence_result_event(task, "Work continues.", ctx, terminal_origin="model_final")
-    assert terminal["work_ref"] == (event["task_id"] if status == "scheduled" else "")
-    assert terminal["outcome"] == ("deferred" if status == "scheduled" else "message")
+    started = status in {"queued", "scheduled"}
+    assert terminal["work_ref"] == (event["task_id"] if started else "")
+    assert terminal["outcome"] == ("deferred" if started else "message")
 
 
 @pytest.mark.parametrize("metadata", [{}, {"force_plan": True, "force_plan_source": "swarm"}])

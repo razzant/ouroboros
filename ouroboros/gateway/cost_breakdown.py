@@ -138,7 +138,11 @@ def _compat_cost_groups(
     return dict(sorted(result.items(), key=lambda item: item[1]["cost"], reverse=True))
 
 def make_cost_breakdown_endpoint(data_dir: pathlib.Path):
-    from starlette.responses import JSONResponse
+    from starlette.responses import JSONResponse, Response
+
+    from ouroboros.gateway._helpers import run_sync_to_completion
+
+    scanning = asyncio.Lock()
 
     def _period_view(period: str) -> Dict[str, Any]:
         """The optional period view (``cost_period``); its own failure never takes the page's totals with it."""
@@ -164,17 +168,21 @@ def make_cost_breakdown_endpoint(data_dir: pathlib.Path):
             log.exception("Project day costs unavailable")
             return {"available": False, "selector": selector, "error_code": "ledger_unavailable"}
 
-    def _route_preferences_view() -> List[Dict[str, Any]]:
-        try:
-            from ouroboros.serving_preferences import list_serving_preferences_view
+    def _calendar_view(view: str, asked: str) -> Dict[str, Any]:
+        """``view=month`` or ``view=day`` (``cost_month``) under its own key: a refusal too, never the page's totals."""
+        from ouroboros.gateway import cost_month
 
-            return list_serving_preferences_view(drive_root=data_dir)
+        try:
+            answer = cost_month.cost_month(data_dir, asked) if view == "month" else cost_month.cost_day(data_dir, asked)
         except Exception:
-            log.debug("Serving preferences unreadable for cost breakdown", exc_info=True)
-            return []
+            log.exception("Costs by %s unavailable", view)
+            answer = {"available": False, view: asked, "error_code": "ledger_unavailable"}
+        return {f"cost_{view}": answer}
 
     def _cost_breakdown_response(period: str = "", selector: Optional[str] = None, days: str = "7",
                                  view: str = "") -> JSONResponse:
+        from ouroboros.serving_preferences import route_preferences_view
+
         if view == "project_days":  # the room card's own read: its view alone, never the page's totals again
             return JSONResponse({"project_days": _project_days_view(selector or "", days)})
         try:
@@ -186,9 +194,10 @@ def make_cost_breakdown_endpoint(data_dir: pathlib.Path):
             breakdown = usage_breakdown(data_dir, allow_stale=True)
             unattributed = dict(breakdown.get("unattributed") or {})
             by_model_raw = dict(breakdown.get("by_model") or {})
-            from ouroboros.settings_setup_contract import resolve_total_budget_usd
+            from ouroboros.settings_setup_contract import saved_total_budget_usd
 
-            limit = float(resolve_total_budget_usd() or 0.0)  # no limit (None) goes out as the wire's unbounded 0
+            # All-time spending beside its own limit, also while a month rules; none (None) is the wire's unbounded 0.
+            limit = float(saved_total_budget_usd() or 0.0)
             accounting = {field: breakdown.get(field) for field in _ACCOUNTING_SUMMARY_FIELDS}
             accounting.update({
                 "available": True,
@@ -227,13 +236,13 @@ def make_cost_breakdown_endpoint(data_dir: pathlib.Path):
                 ),
                 "accounting": accounting,
                 "unattributed": unattributed,
-                "route_preferences": _route_preferences_view(),
+                **route_preferences_view(data_dir),
                 **({"period": _period_view(period)} if period else {}),
                 **({"project_days": _project_days_view(selector, days)} if selector is not None else {}),
             })
         except Exception:
             log.exception("Physical-attempt accounting unavailable")
-            prefs = _route_preferences_view()
+            prefs = route_preferences_view(data_dir)
             return JSONResponse({
                 "error": "Physical-attempt accounting unavailable",
                 "accounting": {
@@ -242,20 +251,30 @@ def make_cost_breakdown_endpoint(data_dir: pathlib.Path):
                     "cost_final": False,
                     "error_code": "ledger_unavailable",
                 },
-                **({"route_preferences": prefs} if prefs else {}),
+                **{key: value for key, value in prefs.items() if value},
                 **({"project_days": {"available": False, "selector": selector, "error_code": "ledger_unavailable"}}
                    if selector is not None else {}),
             }, status_code=503)
 
-    async def api_cost_breakdown(request: Request) -> JSONResponse:
+    async def api_cost_breakdown(request: Request) -> Response:
         """Return ledger-derived breakdowns; ``period`` and ``project_days`` add independent views, and
-        ``view=project_days`` answers that view alone."""
+        ``view=project_days|month|day`` answers that view alone."""
         # Off the event loop (as ``gateway/state.py`` does): a ledger read, stale
         # path or a cold first replay, must never hold every HTTP client behind it.
         params = getattr(request, "query_params", None) or {}
-        return await asyncio.to_thread(_cost_breakdown_response, str(params.get("period") or ""),
-                                       params.get("project_days"), str(params.get("days", "7")),
-                                       str(params.get("view") or ""))
+        period, selector = str(params.get("period") or ""), params.get("project_days")
+        view = str(params.get("view") or "")
+        ask = (_cost_breakdown_response, period, selector, str(params.get("days", "7")), view)
+        if view in ("month", "day"):
+            ask = (lambda: JSONResponse(_calendar_view(view, str(params.get(view) or ""))),)
+        if view == "month" or not period and selector is None and view not in ("project_days", "day"):
+            return await asyncio.to_thread(*ask)  # the month is thirty stored sums, as the totals are
+        # These views walk the ledger's window page by page: one at a time, so repeated asks never fill the thread
+        # pool that history, state and tasks share. A turn ends with its thread, not with a cancelled caller.
+        async with scanning:
+            if await request.is_disconnected():
+                return Response(status_code=499)  # the page left while it waited: nobody would read this scan
+            return await run_sync_to_completion(*ask)
 
     return api_cost_breakdown
 

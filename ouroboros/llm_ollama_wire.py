@@ -5,7 +5,6 @@ or quietly dropping an attachment would change the caller's input contract.
 """
 from __future__ import annotations
 
-import asyncio
 from contextlib import contextmanager
 import copy
 import json
@@ -17,6 +16,7 @@ import httpx
 from ouroboros.llm_stream import (
     IncompleteProviderStream, ProviderStreamError, RejectedProviderStream, _tool_call_problem, retain_stream,
 )
+from ouroboros.net_transport import note_dropped_error
 from ouroboros.transport_custody import ProviderNotDispatched
 
 
@@ -400,7 +400,8 @@ class Reply:
         try:
             try:
                 yield feed
-            except httpx.RequestError:
+            except httpx.RequestError as exc:
+                note_dropped_error(exc)  # a complete tail succeeds and a partial one raises its own error
                 reset = True
                 # A reset can follow a complete last object without its optional final newline.
                 # Parse any tail once. A partial frame or missing done still holds the attempt.
@@ -421,8 +422,6 @@ class Reply:
         except BaseException as exc:
             if not raw and isinstance(exc, httpx.HTTPError):
                 raise  # the transport or HTTP refusal owns the outcome before a reply body
-            if isinstance(exc, asyncio.CancelledError) and self._settle_buffered_terminal(raw, start, facts):
-                raise  # the paid answer is settled and retained; the cancellation still reaches its caller
             has_partial = any(self.text) or any(self.thinking) or bool(self.calls)
             received = has_partial or self.counted
             unfinished = self.final is None and bool(raw[start:].strip()) and not isinstance(exc, ProviderStreamError)
@@ -445,37 +444,10 @@ class Reply:
             raise
         if not ndjson and not reset:
             return  # Ordinary JSON already settles through the physical attempt.
-        self._retain_terminal(raw, facts)
-
-    def _retain_terminal(self, raw, facts):
         receipt = retain_stream(raw, self.assembled, {**facts, "complete": True})
         self.assembled["_stream_receipt"] = receipt
         if receipt.get("manifest_ref"):
             self.assembled["usage"]["cost_evidence"] = {"stream_receipt": receipt["manifest_ref"]}
-
-    def _settle_buffered_terminal(self, raw, start, facts) -> bool:
-        """Settle a complete terminal reply that a caller cancellation overtook.
-
-        A Pause/Stop can land after the terminal bytes were buffered but before
-        the transport reported EOF (nonstream) or while the response was closing
-        (NDJSON). When the buffer holds one complete, valid terminal reply, the
-        original attempt keeps exactly that paid answer and its usage, retained
-        under this attempt's receipt; a partial byte prefix or an invalid
-        terminal stays under unknown-outcome custody. No network read happens
-        here, so the caller's cancellation is never delayed."""
-        try:
-            if self.final is None:
-                tail = raw[start:]
-                frame = json.loads(tail) if tail.strip() else None
-                if not (isinstance(frame, dict) and frame.get("done") is True):
-                    return False  # genuinely partial: the attempt stays uncertain
-                self.add(frame)
-            self.assembled = self.response()
-        except Exception:
-            self.assembled = None
-            return False
-        self._retain_terminal(raw, facts)
-        return True
 
     def add_line(self, line):
         try:

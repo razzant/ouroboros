@@ -25,7 +25,8 @@ substitution; the adapter adds no task-specific answer hints.
 
 ## Agent configuration
 
-The accepted campaign configuration is:
+Settings are a fresh install's plus named differences; the manifest's
+`settings_source` lists each with its reason. The campaign's values are:
 
 | Setting | Value |
 |---|---|
@@ -33,18 +34,17 @@ The accepted campaign configuration is:
 | Provider routing | OpenRouter default routing; no provider pin |
 | Reasoning | High effort |
 | Agent loop | Single agent, no scheduled subagents or external coding delegation |
-| Acceptance | Required, blocking, three same-model reviewer slots; at most two paid review panels, each followed by author reaction within ordinary task limits; Blocking still requires fresh approval to accept corrected work |
+| Acceptance | Required review, three same-model seats, at most two paid panels by default; the author decides how to proceed after an advisory verdict within ordinary task limits |
 | Round bound | 100 Ouroboros rounds; not a promise of identical tool-call counts to other engines |
 | Workspace and memory | External task workspace, empty task memory |
 | Runtime / safety | `pro`; LLM safety pass `off` in the disposable benchmark environment |
-| Native web | Disabled, including native browser/search tools; benchmark-required MCP tools remain available |
+| Native web | Disabled, including native browser/search, GitHub reading and skill installation; benchmark-required MCP tools remain available |
 | Post-task evolution | Disabled |
 | Qualification timeout | 3600 seconds per agent phase; final full-run timeout chosen after smoke |
 
-Acceptance semantics in the table describe this source revision. The Kimi K3
-and Qwen3.8-27B campaigns pinned to Ouroboros seed
-`484d241cfdb6d3f731f2307672625927746075aa` retain that seed's earlier rule:
-two review cycles allow one rework. Interpret each run using its recorded
+The Kimi K3 and Qwen3.8-27B campaigns pinned to Ouroboros seed
+`484d241cfdb6d3f731f2307672625927746075aa` retain that seed's earlier blocking
+rule: two review cycles allow one rework. Interpret each run using its recorded
 `run_manifest.json` source SHA and immutable image, not a later revision of
 this document. Updating the document does not change existing runs or results.
 
@@ -54,9 +54,14 @@ That inherited two-hour lifetime can end a long task regardless of a larger
 uses 3600 seconds.
 
 The result review panel is part of the measured agent, not the official scorer.
-Safety-off is a benchmark-specific departure from the usual light-mode template;
-it avoids adding a separate safety-model request to the mock office operations.
-These settings do not alter the user's live installation. The committed model
+Reviewers open files themselves, as in an ordinary install. To repeat the earlier
+packet campaigns, pass `--review-delivery packet` to `run_cowork_bench.py`
+from a clean checkout. Report the delivery mode when comparing series.
+Safety-off is a benchmark-specific departure from a fresh install's light mode; it avoids adding a separate safety-model request to the mock office operations.
+The adapter adds the task's MCP servers, then reads the started server before sending
+the task and saves `server_observation.json`. If the server contradicts the plan
+(`server_settings_refused`) or cannot be read (`server_not_observed`), no task is sent
+and the row is an infrastructure failure. The committed model
 roster is serialized for provenance; disabled subagent scheduling means that its
 presence is not evidence that subagents ran.
 

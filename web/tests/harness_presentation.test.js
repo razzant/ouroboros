@@ -19,8 +19,12 @@ import {
     joinMetaParts,
     planLabel,
     sourcePresentation,
+    failureSentence,
+    saidMetaParts,
 } from '../modules/harness_presentation.js';
 import { executorModelText } from '../modules/executor_card_facts.js';
+import { fmt } from '../modules/i18n.js';
+import { RUSSIAN, overlaid } from './helpers/overlay_page.js';
 import {
     ROUTE_KIND_AGENT_SESSION,
     ROUTE_KIND_API_MODEL,
@@ -149,7 +153,7 @@ test('Chat renders the executor evidence chip through the shared identity SSOT',
     const logSource = readFileSync(new URL('../modules/executor_card_facts.js', import.meta.url), 'utf8');  // executorChip
     assert.match(chatSource, /renderLiveCardMeta/);
     assert.match(activitySource, /const chip = record\.executorChip;/);
-    assert.match(activitySource, /executorIdentityMarkup\(chip, \{ model: fact \}\)/);
+    assert.match(activitySource, /executorIdentityMarkup\(chip, \{ model: fact, face \}\)/);
     const identitySource = readFileSync(new URL('../modules/harness_presentation.js', import.meta.url), 'utf8');
     assert.match(identitySource, /harnessIdentityMarkup\(chip\.harness/);
     assert.match(logSource, /harnessPresentation\(harness\)\.label/);
@@ -328,8 +332,8 @@ test('configured identity ignores stale daemon labels until the catalog read is 
     assert.match(provenHtml, />Stale daemon label · agent<\/span>/);
 });
 
-test('Chat, Logs, onboarding, and the subagent catalog consume the same mark owner', () => {
-    const modules = ['chat_activity.js', 'logs.js', 'onboarding_agents_step.js', 'subagents_settings.js'];
+test('Chat, Logs and the subagent catalog consume the same mark owner', () => {
+    const modules = ['chat_activity.js', 'logs.js', 'subagents_settings.js'];  // setup names every account in words alone
     for (const name of modules) {
         const source = readFileSync(new URL(`../modules/${name}`, import.meta.url), 'utf8');
         assert.match(source, name === 'chat_activity.js' ? /executorIdentityMarkup/ : /harnessIdentityMarkup/, `${name} bypasses harness presentation SSOT`);
@@ -428,4 +432,22 @@ test('a vendor plan id is said in the owner words; an id the table does not know
     assert.equal(planLabel(''), '');
     // A program id without a brand mark still reads as a name (U106).
     assert.equal(harnessPresentation('copilot').label, 'GitHub Copilot');
+});
+
+test('a line that names a thing among the page\'s words asks for the words one by one and never for the name', () => {
+    assert.equal(saidMetaParts(['Local', { raw: 'quill  .gguf' }, '', undefined, 'Auto rotation']), 'Local · quill  .gguf · Auto rotation', 'a name keeps its spaces');
+    assert.deepEqual([saidMetaParts(['Local']), saidMetaParts([{ raw: 'quill.gguf' }]), saidMetaParts([])], ['Local', 'quill.gguf', '']);
+    const { page, asked } = overlaid(() => [saidMetaParts(['Local', { raw: 'Settings' }, 'Auto rotation']), saidMetaParts([{ raw: 'quill' }, { raw: 'Quill box' }]), saidMetaParts(['It stopped.', { raw: 'quill: exit 1' }], ' ')]
+        .map((line) => `<p>${line}</p>`).join(''));
+    assert.deepEqual(page.querySelectorAll('p').map((line) => line.textContent), ['Local · Settings · Auto rotation', 'quill · Quill box', 'It stopped. quill: exit 1']);
+    assert.deepEqual(asked, ['Local', 'Auto rotation', 'It stopped.']);
+});
+
+test('a failure quoted in a phrase says the page\'s own reason in the interface\'s language and the server\'s as it came', () => {
+    const server = Object.assign(new Error('409'), { status: 409, body: { error: 'quill refused it' } });
+    assert.deepEqual([failureSentence(new TypeError('x')), failureSentence(server)], ["Couldn't reach Ouroboros.", 'Quill refused it.']);
+    const { page, asked, server: said } = overlaid(() => [new TypeError('x'), server].map((error) => `<p>${fmt('Not read: {reason}', { reason: failureSentence(error) })}</p>`).join(''),
+        { ...RUSSIAN, entries: { "Couldn't reach Ouroboros.": { text: 'Ouroboros не отвечает.' } } });
+    assert.deepEqual(page.querySelectorAll('p').map((line) => line.textContent), ['Not read: Ouroboros не отвечает.', 'Not read: Quill refused it.']);
+    assert.deepEqual([asked, said], [['Not read: {reason}'], ['Quill refused it.']], 'whose words they are goes with them');
 });

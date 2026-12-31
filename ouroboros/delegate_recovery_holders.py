@@ -69,10 +69,22 @@ def scoped(row: dict, holder: dict) -> dict:
             **holder}
 
 
-def wait_fields(state: dict, *, replay_acknowledged: bool) -> dict:
+def pending_wake(state: dict, copy: dict) -> dict:
+    """The wake a run owes when a reserved ``copy`` of its wait returns.
+
+    The run's own ``state`` decides: a published wake stays pending there until it is acknowledged, so a copied one
+    it no longer holds was taken, even if its cursor equals the next one's. The copy counts only where ``state``
+    knows no wake, and as the single replay of its last acknowledged wake after the transcript that held it died.
+    """
     pending = state.get("pending_wake") or {}
-    if pending.get("acknowledged_at"):
-        pending = {}
+    if pending and not pending.get("acknowledged_at"):
+        return pending
+    taken = (state.get("last_acknowledged_wake") or pending).get("wake_id")
+    return copy if not taken or copy.get("replayed_wake_id") == taken else {}
+
+
+def wait_fields(state: dict, *, replay_acknowledged: bool) -> dict:
+    pending = pending_wake(state, {})
     if not pending and replay_acknowledged and state.get("status") == "awake":
         acknowledged = state.get("last_acknowledged_wake") or {}
         payload = acknowledged.get("payload") or {}
@@ -80,7 +92,8 @@ def wait_fields(state: dict, *, replay_acknowledged: bool) -> dict:
             wake_id = uuid.uuid4().hex
             pending = {**acknowledged, "wake_id": wake_id, "acknowledged_at": "",
                        "payload": {**payload, "supervision_wake_id": wake_id, "replayed_after_worker_loss": True},
-                       "replay_reason": "acknowledged_in_dead_transcript"}
+                       "replay_reason": "acknowledged_in_dead_transcript",
+                       "replayed_wake_id": acknowledged.get("wake_id")}
     return {"journal_cursor": int(state.get("journal_cursor") or 0),
             "interaction_acknowledged_ids": list(state.get("interaction_acknowledged_ids") or []),
             "pending_wake": deepcopy(pending), "checkpoint": deepcopy(state.get("checkpoint") or {})}

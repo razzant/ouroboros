@@ -232,7 +232,7 @@ def reused_skill(key: Tuple[Any, ...], skill_dir: Any, state_dir: Any, load: Cal
         return _own(held[1])
     started = time.time_ns()
     loaded = load()
-    keys = identity(loaded)
-    if _trusted(keys, started):
+    # A load without the payload's hash read no package: kept, one failed read would hold a healthy skill off until a file moves.
+    if (loaded is None or loaded.content_hash) and _trusted(keys := identity(loaded), started):
         _kept(_SKILLS, key, (keys, _own(loaded)))
     return loaded

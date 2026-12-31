@@ -5,6 +5,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
+import { createLayerStack } from '../modules/layers.js';
 import { maintainWidgetAssetLease } from '../modules/widget_assets.js';
 import { mountModuleWidget, mountRouteIframeWidget } from '../modules/widget_module.js';
 import { installCardDom } from './helpers/card_dom.js';
@@ -133,6 +134,16 @@ test('a board frame takes no report from before its latest fit (Natural height, 
         const height = () => frame.style.getPropertyValue('--widget-frame-height');
         own.send({ type: 'ouro-widget-resize', height: 197 });
         assert.deepEqual([measured, height()], [[197], '197px']);
+        // A key the widget left unused goes one step back in the app, only while its frame has the keyboard.
+        const layers = createLayerStack({ win: null, doc: null, shell: true }), closed = [], active = document.activeElement;
+        layers.push({ id: 'place', focus: false, onClose: (reason) => { closed.push(reason); return false; } });
+        own.send({ type: 'ouro-widget-back', reason: 'escape' });
+        document.activeElement = frame;
+        own.send({ type: 'ouro-widget-back', reason: 'escape' });
+        own.send({ type: 'ouro-widget-back', reason: 'shortcut' });
+        document.activeElement = active;
+        layers.destroy();
+        assert.deepEqual(closed, ['escape', 'shortcut']);
         // Natural height: the fit starts over at the loading height, fresh fit number 1.
         const fresh = (number) => {
             natural = 0;

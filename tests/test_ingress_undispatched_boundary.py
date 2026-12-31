@@ -116,6 +116,32 @@ def test_the_recovery_abandons_an_obligation_naming_a_dispatcher_this_body_lacks
     assert dialogue_store.pending_dispatches(tmp_path) == []
 
 
+# What a body that read a command by its first letters saved for a path, its process dead before the handoff: its own
+# accepted row and owed dispatch, made by 66cfc573185.
+_PATH_ACCEPTED_AS_RESTART = {
+    "row": {"ts": "2026-12-24T16:27:39.324571+00:00", "session_id": None, "direction": "in", "chat_id": 1, "user_id": 1,
+            "text": "/restart-notes.md needs edits", "format": "", "source": "web", "sender_label": "", "sender_session_id": "",
+            "client_message_id": "old-1", "transport": {}, "task_id": "", "message_accepted_at": "2026-12-24T16:27:39.325053+00:00",
+            "ingress_accepted": True, "ingress_process": "448ba506f8cd431bbc8795e028710819"},
+    "dispatch": {"dispatcher": "accepted_restart", "text": "/restart-notes.md needs edits",
+                 "message": {"chat_id": 1, "user_id": 1, "source": "web", "client_message_id": "old-1"}}}
+
+
+def test_a_path_an_older_body_accepted_as_restart_is_replayed_as_words(tmp_path, monkeypatch):
+    """The update came between its acceptance and its handoff: the Restart dispatcher it names reads the words again."""
+    from ouroboros import dialogue_store
+    from supervisor import message_bus
+
+    monkeypatch.setattr(message_bus, "DATA_DIR", tmp_path)
+    dialogue_store.append(tmp_path, "chat", dict(_PATH_ACCEPTED_AS_RESTART["row"]), dispatch=_PATH_ACCEPTED_AS_RESTART["dispatch"])
+    bridge = message_bus.LocalChatBridge()
+    bridge.startup_owner_command = lambda *_args, **_kwargs: pytest.fail("a file name restarted the application")
+    assert message_bus.recover_pending_dispatches(bridge, tmp_path) == 1
+    [update] = bridge.get_updates(0, timeout=0)
+    assert update["message"]["text"] == "/restart-notes.md needs edits"
+    assert _facts(tmp_path, 1, "old-1")["state"] == "completed"
+
+
 def test_a_web_dispatch_that_was_entered_then_raised_is_unknown(tmp_path, monkeypatch, healthy_main):
     """The row landed and the enqueue began: it may have queued, so the obligation is ``dispatched``
     and a retry, text-only or not, only rejoins."""

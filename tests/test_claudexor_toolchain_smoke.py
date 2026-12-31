@@ -22,6 +22,7 @@ import pytest
 import yaml
 
 from ouroboros.claudexor_runtime import ClaudexorRuntimeManager
+from tests._ci_workflow import workflow_value
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 
@@ -166,7 +167,8 @@ def test_platform_gate_runs_the_toolchain_witness_on_windows_pull_requests():
     assert triggers["pull_request"]["branches"] == ["ouroboros"]
     job = workflow["jobs"]["toolchain"]
     assert "if" not in job
-    assert "windows-latest" in job["strategy"]["matrix"]["os"]
+    assert "windows-latest" in workflow_value(
+        job["strategy"]["matrix"]["os"], event="pull_request", ref="refs/pull/42/merge")
     steps = job["steps"]
     assert not [step for step in steps if "setup-node" in str(step.get("uses", ""))]
     commands = "\n".join(str(step.get("run", "")) for step in steps)
@@ -182,8 +184,8 @@ def test_platform_gate_runs_the_real_codex_install_on_windows_without_credential
     workflow = yaml.safe_load(path.read_text(encoding="utf-8"))
     assert workflow["permissions"] == {"contents": "read"}
     job = workflow["jobs"]["consumer"]
-    # Unconditional (pushes and PRs), Windows only, and its caveat is in the check name.
-    assert "if" not in job and "strategy" not in job
+    # Every run but ci.yml's call for a release's macOS rows, Windows only, and its caveat is in the check name.
+    assert job["if"] == "${{ !inputs.macos_after_release }}" and "strategy" not in job
     assert job["runs-on"] == "windows-latest"
     assert "no login, no model task" in job["name"]
     steps = job["steps"]

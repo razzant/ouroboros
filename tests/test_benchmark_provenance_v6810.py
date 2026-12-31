@@ -22,6 +22,7 @@ import re
 from devtools.benchmarks.common.result_index import (
     RUNTIME_TRUNCATION_REASON_CODES,
 )
+from ouroboros import test_selection
 from ouroboros.provider_models import (
     provider_credential_plan,
 )
@@ -68,12 +69,21 @@ _TRUNCATION_DECISIONS: dict[str, tuple[bool, str]] = {
     "wait_model_unsupported": (False, "owner_model.py: turns without an owner wait surface (direct/moved Presence, bounded returns) cannot wait for a model; the turn continues"),
     "not_a_root_task": (False, "owner_model.py: a delegated actor cannot move a root primary; no execution ends"),
     "model_control_unavailable": (False, "owner_model.py: no durable record for a primary act; execution is unchanged"),
+    "model_request_conflict": (False, "owner_model.py rejects reuse of a request id with different conditions or media-only intent. Execution continues unchanged."),
+    "model_choice_changed": (False, "owner_model.py refuses a stale change after the recorded choice or target attempt changed. The refusal ends no work."),
+    "model_control_busy": (False, "Model control can be retried after lock contention in owner_model.py or gateway/task_model.py. No task is stopped."),
+    "task_held": (False, "owner_model.py skips a conditional change while work is held, waiting or finalizing. Its existing state stands."),
+    "continuation_unconfirmed": (False, "owner_model.py defers tier restoration until the successor's admission can be confirmed. No execution is cut short."),
+    "already_continued": (False, "owner_model.py points tier restoration to an admitted successor for a separate check. Neither task is changed."),
     "cancel_pending": (False, "owner_model.py: a pending cancellation excludes this model act; the cancellation owns any terminal"),
     "model_action_state": (False, "owner_model.py: Return, Wait and Keep require a running fallback; refusing the act ends no work"),
     "model_recents_pending": (False, "owner_model.py: the primary was saved but its suggestion write needs retry; no work is truncated"),
     "model_queue_publish_failed": (False, "owner_model.py: primary saved, queue publication unconfirmed; not a task terminal"),
     "model_wake_failed": (False, "owner_model.py: primary saved, wake unconfirmed; the same request can repair delivery"),
     "settings_undo_unavailable": (False, "gateway/owner_settings.py: Undo refused with HTTP 409 before a write, no task ends"),
+    "settings_unreadable": (False, "gateway/onboarding_host.py: HTTP 409, the setup page is refused over a settings file nobody could read; no task ends"),
+    "setup_restart_not_due": (False, "gateway/onboarding_host.py: HTTP 409, no first setup is waiting for its restart; nothing restarts and no task ends"),
+    "setup_restart_unavailable": (False, "gateway/onboarding_host.py: HTTP 409, a server without a restart door refuses the one a first setup asks for; no task ends"),
     "main_binding_invalid": (False, "gateway/owner_settings.py and task_model_wait.py: a Main model/account binding refused with HTTP 400 before it is saved or served; no execution is truncated"),
     "provider_response_failed": (False, "tools/search.py: a web-search provider's failed or incomplete response is reported to the calling tool as its own error; the task continues, never a task terminal"),
     "authoring_handover_incomplete": (False, "loop_nudges.py: after a handover reminder the successor returned text without doing work or selecting the result; a degraded outcome, not a runtime cutoff"),
@@ -92,6 +102,7 @@ _TRUNCATION_DECISIONS: dict[str, tuple[bool, str]] = {
     "secret_request_form_only": (False, "protected secret-form policy refuses an ordinary quiz answer; no execution or source is truncated"),
     "card_recovery_invalid": (False, "gateway/card_decision.py: a recovery with values/entered or a non-true recover; HTTP 400, never a task terminal"),
     "project_routing_fence_lookup_failed": (False, "gateway/tasks.py: Project authority unreadable before admission; HTTP 409, no running attempt truncated"),
+    "projects_unreadable": (False, "gateway/projects.py and agent_note.py: HTTP 503 refuses folder lookup or note routing before saving; no task attempt ends"),
     "invalid_panic_selection": (False, "gateway/tasks.py: malformed Panic selection returns HTTP 400 before Resume is attempted; no task attempt is truncated"),
     "invalid_reason_type": (False, "gateway/tasks.py: HTTP 400 rejects a non-string reason before invoking Resume; no task attempt is truncated"),
     "missing_resume_reason": (False, "gateway/tasks.py: a Resume that accepts an unknown delegated start risk without a written reason is refused with HTTP 400 before the task resumes; no execution is truncated"),
@@ -120,6 +131,26 @@ _TRUNCATION_DECISIONS: dict[str, tuple[bool, str]] = {
     "letter_words_invalid": (False, "gateway/task_archive.py: malformed letter-part name or extra selector; HTTP 400 on the read-only letter-words route, the task keeps running, never a task terminal"),
     "upload_unavailable": (False, "gateway/files.py: a chat attachment is missing or not a regular file; HTTP 404, not a task terminal"),
     "upload_unreadable": (False, "gateway/files.py: a chat attachment's confined read failed; HTTP 503, not a task terminal"),
+    # These describe what one attachment carried or omitted, not how the trial ended.
+    "image_recovered": (
+        False, "tools/vision.py and attachment_access.py: recovered pixels are credited as a sample, not original bytes",
+    ),
+    "media_refused": (
+        False, "vision_routing.py and tools/vision_media.py: a refused original is noted when retrying Main without it",
+    ),
+    "no_media_form": (
+        False, "tools/vision_media.py: the selected wire cannot carry this original; the Main request keeps its text",
+    ),
+    "recipient_changed": (
+        False, "tools/vision_media.py: a changed or unproven recipient withholds the original from the Main request",
+    ),
+    "request_too_large": (
+        False, "tools/vision_media.py and vision_image_limits.py: omit a part to meet a request, engine or image limit; "
+        "the same spelling as a round error kind is also not a root terminal reason",
+    ),
+    "unreadable": (
+        False, "tools/vision_media.py and vision_image_limits.py: note an unreadable, changed or unpreparable file and keep the other input",
+    ),
     "history_source_unavailable": (False, "gateway/history_paging.py: readable recent projection with explicit source gap; no task attempt was truncated"),
     "review_history_unavailable": (False, "gateway/task_reviews.py: a task's saved review history could not be read; HTTP 503 on a read-only route, not a task terminal"),
     "review_source_invalid": (False, "gateway/task_reviews.py: the exact saved-review selector is malformed; HTTP 400, not a task terminal"),
@@ -214,6 +245,7 @@ _TRUNCATION_DECISIONS: dict[str, tuple[bool, str]] = {
         "before its note is written: completed_no_effect when the call wrote nothing, arrival_handed when its arrival "
         "was handed over earlier in the same call and stands) returned to the LLM; the root task remains live",
     ),
+    "row_unreadable": (False, "tools/arg_feedback.py: a row named by its short id could not be read, so the call was not made; the turn continues"),
     "argument_invalid": (
         False,
         "tools/control_relay.py tell_task argument refusal (TOOL_ARG_ERROR, published as completed_no_effect before "
@@ -250,12 +282,11 @@ _TRUNCATION_DECISIONS: dict[str, tuple[bool, str]] = {
     ),
     "task_exception": (False, "agent.py:777 the attempt ran and crashed; an honest failure"),
     "capability_profile_mismatch": (False, "control_delegation.py:81 rejected delegate call"),
-    "target_not_steerable": (False, "tools/control_relay.py tell_task: the routed note was rejected or needs a manual target; the calling tool's TOOL_REPORTED_FAILURE meta, never a task terminal"),
-    "confirmation_timeout": (False, "tools/control_relay.py tell_task: the routing receipt did not confirm the note in time (it may still land); the calling tool's TOOL_REPORTED_FAILURE meta, never a task terminal"),
     "option_index_required": (False, "gateway/task_decision.py quiz-answer HTTP 400 validation; an owner-UI refusal, never a trial rail"),
     "action_invalid": (False, "gateway/task_decision.py rejects an unknown owner decision action (HTTP 400); no task transition"),
+    "reply_excerpt_invalid": (False, "gateway/task_decision.py refuses a malformed quoted part of a card, or one sent with anything but a quiz answer (HTTP 400), before any answer is recorded; no task transition"),
     "close_payload_invalid": (False, "gateway/task_decision.py rejects answer fields or a non-quiz target for closure (HTTP 400); no task transition"),
-    "close_reason_invalid": (False, "gateway/task_decision.py refuses a closure reason that is not text or exceeds 2000 characters (HTTP 400); a blank one records the owner's standard sentence; the question remains unanswered, no task transition"),
+    "close_reason_invalid": (False, "gateway/task_decision.py refuses a closure reason that is not text (HTTP 400); a blank one records the owner's standard sentence; the question remains unanswered, no task transition"),
     "quiz_close_failed": (False, "gateway/task_decision.py closure ingress failed (HTTP 503); question delivery may remain owed, but no task attempt was truncated"),
     "dismiss_payload_invalid": (False, "gateway/task_decision.py rejects answer fields or a non-quiz target for the owner's removal of an unknown delivery (HTTP 400); no task transition"),
     "quiz_dismiss_failed": (False, "gateway/task_decision.py removal ingress failed (HTTP 503); the answer and its unknown delivery stay as recorded, no task attempt was truncated"),
@@ -316,10 +347,6 @@ _TRUNCATION_DECISIONS: dict[str, tuple[bool, str]] = {
     "decision_family_not_served": (False, "gateway/task_decision.py ingress refusal (501)"),
     "malformed_decision_id": (False, "gateway/task_decision.py ingress refusal (400)"),
     "comment_invalid": (False, "gateway/task_decision.py ingress refusal (400)"),
-    "comment_too_long": (
-        False,
-        "gateway/task_decision.py verbatim-comment refusal (400) — refuses instead of truncating",
-    ),
     "option_index_invalid": (False, "gateway/task_decision.py ingress refusal (400)"),
     # #4247 (a question answered with a file, and the bridge's rejoin after an unknown outcome): HTTP replies on the
     # owner-answer ingress; the asking task keeps waiting or running as it was, so no trial ends with any of them.
@@ -477,6 +504,10 @@ def _forwarded_reason_arguments(tree: ast.Module) -> dict[str, dict[str, int]]:
     return forwarding
 
 
+def _reason_code_sources() -> list[pathlib.Path]:
+    return sorted((pathlib.Path(__file__).resolve().parents[1] / "ouroboros").rglob("*.py"))
+
+
 def _runtime_reason_code_literals() -> dict[str, str]:
     """Every literal reason code the runtime source assigns, with its first emitting line."""
     root = pathlib.Path(__file__).resolve().parents[1] / "ouroboros"
@@ -492,7 +523,7 @@ def _runtime_reason_code_literals() -> dict[str, str]:
             for value in node.values:
                 yield from values(value)
 
-    for path in sorted(root.rglob("*.py")):
+    for path in _reason_code_sources():
         source = path.read_text(encoding="utf-8")
         for lineno, line in enumerate(source.splitlines(), 1):
             for match in _REASON_CODE_LITERAL.finditer(line):
@@ -577,6 +608,15 @@ def test_every_runtime_reason_code_has_a_recorded_truncation_decision():
 
     decided_truncating = {c for c, (yes, _why) in _TRUNCATION_DECISIONS.items() if yes}
     assert decided_truncating == set(RUNTIME_TRUNCATION_REASON_CODES)
+
+
+def test_the_commit_gate_chooses_this_guard_by_exactly_the_sources_it_reads():
+    """#6805: no import leads from a producer to this guard, so ``test_selection`` names it by the changed path. This
+    pin turns red when the guard moves to another module or either side starts naming other sources."""
+    root = pathlib.Path(__file__).resolve().parents[1]
+    assert root / test_selection.REASON_CODE_GUARD == pathlib.Path(__file__).resolve()
+    chosen_by = {p for p in root.rglob("*.py") if test_selection.reason_code_input(p.relative_to(root).as_posix())}
+    assert chosen_by == set(_reason_code_sources())
 
 
 def test_the_two_out_of_tree_mirrors_stay_pinned_to_the_derived_vocabulary():

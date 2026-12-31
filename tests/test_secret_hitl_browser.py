@@ -4,7 +4,8 @@ The page is the real interface (static ``web/``) in Chromium and WebKit. Its que
 as the frame the real ``LocalChatBridge.send_quiz`` broadcasts for a ``showSecretHitl`` request;
 its reads and saves reach the real ``POST /api/decisions/secret`` handler over a real task store and
 a real Settings file (Playwright forwards the page's requests to the in-process app); its lifecycle
-frames are the ones the bridge broadcasts; a reload reads the real chat-history endpoint. The full
+frames are the ones the bridge broadcasts; a reload reads the real chat-history endpoint, and a press
+that checks its question first reads the real task detail. The full
 ``server.py`` process is not booted here. The canary matches no token pattern; each flow proves it
 reached ``settings.json`` and nothing a page, a reply, storage or the data root keeps. Screenshots
 go to ``OUROBOROS_UI_EVIDENCE_DIR``.
@@ -24,6 +25,7 @@ from starlette.testclient import TestClient
 from ouroboros import owner_quiz
 from ouroboros import secret_requests as sr
 from ouroboros.task_results import write_task_result
+from tests._phone_room_shared import telegram_sdk
 from tests.test_secret_hitl import TASK, _write_skill
 from tests.test_subscription_setup_browser import PREVIEW_SCOPE, capture
 from tests.test_subscription_setup_browser import subscription_ui as subscription_ui
@@ -51,6 +53,7 @@ def backend(tmp_path, monkeypatch):
     from ouroboros.gateway import secret_decision as sd
     from ouroboros.gateway import task_decision as td
     from ouroboros.gateway.history import make_chat_history_endpoint
+    from ouroboros.gateway.tasks import api_task_get
     from ouroboros.skill_loader import save_enabled
 
     data = tmp_path / "data"
@@ -74,7 +77,8 @@ def backend(tmp_path, monkeypatch):
         ({"id": task_id}, "") if live["task"] else (None, "task_not_live")))
     monkeypatch.setattr(q, "_task_drive_for_task", lambda task, task_id: data, raising=False)
     app = Starlette(routes=[Route("/api/decisions/secret", endpoint=sd.api_secret_decision, methods=["POST"]),
-                            Route("/api/chat/history", endpoint=make_chat_history_endpoint(data))])
+                            Route("/api/chat/history", endpoint=make_chat_history_endpoint(data)),
+                            Route("/api/tasks/{task_id}", endpoint=api_task_get)])
     app.state.drive_root = data
 
     def ask():
@@ -121,6 +125,13 @@ def _open(page, backend):
         body = {**response.json(), "profile_scope": PREVIEW_SCOPE} if response.status_code == 200 else response.json()
         route.fulfill(status=response.status_code, content_type="application/json", body=json.dumps(body))
 
+    def task_route(route):
+        # History asked for before the socket opened: the press reads its question again and sends nothing without it.
+        url = route.request.url
+        response = backend.client.get(url[url.index("/api/tasks/"):])
+        seen.append(response.text)
+        route.fulfill(status=response.status_code, content_type="application/json", body=response.text)
+
     def socket_route(ws):
         sockets.append(ws)
         # A scoped page admits a socket's frames only after its profile proof, as the serving core sends it first.
@@ -130,6 +141,7 @@ def _open(page, backend):
     page.route("**/api/state", lambda route: route.fulfill(content_type="application/json", body=json.dumps(
         {"supervisor_ready": True, "active_chat_activities": [], "projects": [], "sha": "secret-hitl"})))
     page.route("**/api/chat/history*", history_route)
+    page.route("**/api/tasks/*", task_route)
     page.route("**/api/decisions/secret", secret_route)
     page.route_web_socket("**/ws", socket_route)
     return sockets, seen, held, forward, console
@@ -139,6 +151,8 @@ def _load(ui, page, backend):
     wired = _open(page, backend)
     page.goto(ui["url"])
     page.wait_for_selector("#chat-input")
+    page.wait_for_function("scope => window.__ouroWs?.isConnected() && window.__ouroWs.servingProfileScope() === scope",
+                           arg=PREVIEW_SCOPE)
     sockets = wired[0]
     push = lambda frame: sockets[-1].send(json.dumps(frame))  # noqa: E731 - the live socket of this load
     return (push, *wired[1:])
@@ -345,6 +359,48 @@ def test_close_waits_for_a_save_in_flight_and_its_refusal_leaves_a_live_form(eng
     _no_canary(page, backend, seen, console, CANARY, CANARY_B)
 
 
+def test_telegrams_back_hides_the_form_and_waits_for_a_save_in_flight(engine_ui, backend):
+    """On a phone in Telegram the open form is a layer of the shell (layers.js ``bindDialogLayer``): Telegram shows its Back,
+    which hides the form as Close does. While a save is in flight the form, its layer and that Back stay until the reply
+    settles it; then Telegram's Close returns."""
+    page = engine_ui["page"]
+    page.set_viewport_size({"width": 390, "height": 844})
+    page.add_init_script(telegram_sdk())
+    push, seen, held, forward, console = _load(engine_ui, page, backend)
+    quiz_id, frame = backend.ask()
+    push(frame)
+    card = page.locator(f'.chat-quiz-card[data-quiz-id="{quiz_id}"]')
+    dialog = page.locator(".secret-request-dialog")
+    back = "() => Telegram.WebApp.BackButton.callback()"
+    shown = "() => [Telegram.WebApp.BackButton.isVisible, window.__ouroLayers.size()]"  # Back and not Close, the layers
+    card.locator(".chat-secret-open").wait_for()
+    assert page.evaluate(shown) == [False, 0]
+    card.locator(".chat-secret-open").click()
+    dialog.locator(".secret-request-key").filter(has_text="not set").wait_for()
+    assert page.evaluate(shown) == [True, 1]
+    page.evaluate(back)
+    dialog.wait_for(state="detached")
+    assert page.evaluate(shown) == [False, 0]
+    card.locator(".chat-secret-open").click()
+    dialog.locator(".secret-request-key").filter(has_text="not set").wait_for()
+    dialog.locator("input.secret-request-input").fill(CANARY)
+    backend.hold = True
+    dialog.locator(".secret-request-ok").click()
+    page.wait_for_function("document.querySelector('.secret-request-ok')?.textContent === 'Saving…'")
+    page.evaluate(back)
+    assert dialog.is_visible() and page.evaluate(shown) == [True, 1], "the form waits for the reply that settles it"
+    capture(page, "secret-form-telegram-saving")
+    backend.hold = False
+    since = len(backend.frames)
+    forward(held.pop())
+    dialog.wait_for(state="detached")
+    _push_states(backend, push, since)
+    card.locator(".chat-secret-status").filter(has_text="Saved to Settings: botToken").wait_for()
+    assert page.evaluate(shown) == [False, 0]
+    assert _settings(backend)["FAKEPLUG_TOKEN"] == CANARY
+    _no_canary(page, backend, seen, console, CANARY)
+
+
 def test_a_held_save_releases_the_owner_after_the_wait_and_its_late_reply_settles(engine_ui, backend):
     """One real held response over the default 15 s wait, in both engines: the page stops holding Close,
     offers Check status and resends nothing; the server's late reply then settles the card."""
@@ -413,6 +469,8 @@ def test_close_is_not_cancel_reload_reopens_empty_and_cancel_is_recorded(engine_
     card.locator(".chat-secret-actions").wait_for(state="detached")
     assert "FAKEPLUG_TOKEN" not in _settings(backend)
     assert owner_quiz.quiz_states(backend.data, TASK)[quiz_id]["secret_outcome"]["event"] == "secret_cancelled"
+    # Of everything the page sent, one decision was recorded, and it saved nothing.
+    assert [json.loads(text)["saved"] for text in seen if '"saved":' in text] == [False]
     capture(page, "secret-card-cancelled")
     _no_canary(page, backend, seen, console, CANARY)
 

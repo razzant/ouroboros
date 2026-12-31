@@ -10,7 +10,7 @@ import { showToast } from './toast.js';
 import { runContributionAction } from './contributions.js';
 
 const ROLE_NAMES = ['user', 'assistant', 'system'];
-const defaultNotice = (text, tone = 'info') => showToast(text, tone);
+const defaultNotice = (text, tone = 'info', options) => showToast(text, tone, options);
 
 /**
  * An action is `{key, label, icon?, title?, order?, surface?, applies?(row), run(row, ctx), state?(row)}`. `row` is

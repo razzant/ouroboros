@@ -7,6 +7,7 @@ module spawns and reaps itself, since no fixture can prove a struct layout.
 """
 from __future__ import annotations
 
+import json
 import os
 import pathlib
 import re
@@ -398,3 +399,101 @@ def test_the_wait_reader_gives_the_status_waitpid_reaps_for_a_negative_exit_a_no
         finally:
             _stop(child)
         assert child.returncode == expected, "the reader reaps nothing: its owner's wait still reads the exit"
+
+
+# --- one living process, asked from other languages and time zones, and recorded by the release before this one ---
+
+# ``LC_ALL`` and not ``LANG``: a test's child without one is given ``C`` (``conftest._isolated_child_env``).
+_TERMINALS = {"dock": {}, "russian": {"LC_ALL": "ru_RU.UTF-8"}, "utc": {"TZ": "UTC"}, "tokyo": {"TZ": "Asia/Tokyo"}}
+_NMINUS1_ROWS = REPO_ROOT / "tests" / "fixtures" / "nminus1" / "process_rows_e210776aa4a.py"
+_posix = pytest.mark.skipif(sys.platform == "win32", reason="ps dates are the POSIX record; Windows keeps FILETIME")
+
+
+def _in_terminal(name, argv, **kwargs):
+    env = {key: value for key, value in _child_env().items() if key not in ("LANG", "LC_ALL", "LC_TIME", "TZ")}
+    done = subprocess.run([sys.executable, *argv], env={**env, **_TERMINALS[name]}, cwd=REPO_ROOT, timeout=120,
+                          capture_output=True, text=True, encoding="utf-8", **kwargs)
+    assert done.returncode == 0, done.stderr[-2000:]
+    return json.loads(done.stdout)
+
+
+@_posix
+def test_a_living_process_stays_the_recorded_one_from_every_language_and_zone(subtests):
+    """A row of this release proves its process whoever asks. A row the release before it made on a Mac, by its own code,
+    holds only ``ps``'s date: read in the language and zone it was written in, or written in the plain one, it still
+    proves the process; from anywhere else it is "cannot tell", so the process stays spared, its row stays, and nothing
+    may signal it. It never turns into "not ours", which would strike the live engine off and leave its runs
+    unprotected. After a rollback that release's own reader proves a new row where it was written."""
+    child = _spawn(["/bin/sleep", "900"], start_new_session=True)
+    judge = ("import json, sys; from ouroboros import process_custody as pc; rows = json.load(sys.stdin); "
+             "print(json.dumps({k: [pc._fingerprint_matches(r), pc._fingerprint_matches(r, require_measured=True), "
+             "bool(pc.measured_identity_mismatch(r))] for k, r in rows.items()}))")
+    try:
+        rows = {}
+        for writer in _TERMINALS:
+            rows[f"old/{writer}"] = _in_terminal(writer, [str(_NMINUS1_ROWS), str(child.pid)])["row"]
+            rows[f"new/{writer}"] = _in_terminal(writer, ["-c", (
+                "import json, sys; from ouroboros.process_custody import process_fingerprint; "
+                "print(json.dumps(process_fingerprint(int(sys.argv[1]))))"), str(child.pid)])
+            asked = json.dumps({"new": rows[f"new/{writer}"]})
+            assert _in_terminal(writer, [str(_NMINUS1_ROWS), str(child.pid), asked]) == {"new": True}
+        sent = json.dumps({key: {"pid": child.pid, "fingerprint": row} for key, row in rows.items()})
+        plain = rows["old/dock"]["start_time"]
+        if sys.platform == "darwin":  # the scene itself: one process, two texts
+            assert rows["old/russian"]["start_time"] != plain, rows
+            assert rows["old/tokyo"]["start_time"] != rows["old/utc"]["start_time"], rows
+        for reader in _TERMINALS:
+            own_date = rows[f"old/{reader}"]["start_time"]
+            for key, (spared, proven, struck_off) in _in_terminal(reader, ["-c", judge], input=sent).items():
+                with subtests.test(row=key, read_in=reader):
+                    date = rows[key]["start_time"]
+                    assert (spared, struck_off) == (True, False)
+                    assert proven is ("start_time_boot" in rows[key] or date in (plain, own_date))
+    finally:
+        _stop(child)
+
+
+@_posix
+def test_a_client_finds_the_running_server_from_another_language_and_zone(tmp_path):
+    """The server is recorded in a Russian terminal and looked up from everywhere; a client of the release before, still
+    running or rolled back to, finds it from that terminal."""
+    from ouroboros import server_process
+
+    child = _spawn(["/bin/sleep", "900"], start_new_session=True)
+    publish = ("import json, pathlib, sys; from ouroboros.server_process import record_service_binding as record; print("
+               "json.dumps(record(pathlib.Path(sys.argv[1]), 'main', '127.0.0.1', 9460, pid=int(sys.argv[2]))))")
+    look = ("import json, pathlib, sys; from ouroboros.server_process import read_verified_service_binding as read; "
+            "print(json.dumps(read(pathlib.Path(sys.argv[1]))['pid']))")
+    try:
+        new = _in_terminal("russian", ["-c", publish, str(tmp_path), str(child.pid)])["fingerprint"]
+        for reader in _TERMINALS:
+            assert _in_terminal(reader, ["-c", look, str(tmp_path)]) == child.pid
+        assert _in_terminal("russian", [str(_NMINUS1_ROWS), str(child.pid), json.dumps({"new": new})]) == {"new": True}
+        # A server of the release before this one still runs while its checkout already holds this client.
+        old = _in_terminal("dock", [str(_NMINUS1_ROWS), str(child.pid)])["binding"]
+        path = server_process._service_bindings_path(tmp_path)
+        path.write_text(json.dumps({"main": {"pid": child.pid, "host": "127.0.0.1", "port": 9460, "fingerprint": old}}),
+                        encoding="utf-8")
+        for reader in ("russian", "tokyo"):
+            assert _in_terminal(reader, ["-c", look, str(tmp_path)]) == child.pid
+    finally:
+        _stop(child)
+
+
+@_posix
+def test_a_recorded_birth_is_judged_without_a_subprocess(monkeypatch):
+    """The sweep, the shutdown and every spare ask this of each row: a birth is one kernel read, never a ``ps``."""
+    from ouroboros import process_custody
+
+    child = _spawn(["/bin/sleep", "900"], start_new_session=True)
+    try:
+        row = {"pid": child.pid, "fingerprint": process_custody.process_fingerprint(child.pid)}
+        if "start_time_boot" not in row["fingerprint"]:
+            pytest.skip("this host mints no birth beside ps's date")
+        monkeypatch.setattr(subprocess, "run", lambda *a, **k: pytest.fail(f"a subprocess was started: {a}"))
+        assert process_custody._fingerprint_matches(row, require_measured=True)
+        assert process_custody.measured_identity_mismatch(row) == {}
+        other = {**row["fingerprint"], "start_time_boot": _KINDS["darwin" if sys.platform == "darwin" else "linux_boot"][0]}
+        assert process_custody.measured_identity_mismatch({**row, "fingerprint": other})["mismatches"] == ["start_time"]
+    finally:
+        _stop(child)

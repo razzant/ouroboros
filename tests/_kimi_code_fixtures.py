@@ -61,7 +61,7 @@ class Stub:
             status, text = self.error
             return httpx.Response(status, json={'error': {'message': text}}, headers=self.error_headers)
         if self.exchange and not any(m['role'] == 'tool' for m in body['messages']):
-            return httpx.Response(200, json={**BODY, 'choices': [{'index': 0, 'finish_reason': 'tool_calls',
+            return httpx.Response(200, json={**self.body, 'choices': [{'index': 0, 'finish_reason': 'tool_calls',
                 'message': {'role': 'assistant', 'content': None, 'reasoning_content': 'Read it first.',
                             'tool_calls': [{'id': 'call_fixture', 'type': 'function',
                                             'function': {'name': 'read_fixture', 'arguments': '{}'}}]}}]})
@@ -86,10 +86,8 @@ def stub(monkeypatch, tmp_path):
     transport = httpx.MockTransport(server)
     real_client, real_async = httpx.Client, httpx.AsyncClient
 
-    def sync(async_client=False, **options):
-        return (real_async if async_client else real_client)(transport=transport, **options)
-
-    monkeypatch.setattr(net_transport, 'keepalive_http_client', sync)
+    monkeypatch.setattr(net_transport, 'keepalive_http_client',
+                        lambda target=None, **options: real_client(transport=transport, **options))
     monkeypatch.setattr(net_transport, 'remote_httpx_transport', lambda *_a, **_k: transport)
     monkeypatch.setattr(net_transport, 'env_proxies_configured', lambda: False)
     monkeypatch.setattr(net_transport, 'model_read_get', lambda url, **kw: read_get(real_client, transport, url, kw))

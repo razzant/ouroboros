@@ -30,7 +30,7 @@ from ouroboros.review_state import load_state
 from tests._review_session_route_shared import _owned_gateway_uses_each_test_transport  # noqa: F401
 from tests._review_session_route_shared import elapse_during_review_preparation
 # Import before fake_route can replace the gateway class captured by ClaimEngine's transport.
-from tests.test_delegate_engine_claims import BASE, ClaimEngine
+from tests._claim_engine_shared import BASE, ClaimEngine
 from tests.test_receptive_commit_review import TASK, _git
 from tests.test_review_explicit_continuation import INDEX_REVIEW, _call, _commit_call, _seat, _wave
 from tests.test_review_explicit_continuation import author as _author, fake_route as _fake_route
@@ -200,10 +200,12 @@ def _start_recorded_then_crashed(a, monkeypatch, first):
 @pytest.mark.parametrize("carried,fact,may_close", [
     (False, "absent", True),
     (False, "local_refusal", True),
+    (False, "given_up", True),
     (False, "refused", False),
     (False, "turn_sealed", False),
     (True, "absent", False),
-    (True, "local_refusal", False),
+    (True, "local_refusal", True),
+    (True, "given_up", True),
     (True, "unsent", True),
     (True, "entered", False),
     (True, "task_id", False),
@@ -213,9 +215,11 @@ def _start_recorded_then_crashed(a, monkeypatch, first):
 def test_ended_review_continuation_closes_only_with_local_unsent_proof(tmp_path, carried, fact, may_close):
     """Drive the preview and its locked attempt-row write against the real invocation reducer, not a predicate stub."""
     from ouroboros import delegate_invocation as inv, review_state_custody as state_custody
+    from ouroboros.delegate_engine_claims import retire_reserved_start
     from ouroboros.gateways.claudexor_start_claims import RUN, TURN
     from ouroboros.review_state import CommitAttemptRecord, update_state
     from ouroboros.task_results import write_task_result
+    from ouroboros.tools.review_change_custody import custody_closed_seats
 
     decision = {"operation_id": "successor", "supersedes": "original", "invocation_id": "start", "surface": "multi_model_review"}
     now = "2026-12-14T09:00:00Z"
@@ -239,7 +243,9 @@ def test_ended_review_continuation_closes_only_with_local_unsent_proof(tmp_path,
             body["_thread_id"] = "thread"
         assert delegate_custody.record_start_requested(tmp_path, **event, surface=decision["surface"],
             idempotency_key="start", request=body,
-            daemon_store_id="fixture-store", handoff=inv.HANDOFF_UNSENT, **{inv.MODE: True})
+            daemon_store_id="fixture-store", handoff=inv.HANDOFF_UNSENT, **({} if fact == "given_up" else {inv.MODE: True}))
+        if fact == "given_up":  # by the pass over ended reviews' starts, before this review settled the seat itself
+            assert retire_reserved_start(tmp_path, {**event, "source": "review_substrate"})
         if fact in {"entered", "refused", "turn_sealed"}:
             assert delegate_custody.emit(tmp_path, delegate_custody.START_HANDOFF, event)
         if fact in {"refused", "turn_sealed"}:
@@ -258,6 +264,9 @@ def test_ended_review_continuation_closes_only_with_local_unsent_proof(tmp_path,
     def current_row():
         return load_state(tmp_path).latest_attempt_for(task_id=attempt.task_id, attempt=1).triad_raw_results[0]
 
+    if carried and fact in {"local_refusal", "given_up"}:  # the checkout's own repair says the same of that row
+        [seat] = custody_closed_seats(tmp_path, attempt, {})
+        assert (seat["operation_state"], seat["status"]) == ("not_dispatched", "not_dispatched")
     before = current_row()
     key = ("seat", decision["operation_id"])
     preview = state_custody.plan_unsent_continuation_rows(tmp_path, tmp_path, attempt, {"seat": decision},
@@ -274,6 +283,31 @@ def test_ended_review_continuation_closes_only_with_local_unsent_proof(tmp_path,
         assert result is None and current_row() == before
         if receipt is not None:
             assert delegate_custody.invocation_record(tmp_path, "start")[inv.RECEIPT] == receipt
+
+
+@pytest.mark.parametrize("fact, proof", [("reserved", "unsent"), ("given_up", "unsent"), ("entered", "")])
+def test_a_reserved_reader_leaves_its_checkout_free_whether_it_waits_or_was_given_up(tmp_path, fact, proof):
+    from ouroboros.delegate_engine_claims import retire_reserved_start
+    from ouroboros.delegate_invocation import HANDOFF_UNSENT
+    from ouroboros.task_results import write_task_result
+
+    checkout, prior = str(tmp_path / "checkout"), "original"
+    operation = review_continuation.successor_operation_id("record", "seat", prior)
+    token = delegate_custody.idempotency_key("review_continue_decision", "record", "seat", operation)
+    event = {"invocation_id": token, "task_id": "author", "slot_id": "seat", "operation_id": operation}
+    write_task_result(tmp_path, "author", "completed", root_task_id="author")
+    assert delegate_custody.record_start_requested(
+        tmp_path, **event, surface="multi_model_review", idempotency_key=token, daemon_store_id="fixture-store",
+        handoff=HANDOFF_UNSENT, request={"prompt": "check", "access": "readonly", "scope": {"kind": "project", "root": checkout}})
+    if fact == "given_up":
+        assert retire_reserved_start(tmp_path, event)
+    elif fact == "entered":
+        assert delegate_custody.emit(tmp_path, delegate_custody.START_HANDOFF, event)
+    seat = {"seat_id": "seat", "operation_id": operation, "status": "pending", "operation_state": "in_flight",
+            "superseded_operation_ids": [prior], "continuations": [{
+                "operation_id": operation, "supersedes": prior, "surface": "multi_model_review", "invocation_id": token}]}
+    record = {"record_id": "record", "task_id": "author"}
+    assert review_continuation.checkout_reader_before_handoff(tmp_path, record, seat, checkout) == proof
 
 
 def test_a_recorded_start_its_roster_never_carried_is_not_first_sent_after_its_window(stopped_wave, monkeypatch):
@@ -300,15 +334,19 @@ def test_a_recorded_start_its_roster_never_carried_is_not_first_sent_after_its_w
     assert decision["invocation_id"] not in {row["invocation_id"] for row in delegate_custody.pending_invocations(a.data)}
 
 
-def _shifted_clock(monkeypatch, seconds):
+def _shifted_clock(monkeypatch, seconds, *, frozen_at=None):
     """One wall clock moved forward by ``seconds``: the window check, custody's rejoin window and the timestamp a
     START is written with (so a START written after the shift is as old as it really is)."""
     from ouroboros import deadline_utils, review_custody, utils
 
     real, holder = deadline_utils.utc_now, {"offset": timedelta(seconds=seconds)}
-    monkeypatch.setattr(deadline_utils, "utc_now", lambda: real() + holder["offset"])
-    monkeypatch.setattr(review_custody, "utc_now", lambda: real() + holder["offset"])
-    monkeypatch.setattr(utils, "utc_now_iso", lambda: (real() + holder["offset"]).isoformat())
+
+    def now():
+        return (frozen_at or real()) + holder["offset"]
+
+    monkeypatch.setattr(deadline_utils, "utc_now", now)
+    monkeypatch.setattr(review_custody, "utc_now", now)
+    monkeypatch.setattr(utils, "utc_now_iso", lambda: now().isoformat())
     return holder
 
 
@@ -361,8 +399,8 @@ def test_two_collections_straddling_the_window_end_never_leave_an_unsent_seat_wi
     and sends nothing."""
     import threading
 
-    from ouroboros import deadline_utils
     from ouroboros.tools.review_change import _handle_review_change
+    from tests._review_wait import HANG_GUARD_SEC, HOLD_SEC, join_author, until
     from tests.test_receptive_commit_review import _parent
 
     a = stopped_wave
@@ -370,33 +408,45 @@ def test_two_collections_straddling_the_window_end_never_leave_an_unsent_seat_wi
     reference, record_id = first["review_reference"], first["record_id"]
     decision = (_start_recorded_then_crashed(a, monkeypatch, first)[0] if start_recorded
                 else _recorded_then_crashed(a, monkeypatch, first))
-    clock = _shifted_clock(monkeypatch, (parse_deadline_ts(decision["window_end"]) - deadline_utils.utc_now()).total_seconds() - 5)
+    clock = _shifted_clock(monkeypatch, -5, frozen_at=parse_deadline_ts(decision["window_end"]))
     checked, release, outcome, transfer = threading.Event(), threading.Event(), {}, review_continuation.transfer_checking_copy
 
     def held(*args, **kw):  # the projection's next step after its window check
         if threading.current_thread().name == "collector-A":
             checked.set()
-            release.wait(60)
+            outcome["released"] = release.wait(HOLD_SEC)
         return transfer(*args, **kw)
     monkeypatch.setattr(review_continuation, "transfer_checking_copy", held)
 
     def run_a():
-        with _parent(a):
-            outcome["A"] = _handle_review_change(a.ctx, review_reference=reference)
+        try:
+            with _parent(a):
+                outcome["A"] = _handle_review_change(a.ctx, review_reference=reference)
+        except BaseException as exc:
+            outcome["error"] = exc
     collector = threading.Thread(target=run_a, name="collector-A", daemon=True)
     collector.start()
+    try:
+        if not start_recorded:
+            until(lambda: checked.is_set() or not collector.is_alive(), timeout=HANG_GUARD_SEC)
+            if "error" in outcome:
+                raise outcome["error"]
+            assert checked.is_set(), outcome
+            clock["offset"] += timedelta(seconds=10)  # now 5 s past the window end
+            b = _call(a, review_reference=reference)
+            assert "released" not in outcome, "A resumed before B settled the seat"
+            assert _seat(a, record_id)["failure_code"] == review_continuation.WINDOW_SPENT, b
+    finally:
+        release.set()
+        join_author(collector, HANG_GUARD_SEC)
+    if "error" in outcome:
+        raise outcome["error"]
     if start_recorded:  # a START an earlier call wrote: A treats it as never sent too, and claims the row
-        collector.join(60)
         assert not checked.is_set() and len(a.engine.posts) == 1
         seat = _seat(a, record_id)
         assert (seat["status"], seat["failure_code"]) == ("not_dispatched", review_continuation.START_UNSENT)
         return
-    assert checked.wait(60), "A never reached its projection"
-    clock["offset"] += timedelta(seconds=10)  # now 5 s past the window end
-    b = _call(a, review_reference=reference)
-    release.set()
-    collector.join(60)
-    assert not collector.is_alive()
+    assert outcome["released"], "collector A's hold expired"
     seat = _seat(a, record_id)
     assert b["continuation"]["window_spent"] == ["second"] and len(a.engine.posts) == 1, a.engine.posts[1:]
     assert (seat["status"], seat["failure_code"]) == ("not_dispatched", review_continuation.WINDOW_SPENT)
@@ -890,10 +940,10 @@ def test_claimed_review_continuation_prices_only_this_calls_create(stopped_wave,
     if outcome == "stopped_before_create":
         admit = owner_pause.admitted_again
 
-        def stop_at_create(*, create=False):
+        def stop_at_create(*, create=False, **gates):
             if create:
                 raise StartHeld("task_stopped")  # exact control-failure boundary, after issue and its local save
-            return admit(create=create)
+            return admit(create=create, **gates)
 
         monkeypatch.setattr(owner_pause, "admitted_again", stop_at_create)
     elif outcome == "already_consumed":

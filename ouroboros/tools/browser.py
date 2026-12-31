@@ -13,6 +13,7 @@ import contextlib
 import contextvars
 import dataclasses
 import functools
+import hashlib
 import json
 import logging
 import os
@@ -283,9 +284,9 @@ def _ensure_playwright_installed(*, engine: str = "chromium", allow_install: boo
                 "Browser tools require Playwright, which is not bundled. "
                 "Reinstall Ouroboros from a package containing its browser dependencies."
             )
-        from ouroboros.deployment_policy import body_replacement_refusal
+        from ouroboros.deployment_policy import interpreter_refusal
 
-        if refusal := body_replacement_refusal():  # the package would land in the serving interpreter
+        if refusal := interpreter_refusal():  # the package would land in the serving interpreter
             raise RuntimeError(f"Browser tools require Playwright, which is not installed. {refusal}")
         log.info("Playwright not found, installing...")
         from ouroboros.platform_layer import pip_install_target_args
@@ -522,8 +523,11 @@ def _pinned_chromium(*, allow_install: bool) -> str:
                                  install, " engine='webkit' is available where it is installed.")
 
 
+CHROMIUM_AUDIO_ARGS = ("--disable-audio-output", "--mute-audio")
+
 # The pinned build's launch arguments, one list for every caller that starts it (the ui_look skill's stand too).
 CHROMIUM_LAUNCH_ARGS = (
+    *CHROMIUM_AUDIO_ARGS,
     "--disable-dev-shm-usage",
     "--disable-blink-features=AutomationControlled",
     "--window-size=1920,1080",
@@ -535,6 +539,14 @@ CHROMIUM_LAUNCH_ARGS = (
     "--enable-unsafe-swiftshader",
     "--ignore-gpu-blocklist",
 )
+
+
+def quiet_browser_script(engine: str) -> str:
+    """Run before page scripts in every document, including frames and new tabs."""
+    script = pathlib.Path(__file__).with_name("browser_quiet.js").read_text(encoding="utf-8").strip()
+    if not script:
+        raise RuntimeError("Empty browser_quiet.js")
+    return f"{script}({json.dumps(engine)})"
 
 
 async def _launch_browser_with_fallback(pw_instance: Any, *, engine: str = "chromium",
@@ -687,6 +699,7 @@ async def _open_session(ctx: ToolContext, bs: Any, owner: Any, engine: str, requ
     context_options = device_options or _default_context_options(engine)
     bs_context = await bs.browser.new_context(**context_options)
     setattr(bs, "_browser_context", bs_context)
+    await bs_context.add_init_script(quiet_browser_script(engine))
     setattr(bs, "_browser_engine", engine)
     setattr(bs, "_browser_device", resolved_device or requested_device)
     bs.page = await bs_context.new_page()
@@ -710,7 +723,9 @@ async def _open_session(ctx: ToolContext, bs: Any, owner: Any, engine: str, requ
     # generation reports its own, a retired one never borrows a newer one's.
     version = str(getattr(bs.browser, "version", "") or "unknown version")
     supply = "Playwright" if sandbox is None else f"Playwright; {chromium_runtime.conditions(sandbox)}"
-    setattr(bs, "browser_conditions", f"Browser conditions: {engine} {version} ({supply}); " + (
+    audio = ("page script forces mute and blocks Web Audio output and speech; no device-level mute"
+             if engine == "webkit" else "audio output disabled at launch and speech blocked by page script")
+    setattr(bs, "browser_conditions", f"Browser conditions: {engine} {version} ({supply}); {audio}; " + (
         "playwright-stealth evasions applied except iframe.contentWindow." if _HAS_STEALTH
         else "playwright-stealth is not installed, so no stealth evasions were applied."))
 
@@ -924,8 +939,8 @@ _MARKDOWN_JS = """() => {
 def _inject_native_screenshot(ctx: ToolContext, b64: str) -> str:
     """Add a fresh screenshot to the conversation as a native image block.
 
-    The screenshot is saved to ``data/uploads/screenshots/<ts>.png`` (the
-    re-view path used by eviction placeholders) and merged into the canonical
+    The screenshot is saved to ``data/uploads/screenshots/<ts>-<digest>.png`` (the
+    re-view path used by eviction placeholders; two of one second keep a file each) and merged into the canonical
     user turn via the existing multipart-preserving merge, whatever the route:
     the send-time image policy (``vision_routing``) decides whether this route
     receives its pixels, a caption or a marker. The TOOL result stays a plain
@@ -937,14 +952,14 @@ def _inject_native_screenshot(ctx: ToolContext, b64: str) -> str:
             return ""
         from ouroboros.utils import utc_now_iso
 
-        ts = utc_now_iso().replace(":", "").replace("-", "")[:15]
+        pixels = base64.b64decode(b64)
+        name = f"{utc_now_iso().replace(':', '').replace('-', '')[:15]}-{hashlib.sha256(pixels).hexdigest()[:8]}"
         shot_dir = pathlib.Path(ctx.drive_root) / "uploads" / "screenshots"
         shot_dir.mkdir(parents=True, exist_ok=True)
-        shot_path = shot_dir / f"{ts}.png"
-        shot_path.write_bytes(base64.b64decode(b64))
+        (shot_path := shot_dir / f"{name}.png").write_bytes(pixels)
         from ouroboros.maintenance_retirement import artifact_changed
         artifact_changed(ctx.drive_root)
-        caption = f"[browser screenshot {ts}]"
+        caption = f"[browser screenshot {name}]"
         from ouroboros.loop import _append_or_merge_user_content
 
         _append_or_merge_user_content(messages, [

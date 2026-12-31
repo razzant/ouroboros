@@ -158,7 +158,7 @@ class _CimdOnlyProvider:
 @contextmanager
 def _flow(tmp_path, monkeypatch, *, hosted):
     from ouroboros import config, mcp_client, oauth_engine, server_auth
-    from ouroboros.gateway import mcp as gateway_mcp
+    from ouroboros.gateway import mcp as gateway_mcp, owner_settings
     from ouroboros.server_web import ServedUI, UiSelection, _Generation
 
     monkeypatch.setenv("OUROBOROS_DATA_DIR", str(tmp_path))
@@ -166,7 +166,7 @@ def _flow(tmp_path, monkeypatch, *, hosted):
     monkeypatch.setattr(config, "SETTINGS_PATH", tmp_path / "settings.json")
     monkeypatch.setenv("OUROBOROS_NETWORK_PASSWORD", PASSWORD if hosted else "")
     monkeypatch.delenv("OUROBOROS_MCP_PUBLIC_BASE", raising=False)
-    monkeypatch.setattr(server_auth, "load_settings", lambda: {})
+    monkeypatch.setattr(server_auth, "_saved_password", lambda: {})
     monkeypatch.setattr(server_auth, "_auth_secret_cache", b"\x02" * 32)
     for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
         monkeypatch.delenv(name, raising=False)
@@ -174,7 +174,10 @@ def _flow(tmp_path, monkeypatch, *, hosted):
     mcp_client.reset_manager_for_tests()
 
     settings = {"MCP_ENABLED": True, "MCP_TOOL_TIMEOUT_SEC": 10, "MCP_SERVERS": []}
-    monkeypatch.setattr(gateway_mcp, "load_settings", lambda: settings)
+    # Discovery checks the saved connection again after waiting for the sign-in and listing locks.
+    monkeypatch.setattr(config, "load_settings", lambda *, strict=False: settings)
+    monkeypatch.setattr(gateway_mcp, "load_settings", lambda *, strict=False: settings)
+    monkeypatch.setattr(owner_settings, "settings_read_view", lambda *, strict: (settings, settings))
     seen, fetched, running = [], [], []
     tls = {}
     if hosted:
@@ -223,7 +226,8 @@ def _flow(tmp_path, monkeypatch, *, hosted):
             return HTMLResponse(_SETTINGS_VIEW)
 
         async def read_settings(_request):
-            return JSONResponse(settings)
+            tokens = owner_settings.setting_tokens(settings, ("MCP_SERVERS",), effective=settings)
+            return JSONResponse({**settings, "_meta": {"tokens": tokens}})
 
         async def language(_request):
             return JSONResponse({"language": "en", "entries": {}})
@@ -252,7 +256,7 @@ def _flow(tmp_path, monkeypatch, *, hosted):
         manager = mcp_client.get_manager()
         manager.reconfigure(settings)
         assert manager.refresh_server("docs")["code"] == "MCP_AUTH_REQUIRED"
-        yield origin, provider, manager, seen, fetched
+        yield origin, provider, manager, seen, fetched, owner_settings.setting_tokens(settings, ("MCP_SERVERS",), effective=settings)
     finally:
         mcp_client.reset_manager_for_tests()
         for server, _thread in running:
@@ -281,7 +285,8 @@ def test_cimd_browser_sign_in(tmp_path, monkeypatch, hosted):
     from playwright.sync_api import expect, sync_playwright
 
     name = "server-https" if hosted else "desktop-http"
-    with _flow(tmp_path, monkeypatch, hosted=hosted) as (origin, provider, manager, seen, fetched), sync_playwright() as pw:
+    with _flow(tmp_path, monkeypatch, hosted=hosted) as fixture, sync_playwright() as pw:
+        origin, provider, manager, seen, fetched, revision = fixture
         # The browser maps the fixture origin to loopback and accepts the throwaway IP certificate in this context.
         browser = pw.chromium.launch(headless=True, executable_path=os.environ.get("OUROBOROS_UI_BROWSER_EXECUTABLE") or None,
                                      args=[f"--host-resolver-rules=MAP {SERVER_HOST} 127.0.0.1", "--no-proxy-server"])
@@ -309,7 +314,8 @@ def test_cimd_browser_sign_in(tmp_path, monkeypatch, hosted):
             _capture(page, f"{name}-sign-in")
             with context.expect_page() as popup, page.expect_response(origin + SIGN_IN) as beginning:
                 sign_in.click()
-            assert beginning.value.request.post_data_json == {"action": "begin", "server_id": "docs"}
+            assert revision["MCP_SERVERS"]
+            assert beginning.value.request.post_data_json == {"action": "begin", "server_id": "docs", "if_unchanged": revision}
             begin = beginning.value.json()
             assert begin["ok"] is True and begin["redirect_uri"] == origin + CALLBACK, begin
             back = popup.value
@@ -331,9 +337,16 @@ def test_cimd_browser_sign_in(tmp_path, monkeypatch, hosted):
             assert finishing.value.request.post_data_json == {
                 "action": "complete", "code": "fixture-code", "state": provider.authorization["state"], "iss": provider.base}
             completed = finishing.value.json()
-            assert completed["ok"] is True and completed["listing"] == {"ok": True, "tool_count": 1, "error": ""}, completed
+            listing = completed["listing"]
+            assert completed["ok"] is True and listing.get("listed_at"), completed
+            assert listing == {
+                "ok": True, "tool_count": 1, "error": "", "listed_at": listing["listed_at"],
+                "published": True, "complete": True, "partial": False, "retained_previous": False,
+                "not_started": False, "publication_error": "",
+            }, completed
             expect(back.locator('[data-return-status][data-tone="ok"]')).to_have_text("Account connected")
             expect(back.locator("[data-return-account]")).to_have_text("docs")
+            expect(back.locator("[data-return-detail]")).to_contain_text("1 tool discovered.")
             expect(back.locator("[data-return-again]")).not_to_be_visible()
             assert back.url == origin + CALLBACK
             assert not back.evaluate("document.documentElement.scrollWidth > innerWidth")

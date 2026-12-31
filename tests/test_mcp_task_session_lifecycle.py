@@ -7,37 +7,25 @@ window, a spy on the call lock. Each test removes the server processes it starte
 """
 from __future__ import annotations
 
-import contextvars
+import json
 import os
 import signal
 import sys
 import threading
 import time
+from dataclasses import replace
 
 import pytest
 
-from ouroboros import mcp_task_session, owner_pause
-from tests.test_batch4_producer_custody import _registry
-from tests.test_invocation_ownership import claims, owner
-from tests.test_mcp_task_session import (  # noqa: F401  (the autouse fixture must live in this module's namespace)
-    _private_mcp,
-    alive,
-    body,
-    call,
-    eventually,
-    fixture_server,
-    restarted,
-    rows,
-    session_of,
-    wire,
+from ouroboros import mcp_task_session, owner_pause, skill_mcp, window_preview
+from tests._invocation_harness import _registry, claims, owner
+from tests._mcp_task_harness import (  # noqa: F401  (autouse fixture)
+    _private_mcp, alive, body, call, eventually, fixture_server, held_escalation, in_thread,
+    reap, restarted, rows, session_of, switch, wire,
 )
 
 pytestmark = [
               pytest.mark.skipif(sys.platform == "win32", reason="asserts POSIX process death and signals")]
-
-
-def switch(tmp_path, name):
-    (tmp_path / name).write_text("", encoding="utf-8")
 
 
 def served(result):
@@ -45,48 +33,28 @@ def served(result):
     return body(result)
 
 
+def offer_window_preview(monkeypatch, tmp_path, *, admitted):
+    """Bind a synthetic skill and preview admission without opening a window or socket."""
+    bind = skill_mcp.bind_config
+
+    def configured(*args, **kwargs):
+        cfg = bind(*args, **kwargs)
+        if cfg is None or cfg.id != "fx":
+            return cfg
+        return replace(cfg, window_preview=not cfg.allowed_tools or "frame" in cfg.allowed_tools)  # as ``_bind`` decides
+
+    monkeypatch.setattr(skill_mcp, "bind_config", configured)
+    (tmp_path / "no-preview-sockets").mkdir(mode=0o700)  # the host makes the holds file there
+    env = {window_preview.PREVIEW_ENV: json.dumps({
+        "prefix": str(tmp_path / "no-preview-sockets" / "fx"), "viewer_pid": os.getpid(),
+    })} if admitted else {}
+    monkeypatch.setattr(window_preview, "launch_env", lambda _ctx, _cfg: env)
+    return env
+
+
 def generous(manager, settings):
     """A new server needs a moment to start: the next call gets a budget the earlier timeout steps did not."""
     manager.reconfigure({**settings, "MCP_TOOL_TIMEOUT_SEC": 30})
-
-
-def in_thread(results, label, function, *args, **kwargs):
-    """Run ``function`` as the tool executor's own worker would: on another thread, in a copy of the caller's context."""
-    context = contextvars.copy_context()
-    thread = threading.Thread(target=lambda: results.__setitem__(label, context.run(function, *args, **kwargs)),
-                              name=f"lifecycle-{label}", daemon=True)
-    thread.start()
-    return thread
-
-
-def held_escalation(monkeypatch):
-    """The SDK's SIGTERM/SIGKILL escalation waits for this test: a shutdown stays pending by cause, not by clock.
-
-    It is reached only when the server outlived the SDK's own stdin-close wait; ``release`` lets the real
-    escalation run. Set ``release`` in ``finally`` so a failing test never strands the worker."""
-    import anyio
-    import mcp.client.stdio as sdk_stdio
-
-    reached, release, real = threading.Event(), threading.Event(), sdk_stdio._terminate_process_tree
-
-    async def held(process, *args, **kwargs):
-        reached.set()
-        await anyio.to_thread.run_sync(release.wait)
-        return await real(process, *args, **kwargs)
-    monkeypatch.setattr(sdk_stdio, "_terminate_process_tree", held)
-    return reached, release
-
-
-def reap(registry, log):
-    """Close the holder, then ask only this fixture and its descendant to exit through their private file."""
-    try:
-        mcp_task_session.close_context_sessions(registry._ctx)
-    finally:
-        (log.parent / "teardown").touch()
-        for session in list(mcp_task_session._LIVE):
-            session.wait_closed(10)
-        pids = {row["pid"] for row in rows(log, "start")} | {row["child"] for row in rows(log, "child")}
-        assert eventually(lambda: not any(alive(pid) for pid in pids), 10), "a known fixture process did not exit"
 
 
 class SpyLock:
@@ -132,11 +100,14 @@ def test_two_first_calls_that_both_missed_the_slot_share_one_server(tmp_path, mo
         reap(registry, log)
 
 
-def test_a_server_that_never_answers_initialize_is_shut_down_when_the_call_gives_up(tmp_path, monkeypatch):
+@pytest.mark.parametrize("preview", [False, True], ids=["plain-stdio", "preview-admitted"])
+def test_a_server_that_never_answers_initialize_is_shut_down_when_the_call_gives_up(tmp_path, monkeypatch, preview):
     """The call's TOOL was never sent; its server's end is reported only once observed, and custody waits for it."""
     registry, _, _ = _registry(tmp_path, monkeypatch)
     raw, log = fixture_server(tmp_path, task_session=True)
+    env = offer_window_preview(monkeypatch, tmp_path, admitted=True) if preview else {}
     manager, settings = wire(monkeypatch, registry, raw, timeout=3)
+    assert bool(manager.server_config("fx").window_preview) is preview
     switch(tmp_path, "hang_init")  # after discovery: only the task session's process stays silent
     escalating, release = held_escalation(monkeypatch)
     try:
@@ -151,6 +122,7 @@ def test_a_server_that_never_answers_initialize_is_shut_down_when_the_call_gives
             assert eventually(lambda: rows(log, "hang_init")), "the session's server never started"
             [silent] = rows(log, "hang_init")
             session = session_of(registry)
+            assert session._host_env.get(window_preview.PREVIEW_ENV) == env.get(window_preview.PREVIEW_ENV)
             assert escalating.wait(10), "the SDK never reached its escalation"  # the shutdown is pending, held here
             assert session.wait_closed(0).startswith("unconfirmed") and alive(silent["pid"])
             pending = claims(tmp_path)  # the invocation keeps its MCP duty while that end is pending
@@ -166,7 +138,7 @@ def test_a_server_that_never_answers_initialize_is_shut_down_when_the_call_gives
             replaced = call(registry, "bump", timeout=20)  # a new server may start: nothing is left behind
             second = served(replaced)
             assert second["pid"] != silent["pid"] and second["count"] == 1
-            assert restarted(replaced) == "the server did not finish starting within the call's time"
+            assert restarted(replaced) == "its session did not become ready within the call's time"
     finally:
         release.set()
         reap(registry, log)
@@ -365,6 +337,32 @@ def test_a_server_that_leaves_idle_or_during_a_call_is_replaced_by_the_next_call
         reap(registry, log)
 
 
+@pytest.mark.parametrize("admitted", [True, False], ids=["preview-admitted", "preview-refused"])
+def test_a_ready_window_server_that_ended_is_replaced_by_the_next_call(tmp_path, monkeypatch, admitted):
+    """The SDK first sends a call whose outcome remains unknown. A preview changes nothing for the next call."""
+    registry, _, _ = _registry(tmp_path, monkeypatch)
+    env = offer_window_preview(monkeypatch, tmp_path, admitted=admitted)
+    raw, log = fixture_server(tmp_path, task_session=True)
+    manager, _ = wire(monkeypatch, registry, raw)
+    assert manager.server_config("fx").window_preview is True
+    try:
+        with owner(registry):
+            first = served(call(registry, "bump"))
+            session = session_of(registry)
+            assert session._host_env.get(window_preview.PREVIEW_ENV) == env.get(window_preview.PREVIEW_ENV)
+            died = call(registry, "die")  # the synthetic server exits itself after logging the request
+            assert died.status == "error" and died.meta["mcp_call_not_sent"] is False
+            assert session.wait_closed(10) == "closed"
+            result = call(registry, "bump")
+            later = served(result)
+            assert later["pid"] != first["pid"] and later["count"] == 1
+            assert restarted(result) == "the server closed its connection"
+            assert len(rows(log, "start")) == 3  # includes discovery
+            assert [row["tool"] for row in rows(log, "call")] == ["bump", "die", "bump"]
+    finally:
+        reap(registry, log)
+
+
 def test_unconfirmed_shutdown_is_reported_as_such_and_starts_no_second_server(tmp_path, monkeypatch):
     registry, _, _ = _registry(tmp_path, monkeypatch)
     raw, log = fixture_server(tmp_path, task_session=True)
@@ -392,7 +390,7 @@ def test_unconfirmed_shutdown_is_reported_as_such_and_starts_no_second_server(tm
             replaced = call(registry, "bump", timeout=15)
             later = served(replaced)
             assert later["pid"] != first["pid"] and later["count"] == 1
-            assert restarted(replaced) == "a call did not answer in time"
+            assert restarted(replaced) == "a call did not finish in time"
     finally:
         release.set()
         reap(registry, log)
@@ -527,3 +525,91 @@ def test_only_closed_stream_errors_leave_a_shutdown_confirmed():
     assert only(group("tg", [broken])) and only(group("tg", [closed, group("inner", [broken])]))
     assert not only(group("tg", [broken, RuntimeError("the shutdown itself failed")]))
     assert not only(broken) and not only(RuntimeError("x"))  # a bare error is not a task group's report
+
+
+def test_the_holds_file_passes_between_servers_and_goes_with_the_loop(tmp_path, monkeypatch):
+    """The file lies in the task's drive, as macOS clears /tmp. The test writes what the window server would. Then
+    ``frame`` leaves the allowed tools: the next server may show nothing, and what its launch really hands it still
+    names the holds."""
+    registry, _, _ = _registry(tmp_path, monkeypatch)
+    offer_window_preview(monkeypatch, tmp_path, admitted=True)
+    raw, log = fixture_server(tmp_path, task_session=True)
+    manager, settings = wire(monkeypatch, registry, raw)
+    try:
+        with owner(registry):
+            first = served(call(registry, "bump"))
+            kept = session_of(registry)._host_env[window_preview.HOLDS_ENV]
+            assert os.path.dirname(kept) == str(registry._ctx.task_drive_root())
+            with open(kept, "w", encoding="ascii") as handle:
+                handle.write('{"held": [["app", 11]]}')
+            settings["MCP_SERVERS"] = [{**raw, "allowed_tools": ["bump"]}]
+            manager.reconfigure(settings)
+            assert manager.refresh_server("fx")["ok"]
+            assert served(call(registry, "bump"))["pid"] != first["pid"]
+            session = session_of(registry)
+            started = skill_mcp.stdio_launch(session.cfg, session._host_env)[2]
+            assert window_preview.PREVIEW_ENV not in started and started.get(window_preview.HOLDS_ENV) == kept
+            mcp_task_session.close_context_sessions(registry._ctx, retire=False)  # a park: the loop goes on
+            assert os.path.exists(kept), "an ended transport took the file with it"
+            mcp_task_session.close_context_sessions(registry._ctx)
+            assert eventually(lambda: not os.path.exists(kept)), "the loop ended and left its holds"
+    finally:
+        reap(registry, log)
+
+
+def test_a_host_that_cannot_make_the_holds_file_starts_its_server_without_window(tmp_path, monkeypatch):
+    """A take there could not be passed on. The loop's next server gets both again."""
+    registry, _, _ = _registry(tmp_path, monkeypatch)
+    offer_window_preview(monkeypatch, tmp_path, admitted=True)
+    raw, log = fixture_server(tmp_path, task_session=True)
+    wire(monkeypatch, registry, raw)
+    blocked, names = tmp_path / "a-file", {window_preview.PREVIEW_ENV, window_preview.HOLDS_ENV}
+    blocked.touch()
+    try:
+        with owner(registry):
+            with monkeypatch.context() as broken:
+                broken.setattr(registry._ctx, "task_drive_root", lambda: blocked / "drive")
+                served(call(registry, "bump"))
+            session = session_of(registry)
+            assert not names & session._host_env.keys()
+            mcp_task_session.close_context_sessions(registry._ctx, retire=False)  # a park: the loop goes on
+            assert session.wait_closed(10) == "closed"
+            served(call(registry, "bump"))
+            env = session_of(registry)._host_env
+            assert names <= env.keys()
+            with open(env[window_preview.HOLDS_ENV], encoding="ascii") as handle:
+                assert json.load(handle) == {"held": []}
+    finally:
+        reap(registry, log)
+
+
+@pytest.mark.parametrize("failing", ["read", "remove"])
+def test_retiring_a_window_server_passes_over_an_entry_it_cannot_read_or_remove(tmp_path, monkeypatch, failing):
+    """The end of a session neither stops at such an entry nor leaves its neighbours behind."""
+    from pathlib import Path
+
+    names = [f"{'a' * 20}.{'b' * 20}.{n:032x}" for n in range(3)]
+    stuck, unlink = [], Path.unlink
+
+    def refuse(path, what):
+        if what == failing and path.name in stuck:
+            raise PermissionError(path.name)
+
+    def socket_file(path):
+        refuse(path, "read")
+        return True
+
+    def removed(path, missing_ok=False):
+        refuse(path, "remove")
+        unlink(path, missing_ok=missing_ok)
+
+    monkeypatch.setattr(window_preview, "_private", lambda _folder: True)
+    monkeypatch.setattr(window_preview, "_socket_file", socket_file)
+    monkeypatch.setattr(Path, "unlink", removed)
+    env = {window_preview.PREVIEW_ENV: json.dumps({"prefix": str(tmp_path / names[0][:20])})}
+    for name in names:  # each in turn: a folder lists its entries in any order
+        stuck[:] = [name]
+        for other in names:
+            (tmp_path / other).touch()
+        window_preview.retire(env)
+        assert [entry.name for entry in tmp_path.iterdir()] == [name]

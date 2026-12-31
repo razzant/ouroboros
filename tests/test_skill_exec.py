@@ -37,6 +37,7 @@ from ouroboros.contracts.task_constraint import TaskConstraint
 
 from tests._safety_fixtures import offline_safety_model_reply  # noqa: F401 - pytest fixture
 from tests._shared import clean_extension_runtime_state
+from tests._skill_review_shared import _build_script_skill as _build_skill, _valid_script_manifest
 
 
 @pytest.fixture(autouse=True)
@@ -44,45 +45,6 @@ def _clean_extension_runtime():
     clean_extension_runtime_state()
     yield
     clean_extension_runtime_state()
-
-
-def _valid_script_manifest(
-    name: str = "weather",
-    *,
-    runtime: str = "python3",
-    timeout_sec: int = 30,
-    scripts_only: bool = True,
-) -> str:
-    return (
-        "---\n"
-        f"name: {name}\n"
-        "description: Simple greeter.\n"
-        "version: 0.1.0\n"
-        f"type: {'script' if scripts_only else 'extension'}\n"
-        f"runtime: {runtime}\n"
-        f"timeout_sec: {timeout_sec}\n"
-        "scripts:\n"
-        "  - name: hello.py\n"
-        "    description: Print hello.\n"
-        "---\n"
-        "# body\n"
-    )
-
-
-def _build_skill(
-    skills_root: pathlib.Path,
-    name: str,
-    *,
-    script_body: str = "print('hello from skill')\n",
-    manifest: str | None = None,
-) -> pathlib.Path:
-    skill_dir = skills_root / name
-    skill_dir.mkdir(parents=True, exist_ok=True)
-    (skill_dir / "SKILL.md").write_text(manifest or _valid_script_manifest(name), encoding="utf-8")
-    scripts = skill_dir / "scripts"
-    scripts.mkdir(exist_ok=True)
-    (scripts / "hello.py").write_text(script_body, encoding="utf-8")
-    return skill_dir
 
 
 def _make_ctx(tmp_path: pathlib.Path) -> ToolContext:
@@ -284,8 +246,8 @@ def test_skill_preflight_reports_python_syntax_error(tmp_path, monkeypatch):
 
 def test_skill_preflight_file_limit_omission_is_degraded_not_blocked(tmp_path, monkeypatch):
     # A file count beyond the syntax-check headroom is a DEGRADED note, NOT a hard block:
-    # the skill review judges every file (a packet seat gets the whole payload when it fits,
-    # else its index; retrieving seats read the frozen copy), so preflight must not
+    # the skill review judges every file (a packet seat gets the whole payload or is not asked;
+    # retrieving seats read the frozen copy), so preflight must not
     # re-introduce an arbitrary file-count gate.
     ctx = _make_ctx(tmp_path)
     skills_root = tmp_path / "skills"
@@ -304,7 +266,7 @@ def test_skill_preflight_file_limit_omission_is_degraded_not_blocked(tmp_path, m
     assert result["omitted_count"] > 0
     assert result.get("degraded") is True
     note = result.get("degraded_note", "")
-    assert "the skill review still judges every file" in note and "NOT delivered" in note, note
+    assert "the skill review still judges every file" in note and "asked only when they all fit" in note, note
 
 
 def test_skill_preflight_missing_validator_runtime_is_tolerated(tmp_path, monkeypatch):
@@ -531,7 +493,15 @@ def test_skill_exec_refuses_when_unconfigured(tmp_path, monkeypatch):
     monkeypatch.delenv("OUROBOROS_SKILLS_REPO_PATH", raising=False)
     ctx = _make_ctx(tmp_path)
     result = skill_exec_mod._handle_skill_exec(ctx, skill="x", script="y")
-    assert "SKILLS_UNAVAILABLE" in result
+    assert "SKILLS_UNAVAILABLE" in result and "skill_search" in result
+
+
+def test_a_refusal_says_where_a_skill_is_looked_up(tmp_path, monkeypatch):
+    monkeypatch.delenv("OUROBOROS_SKILLS_REPO_PATH", raising=False)
+    ctx = _make_ctx(tmp_path)
+    _build_skill(ctx.drive_root / "skills" / "external", "notes")
+    missing = skill_exec_mod._handle_skill_exec(ctx, skill="alpha", script="run.py")
+    assert "no installed skill is named 'alpha'" in missing and "list_skills" in missing
 
 
 # ---------------------------------------------------------------------------
@@ -542,7 +512,7 @@ def test_skill_exec_refuses_when_unconfigured(tmp_path, monkeypatch):
 # tests/test_runtime_mode_core.py — covering the positive path.
 # Light still blocks every escalation channel of the runtime_mode axis
 # itself; that is enforced by the chokepoint in
-# ``ouroboros.config.save_settings`` and ``_data_write`` settings.json
+# ``ouroboros.config.save_settings`` and the file tools' settings.json
 # block, exercised in tests/test_runtime_mode_elevation.py.
 # ---------------------------------------------------------------------------
 # Review-status + enable gating
@@ -1810,6 +1780,24 @@ def test_skill_exec_kills_runaway_stdout_output(tmp_path, monkeypatch):
     # Streamed stdout buffer must be close to the cap, not megabytes.
     assert len(payload["stdout"]) <= skill_exec_mod._MAX_STDOUT_BYTES + 1024
     assert payload["output_overflow"] is True
+
+
+def test_output_cut_after_the_script_had_ended_is_called_cut(tmp_path, monkeypatch):
+    """What passes the cap can lie in the pipe when the script exits, and the reader drops it only then."""
+    ended, drain, start = threading.Event(), skill_exec_mod._drain_pipe_with_cap, skill_exec_mod.contained_popen
+
+    def started(*args, **kwargs):
+        proc = start(*args, **kwargs)
+        wait = proc.wait
+        proc.wait = lambda **kw: (wait(**kw), ended.set())[0]  # the watch over the script is over
+        return proc
+
+    monkeypatch.setattr(skill_exec_mod, "contained_popen", started)
+    monkeypatch.setattr(skill_exec_mod, "_drain_pipe_with_cap", lambda *args: ended.wait(60) and drain(*args))
+    code, out, _err, cut = skill_exec_mod._run_skill_subprocess(
+        [sys.executable, "-c", "print('x' * 100, end='')"], cwd=str(tmp_path), env=dict(os.environ), timeout_sec=60,
+        stdout_cap=64, stderr_cap=64)
+    assert (code, out, cut) == (0, b"x" * 64, True)
 
 
 def test_skill_exec_surfaces_wall_clock_timeout(tmp_path, monkeypatch):

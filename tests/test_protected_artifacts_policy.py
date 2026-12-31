@@ -286,6 +286,14 @@ def test_refusal_names_nearest_allowed_action(tmp_path):
     reason = _block(ctx, ws, ["cat", "./" + REF])
     assert "RESOURCE_POLICY_BLOCKED" in reason
     assert "EXECUTE" in reason and "stdout" in reason
+    # A record that only denies promises nothing else, running it included; and it need not be a black box.
+    for role in ("private_reference", "black_box_reference"):
+        denying, ws = _ctx(tmp_path, deny=("read_bytes", "execute"))
+        denying.task_contract["resource_policy"]["protected_artifacts"][0]["role"] = role
+        for cmd in (["cat", "./" + REF], ["./" + REF, "--help"]):
+            reason = _block(denying, ws, cmd)
+            assert "Denied for it: execute, read_bytes." in reason and "EXECUTE" not in reason, reason
+            assert "black-box" not in reason, reason
 
 
 @pytest.mark.parametrize("runtime_mode", ["pro", "cyber_pro"])

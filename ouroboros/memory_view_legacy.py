@@ -38,7 +38,8 @@ def retelling_status_runs(status, refusals, put):
         return
     put(("retelling status",), lambda: [f"Story status: the helper retelling is folded {status['folded']} of {status['total']} blocks; "
         f"{status['open_records']} retold records are still open ({status['open_rows']} rows, "
-        f"{status['open_chars']} chars; future folds use helper route {status['helper_route']})."], "story_status")
+        f"{status['open_chars']} chars; " + (f"future folds use helper route {status['helper_route']}" if status["helper_route"]
+                                             else "no helper folds them while my consciousness is on") + ")."], "story_status")
     for refusal in refusals:
         put(("refusal", id(refusal)), lambda: [_refusal_line(refusal)], "refusal", [refusal])
 

@@ -160,24 +160,12 @@ def recorded_collection(temp_root: pathlib.Path) -> Optional[int]:
     return count if count >= 0 else None
 
 
-def recorded_session(temp_root: pathlib.Path, *, root=None, seen=None, expected_directory=None) -> Optional[dict]:
-    """Read the controller's export; pre-commit accepts each retained directory at most once."""
+def recorded_session(temp_root: pathlib.Path) -> Optional[dict]:
+    """This pass's own results.json, as its controller located it; None when absent or unreadable."""
     try:
-        pointer = _results_pointer(temp_root)
-        if root is not None and (pointer.is_symlink() or not pointer.is_file()):
-            return None
-        directory = pathlib.Path(pointer.read_text(encoding="utf-8"))
-        if not directory.is_absolute() or expected_directory is not None and directory != expected_directory:
-            return None
-        final = directory / "results.json"
-        if root is not None:
-            if not directory.is_relative_to(root) or directory == root or final.resolve() != final or directory in seen:
-                return None
-            seen.add(directory)
-            if not final.is_file():
-                return None
-        recorded = json.loads(final.read_text(encoding="utf-8"))
-    except (OSError, ValueError, RuntimeError):
+        directory = pathlib.Path(_results_pointer(temp_root).read_text(encoding="utf-8"))
+        recorded = json.loads((directory / "results.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
         return None
     return recorded if isinstance(recorded, dict) else None
 
@@ -217,7 +205,7 @@ def record_admission(temp_root: pathlib.Path, admitted) -> None:
     # The admission's facts for the run's evidence: what the host's other runs held when the gate admitted, and
     # the critical-pressure wait before it (first critical reading, the reading that ended it, how), if any.
     (probe / "admission.json").write_text(json.dumps({
-        "workers": admitted.workers, "held_by_other_runs": admitted.host.slots,
+        "workers": admitted.workers, "room_bytes": admitted.room_bytes, "held_by_other_runs": admitted.host.slots,
         "leases": [list(lease) for lease in admitted.host.leases],
         "unleased_roots": [list(root) for root in admitted.host.strangers], "note": admitted.host.note,
         "memory_wait": list(admitted.waited) or None,
@@ -231,8 +219,14 @@ def recorded_admission(temp_root: pathlib.Path) -> Optional[dict]:
         return None
 
 
+def fresh_worker_log(temp_root: pathlib.Path) -> None:
+    """Before an xdist pass, or a part of one: no worker of an earlier part stands for one this part never started."""
+    for entry in _worker_log_dir(temp_root).glob("*"):
+        entry.unlink()
+
+
 def observed_worker_ids(temp_root: pathlib.Path) -> set:
-    """Distinct xdist worker ids that reported during the parallel pass."""
+    """Distinct xdist worker ids that reported during the parallel pass (of a divided one: its latest part)."""
     try:
         return {entry.name for entry in _worker_log_dir(temp_root).iterdir() if entry.is_file()}
     except OSError:

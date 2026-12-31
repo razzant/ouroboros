@@ -28,8 +28,8 @@ def dead_addresses(text):
     text = re.sub(r'''["']\s*\n\s*[furb]*["']''',
                   lambda match: "\n" * match.group().count("\n"), text)
     for match in ADDRESS.finditer(text):
-        # macOS System Settings and Windows Settings are other products, not Ouroboros addresses.
-        if re.search(r"\b(?:System|Windows)\s+$", text[:match.start()]):
+        # macOS System Settings, Windows Settings, and claude.ai Settings are other products, not Ouroboros addresses.
+        if re.search(r"\b(?:System|Windows)\s+$", text[:match.start()]) or re.search(r"\bon\s+claude\.ai\b", text[match.end():match.end() + 40]):
             continue
         if not PAGE.match(text, match.end()):
             line = text.count("\n", 0, match.start()) + 1

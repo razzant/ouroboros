@@ -1,4 +1,4 @@
-# The desktop window on a real Windows desktop.
+# The desktop window on a real Windows desktop and, on request, the installed app on a Mac.
 #
 # WHAT A GREEN CHECK HERE SAYS. On a hosted Windows runner, at the display size this
 # job sets and 100 % scale, a real pywebview window asked for more than its screen
@@ -17,31 +17,48 @@
 # token receipt wording and clearing of the comparison on a room switch. Its
 # screenshots and JUnit describe that run, not the installed app or a live provider.
 #
+# THE INSTALLED MACOS APP, only when a manual run asks for it. A hosted Mac packages the
+# chosen ref with build.sh, without a signature, takes the app out of the DMG and runs
+# scripts/macos_release_smoke.py on it: the same check that the one Mac of ci.yml makes
+# before a release is published. A change to that check, to the launcher, to Update or to
+# Panic can so meet a real Mac before a tag does. The packaged version is the ref's next
+# plain one, committed and tagged in the runner's own clone alone. The job holds no
+# secret and publishes nothing; Apple's signature, notarization and Gatekeeper stay
+# measured by ci.yml only.
+#
 # WHY ITS OWN WORKFLOW. The test lanes of ci.yml install no desktop packages (the
 # `test` profile of .github/actions/setup-python-env has no `desktop` extra), so the
 # home test's native case skips there on every OS. Installing pywebview into every
 # test job would change what all of them import. Each job here installs the
-# `build` profile, which carries the `desktop` extra, and runs one named case;
-# a skip is a failure here, since a skipped case proves nothing.
+# `build` profile, which carries the `desktop` extra. A Windows job runs one named
+# case; a skip is a failure here, since a skipped case proves nothing.
 #
 # WHEN. On request and on every `v*` release tag, as the owner chose for cloud tests
 # (2026-10-16, the header of ci.yml): never on a branch push or a pull request. A tag
 # is where a changed pywebview or pythonnet pin is measured again; whoever changes
 # them between tags runs this by hand (`gh workflow run desktop-window.yml --ref
-# <branch>` once the default branch carries the file). Only synthetic local data
+# <branch>` once the default branch carries the file; `-f installed_macos_app=true`
+# adds the Mac, which a tag never starts here). Only synthetic local data
 # and test evidence are written, on the runner.
-name: Desktop window (Windows)
+name: Desktop window and installed app
 
 on:
   push:
     tags: ['v*']
   workflow_dispatch:
+    inputs:
+      installed_macos_app:
+        description: 'Also package this ref for macOS, unsigned, and check the installed app on one hosted Mac'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
+# Only a repeat of the same request replaces a run: a rehearsal of a commit never cancels its release tag's run,
+# and a windows-only request never cancels a Mac that is already packaging.
 concurrency:
-  group: desktop-window-${{ github.sha }}
+  group: desktop-window-${{ github.event_name }}-${{ inputs.installed_macos_app || false }}-${{ github.sha }}
   cancel-in-progress: true
 
 jobs:
@@ -128,3 +145,66 @@ jobs:
           name: native-context-report-windows
           path: ${{ runner.temp }}/native-context-report/
           if-no-files-found: error
+
+  installed-macos-app:
+    name: installed app (macOS, unsigned)
+    if: github.event_name == 'workflow_dispatch' && inputs.installed_macos_app
+    runs-on: macos-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0  # the app carries the whole history
+          fetch-tags: true
+          persist-credentials: false
+      - uses: ./.github/actions/setup-python-env
+        with:
+          profile: build
+      # scripts/build_repo_bundle.py packages only a plain version, committed on its source branch and tagged.
+      - name: Give this clone a version that can be packaged
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(sed -E 's/-alpha\.0$//' VERSION)"
+          git config user.name "Installed app check"
+          git config user.email "installed-app-check@localhost"
+          git checkout --quiet -B ouroboros
+          printf '%s\n' "$version" > VERSION
+          git add VERSION
+          git commit --quiet --allow-empty --message "Package v$version for a check of the installed app"
+          git tag --force --annotate "v$version" --message "v$version, for a check of the installed app"
+          {
+            echo "OUROBOROS_RELEASE_TAG=v$version"
+            echo "OUROBOROS_MANAGED_SOURCE_BRANCH=ouroboros"
+          } >> "$GITHUB_ENV"
+      - name: Download python-standalone
+        run: bash scripts/download_python_standalone.sh
+      - name: Build the unsigned macOS app
+        env:
+          OUROBOROS_SIGN: '0'
+        run: bash build.sh
+      - name: Locate the DMG
+        id: dmg
+        run: python scripts/release_proof.py locate --directory dist --github-output "$GITHUB_OUTPUT"
+      - name: Check the installed macOS app
+        timeout-minutes: 45
+        shell: bash
+        env:
+          DMG: ${{ steps.dmg.outputs.path }}
+        run: |
+          set -euo pipefail
+          MOUNT="$RUNNER_TEMP/ouroboros-dmg"
+          PAYLOAD="$RUNNER_TEMP/ouroboros-payload"
+          REPORT="$RUNNER_TEMP/mac-app-checks.json"
+          mkdir -p "$MOUNT" "$PAYLOAD"
+          hdiutil attach "$DMG" -nobrowse -readonly -mountpoint "$MOUNT"
+          ditto "$MOUNT/Ouroboros.app" "$PAYLOAD/Ouroboros.app"
+          # The system may still be reading the image; the app is copied, so nothing is lost by force.
+          hdiutil detach "$MOUNT" || hdiutil detach -force "$MOUNT"
+          python scripts/macos_release_smoke.py --app "$PAYLOAD/Ouroboros.app" --dmg "$DMG" \
+            --commit "$(git rev-parse HEAD)" --tag "$OUROBOROS_RELEASE_TAG" --output "$REPORT"
+          {
+            printf '### The installed macOS app, unsigned\n\n```json\n'
+            cat "$REPORT"
+            printf '```\n'
+          } >> "$GITHUB_STEP_SUMMARY"

@@ -1,0 +1,138 @@
+{
+  "screens": {
+    "answer": {
+      "rooms": {
+        "1": [
+          {
+            "you": {
+              "ru": "Сравни продажи с прошлым месяцем и сделай короткий отчёт в PDF.",
+              "en": "Compare sales with last month and make a short PDF report."
+            },
+            "at": "8:16",
+            "attachments": [
+              {
+                "name": {"ru": "продажи-по-неделям.png", "en": "weekly-sales.png"},
+                "kind": "image",
+                "mime": "image/png",
+                "size": 25248,
+                "available": true,
+                "url": {
+                  "ru": "/api/files/download?upload=bc037e9fd7463b76bb7c738faab34ce6_продажи-по-неделям.png",
+                  "en": "/api/files/download?upload=4330de05d132679ab6400f6149f1438a_weekly-sales.png"
+                }
+              },
+              {
+                "name": "sales.xlsx",
+                "kind": "file",
+                "mime": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                "size": 48300,
+                "available": true,
+                "url": "/api/files/download?upload=44b504f20cfb940be0bf15fa1d0c69d9_sales.xlsx"
+              }
+            ]
+          },
+          {
+            "ouroboros": "",
+            "at": "8:18:40",
+            "task_id": "sales",
+            "msg_type": "document",
+            "filename": "report.pdf",
+            "mime": "application/pdf",
+            "size_bytes": 86400,
+            "download_url": "/api/tasks/sales/artifacts/report.pdf",
+            "caption": ""
+          },
+          {
+            "ouroboros": {
+              "ru": "**Ноябрь: $228 тыс., на 23% больше октября.** Растут все четыре недели, сильнее всего четвёртая. Почти весь прирост дали повторные покупки.\n\nОтчёт на две страницы в `report.pdf`: график, таблица по неделям и три вывода.",
+              "en": "**November: $228k, up 23% on October.** All four weeks grew, the fourth the most. Repeat purchases brought nearly all of the increase.\n\nThe two-page report is in `report.pdf`: the chart, a week-by-week table and three takeaways."
+            },
+            "at": "8:18:50",
+            "task_id": "sales"
+          }
+        ]
+      },
+      "answers": {"/api/files/download": {"file": {"ru": "weekly-sales-ru.webp", "en": "weekly-sales-en.webp"}}},
+      "do": [["end"]]
+    },
+    "attach": {
+      "rooms": {"1": ["Morning. What did I miss?", "Three things while you were away. The…"]},
+      "do": [
+        [
+          "attach",
+          {"name": {"ru": "продажи-по-неделям.png", "en": "weekly-sales.png"}, "file": {"ru": "weekly-sales-ru.webp", "en": "weekly-sales-en.webp"}},
+          {"name": "sales.xlsx", "size": 48300}
+        ],
+        [
+          "fill",
+          "#chat-input",
+          {
+            "ru": "Сравни продажи с прошлым месяцем и сделай короткий отчёт в PDF.",
+            "en": "Compare sales with last month and make a short PDF report."
+          }
+        ],
+        ["end"]
+      ]
+    },
+    "page": {
+      "rooms": {"1": ["Morning. What did I miss?", "Three things while you were away. The…"]},
+      "answers": {
+        "/api/files/list": {
+          "root_path": "/Users/you/projects",
+          "path": "billing",
+          "parent_path": ".",
+          "entries": [
+            {"name": "ledger", "path": "billing/ledger", "type": "dir", "size": 0},
+            {"name": "tests", "path": "billing/tests", "type": "dir", "size": 0},
+            {"name": "README.md", "path": "billing/README.md", "type": "file", "size": 3120},
+            {
+              "name": {"ru": "отчёт-ноябрь.md", "en": "november-report.md"},
+              "path": {"ru": "billing/отчёт-ноябрь.md", "en": "billing/november-report.md"},
+              "type": "file",
+              "size": 2480
+            },
+            {
+              "name": {"ru": "продажи-по-неделям.png", "en": "weekly-sales.png"},
+              "path": {"ru": "billing/продажи-по-неделям.png", "en": "billing/weekly-sales.png"},
+              "type": "file",
+              "size": 25248
+            },
+            {"name": "report.pdf", "path": "billing/report.pdf", "type": "file", "size": 86400},
+            {"name": "sales.xlsx", "path": "billing/sales.xlsx", "type": "file", "size": 48300},
+            {"name": "refunds.py", "path": "billing/refunds.py", "type": "file", "size": 9860},
+            {
+              "name": {"ru": "план-переезда.md", "en": "migration-plan.md"},
+              "path": {"ru": "billing/план-переезда.md", "en": "billing/migration-plan.md"},
+              "type": "file",
+              "size": 5210
+            }
+          ],
+          "breadcrumb": [{"name": "projects"}, {"name": "billing"}],
+          "truncated": false,
+          "filter": ""
+        },
+        "/api/files/read": {
+          "path": {"ru": "billing/продажи-по-неделям.png", "en": "billing/weekly-sales.png"},
+          "display_path": {"ru": "/Users/you/projects/billing/продажи-по-неделям.png", "en": "/Users/you/projects/billing/weekly-sales.png"},
+          "name": {"ru": "продажи-по-неделям.png", "en": "weekly-sales.png"},
+          "size": 25248,
+          "is_image": true,
+          "media_type": "image/png",
+          "content_url": {"ru": "/api/files/content?path=продажи-по-неделям.png", "en": "/api/files/content?path=weekly-sales.png"}
+        },
+        "/api/files/content": {"file": {"ru": "weekly-sales-ru.webp", "en": "weekly-sales-en.webp"}}
+      },
+      "do": [
+        ["nav"],
+        ["tap", "[data-nav-page=\"files\"]"],
+        [
+          "tap",
+          {
+            "ru": "#files-list .files-entry[data-path=\"billing/продажи-по-неделям.png\"]",
+            "en": "#files-list .files-entry[data-path=\"billing/weekly-sales.png\"]"
+          }
+        ]
+      ]
+    }
+  }
+}

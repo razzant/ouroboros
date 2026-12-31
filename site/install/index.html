@@ -36,7 +36,7 @@
 </head>
 <body class="text-page">
   <div class="ambient" aria-hidden="true"></div>
-  <header class="text-nav"><a class="brand" href="/" aria-label="Ouroboros home"><img src="/assets/icon_1024.png" alt=""><span>Ouroboros</span></a><nav aria-label="Text pages"><a href="/paper/">Paper</a><a href="/about/">About</a><a href="/benchmarks/">Benchmarks</a><a href="https://github.com/razzant/ouroboros/releases/latest">Releases</a></nav></header>
+  <header class="text-nav"><a class="brand" href="/" aria-label="Ouroboros home"><img src="/assets/icon_1024.png" alt=""><span>Ouroboros</span></a><nav aria-label="Text pages"><a href="/guide/">Guide</a><a href="/paper/">Paper</a><a href="/about/">About</a><a href="/benchmarks/">Benchmarks</a><a href="https://github.com/razzant/ouroboros/releases/latest">Releases</a></nav></header>
   <main class="text-document text-document-wide">
     <p class="chapter-index">DOWNLOAD / CURRENT RELEASE</p>
     <h1>Download Ouroboros.</h1>
@@ -47,15 +47,15 @@
       <article>
         <p class="download-platform">macOS 12+ · Apple silicon only</p>
         <h2>macOS</h2>
-        <a data-release-download="macos-arm64" class="btn btn-primary" href="https://github.com/razzant/ouroboros/releases/download/v7.14.6/Ouroboros-7.14.6.dmg">Download for macOS (.dmg)</a>
+        <a data-release-download="macos-arm64" class="btn btn-primary" href="https://github.com/razzant/ouroboros/releases/download/v7.14.8/Ouroboros-7.14.8.dmg">Download for macOS (.dmg)</a>
         <p>Open the DMG, drag <code>Ouroboros.app</code> to Applications, then launch it from Applications.</p>
       </article>
       <article id="windows">
         <p class="download-platform">Windows x64</p>
         <h2>Windows</h2>
         <div class="download-actions">
-          <a data-release-download="windows-setup-x64" class="btn btn-primary" href="https://github.com/razzant/ouroboros/releases/download/v7.14.6/Ouroboros-Setup-7.14.6-windows-x64.exe">Download for Windows (.exe)</a>
-          <a data-release-download="windows-x64" class="btn btn-quiet" href="https://github.com/razzant/ouroboros/releases/download/v7.14.6/Ouroboros-7.14.6-windows-x64.zip">Portable ZIP (.zip)</a>
+          <a data-release-download="windows-setup-x64" class="btn btn-primary" href="https://github.com/razzant/ouroboros/releases/download/v7.14.8/Ouroboros-Setup-7.14.8-windows-x64.exe">Download for Windows (.exe)</a>
+          <a data-release-download="windows-x64" class="btn btn-quiet" href="https://github.com/razzant/ouroboros/releases/download/v7.14.8/Ouroboros-7.14.8-windows-x64.zip">Portable ZIP (.zip)</a>
         </div>
         <p>Run the signed per-user installer (<code>.exe</code>) and open Ouroboros from the Start menu, or extract the portable ZIP (<code>.zip</code>) to a permanent folder and run <code>Ouroboros.exe</code>.</p>
       </article>
@@ -63,11 +63,11 @@
         <p class="download-platform">Linux x86_64</p>
         <h2>Linux</h2>
         <div class="download-actions">
-          <a data-release-download="linux-deb-amd64" class="btn btn-primary" href="https://github.com/razzant/ouroboros/releases/download/v7.14.6/ouroboros_7.14.6_amd64.deb">Debian / Ubuntu / Astra (.deb)</a>
-          <a data-release-download="linux-rpm-x86_64" class="btn btn-quiet" href="https://github.com/razzant/ouroboros/releases/download/v7.14.6/ouroboros-7.14.6-1.x86_64.rpm">Fedora / RHEL (.rpm)</a>
-          <a data-release-download="linux-rpm-red80-x86_64" class="btn btn-quiet" href="https://github.com/razzant/ouroboros/releases/download/v7.14.6/ouroboros-7.14.6-1.red80.x86_64.rpm">RED OS 8 (.rpm)</a>
-          <a data-release-download="linux-appimage-x86_64" class="btn btn-quiet" href="https://github.com/razzant/ouroboros/releases/download/v7.14.6/Ouroboros-7.14.6-linux-x86_64.AppImage">Portable AppImage</a>
-          <a data-release-download="linux-x86_64" class="btn btn-quiet" href="https://github.com/razzant/ouroboros/releases/download/v7.14.6/Ouroboros-7.14.6-linux-x86_64.tar.gz">tar.gz archive</a>
+          <a data-release-download="linux-deb-amd64" class="btn btn-primary" href="https://github.com/razzant/ouroboros/releases/download/v7.14.8/ouroboros_7.14.8_amd64.deb">Debian / Ubuntu / Astra (.deb)</a>
+          <a data-release-download="linux-rpm-x86_64" class="btn btn-quiet" href="https://github.com/razzant/ouroboros/releases/download/v7.14.8/ouroboros-7.14.8-1.x86_64.rpm">Fedora / RHEL (.rpm)</a>
+          <a data-release-download="linux-rpm-red80-x86_64" class="btn btn-quiet" href="https://github.com/razzant/ouroboros/releases/download/v7.14.8/ouroboros-7.14.8-1.red80.x86_64.rpm">RED OS 8 (.rpm)</a>
+          <a data-release-download="linux-appimage-x86_64" class="btn btn-quiet" href="https://github.com/razzant/ouroboros/releases/download/v7.14.8/Ouroboros-7.14.8-linux-x86_64.AppImage">Portable AppImage</a>
+          <a data-release-download="linux-x86_64" class="btn btn-quiet" href="https://github.com/razzant/ouroboros/releases/download/v7.14.8/Ouroboros-7.14.8-linux-x86_64.tar.gz">tar.gz archive</a>
         </div>
         <p>Prefer the package for your distribution. Use the AppImage or archive on other distributions; they use the system Git when there is one and carry their own otherwise.</p>
       </article>
@@ -78,7 +78,7 @@
     <section class="install-primary" aria-labelledby="macos-quick-start">
       <h2 id="macos-quick-start">macOS quick start</h2>
       <ol class="install-steps">
-        <li>Click <a data-release-download="macos-arm64" href="https://github.com/razzant/ouroboros/releases/download/v7.14.6/Ouroboros-7.14.6.dmg">Download for macOS (.dmg)</a>.</li>
+        <li>Click <a data-release-download="macos-arm64" href="https://github.com/razzant/ouroboros/releases/download/v7.14.8/Ouroboros-7.14.8.dmg">Download for macOS (.dmg)</a>.</li>
         <li>Open the DMG and drag <code>Ouroboros.app</code> onto the <strong>Applications</strong> shortcut.</li>
         <li>Open Ouroboros from Applications. If macOS refuses to open it, choose <strong>Open Anyway</strong> in <strong>System Settings → Privacy &amp; Security</strong> (on macOS 14 and earlier, right-clicking the app and choosing <strong>Open</strong> also works).</li>
       </ol>
@@ -87,12 +87,14 @@
       </figure>
     </section>
 
-    <p class="install-requirement"><strong>Model access:</strong> choose a connected Codex account as the Main model source, configure a supported remote provider API key, or use a local GGUF model. Claude Code and Cursor subscriptions can run delegated coding and review; they are not Main model sources. The first-run wizard guides accounts and models, access, background consciousness, the skills to start with, and budget setup.</p>
+    <p class="install-requirement"><strong>First steps:</strong> the <a href="/guide/start/">user guide</a> shows every step of the setup wizard, then everyday work: projects and tasks, Telegram and Slack, schedules, limits and what to do when something fails.</p>
 
-    <p class="install-requirement"><strong>Spending limits:</strong> out of the box, new paid work stops once known spend reaches $200 in total, or $50 for one task and its helpers; charges already in flight can pass a limit. Background consciousness starts with the setup wizard's switch, which is on unless you turn it off (without the wizard it stays off until you start it), and then has $15 for each 24 hours. Settings changes all three.</p>
+    <p class="install-requirement"><strong>Model access:</strong> sign in with a ChatGPT plan (Codex), add an API key of a supported provider, or run a local model: setup's first page asks for one of them, and one is enough. Claude Code and Cursor subscriptions can run delegated coding and review. Cursor is not a Main model source; Claude Code is one only under the <a href="https://github.com/razzant/ouroboros#connected-coding-subscriptions">conditions in the README</a>. Setup then shows the skills to start with, your phone via Telegram, access, background consciousness and the spending limit; Skip to review leaves them as they are.</p>
+
+    <p class="install-requirement"><strong>Spending limits:</strong> out of the box, new paid work stops once known spend reaches $200 in a month, or $50 for one task and its helpers; charges already in flight can pass a limit. Background consciousness starts with the setup wizard's switch, which is on unless you turn it off (without the wizard it stays off until you start it), and then has $15 for each 24 hours. An install set up without the wizard has $200 in total instead of the month. Settings changes all of them.</p>
 
     <h2 id="openrouter">Use OpenRouter</h2>
-    <p>In the first-run wizard, paste your key into <strong>OpenRouter API Key</strong>. To add it later, open <strong>Settings → Accounts and keys</strong>, press <strong>Add key</strong> under API keys, choose <strong>OpenRouter</strong>, enter the key and click <strong>Save</strong>. Then open <strong>Models</strong>, choose <strong>OpenRouter</strong> as the source for <strong>Main</strong>, pick a model and click <strong>Save</strong> again. You can assign OpenRouter models to subagents and reviewers in <strong>Agents</strong> too.</p>
+    <p>In setup, press <strong>API key</strong>, paste your OpenRouter key and press <strong>Use this key</strong>. To add it later, open <strong>Settings → Accounts and keys</strong>, press <strong>Add key</strong> under API keys, choose <strong>OpenRouter</strong>, enter the key and click <strong>Save</strong>. Then open <strong>Models</strong>, choose <strong>OpenRouter</strong> as the source for <strong>Main</strong>, pick a model and click <strong>Save</strong> again. You can assign OpenRouter models to subagents and reviewers in <strong>Agents</strong> too.</p>
 
     <h2 id="homebrew">Homebrew on macOS</h2>
     <p>Homebrew can install and update the same notarized app. This repository is its own tap:</p>
@@ -120,13 +122,17 @@ brew install --cask razzant/ouroboros/ouroboros
     <p>The AppImage can run from a user-writable path. Pass <code>--cli</code> for the packaged CLI or set <code>APPIMAGE_EXTRACT_AND_RUN=1</code> when FUSE is unavailable. Chromium and WebKit binaries are bundled, but distro shared libraries remain host dependencies. If needed, extract the AppImage and run <code>./squashfs-root/usr/lib/ouroboros/_internal/python-standalone/bin/python3 -m playwright install-deps chromium webkit</code>.</p>
 
     <h2>Advanced: headless CLI with uv</h2>
-    <p>Use this for a user-level CLI/server install without a checkout. This follows the contribution branch and resolves <code>pyproject.toml</code>; it does not consume the repository's <code>uv.lock</code>.</p>
-    <pre><code>uv tool install "git+https://github.com/razzant/ouroboros.git@ouroboros"
-ouroboros --help
-uv tool upgrade ouroboros
-# Later: uv tool uninstall ouroboros</code></pre>
+    <p>Use this for a user-level CLI and server without a checkout. uv builds them from the <code>ouroboros</code> (Development) branch on GitHub, not from a PyPI release, and resolves <code>pyproject.toml</code>; it does not consume the repository's <code>uv.lock</code>. You need <a href="https://docs.astral.sh/uv/getting-started/installation/">uv</a> and Git; uv downloads Python 3.12 if your computer has none. Install and start:</p>
+    <pre><code>uv tool install --python 3.12 "git+https://github.com/razzant/ouroboros.git@ouroboros"
+ouroboros server</code></pre>
+    <p>On the computer running the server, open the address shown in the terminal, usually <code>http://127.0.0.1:8765</code>. The server runs in that terminal; press Ctrl+C there to stop it. If your shell does not find <code>ouroboros</code>, run <code>uv tool update-shell</code> and open a new terminal.</p>
+    <p>An upgrade replaces the program's files, so first save any edits you made there in another folder. To update, first stop the server, then upgrade and start it again:</p>
+    <pre><code>uv tool upgrade ouroboros
+ouroboros server</code></pre>
+    <p>Dashboard → Updates does not update this installation. Ouroboros also does not change an installed package from inside: its own evolution and edits to its code need a separate <a href="#from-source">source checkout</a>, with the server started from that checkout once the installed one has stopped.</p>
+    <p>If you no longer want the program, <code>uv tool uninstall ouroboros</code> removes it and keeps your data in <code>~/Ouroboros</code>.</p>
 
-    <h2>Develop or run from source</h2>
+    <h2 id="from-source">Develop or run from source</h2>
     <p>Clone the repository only to contribute, modify Ouroboros, run tests, or create a lock-verified development environment. Source mode needs Python 3.10 or newer, Git, and uv 0.13.13.</p>
     <pre><code>curl -LsSf https://astral.sh/uv/0.13.13/install.sh | sh
 # Windows PowerShell:

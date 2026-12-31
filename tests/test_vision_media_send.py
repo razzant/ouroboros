@@ -18,8 +18,8 @@ import pytest
 from tests._openrouter_wire import _keepalive_wire
 from tests._openrouter_wire import isolated as isolated  # noqa: F401 - fixture
 from tests._vision_media_fixtures import (
-    GEMINI, MP4, OGG, PDF, PNG, SUBSCRIPTION, _ALL, _GATEWAY, _OR, _carried, _catalog, _fixture_route, _media_parts,
-    _turn, _wav, accepted_message, prepared_turn)
+    CLAUDE, GEMINI, GPT, MP4, OGG, PDF, PNG, STATED, VOICE, _ALL, _GATEWAY, _OR, _carried, _catalog,
+    _fixture_route, _media_parts, _public, _turn, _wav, accepted_message, no_form, official, prepared_turn)
 from tests._vision_media_fixtures import chat as chat
 
 
@@ -74,13 +74,101 @@ def test_a_route_whose_catalog_does_not_list_the_input_keeps_the_conversation(ch
     assert len(request.content) < len(MP4) * 4
 
 
-def test_our_lanes_that_cannot_carry_an_original_are_told_and_send_nothing(chat):
+def test_the_local_lane_keeps_the_question_and_omits_the_original(chat):
     _catalog(_ALL)
-    for model, use_local in ((SUBSCRIPTION, False), ("anthropic::claude-fixture", False), (GEMINI, True)):
-        content = chat.message(("voice.ogg", OGG), turn=_turn(model, use_local=use_local))
-        prepared = chat.send(content, model=model, use_local=use_local)
-        assert not [part for row in prepared for part in row["content"] if part.get("type") != "text"]
-        assert "lane does not carry" in json.dumps(prepared)
+    content = chat.message(("voice.ogg", OGG), turn=_turn(GEMINI, use_local=True))
+    [prepared] = chat.send(content, model=GEMINI, use_local=True)
+    assert all(part["type"] == "text" for part in prepared["content"])
+    assert "When does the tone start?" in _texts(prepared["content"])
+    assert "lane does not carry" in json.dumps(prepared)
+
+
+@no_form
+def test_main_asks_without_a_file_its_wire_has_no_form_for_and_names_the_formats_it_takes(
+        chat, monkeypatch, wire, name, raw, takes):
+    from ouroboros.llm import LLMClient
+
+    model, url, sent = official(monkeypatch, wire)
+    prepared = chat.send(chat.message((name, raw), turn=_turn(model)), model=model)
+    LLMClient().chat(messages=prepared, model=model, max_tokens=16)
+    [request] = sent
+    words = json.dumps(request.body)
+    assert request.url == url and _media_parts(request.body) == [] and "When does the tone start?" in words
+    assert f"Ouroboros's adapter for the {wire} wire has no form for it (it takes {takes})" in words
+
+
+_TALK = {"supports_audio_input": True, "supported_endpoints": ["/v1/chat/completions", "/v1/responses"]}
+
+
+@pytest.mark.parametrize("model,kind,row,surface,verdict", [
+    (CLAUDE, "file", {}, "", True),
+    (CLAUDE, "file", {"supports_vision": False, "supports_pdf_input": True}, "", True),
+    (GPT, "file", {}, "", True),
+    (GPT, "file", {}, "responses", True),
+    (GPT, "audio", _TALK, "responses", None),  # general audio and endpoint flags do not prove Responses audio
+    (VOICE, "audio", {}, "", True),
+    (GPT, "audio", _TALK, "", None),
+    (VOICE, "audio", _TALK, "responses", None),  # a speaking model is documented for Chat Completions
+    (GPT, "audio", {**_TALK, "supported_endpoints": ["/v1/chat/completions"]}, "responses", None),
+    (CLAUDE, "audio", {"supports_audio_input": True}, "", None),
+    (GPT, "video", {"supports_video_input": True}, "responses", None),  # no documented form: no verdict either
+    (GPT, "file", {"supports_vision": "true"}, "", None),  # a word is no statement
+    (GPT, "file", {"supports_vision": False}, "", None),  # a third party's "no" is not the provider's
+    (GPT, "file", {"mode": "realtime"}, "", None),
+    (GPT, "file", {"litellm_provider": "azure"}, "", None),  # another seller of the same name
+], ids=lambda value: value if isinstance(value, str) else "")
+def test_what_an_official_model_takes_is_its_api_s_documented_rule_for_its_exact_public_entry(
+        chat, monkeypatch, model, kind, row, surface, verdict):
+    from ouroboros.vision_routing import route_media_input
+
+    monkeypatch.setenv("OPENAI_API_SURFACE", surface)
+    _public(monkeypatch, **{model: {**STATED[model], **row}})
+    route = f"{'anthropic' if model == CLAUDE else 'openai'}::{model}"
+    fact = route_media_input(route, kind)
+    assert fact.verdict is verdict
+    if verdict:
+        assert fact.source == "the public model catalog" and fact.observed_at
+    assert route_media_input(route + "-mini", kind).verdict is None  # an unlisted sibling inherits nothing
+    _public(monkeypatch)
+    assert route_media_input(route, kind).verdict is None  # an unreadable catalog is no answer
+
+
+def test_first_party_docs_keep_exact_pdf_and_audio_routes_available_without_a_public_catalog(chat, monkeypatch):
+    from ouroboros import pricing_catalog
+    from ouroboros.vision_routing import route_media_input
+
+    monkeypatch.setattr(pricing_catalog, "_fetch_catalog", lambda: pytest.fail("no public catalog is read"))
+    monkeypatch.setenv("OPENAI_API_KEY", "dummy-openai-key")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "dummy-anthropic-key")
+    for model in ("claude-opus-5-6", "claude-opus-5-5"):
+        assert route_media_input(f"anthropic::{model}", "file").verdict is True
+    monkeypatch.setenv("OPENAI_API_SURFACE", "responses")
+    assert route_media_input("openai::gpt-6.3-astra", "file").verdict is True
+    assert route_media_input("openai::gpt-6.3-astra", "audio").verdict is True
+    assert route_media_input("openai::gpt-6.3-astra-healthcare", "audio").verdict is None
+    monkeypatch.setenv("OPENAI_API_SURFACE", "")
+    assert route_media_input("openai::gpt-6.3-astra", "file").verdict is True
+    assert "Responses" in route_media_input("openai::gpt-6.3-astra", "audio").source
+    assert route_media_input("openai::gpt-audio-1.5", "audio").verdict is True
+
+
+def test_a_relay_or_the_account_s_own_catalog_never_waits_for_the_public_one(chat, monkeypatch):
+    """The official rule speaks for the official address alone; there, what the account's own list states wins."""
+    from ouroboros import pricing_catalog
+    from ouroboros.vision_routing import record_catalog_image_input, route_media_input
+
+    monkeypatch.setattr(pricing_catalog, "_fetch_catalog", lambda: pytest.fail("no public catalog is read"))
+    monkeypatch.setenv("OPENAI_COMPATIBLE_BASE_URL", _GATEWAY)
+    monkeypatch.setenv("OPENAI_COMPATIBLE_API_KEY", "dummy-gateway-key")
+    assert route_media_input(f"openai-compatible::{GPT}", "file").verdict is None
+    assert route_media_input(GEMINI, "file").verdict is None
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "dummy-anthropic-key")
+    for stated in (False, True):
+        rows = [{"id": CLAUDE, "capabilities": {"image_input": {"supported": True}, "pdf_input": {"supported": stated}}}]
+        record_catalog_image_input("anthropic", "https://api.anthropic.com/v1", rows, api_key="dummy-anthropic-key",
+                                   source="Anthropic /models")
+        fact = route_media_input(f"anthropic::{CLAUDE}", "file")
+        assert (fact.verdict, fact.source) == (stated, "Anthropic /models")
 
 
 def test_the_newest_originals_fill_one_request_s_budget(chat, monkeypatch):
@@ -160,6 +248,10 @@ def test_a_catalog_states_media_inputs_only_from_a_complete_list():
     assert media_input_from_row({"input_modalities": ["text", "video"],
                                  "architecture": {"input_modalities": ["text"]}}) is None
     assert media_input_from_row({"id": "x"}) is None
+    # Anthropic's own list states one kind, a PDF; it says nothing about the others.
+    for said, kinds in (({"supported": True}, {"file": True}), ({"supported": False}, {"file": False}),
+                        ({"supported": "yes"}, None), ({}, None)):
+        assert media_input_from_row({"id": "x", "capabilities": {"pdf_input": said}}) == kinds
 
 
 @pytest.mark.parametrize("case", ["openrouter fallback", "same model, another connection",

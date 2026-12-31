@@ -257,27 +257,29 @@ def _chat_running_tasks(ctx: Any, chat_id: int) -> list:
 
 
 STOP_REASON_LABEL = "the stopping author's own account, not an owner instruction"
-_REFERENCE_KEYS = ("task_id", "status", "title", "authority_source", "outcome", "cause", "cancelled_by", "earlier_stop",
+_REFERENCE_KEYS = ("task_id", "status", "title", "authority_source", "outcome", "stopped_by", "cause", "cancelled_by", "earlier_stop",
                    "ended_at", "continuation_offer", "stop_reason", "read_error")
 
 
 def _ended_work_facts(row: Dict[str, Any], task_id: str) -> Dict[str, Any]:
     """How this result's work ended, as the consciousness wake reads it (``consciousness_wake``'s terminal line):
-    the card's word, the recorded cause, the terminal time, the Continue offer (``owner_continue.offer_view``, the
-    one projection ``get_task_result``'s short views share) and an author stop's own reason verbatim, labelled as
-    that author's account. Computed on the LOADED row, whose stop the stripped projection no longer holds; a row
-    these facts cannot be read from is unknown, never ``author_finished``."""
+    the card's word and who ended a Stopped one, the recorded cause, the terminal time, the Continue offer
+    (``owner_continue.offer_view``, the one projection ``get_task_result``'s short views share) and an author stop's
+    own reason verbatim, labelled as that author's account. Computed on the LOADED row, whose stop the stripped
+    projection no longer holds; a row these facts cannot be read from is unknown, never ``author_finished``."""
     try:
-        from ouroboros.outcomes import normalize_outcome_axes, recorded_cause
+        from ouroboros.outcome_ending import stopped_by
+        from ouroboros.outcomes import normalize_outcome_axes
         from ouroboros.owner_continue import offer_view
         from ouroboros.project_dialogue import OUTCOME_PHASE_HEADLINE, outcome_phase
         from ouroboros.review_records import recorded_stop_rationale
+        from ouroboros.task_finalization import typed_cause
         from ouroboros.terminal_time import terminal_time_fact
 
         ended = {**row, "root_phase_checkpoint": {}}  # an open post-task synthesis is not how the work ended
         facts: Dict[str, Any] = {
             "outcome": "Interrupted" if row.get("status") == "interrupted" else OUTCOME_PHASE_HEADLINE[outcome_phase(ended, {})],
-            "cause": recorded_cause(row), "ended_at": terminal_time_fact(row).get("occurred_at")}
+            "cause": typed_cause(row), "ended_at": terminal_time_fact(row).get("occurred_at")}
         origin = row.get("cancel_origin") if isinstance(row.get("cancel_origin"), dict) else {}
         if row.get("status") == "cancelled":
             execution = normalize_outcome_axes(row)["execution"]
@@ -299,6 +301,9 @@ def _ended_work_facts(row: Dict[str, Any], task_id: str) -> Dict[str, Any]:
         offer = offer_view(row, task_id)
         if offer is not None:
             facts["continuation_offer"] = offer
+        who = stopped_by(ended)
+        if who:
+            facts["stopped_by"] = who
         reason = recorded_stop_rationale(row)
         if reason:
             facts["stop_reason"] = {"verbatim": reason, "label": STOP_REASON_LABEL}
@@ -361,7 +366,7 @@ def _task_result_ground_truth(row: Dict[str, Any]) -> Dict[str, Any]:
         out["workspace_git_at_start"] = {
             "head": str(git.get("head") or ""),
             "branch": str(git.get("branch") or ""),
-            "dirty": bool(git.get("dirty")),
+            "dirty": git.get("dirty"),
         }
     origin = row.get("cancel_origin") if isinstance(row.get("cancel_origin"), dict) else {}
     if origin:
@@ -390,6 +395,35 @@ def _is_child_result(facts: Dict[str, Any]) -> bool:
     """
     return bool(str(facts.get("parent_task_id") or "").strip()) or str(
         facts.get("delegation_role") or "") == "subagent"
+
+
+def _awaiting_project(root, row: dict) -> bool:
+    """The admitted Project alone proves no placement. A previous writer may have replaced the phase."""
+    phase = row.get("root_phase_checkpoint")
+    if not isinstance(phase, dict):
+        # Older orphan repair could record the split ending before copy-back supplied its phase.
+        child = row.get("child_drive_root") or row.get("drive_root")
+        if not child or child == str(root) or row.get("status") not in ("completed", "failed"):
+            return False
+        from ouroboros.task_custody import copied_child_drive
+
+        if copied_child_drive(row) is not None:
+            return False
+    elif "project_result" in phase:
+        placed = phase["project_result"]
+        return not isinstance(placed, dict) or placed.get("project_id") != row.get("project_id")
+    from ouroboros.obligations import PROJECT_LETTERS
+    from ouroboros.store import StoreError, open_store
+
+    try:
+        with open_store(root, write=False, wait_sec=0) as txn:
+            letters = txn.get_row(PROJECT_LETTERS, row["task_id"])
+            if letters is None:
+                # Copy-back may have placed the result elsewhere and paid the debt since we read the body.
+                return txn.row(row["task_id"], "project_id") != row.get("project_id")
+    except StoreError:
+        return True
+    return (letters.get("placement") or {}).get("project_id") != row.get("project_id")
 
 
 def _recent_root_results(ctx: Any, project_id: str = "") -> tuple:
@@ -434,7 +468,7 @@ def _recent_root_results(ctx: Any, project_id: str = "") -> tuple:
         except Exception as exc:  # this row alone: its reference's named gap, never the window's
             finals.append(_unreadable_result(task_id, exc))
             continue
-        if row is not None:
+        if row is not None and (not project_id or (row.get("project_id") == project_id and not _awaiting_project(ctx.DRIVE_ROOT, row))):
             finals.append(_task_result_ground_truth(row))
     roots, children = counted if counted is not None else (None, None)
     return finals, {
@@ -515,51 +549,54 @@ def _not_a_root_result(row: Dict[str, Any]) -> bool:
 
 
 def _latest_project_task_result(ctx: Any, project_id: str) -> Optional[Dict[str, Any]]:
-    """Newest ROOT task result bound to ``project_id`` (a child's is never the room's
-    last-result pointer: the hint offers roots only, ``_is_child_result``) WITHOUT replaying the whole
-    store (DEVELOPMENT "Projection over replay"). The registry row's durable
-    ``last_task_result_id`` pointer (stamped at project-task finalization) is
-    read FIRST — one indexed row read, immune to how many newer foreign
-    results exist. Only when the pointer is absent or stale (missing/foreign
-    row) does the fallback run: the project's root rows newest first by the
-    durable ``ts`` (``newest_root_ids``: its own index, never every root), read
-    in that order until the first that is not a promote's emitted stub. Only the
-    ABSENT-pointer case writes the pointer back: a non-empty pointer that failed
-    to resolve is usually a split-drive result in flight (finalization stamps
-    the pointer before the canonical copy-back lands), so overwriting it from
-    the scan would permanently regress it to an older result — serve the scan
-    hit and let the pointer resolve itself."""
+    """One pointed root, otherwise the newest usable one by (ts, id) in this Project's index.
+    A missing result can still be in flight. Repair only a missing pointer or proven child/stub
+    and only if the writer still sees the same value.
+    """
     from ouroboros.projects_registry import get_project, update_project
     from ouroboros.task_results import load_task_result
     from ouroboros.task_store import newest_root_ids
 
+    if not project_id:
+        return None
     try:
         pointer = str((get_project(ctx.DRIVE_ROOT, project_id, dialogue_facts=False) or {}).get(
             "last_task_result_id") or "").strip()
     except Exception:
         pointer = ""
+    observed = pointer
     if pointer:
         pointed = load_task_result(ctx.DRIVE_ROOT, pointer)
         if isinstance(pointed, dict) and str(pointed.get("project_id") or "") == project_id:
-            if not _not_a_root_result(pointed):
+            if _not_a_root_result(pointed):
+                pointer = ""  # a child or stub can be repaired
+            elif not _awaiting_project(ctx.DRIVE_ROOT, pointed):
                 return pointed
-            pointer = ""  # a child-stamped pointer is provably wrong, not in flight: heal it
         log.debug(
             "project last-task-result pointer for %r is stale (%s); "
             "falling back to the bounded scan", project_id, pointer,
         )
 
-    row = None
-    for task_id in newest_root_ids(ctx.DRIVE_ROOT, project_id=project_id):
-        candidate = load_task_result(ctx.DRIVE_ROOT, task_id)
-        if candidate is None or _not_a_root_result(candidate):
-            continue
-        row = candidate
-        break
-    if row is not None and not pointer:
+    # Grow the indexed prefix only past unusable entries. A healthy first hit reads one id.
+    examined, limit, row = set(), 1, None
+    while row is None:
+        ids = newest_root_ids(ctx.DRIVE_ROOT, limit=limit, project_id=project_id)
+        for task_id in ids:
+            if task_id in examined:  # a move may have changed the prefix since the previous read
+                continue
+            examined.add(task_id)
+            candidate = load_task_result(ctx.DRIVE_ROOT, task_id)
+            if (candidate and candidate.get("project_id") == project_id and not _not_a_root_result(candidate)
+                    and not _awaiting_project(ctx.DRIVE_ROOT, candidate)):
+                row = candidate
+                break
+        if len(ids) < limit:
+            break
+        limit *= 2
+    if row is not None and not pointer and row.get("status") not in ("requested", "scheduled", "running", "cancel_requested"):
         try:
-            update_project(ctx.DRIVE_ROOT, project_id, last_task_result_id=str(
-                row.get("task_id") or row.get("id") or ""))
+            update_project(ctx.DRIVE_ROOT, project_id, expected_result_id=observed,
+                           last_task_result_id=str(row.get("task_id") or row.get("id") or ""))
         except Exception:
             log.debug("project last-task-result pointer write-back failed", exc_info=True)
     return row
@@ -605,7 +642,7 @@ def _recent_routing_dialogue(root: pathlib.Path, dialogue_rows: list, gaps: set)
                 shown = row_rooms(written, row, reserved, rule)
             except ds.StoreError as exc:  # importing or failed (``require_imported``) in a stream the rule reads
                 held = [c for c in (ds.range_coverage(root, stream) for stream in ds.STREAMS) if not c["imported"]]
-                if not held or type(exc) not in (ds.StoreError, ds.StoreMigrating):
+                if not held or type(exc) not in (ds.StoreError, ds.HistoryGap, ds.StoreMigrating):
                     raise
                 gaps.update("a segment could not be imported" if c["mismatch"] else "history is still importing"
                             for c in held)
@@ -677,10 +714,10 @@ def _main_routing_manifest(ctx: Any, roots: Optional[RootSnapshot] = None, *, fo
     }
 
 
-# What a turn is told when my human sent its words as new work on the model chosen for this room.
-NEW_WORK_RULE = ("My human chose this room's model and sent these words as new work of its own: this turn runs on that "
-                 "model and answers them. No work already running here was addressed; tell one only where the words "
-                 "plainly continue its task.")
+# What a turn is told when my human sent its words as new work. Nothing here proves who chose the room's model.
+NEW_WORK_RULE = ("My human sent these words as new work. This turn answers them. Its initial model assignment came "
+                 "from the room's saved choice. No running work was addressed. Tell one only where the words plainly "
+                 "continue its task.")
 
 
 def _decision_turn_metadata(ctx: Any, chat_id: int, client_message_id: str, task_metadata: Any,

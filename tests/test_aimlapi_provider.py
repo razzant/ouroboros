@@ -292,7 +292,7 @@ def test_benchmark_exports_scrub_the_key_without_granting_it(tmp_path):
     assert _is_secret_env_key("AIMLAPI_API_KEY"), "an inherited key is stripped from the isolated env, never kept"
 
 
-# docs/architecture/07-configuration.md: a consistent standard bill prices the reply, a zero included; AI/ML
+# docs/architecture/07-saving.md: a consistent standard bill prices the reply, a zero included; AI/ML
 # API's own ``meta.usage.usd_spent`` counts only where that amount is absent or malformed, in an error body and in an
 # interrupted stream too, whose finish and later frames make one statement. The upstream it names is a separate fact.
 # All frames below are synthetic.
@@ -305,6 +305,8 @@ def _priced_body(usage_cost, meta_usage):
 @pytest.mark.parametrize("stream", [False, True], ids=["ordinary", "stream"])
 @pytest.mark.parametrize(("amounts", "spent", "cost", "invalid", "disputed"), [
     pytest.param({"cost": "broken"}, 0.0000935, 0.0000935, False, False, id="malformed-standard"),
+    pytest.param({"cost_usd": 0.002}, 0.001, 0.001, False, False, id="route-price-before-retail-alias"),
+    pytest.param({"cost_usd": 0}, "n/a", None, True, False, id="unreadable-meta-beside-alias-zero"),
     pytest.param({"cost": 0.002, "cost_basis": "byok_gateway_plus_upstream"}, None, 0.002, False, False,
                  id="wire-cannot-claim-wallet-basis"),
     pytest.param({"cost": 0}, None, 0.0, False, False, id="standard-zero"),
@@ -332,6 +334,8 @@ def test_a_standard_amount_and_the_meta_amount_settle_together(data_root, monkey
         head, body = _stream_frames(meta) if stream else (None, _ordinary_body(meta))
         body["usage"].update(amounts)
         if stream:
+            if "cost_usd" in amounts and not invalid:  # A usable route price may arrive on a different frame.
+                head["usage"] = {"cost_usd": body["usage"].pop("cost_usd")}
             return httpx.Response(200, headers={"content-type": "text/event-stream"},
                                   content=_sse(head, body, "[DONE]").encode())
         return httpx.Response(200, json=body)
@@ -772,6 +776,8 @@ def _byok(provider_share):
     ("late-text", None, None),
     ("stale-corroboration", None, None),
     ("zero-before-stop", None, None),
+    ("alias-after-starting-zero", 0.02, None),
+    ("alias-after-shadowed-meta", 0.003, None),
     ("label-only-repeat", 0.0, None),
     ("unchanged-nested-counter", 0.0, None),
     ("unchanged-metadata-counter", 0.0, None),
@@ -815,7 +821,16 @@ def test_price_evidence_does_not_move_between_frames(data_root, monkeypatch, end
         late.update(_meta(0))
 
     frames = (head, stop, late)
-    if case in ("zero-before-stop", "empty-usage-phase"):
+    if case == "alias-after-starting-zero":
+        stop.pop("meta")
+        stop["usage"]["cost_usd"] = 0.02
+        frames = (_meta(0), head, stop)
+    elif case == "alias-after-shadowed-meta":
+        # The same frame's standard zero supersedes its meta. Neither prices the later output.
+        stop.pop("meta")
+        stop["usage"]["cost_usd"] = 0.003
+        frames = ({"usage": {"cost": 0}, **_meta(0.002)}, head, stop)
+    elif case in ("zero-before-stop", "empty-usage-phase"):
         head["usage"] = stop.pop("usage")
         if case == "zero-before-stop":
             head["meta"] = stop.pop("meta")
@@ -875,8 +890,15 @@ def test_price_evidence_does_not_move_between_frames(data_root, monkeypatch, end
     ({}, {"usage": {"cost": 0.001}, "total_cost_usd": 0.002, **_meta(0.001)}, _meta(0.001), None),
     ({}, {**_byok("bad"), **_meta(0)}, _meta(0), None),
     (_meta(0), _meta("n/a"), _meta("n/a"), None),  # a zero stated before the finish is not the terminal bill
+    ({}, _meta(0.001), {"usage": {"cost_usd": 0.002}}, None),
+    (_meta(0.002), {"usage": {"cost": 0.001}}, {"usage": {"cost_usd": 0.001}}, 0.001),
+    (_meta(0.002), {"usage": {"cost": 0.001}}, {"usage": {"cost_usd": 0.002}}, None),
+    ({"usage": {**_byok(0.001)["usage"], "cost_usd": 0.0015}},
+     {"usage": {"prompt_tokens": 19, "completion_tokens": 5, "total_tokens": 24, "cost": 0.0005}, **_meta(0.002)},
+     _meta("n/a", provider=""), 0.0015),
 ], ids=["standard-amount", "standard-zero", "later-standard", "malformed-standard", "byok", "standards-disagree",
-        "one-frame-disagrees", "below-byok-fee", "zero-before-finish"])
+        "one-frame-disagrees", "below-byok-fee", "zero-before-finish", "alias-disagrees-after-finish",
+        "alias-agrees-with-standard", "alias-disagrees-with-standard", "alias-on-earlier-wallet"])
 def test_a_cut_after_the_finish_takes_a_standard_amount_before_the_meta_one(data_root, monkeypatch, early, finish,
                                                                              later, cost):
     """The wire breaks after the finish and one more frame. A usable standard amount of either, a zero included, is
@@ -940,8 +962,9 @@ def test_an_error_reply_settles_its_own_amount_only(data_root, monkeypatch, meta
     ({"usage": {"is_byok": True, "cost": 0.0005, "cost_details": {"upstream_inference_cost": "bad"}}},
      {"usd_spent": 0}, None, "nested-upstream"),
     ({"usage": {"cost": 0}}, {"usd_spent": "n/a"}, None, "nested-upstream"),
+    ({"usage": {"cost_usd": 0}, "meta": {"usage": {"usd_spent": 0.001}}}, {"usd_spent": 0}, None, "nested-upstream"),
 ], ids=["nested-amount", "outer-label-wins", "nested-zero", "outer-zero", "outer-standard-and-meta-zero",
-        "amounts-disagree", "corroborated-standard-disagrees", "below-byok-fee", "unconfirmed-zero"])
+        "amounts-disagree", "corroborated-standard-disagrees", "below-byok-fee", "unconfirmed-zero", "alias-disagrees"])
 def test_an_error_objects_meta_reconciles_with_the_body_and_keeps_the_upstream(data_root, monkeypatch, stream, outer,
                                                                               nested, cost, label):
     """A failed reply's body and its error object are two reports, read alike by the reply reader (HTTP) and the
@@ -1197,7 +1220,7 @@ def test_another_route_never_reads_an_aimlapi_meta_claim():
 
 
 def test_the_context_estimate_drops_the_reasoning_text_this_route_never_sends():
-    """Requests and replies on this route drop ``reasoning_content``, as on Z.ai and Cloud.ru
+    """Requests and replies on this route drop ``reasoning_content``, as on Cloud.ru and for unstamped Z.ai turns
     (``llm_openai_compatible``), so the context estimate does not count it either."""
     from ouroboros.reasoning_artifacts import project_wire_reasoning
 

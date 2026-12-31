@@ -49,15 +49,19 @@ exact archive backfill, and decode the same rows (their payload is delivered onc
 L3/L4 (k=1): after 40 live rooms and 10 running roots, 650 open rows, or 40 archived knowledge notes and old
 rescue snapshots, only the dialogue's page reads may grow, by B9's allowance per page (their statements by the
 lease's per transaction); L5: each turn reaches its request and nothing it does reaches the network; L6: the
-request carries the newest open row; L7 (the build's own equalities, on a window where both sizes walk Max -> Low):
-no piece or whole render of the view and no form of the request is produced twice, whole renders of the view equal the
-texts delivered (the walk builds a piece's text once per key to price it and keeps only its length), whole-request
-serializations equal the request's forms at every size, a capture reads what it shows and what is new, a chronicle
-record is parsed once. A breach in today's code is a ``TURN_GAPS`` row (tests/_turn_law.py): a
-strict xfail (non-strict for a host-dependent row) with its numbers, its remover or why it has none, and a ceiling its
-growth may not pass.
+request carries the newest open row; L7 (the build's own equalities, on a window where both sizes walk Max -> Low
+and then try the short tool list, ``start_frames``): no piece or whole render of the view and no form of the request is
+produced twice, whole renders of the view equal the two texts of each start built, and just two are built (the walk
+builds a piece's text once per key to price it and keeps only its length), whole-request serializations equal the
+request's forms at every size, a capture reads what it shows and what is new, a chronicle record is parsed once. A breach
+in today's code is a ``TURN_GAPS`` row (tests/_turn_law.py): a strict xfail (non-strict for a host-dependent row) with its
+numbers, its remover or why it has none, and a ceiling its growth may not pass.
 The first turn's census of the host's processes is the host's, not the history's: tests/test_cost_host.py. The law's second axis,
 every recurring pass against the live set rather than history, is tests/test_cost_live_set.py.
+
+The independent P checks below vary only quiet registrations. They meter individual readers
+in process, with small roots from tests/_registration_root.py. The opt-in hosted run with
+the same inputs and counters is tests._registration_stand.
 """
 
 from __future__ import annotations
@@ -288,8 +292,9 @@ def _assert_state_questions(measured, tag):
     from tests._scale_root import CURRENT
 
     expected = {"current_questions": sorted([
-        {"task_id": CURRENT[key][0], "quiz_id": CURRENT[key][1], "chat_id": 1, "native": True,
-         "quiz_state": state} for key, state in (("question", "open"), ("retained_question", "expired_terminal"))
+        {"task_id": CURRENT[key][0], "quiz_id": CURRENT[key][1], "chat_id": 1, "native": True, "question": words,
+         "quiz_state": state} for key, state, words in (("question", "open", "Which layout do you prefer?"),
+                                                        ("retained_question", "expired_terminal", "Which follow-up format?"))
     ], key=lambda row: (row["task_id"], row["quiz_id"])),
         "current_questions_complete": True, "current_questions_gaps": []}
     for k in (K_SMALL, measured["large"]):
@@ -486,27 +491,30 @@ def test_b10_each_turn_reaches_its_request_without_the_network(measured, tag):
 
 
 def test_b10_main_s_turn_carries_the_newest_open_row(measured):
-    """L6. Counts alone pass a cache that drops data: the request of Main's turn after the rows step carries
-    the newest row that step wrote to Main."""
-    needle = measured[K_SMALL]["turn_shapes"]["rows"]["main_newest"]
-    assert at_request(measured, "T:main:rows", K_SMALL)["carries"] == [needle], needle
+    """L6. Counts alone pass a cache that drops data: the request of Main's turn after the rows step carries of what that
+    step wrote my human's newest words in Main and, by its words or its address, my newest reply (``grow_rows``)."""
+    needles = measured[K_SMALL]["turn_shapes"]["rows"]["main_newest"]
+    assert at_request(measured, "T:main:rows", K_SMALL)["carries"] == needles, needles
 
 
 # ---- L7: one build does each piece of work once, and delivers what it did ------------------------
-# The equalities the build owes on the branch a live install walks (Max -> Low, a window tight for both sizes): what the
-# host rendered whole, serialized, read and parsed is what it delivered, and a piece of the view is built once per key
-# to be priced. Each stands beside a turn's own receipt
-# (``context_memory_view.work``); a breach in today's code is a ``TURN_GAPS`` row with its numbers.
+# The equalities the build owes on the longest branch a live install walks (a window tight for both sizes: Max -> Low, then
+# the same start with a shorter tool list where Low takes a telling): what the host rendered whole, serialized, read and
+# parsed is what it delivered, and a piece of the view is built once per key to be priced. Each stands beside a turn's own
+# receipt (``context_memory_view.work``); a breach in today's code is a ``TURN_GAPS`` row with its numbers.
 
 WORK_TURNS = ("T:main", "T:mainw")  # Main's first turn of the process and the next one, at both sizes
 
 
 def _build_work(measured: Dict[Any, Any], tag: str) -> Dict[int, Dict[str, int]]:
-    """Each size's build work of this turn; the laws speak of the Max -> Low branch, so a turn that kept Max is a broken precondition."""
+    """Each size's build work of this turn. The laws speak of the branch Max -> Low -> Max with the short tool list. Only a
+    start below Max tries that list (``start_frames.lighter_start``) and only one that asked for Max returns there, so
+    the two facts together prove the whole walk; a turn without them is a broken precondition."""
     views = {k: at_request(measured, tag, k)["view"] for k in (K_SMALL, measured["large"])}
     for k, view in views.items():
-        assert view["mode_switch"] == {"from": "max", "to": "low"}, (
-            f"{tag} k={k}: the build laws are about the live branch Max -> Low; this turn ran {view['mode']} "
+        assert (view["mode"], view["tool_frame"]) == ("max", "syntax"), (
+            f"{tag} k={k}: the build laws are about the branch Max -> Low -> Max with the short tool list; this turn ran "
+            f"{view['mode']} with the tool frame {view['tool_frame']!r} "
             f"(window {view['window_tokens']}, switch {view['mode_switch']}; steps {view['steps']}, "
             f"blocks {view['blocks']}, max room {view['max_room']})")
     return {k: view["work"] for k, view in views.items()}
@@ -529,10 +537,13 @@ def test_b10_a_build_never_repeats_a_view_form_or_a_request_form(measured, tag):
 
 @pytest.mark.parametrize("tag", [pytest.param(tag, marks=turn_gap("L7b", tag)) for tag in WORK_TURNS])
 def test_b10_a_build_renders_the_view_it_delivers(measured, tag):
-    """L7b. Whole renders of the view equal the texts this start delivers (a story and a room for the projection it
-    ships). The walk prices a form by its pieces: each piece's text is built once per key to take its length and is
-    dropped (``view_pieces``, L7a), and only the delivered texts are built whole (``view_renders``)."""
-    hold_work_equal("L7b", tag, _pairs(_build_work(measured, tag), "view_renders", lambda work: work.get("view_texts_kept", 0)))
+    """L7b. Whole renders of the view equal the texts the starts deliver, a story and a room each, and this branch
+    builds two starts: the ordinary one and the one with the short tool list that goes out. The walk prices a form by
+    its pieces: each piece's text is built once per key to take its length and is dropped (``view_pieces``, L7a), and
+    only the delivered texts are built whole (``view_renders``)."""
+    works = _build_work(measured, tag)
+    hold_work_equal("L7b", tag, {**_pairs(works, "view_renders", lambda work: work.get("view_texts_kept", 0)),
+                                 **_pairs(works, "view_texts_kept", lambda _work: 2 * 2)})
 
 
 @pytest.mark.parametrize("tag", [pytest.param(tag, marks=turn_gap("L7c", tag)) for tag in WORK_TURNS])
@@ -826,11 +837,13 @@ COMPANION_COUNTERS = {
     "pause_notice_replay": ("writes",),
     "post_task_synthesis_recovery": ("writes",),
     "subscription-census": ("open",),  # the engine's descriptor, read once a census file exists
+    "stay_awake": ("replace",),  # the stand's computer notes each request it is asked for
     "wal_checkpoint_look": ("child_spawn",),  # the checkpoint lane's child, once a log holds SQLite's own threshold
     "display-projections": ("replace",),  # state.json and its last-good copy, written for the marked budget
     "schedule-watch": ("replace",),  # the schedule table, written once with what one read observed
     "copy-retirement": ("writes",),  # a finished helper's copy released: the retirer's job row
     "review-copy-retirement": ("writes",),  # a checkout folder nothing names: its typed hold on the job row
+    "registration-retirement": ("statements",),  # its owner's durable result is asked before any engine
 }
 
 
@@ -1257,3 +1270,385 @@ def test_the_meter_puts_every_door_back_past_a_module_that_refuses(tmp_path, mon
     with CostMeter(tmp_path) as meter:
         tagged("read", lambda: os.stat(tmp_path))
     assert meter.snapshot("read")["counts"]["stat"] == 1
+
+
+# ---- Registrations P: independent of k and of the number of rooms with dialogue -------------------
+# For whole requests use the opt-in stand: Main's history key expansion, the
+# ingress has_projects read, full memory view and state activity/question details
+# are not exercised by these isolated reader calls.
+
+class RegistrationGrowth(Exception):
+    """Only the measured scan of the named reader may satisfy its strict xfail."""
+
+
+# Keep measuring each boundary when its scan and the corresponding debt entry go away.
+_REGISTRATION_BOUNDARIES = ("main", "dialogue", "project", "pointer", "results", "reply", "admission", "folder",
+                            "paths", "fence", "recheck", "sidebar", "reservations", "questions", "history",
+                            "memory", "bindings", "cold", "warm", "changed")
+# First consumers past shared registry machinery. Each must lose one document length.
+_REGISTRY_READS = {
+    "main": "server_routing_context._main_routing_manifest",
+    "dialogue": "server_routing_context._recent_routing_dialogue",
+    "project": "message_ingress.reopen_for_owner_message",
+    "pointer": "server_routing_context._latest_project_task_result",
+    "bindings": "projects_registry.all_task_project_bindings",
+    "reply": "work_reply._admissible",
+    "admission": "project_admission.project_scope_admission",
+    "folder": "project_admission.project_scope_admission",
+    "fence": "project_admission.project_admission_guard",
+    "sidebar": "projects_registry.list_sidebar_projects",
+    "reservations": "projects_registry.readable_rooms",
+    "questions": "main_decisions.registry",
+    "history": "room_archive.registry_reservations",
+    "memory": "memory_inventory._membership_facts",
+    "cold": "projects_registry._project_thread_lens",
+    "changed": "projects_registry._project_thread_lens",
+}
+_FOLDER_SCANS = {"paths": "project_scope_admission", "recheck": "project_admission_guard"}
+_SQL_READERS = {"main", "dialogue", "results", "sidebar", "history", "questions", "memory"}
+
+
+def _registry_consumer(stack):
+    shared = {"read_document", "_registry_snapshot", "display_registry_snapshot", "_strict_admission_snapshot",
+              "_load", "_registry_projects_snapshot", "list_reserved_projects", "list_projects", "reserved_rooms",
+              "reserved_project_for_chat", "reserved_project_chat_ids", "get_reserved_project", "get_project",
+              "by_ids", "by_chats"}
+    return next((".".join(name.split(".")[-2:]) for name in stack.split(" <- ")
+                 if name.rsplit(".", 1)[-1] not in shared), "unknown")
+
+
+def _registration_sample(root, size, axis):
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from ouroboros import dialogue_store, memory_inventory, project_admission, project_facts, projects_registry as registry
+    from ouroboros import server_routing_context as routing, store, task_store, work_reply
+    from ouroboros.gateway.history import _make_thread_filter, _project_history_context
+    from ouroboros.gateway.main_decisions import main_decisions_snapshot
+    from supervisor.message_ingress import reopen_for_owner_message
+    from tests import _registration_root as p
+    from tests._cost_meter import caller
+
+    manifest, chats = p.seed(root, size, axis)
+    target, old = p.project_chat_id(p.TARGET), p.project_chat_id(p.WAITING)
+    ctx = SimpleNamespace(DRIVE_ROOT=root)
+    inbound = dict(chat_id=target, direction="in", source="web", user_id=1)
+
+    class Meter(CostMeter):
+        def add(self, kind, amount=1, **kwargs):
+            tag = super().add(kind, amount, **kwargs)
+            if kind == "json_chars" and amount == manifest["registry_chars"]:
+                super().add("registry:" + _registry_consumer(caller(12)), amount)
+            return tag
+
+    def split(tag, read):
+        return lambda *a, **kw: tagged(tag, lambda: read(*a, **kw))
+
+    resolve = project_facts._normalized_workspace
+
+    def counted(path):
+        meter.add("resolutions")
+        return resolve(path)
+
+    def recheck():
+        with project_admission.project_admission_guard(root, folder) as current:
+            assert current["id"] == p.ADMIT and current["working_dir"] == path
+
+    def history():
+        # Project page candidate selection. Main's extra Telegram probes are
+        # measured separately in tests._registration_stand (main_history).
+        from ouroboros.gateway.history_paging import room_lens
+
+        reserved, refs, bindings, rooms, complete = _project_history_context(root, target, strict=True)
+        assert complete and reserved == chats and 1 not in reserved
+        shown = _make_thread_filter(target, reserved, refs, rooms)
+        lens = room_lens(root, target, reserved, refs, bindings, strict=True)["chat"]
+        rows = [entry.row for entry in dialogue_store.probe_rows(root, "chat", lens.keys, seqs=lens.seqs, limit=20)]
+        assert [r["text"] for r in rows if shown(r["chat_id"], r)] == [p.MARKERS[target]]
+
+    # Prime process-wide model choices before the first sidebar measurement.
+    registry.projects_summary(root, limit=1)
+    store.close_connections_under(root)
+    try:
+        with Meter(root) as meter:
+            def name():
+                return registry.project_thread_name(root, old)
+
+            assert tagged("cold", name) == tagged("warm", name) == p.OLD_NAME
+            with patch.object(routing, "_recent_routing_dialogue", split("dialogue", routing._recent_routing_dialogue)):
+                main = tagged("main", lambda: routing._main_routing_manifest(ctx, routing.RootSnapshot()))
+            assert [row["project_id"] for row in main["projects"]] == list(reversed(p._RECENT))[:40]
+            assert main["omissions"]["projects"] == size - 40
+            assert [row["client_message_id"] for row in main["recent_canonical_dialogue"]] == list(p.CLIENT_IDS.values())
+            with patch.object(task_store, "newest_root_ids", wraps=task_store.newest_root_ids) as fallback:
+                latest = tagged("pointer", lambda: routing._latest_project_task_result(ctx, p.WAITING))
+                fallback.assert_not_called()
+            assert (latest["project_id"], latest["task_id"], latest["result"]) == (p.WAITING, p.ASKER, "Filed")
+            assert not meter.snapshot("pointer")["counts"].get("writes")
+            room = tagged("results", lambda: routing._project_routing_manifest(ctx, p.WAITING, routing.RootSnapshot()))
+            assert [row["task_id"] for row in room["final_results"]] == [p.ASKER]
+            tagged("project", lambda: reopen_for_owner_message(root, inbound))
+            assert tagged("reply", lambda: work_reply._admissible(ctx, target, {}, {})) is True
+            basis = tagged("admission", lambda: project_admission.project_scope_admission(root, project_id=p.ADMIT))
+            assert basis["project"]["id"] == p.ADMIT and basis["project"]["chat_id"] == p.project_chat_id(p.ADMIT)
+            path = str(root.parent / "folders" / p.ADMIT)
+
+            def unit():
+                # Price realpath at this depth independently of the normalizer under test.
+                meter.add("resolutions")
+                (root.parent / "folders" / "absent").resolve(strict=False)
+
+            tagged("unit", unit)
+            owners = project_admission._folder_owners
+            with patch.object(project_facts, "_normalized_workspace", counted):
+                with patch.object(project_admission, "_folder_owners", split("paths", owners)):
+                    folder = tagged("folder", lambda: project_admission.project_scope_admission(root, workspace_root=path))
+                with patch.object(project_admission, "_folder_owners", split("recheck", owners)):
+                    tagged("fence", recheck)
+            assert folder["project"] == basis["project"]
+            assert [claim[0] for claim in folder["workspace_claims"]["owners"]] == [p.ADMIT]
+            assert tagged("reservations", lambda: registry.readable_rooms(root)) == chats
+            tagged("history", history)
+            p.check_memory(tagged("memory", lambda: memory_inventory.open_rows_by_room(root)))
+            placement = dict(project_id=p.WAITING, chat_id=old)
+            bindings = registry.all_task_project_bindings(root, strict=True)
+            assert bindings == {p.ASKER: dict(placement, project_name=p.OLD_NAME)}
+            p.check_question(main_decisions_snapshot(root, [], bindings), p.OLD_NAME)
+            renamed = registry.update_project(root, p.WAITING, name=p.NEW_NAME)
+            assert renamed.get("closed", {}).get("by") == "owner", renamed
+            assert tagged("changed", name) == p.NEW_NAME
+            bindings = tagged("bindings", lambda: registry.all_task_project_bindings(root, strict=True))
+            assert bindings == {p.ASKER: dict(placement, project_name=p.NEW_NAME)}
+            p.check_question(tagged("questions", lambda: main_decisions_snapshot(root, [], bindings)), p.NEW_NAME)
+
+            def sidebar():
+                rows = registry.list_sidebar_projects(root, require_readable=True)
+                return registry.projects_summary(root, include_pinned=True, sidebar_rows=rows, by_message=True, keep={old})
+
+            visible = tagged("sidebar", sidebar)
+            assert [row["id"] for row in visible] == [*list(reversed(p._RECENT))[:50], p.WAITING]
+            assert visible[-1].get("closed") == renamed["closed"] and visible[-1]["name"] == p.NEW_NAME, visible[-1]
+            counts = {tag: meter.snapshot(tag)["counts"] for tag in (*_REGISTRATION_BOUNDARIES, "unit")}
+        # A real owner row at the same door must also reopen a closed room.
+        reopen_for_owner_message(root, dict(inbound, chat_id=old))
+        reopened = registry.get_project(root, p.WAITING, strict=True, dialogue_facts=False)
+        assert "closed" not in reopened and reopened["closures"] == 1
+    finally:
+        store.close_connections_under(root)
+    print("REGISTRATION_COST " + json.dumps({"manifest": manifest, "counts": counts}, sort_keys=True))
+    return manifest, counts
+
+
+@pytest.fixture(scope="module")
+def registration_samples(tmp_path_factory):
+    from functools import lru_cache
+    from traceback import format_exc
+    from tests._registration_root import BASE
+
+    @lru_cache(None)
+    def build(axis):
+        try:
+            return _registration_sample(tmp_path_factory.mktemp("registration") / "data",
+                                        BASE if axis == "base" else BASE * 8, "open" if axis == "base" else axis), ""
+        except Exception:
+            return None, format_exc()
+
+    def sample(axis):
+        result, error = build(axis)
+        if error:
+            pytest.fail(error, pytrace=False)
+        return result
+
+    return sample
+
+
+def _registration_law(before, after, tag):
+    (small, left), (large, right) = before, after
+    a, b = left[tag], right[tag]
+    assert large["size"] > small["size"]
+    for counts in (a, b):
+        assert counts and bool(counts.get("json_chars")) == bool(counts.get("json_loads")), (tag, counts)
+        if tag in _SQL_READERS or counts.get("statements"):
+            assert all(counts.get(k, 0) > 0 for k in ("statements", "vm_steps", "rows_crossed")), (tag, counts)
+        elif tag == "warm":
+            assert counts.get("stat:root", 0) > 0
+        elif tag in ("paths", "recheck"):
+            assert counts.get("resolutions", 0) > 0
+        else:
+            assert counts.get("read_bytes", 0) or counts.get("stat:root", 0), (tag, counts)
+    keys = (a.keys() | b.keys()) - {"vm_steps"}
+    ratio = large["size"] / small["size"]
+    breaches = contract_breaches(a, b, ratio, keys)
+    assert not b.keys() - a.keys(), (tag, b.keys() - a.keys())
+    if not breaches:
+        return  # a repair with real work is a strict XPASS until its marker goes
+    growth = {key: b.get(key, 0) - a.get(key, 0) for key in breaches}
+    if tag in _FOLDER_SCANS:
+        assert left["unit"] == right["unit"] and left["unit"]["resolutions"] == 1
+        expected = {k: v * (large["size"] - small["size"]) for k, v in left["unit"].items()}
+    else:
+        assert tag in _REGISTRY_READS, (tag, growth)
+        size = large["registry_bytes"] - small["registry_bytes"]
+        chars = large["registry_chars"] - small["registry_chars"]
+        reader = "registry:" + _REGISTRY_READS[tag]
+        assert a.get(reader) == small["registry_chars"] and b.get(reader) == large["registry_chars"], (tag, a, b)
+        expected = {"read_bytes": size, "read_bytes:root": size, reader: chars}
+        # The attributed decode must match exactly. Other JSON includes live timestamp digits.
+        assert abs(growth.get("json_chars", 0) - chars) <= GAP_JITTER["json_chars"], (tag, growth)
+        del growth["json_chars"]
+    assert growth == expected, (tag, growth, expected)
+    raise RegistrationGrowth(tag, breaches)
+
+
+def _registration_case(tag):
+    if tag in _REGISTRY_READS:
+        reason = f"{_REGISTRY_READS[tag]} decodes one whole registry"
+    elif tag in _FOLDER_SCANS:
+        reason = f"{_FOLDER_SCANS[tag]} calls _folder_owners to resolve every active folder"
+    else:
+        return tag
+    return pytest.param(tag, marks=pytest.mark.xfail(strict=True, raises=RegistrationGrowth, reason=reason))
+
+
+@pytest.mark.parametrize("axis", ["open", "closed"])
+@pytest.mark.parametrize("tag", [_registration_case(tag) for tag in _REGISTRATION_BOUNDARIES])
+def test_registration_growth_by_reader(registration_samples, axis, tag):
+    _registration_law(registration_samples("base"), registration_samples(axis), tag)
+
+
+def test_registration_scan_controls(tmp_path, monkeypatch):
+    """One indexed SELECT could replace a scan. One unindexed SELECT or one more decode cannot."""
+    from tests._registration_root import BASE
+
+    def sample(n):
+        root = tmp_path / str(n)
+        db = _rooms(root, n)
+        path = root / "rooms.json"
+        path.write_text(json.dumps(["old", *(["x" * 40] * n)]), encoding="utf-8")
+
+        def sql(predicate):
+            with contextlib.closing(sqlite3.connect(db)) as conn:
+                conn.row_factory = sqlite3.Row
+                assert len(conn.execute(f"SELECT body FROM rows WHERE {predicate} = 7").fetchall()) == 5
+
+        def scan():
+            raw = path.read_text(encoding="utf-8")
+            assert json.loads(raw)[0] == "old"
+            tagged("extra", lambda: json.loads(raw))
+
+        with CostMeter(root) as meter:
+            tagged("index", lambda: sql("room"))
+            tagged("scan", lambda: sql("room + 0"))
+            tagged("json", scan)
+        counts = {t: meter.snapshot(t)["counts"] for t in ("index", "scan", "json", "extra")}
+        for tag in ("index", "scan"):
+            assert counts[tag]["statements"] == 1 and counts[tag]["rows_crossed"] == 5
+        length = path.stat().st_size
+        assert counts["json"]["read_bytes"] == length == counts["extra"]["json_chars"]
+        return dict(size=n, registry_chars=length, registry_bytes=length), counts
+
+    (small, a), (large, b) = sample(BASE), sample(BASE * 8)
+
+    def compare(left, right, tag="admission"):
+        _registration_law((small, {tag: left}), (large, {tag: right}), tag)
+
+    compare(a["index"], b["index"])  # a healthy replacement for an attributed JSON scan
+    compare({"stat:root": 1}, {"stat:root": 1})  # an unchanged source can be checked without decoding
+    with pytest.raises(AssertionError, match="vm_steps"):
+        compare(a["scan"], b["scan"])
+    with pytest.raises(AssertionError, match="json_chars"):
+        compare(a["json"], b["json"], "control")
+    for broken in ({}, dict(b["index"], rows_crossed=0), dict(b["index"], unexpected=1)):
+        with pytest.raises(AssertionError):
+            compare(a["index"], broken)
+
+    monkeypatch.setitem(_REGISTRY_READS, "admission", "test.reader")
+
+    def bill(sample, factor=1, owner="test.reader"):
+        amount = int(sample["json"]["json_chars"] * factor)
+        return {**sample["json"], "registry:" + owner: amount, "read_bytes": amount,
+                "read_bytes:root": amount, "json_chars": amount}
+
+    with pytest.raises(RegistrationGrowth):
+        compare(bill(a), bill(b))
+    # A partial saving forces the debt down in the same change. Restoring the old
+    # slope, or moving the same scan to another reader, then fails too.
+    for factor in (0.5, 2):
+        with pytest.raises(AssertionError):
+            compare(bill(a, factor), bill(b, factor))
+    with pytest.raises(AssertionError):
+        compare(bill(a, owner="other"), bill(b, owner="other"))
+    # Even one more decode from the same buffer, without another file read.
+    def extra(sample):
+        counts = bill(sample)
+        counts["json_chars"] += sample["extra"]["json_chars"]
+        counts["json_loads"] += 1
+        return counts
+
+    with pytest.raises(AssertionError, match="json_chars"):
+        compare(extra(a), extra(b))
+
+
+def test_registration_extra_stat_per_folder(tmp_path, monkeypatch):
+    from ouroboros import project_facts
+    from tests._registration_root import BASE
+
+    resolve = project_facts._normalized_workspace
+
+    def noisy(path):
+        os.stat(tmp_path)
+        return resolve(path)
+
+    monkeypatch.setattr(project_facts, "_normalized_workspace", noisy)
+    small, large = (_registration_sample(tmp_path / str(n) / "data", n, "open")
+                    for n in (BASE, BASE + COUNT_JITTER + 1))
+    for tag in _FOLDER_SCANS:
+        with pytest.raises(AssertionError, match="stat"):
+            _registration_law(small, large, tag)
+
+
+def test_registration_timing_without_resource(monkeypatch):
+    monkeypatch.setitem(sys.modules, "resource", None)
+    from tests._registration_stand import _timing
+
+    assert _timing((0, 0))["peak_rss_bytes"] is None
+
+
+def test_registration_request_needs_spoken_words():
+    from tests import _registration_root as p, _registration_stand as stand
+
+    text = "IncomingTurn"
+
+    def check(missing):
+        runtime = dict(project_room={"project_id": p.TARGET}, project_routing_manifest={"active_roots": []},
+                       client_message_id=missing, task_authority_origin={"text": text})
+        rows = [f"[row] {marker}" for marker in p.MARKERS.values() if marker != missing]
+        messages = [{"role": "system", "content": "\n".join([*rows, "## Runtime context", json.dumps(runtime)])},
+                    {"role": "user", "content": "" if missing == text else text}]
+        stand._check_request(messages, "project", text, p.BASE)
+
+    check(None)
+    for missing in (text, p.MARKERS[1]):
+        with pytest.raises(AssertionError, match=missing):
+            check(missing)
+
+
+def test_registration_loss_and_collision(tmp_path):
+    from ouroboros.memory_inventory import row_meta
+    from tests import _registration_root as p
+
+    chats = set()
+    reserved = {p.project_chat_id(f"quiet-{len(p._RECENT):08d}")}
+    rows, skipped = p._rows({}, p.BASE + 1, "closed", chats, reserved, tmp_path)
+    assert skipped == 1 and len(rows) == len(chats) == p.BASE + 1 and chats.isdisjoint(reserved)
+    with pytest.raises(AssertionError, match=p.MARKERS[1]):
+        p.check_memory({})
+    rooms = {str(chat): [({}, row_meta(dict(direction="in", chat_id=chat, text=marker)), pos)]
+             for pos, (chat, marker) in enumerate(p.MARKERS.items())}
+    p.check_memory(rooms)
+    target = p.project_chat_id(p.TARGET)
+    rooms["1"].extend(rooms[str(target)])
+    with pytest.raises(AssertionError, match=p.MARKERS[target]):
+        p.check_memory(rooms)
+    with pytest.raises(AssertionError):
+        p.check_question(dict(current_questions_complete=True, current_questions_gaps=[], current_questions=[]), p.OLD_NAME)

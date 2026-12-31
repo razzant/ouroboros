@@ -18,9 +18,9 @@ The split has three parts:
    returns it, and a caller that deliberately saves what it loaded persists it.
    That is the owner's escape hatch and stays available.
 3. **...except for the keys that are disk-authored, where silence stays silence.**
-   `_DISK_AUTHORED_SETTINGS` (the two context-mode keys, both safety levels, checker, owner rules and the
-   desktop keep-running consent) and `ENDPOINT_AUTHORED_SETTINGS` (the install-time
-   facts) are ratchet, consent or provenance surfaces: an environment value there is
+   `_DISK_AUTHORED_SETTINGS` (the two context-mode keys, both safety levels, checker, owner rules, the
+   desktop keep-running consent and the sum for each month) and `ENDPOINT_AUTHORED_SETTINGS` (the install-time
+   facts) are ratchet, consent, money or provenance surfaces: an environment value there is
    not an owner decision, so it is neither
    read into the document nor projected back out of one the file does not carry.
    `_settings_file_value` reads DISK ONLY for the same reason — a ratchet whose
@@ -129,6 +129,7 @@ def test_a_stored_value_wins_over_the_environment_for_an_ordinary_key(
     ("OUROBOROS_CONTEXT_MODE", "nano"),
     ("OUROBOROS_CONTEXT_MODE_AUTO_LOW", "false"),
     ("OUROBOROS_SAFETY_MODE", "off"),
+    ("OUROBOROS_MONTHLY_BUDGET_USD", "5"),
 ])
 def test_a_disk_authored_key_is_never_read_out_of_the_environment(
         isolated_settings, monkeypatch, key, env_value):
@@ -247,16 +248,23 @@ def test_the_exemption_sets_are_exactly_the_declared_ones():
         "OUROBOROS_CONSCIOUSNESS_SAFETY_MODE", "OUROBOROS_SAFETY_OWNER_RULES",
         "OUROBOROS_MODEL_SAFETY", "OUROBOROS_MODEL_SAFETY_RECHECK",
         "OUROBOROS_MODEL_SAFETY_RECHECK_ACCOUNT", "OUROBOROS_MODEL_SAFETY_RECHECK_PROCESSING",
-        "OUROBOROS_DESKTOP_KEEP_RUNNING")
+        "OUROBOROS_DESKTOP_KEEP_RUNNING", "OUROBOROS_MONTHLY_BUDGET_USD")
+    # The gates read a month from the file alone, so no child inherits a limit that none of its gates would keep.
+    assert "OUROBOROS_MONTHLY_BUDGET_USD" in cfg.SETTINGS_KEYS_NOT_EXPORTED_TO_ENV
     assert cfg.ENDPOINT_AUTHORED_SETTINGS == frozenset(
         {"OUROBOROS_SUBSCRIPTION_PRESET_VERSION", "OUROBOROS_SUBAGENT_PRESET_RECEIPT",
          "OUROBOROS_ONBOARDING_COMPLETED_AT", "OUROBOROS_ONBOARDING_ATTEMPT_ID",
-         "OUROBOROS_ONBOARDING_CONSCIOUSNESS",
+         "OUROBOROS_ONBOARDING_CONSCIOUSNESS", "OUROBOROS_ONBOARDING_SURFACE",
          "OUROBOROS_ONBOARDING_RESET_STARTERS",
-         # The Main chat's own model and tier for new work: the composer's two writers alone, never a generic save.
+         # The Main chat's choice and tier belong to the composer writers; the routing profile has its own writer.
          "OUROBOROS_MAIN_CHAT_MODEL", "OUROBOROS_MAIN_CHAT_PROCESSING",
+         "OUROBOROS_MAIN_CHAT_RULES", "OUROBOROS_MODEL_ROUTING",
          # Each trusted engine's silent period, bound to the subject trusted then: its own endpoint alone.
-         "OUROBOROS_ENGINE_SILENT_PERIODS"})
+         "OUROBOROS_ENGINE_SILENT_PERIODS",
+         # The skill searches the owner confirmed: a save records its confirmation, a posted value is ignored.
+         "OUROBOROS_WEBSEARCH_APPROVAL",
+         # What the save of a monthly sum writes beside it: its zone, since when it rules, its last raise.
+         "OUROBOROS_BUDGET_TIMEZONE", "OUROBOROS_MONTHLY_BUDGET_SINCE", "OUROBOROS_MONTHLY_BUDGET_RAISED_AT"})
     # One writer each, named in a generic save's `ignored_keys`. The language is an ordinary runtime setting
     # otherwise, exported to the environment like the rest; the silent periods stay disk-only (the set above).
     assert cfg.ENDPOINT_WRITTEN_SETTINGS == frozenset({"OUROBOROS_UI_LANGUAGE", "OUROBOROS_ENGINE_SILENT_PERIODS"})

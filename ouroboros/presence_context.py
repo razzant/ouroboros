@@ -111,21 +111,29 @@ def _previous_turn_line(previous: Mapping[str, Any]) -> str:
                 f"; its record: {json.dumps(record, ensure_ascii=False)}." if record else ".")
         elif status in {"failed", "cancelled", "rejected_duplicate"}:
             work = f" Its deferred work (task {ref}) ended {status}."
+        elif status == "unknown":  # ``promotion_intent.start_held``
+            work = f" Whether its deferred work (task {ref}) started is unknown; nothing starts it again by itself."
         elif status == "absent":
             work = f" Its deferred work (task {ref}) has no task row."
         else:
             work = f" Work continues as task {ref} (status {status})."
+    if previous.get("continuing") and previous.get("returned"):  # a restart cut it and brought it back
+        return (f"Previous turn in this conversation (task {previous.get('task_id')}, stopped {finished}) was cut by the "
+                f"application's restart before its end; its confirmed acts here so far: {' / '.join(said) or 'none'} "
+                f"(a send no receipt confirmed may still have landed).{work} "
+                "It is back as the same turn, is still the responsible author and may reply; do not redo its work.")
     if previous.get("continuing"):
         return (f"Previous turn in this conversation (task {previous.get('task_id')}, yielded {finished}) left the "
-                f"conversation while its result awaits review, outcome so far {previous.get('outcome')}: {body}.{work} "
-                "It is still the responsible author and may reply again after its review.")
+                f"conversation while its work waits (a review, an answer or a Resume), outcome so far "
+                f"{previous.get('outcome')}: {body}.{work} "
+                "It is still the responsible author and may reply again when that wait ends.")
     if previous.get("author_status") in _HELD_AUTHOR:  # the queue keeps its saved work (``continuation_status``)
         return (f"Previous turn in this conversation (task {previous.get('task_id')}, yielded {finished}) left the "
                 f"conversation with its work saved, outcome so far {previous.get('outcome')}: {body}.{work} "
                 + _HELD_AUTHOR[previous["author_status"]])
     if previous.get("author_status"):
         return (f"Previous turn in this conversation (task {previous.get('task_id')}, yielded {finished}) left the "
-                f"conversation while its result awaited review, outcome so far {previous.get('outcome')}: {body}.{work} "
+                f"conversation while its work waited, outcome so far {previous.get('outcome')}: {body}.{work} "
                 f"Its author is no longer live (task status {previous['author_status']}) and will not reply by itself; "
                 "nothing restarts it automatically.")
     return (f"Previous turn in this conversation (task {previous.get('task_id')}, finished {finished}, "
@@ -151,6 +159,7 @@ def _own_promises_section(drive_root: Path, value: Mapping[str, Any], binding: s
     ``manage_schedules`` read and its withdrawal also apply. An unreadable table is said, never empty.
     """
     from ouroboros.dialogue_provenance import presence_relation_metadata
+    from ouroboros.schedule_contract import NO_END
     from supervisor.followup_policy import observed_store
     from supervisor.queue_schedules import load_schedule_store, presence_promise_store, schedule_tool_projection
     from supervisor.schedule_view import schedule_lifecycle_status
@@ -183,7 +192,8 @@ def _own_promises_section(drive_root: Path, value: Mapping[str, Any], binding: s
             when = f"watch {json.dumps(facts, ensure_ascii=False)}"
         else:
             when = (f"once at {trigger.get('run_at')}" if trigger.get("type") == "once"
-                    else f"cron {trigger.get('expr')} ({row.get('timezone') or 'local time'})")
+                    else f"cron {trigger.get('expr')} ({row.get('timezone') or 'local time'}), "
+                         + ("no end" if row.get("until") == NO_END else f"until {row.get('until')}"))
         waiting = row.get("waiting") or {}
         state = f"waiting: {waiting.get('reason')} since {waiting.get('since')}" if waiting.get("reason") else row["status"]
         lines.append(f"- {row['id']} [{state}; {when}" + (f"; next {row['next_run_at']}" if row.get("next_run_at") else "")
@@ -253,7 +263,7 @@ def _started_work_section(drive_root: Path, value: Mapping[str, Any], task_id: s
         "result row leads). Being listed says nothing about whether its result reached anyone. Where your "
         "tools include them, get_task_result(task_id, presence_scope=\"own_binding\") reads one exactly, "
         "tell_task gives it new facts as this task's own message, and presence_cancel_work requests its "
-        "cancellation. Work of other places and the owner's other tasks are not addressable from here.\n\n"
+        "cancellation. Other running work takes your notes too, but is not cancelled from here.\n\n"
         + "\n".join(lines)
     )
 
@@ -473,21 +483,6 @@ def build_presence_context_section(drive_root: Path, value: Any, task_id: str = 
         parts.append("## Previous turn (host-authored facts)\n\n" + _previous_turn_line(previous))
     if continuing := _continuing_section(value):
         parts.append(continuing)
-    attempt = value.get("previous_attempt")
-    if isinstance(attempt, Mapping):
-        delivered = attempt.get("delivered")
-        if not isinstance(delivered, list):
-            detail = "whether it already sent anything is unknown (no delivery receipts are readable for that attempt)"
-        else:
-            uncertain = int(attempt.get("uncertain_count") or 0)
-            detail = f"it had already delivered {'at least ' if uncertain else ''}{attempt.get('delivered_count')} message(s)" + (
-                ": " + " / ".join(json.dumps(str(text), ensure_ascii=False) for text in delivered) if delivered else "") + (
-                f"; {uncertain} more part(s) may have landed (the provider never confirmed them)" if uncertain else "")
-        parts.append(
-            "## Previous attempt of this same event (host-authored facts)\n\n"
-            f"The host lost an earlier attempt of this event before it finished; {detail}. "
-            "Do not resend what was already delivered."
-        )
     try:
         own_work = _own_work_section(root, value, task_id)
     except Exception:
@@ -538,8 +533,8 @@ def _continuing_section(value: Mapping[str, Any]) -> str:
     if not continuing:
         return ""
     return ("## Continuing turns in this conversation (host-authored facts)\n\n"
-            "These earlier turns yielded the conversation while their results await review or their saved work "
-            "waits. A running one stays responsible for its own result and may still reply; a saved one is kept by "
+            "These earlier turns yielded the conversation while their work waits (a review, an answer or a Resume). "
+            "A running one stays responsible for its own result and may still reply; a saved one is kept by "
             "the queue and continues only on the owner's Resume or the queue's return, then may still reply "
             "(custody_unknown: that custody cannot be read now, not lost); any other status means its author is "
             "no longer live and nothing restarts it. get_task_result reads one where your tools include it.\n\n"
@@ -738,13 +733,14 @@ def _thread_snapshot(focus: Mapping[str, Any], event: Mapping[str, Any]) -> str:
     return "\n".join([f"The thread as the connector captured it ({len(messages)} message(s){coverage}{observed}):", *lines])
 
 
-def focus_metadata(admission: Any, event: Any, task_id: str, chat_id: int, drive_root: Any = None) -> dict:
+def focus_metadata(admission: Any, event: Any, task_id: str, chat_id: int, drive_root: Any = None, *,
+                   speakers: bool = True) -> dict:
     """The focus's host facts at admission; ``actor.owner_confirmed`` is what the admission saw, from the accounts
     its connector account confirms (``places.place_owner_accounts``), and readers that decide later read it again
     (``focus_owner_now``). ``actor.kind`` is ``ouroboros`` (with ``link_id``, ``install_id`` and ``link_facts``, the
     link's facts as this admission read them) only for my human's linked Ouroboros writing through its own link: the
     mind's frame and Safety read that writer from here (``peer_letters.letter_evidence``), never from a connector's
-    own description of an actor."""
+    own description of an actor. ``speakers=False`` omits the speaker's pages, which only a run's frame reads."""
     from copy import deepcopy
     from ouroboros.consciousness_authority import FOCUS_ROUTE_FIELDS, FOCUS_TRANSPORT_KEY
     from ouroboros.config import get_consciousness_autonomy, runtime_setting
@@ -752,6 +748,7 @@ def focus_metadata(admission: Any, event: Any, task_id: str, chat_id: int, drive
     from ouroboros.presence_runner import presence_event_identity
     from ouroboros.places import (PlaceError, is_owner_account, observed_facts, owner_author, place_owner_accounts,
                                   place_model_route, wake_matches, writes_as_owner)
+    from ouroboros.telegram_owner_bot import owner_account_anywhere
     place = admission.place
     try:
         accounts = place_owner_accounts(drive_root) if drive_root is not None else {}
@@ -794,14 +791,16 @@ def focus_metadata(admission: Any, event: Any, task_id: str, chat_id: int, drive
                             "is_bot": "from_bot" in facts,
                             **({"kind": "ouroboros", "link_id": place.conversation_id, "install_id": place.account_id,
                                 **({"link_facts": link_facts} if link_facts else {})} if linked else {}),
-                            **speaker_pages(drive_root, event.provider, event.account_id, actor,
-                                            unverified=event.actor.get("authenticated") is False)},
+                            **(speaker_pages(drive_root, event.provider, event.account_id, actor,
+                                             unverified=event.actor.get("authenticated") is False) if speakers else {})},
                   "matched_wakes": matched, **({"matched_labels": named} if named else {}),
                   # Display provenance every inheritor of this focus keeps, never the allowance or any authority: the
                   # words of its matched kinds, and that the Host routed it (several works read its conversation).
                   **({"routed": True} if allowance.get("route") is True else {})},
         FOCUS_TRANSPORT_KEY: {key: getattr(event, key) for key in FOCUS_ROUTE_FIELDS},
         "focus_allowance": allowance,
+        # For the connector's own tools in this very turn: no frame, Safety check or later work reads it.
+        "speaker_owner_account": owner_account_anywhere(drive_root, event.provider, actor) if drive_root is not None else None,
     }
     remaining = allowance.get("remaining_usd")
     if remaining is not None and float(remaining) > 0:
@@ -906,10 +905,7 @@ def frame_focus_content(task: Mapping[str, Any], content: Any) -> Any:
     allowance = metadata.get("focus_allowance") or {}
     matched = set(focus.get("matched_wakes") or [])
     state = str(place.get("state") or "unknown")
-    try:
-        work = str(metadata.get("focus_work_here") or "")
-    except Exception:
-        work = "Work listing unavailable; use recent_tasks."
+    work = str(metadata.get("focus_work_here") or "")
     previous = presence.get("previous_turn")
     if isinstance(previous, Mapping):
         work = _previous_turn_line(previous) + ("\n" + work if work else "")

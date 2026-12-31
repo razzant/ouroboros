@@ -14,6 +14,7 @@ from pathlib import Path
 
 import pytest
 
+from devtools.benchmarks.common import run_profile
 from devtools.benchmarks.common.model_slots import pin_single_model
 from devtools.benchmarks.osworld import run_cu_bridge_agent as rcb
 from devtools.benchmarks.osworld import (
@@ -23,14 +24,15 @@ from devtools.benchmarks.osworld import (
     cu_bridge_tool_policy,
 )
 from ouroboros.extension_loader import extension_surface_name
+from tests._benchmark_servers import state_of
 
 
 _CU_ACTOR_MODEL = "openai/gpt-5.5"
 
 
 def _cu_actor_settings():
-    settings = {"OUROBOROS_TASK_REVIEW_MODE": "required"}  # the benchmark's own declared mode (#1731, O4)
-    pin_single_model(_CU_ACTOR_MODEL, target=settings)
+    settings = {"OUROBOROS_TASK_REVIEW_MODE": "required", "OUROBOROS_SAFETY_MODE": "light"}
+    pin_single_model(_CU_ACTOR_MODEL, review_delivery="packet", target=settings)  # as the committed template
     return settings
 
 
@@ -953,8 +955,10 @@ def test_cu_bridge_marks_the_score_before_it_projects_the_result_anywhere():
     assert "claim_scored = True" in src
 
 
-def _cu_bridge_stubs(monkeypatch, tmp_path, *, reward=1.0):
-    """Fakes just deep enough to drive `run_cu_bridge_agent.main()` end to end, no VM."""
+def _cu_bridge_stubs(monkeypatch, tmp_path, *, reward=1.0, served=None):
+    """Fakes just deep enough to drive `run_cu_bridge_agent.main()` end to end, no VM.
+
+    `served` changes what the lane's server answers over the settings file it was started on."""
     import types
 
     from devtools.benchmarks.osworld import run_cu_bridge_agent as rcb
@@ -994,9 +998,17 @@ def _cu_bridge_stubs(monkeypatch, tmp_path, *, reward=1.0):
     monkeypatch.setattr(rcb, "_enable_skill", lambda repo, data: {"skill": "seeded"})
     monkeypatch.setattr(rcb, "_publish_target", lambda data, target: tmp_path / "state_target.txt")
     monkeypatch.setattr(rcb, "_collect_budget_counters", lambda *a, **k: {})
+    settings = {**run_profile.expected_view(_cu_actor_settings()), **(served or {})}
+    answers = {"/api/health": {"runtime_version": "6.76.0"}, "/api/settings": settings,
+               "/api/state": state_of(settings)}
+    # The profile observation keeps its own comparison; only its GET and the port's owner are faked.
+    monkeypatch.setattr(run_profile, "_get", lambda _url, path, _timeout: dict(answers[path]))
+    monkeypatch.setattr("ouroboros.server_process.serves_data_root",
+                        lambda _url, root: Path(root).resolve() == (tmp_path / "data").resolve())
+
     def _api(url, method, path, body=None, timeout=60):
         if method == "GET" and path == "/api/settings":
-            return _cu_actor_settings()
+            return dict(settings)
         if method == "POST" and path == "/api/tasks":
             return {"task_id": "t1"}
         return {"status": "completed", "final_answer": "done"}
@@ -1066,6 +1078,35 @@ def test_target_actor_is_durable_before_claim_and_survives_claim_crash(
     final = _attempt_manifests(results / "chrome" / "abc")[0]
     assert final["extra"]["outcome"] == "adapter_error"
     assert final["harness"]["target_runtime_actor"]["review_pool"]
+
+
+@pytest.mark.parametrize("served, data_dir, refused", [
+    ({"OUROBOROS_TOOL_TIMEOUT_SEC": 7, "OUROBOROS_SAFETY_MODE": "full"}, "data", ["OUROBOROS_SAFETY_MODE"]),
+    ({}, "neighbour", ["another_data_root"]),
+    ({"OUROBOROS_MAX_ROUNDS": 7}, "data", []),  # the launcher rewrites the cap itself: reported, not refused
+])
+def test_the_bridge_claims_nothing_on_a_server_that_serves_another_profile(
+        tmp_path, monkeypatch, capsys, served, data_dir, refused):
+    """Its own data root and the values its settings file names, read before the claim and the VM."""
+    claims = tmp_path / "claims"
+    rcb, _env = _cu_bridge_stubs(monkeypatch, tmp_path, served=served)
+    argv, results = _cu_bridge_argv(tmp_path, claims)
+    argv[argv.index("--data-dir") + 1] = str(tmp_path / data_dir)
+    monkeypatch.setattr(sys, "argv", argv)
+
+    assert rcb.main() == (2 if refused else 0)
+    [manifest] = _attempt_manifests(results / "chrome" / "abc")
+    seen = manifest["extra"]["server_observation"]
+    assert seen["refuse"] == refused and seen["not_compared"] == ["OUROBOROS_MAX_ROUNDS"]
+    if not refused:
+        assert seen["settings"]["OUROBOROS_MAX_ROUNDS"] == 7
+        return
+    outcome = json.loads(capsys.readouterr().out)
+    assert (outcome["status"], outcome["reason_code"]) == ("blocked", "served_settings_mismatch")
+    assert outcome["error"] == ", ".join(refused)
+    assert manifest["extra"]["refusal"]["stage"] == "server_observation"
+    assert manifest["extra"]["claim_owner"] is False
+    assert not claims.exists() or not list(claims.iterdir())
 
 
 def test_two_overlapping_attempts_never_share_one_canonical_record(tmp_path, monkeypatch, capsys):

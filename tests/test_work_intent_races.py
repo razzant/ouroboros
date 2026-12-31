@@ -40,7 +40,7 @@ def test_start_crash_retains_intent_and_boot_never_admits_it(host, monkeypatch, 
     reply = _start_task(ctx, "Separate work", title="Separate", workspace="none")
     [event] = ctx.pending_events
     tid = event["task_id"]
-    assert "Not confirmed yet:" in reply and not host.pending
+    assert "Queued to start: separate task" in reply and not host.pending
     if cut == "admitting":
         def crash_before_enqueue(*args, **kwargs):
             assert load_task_result(host.root, tid)["promotion_admission"]["phase"] == "admitting"
@@ -62,7 +62,7 @@ def test_start_crash_retains_intent_and_boot_never_admits_it(host, monkeypatch, 
     before = list(host.pending)
     for _ in range(2):
         report = server_maintenance._run_startup_task_recovery(
-            host.root, workers.REPO_DIR, skip_live_data=False, prior_worker_pids=set())
+            host.root, workers.REPO_DIR, skip_live_data=False, prior_worker_pids={})
         assert report["errors"] == [], report
         assert host.pending == before and not host.running
     stored = load_task_result(host.root, tid, strict=True)

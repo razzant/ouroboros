@@ -49,7 +49,8 @@ def note_sent_form(request: Any) -> None:
     lets the turn page once more, and its server reads what follows its first user message again."""
     notice = (getattr(request, "sealed_layout", None) or {}).get("local_notice")
     turn = _turn(getattr(request, "physical_context", None))
-    if isinstance(notice, Mapping) and "pieces" not in notice and turn and turn not in _ONE_NOTICE_TURNS:
+    if (isinstance(notice, Mapping) and "pieces" not in notice and notice.get("message") == 1  # a cloud copy's stands later
+            and turn and turn not in _ONE_NOTICE_TURNS):
         _ONE_NOTICE_TURNS.append(turn)
 
 
@@ -85,7 +86,7 @@ def pages_allowed(strict: bool) -> bool:
     """Whether a send may take the paged form at all: its route's template takes several user turns (a strict one
     is known before the copy is made: ``local_role_order.alternating_route``), it is no size recovery's retry (an
     automatic pass: the one notice is the first smaller copy, before any memory is changed) and no Max asked back
-    from a temporary Low (the call's predicate names its work's room, ``loop_routes._FirstContactHint.start_room``):
+    from a window's Low (the call's predicate names its work's room, ``loop_routes._FirstContactHint.start_room``):
     that send's seam keeps the work's room beside the whole reply (``max_unfit``) by the final copy's count, which
     the paged choice cannot know before the copy is built, and its view changes from Low's, so the cache has little
     to give it; it goes as its one notice, as it did before the pages, and the frames never keep it out. Nor does a

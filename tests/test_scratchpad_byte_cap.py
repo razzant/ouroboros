@@ -175,10 +175,7 @@ def test_an_oversized_section_header_still_says_already_loaded(tmp_path):
 def test_the_header_names_the_canonical_blocks(tmp_path):
     mem = _mem(tmp_path)
     mem.append_scratchpad_block("a normal block", source="task")
-    assert _scratchpad_header(mem) == (
-        "## Scratchpad (from `memory/scratchpad_blocks.json` — already loaded; do not "
-        "re-read via read_file(root='runtime_data', path='memory/scratchpad.md'))"
-    )
+    assert _scratchpad_header(mem) == "## Scratchpad (from `memory/scratchpad_blocks.json`, already loaded)"
 
 
 # ---------- render order -------------------------------------------------------------------

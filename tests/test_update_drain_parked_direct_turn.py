@@ -196,15 +196,311 @@ def test_update_quiesce_blocks_live_unparked_busy_direct_turn(
         assert payload["restart_required"] is False
         assert task_id in payload["error"]
         assert "No work was stopped" in payload["error"]
-        assert "restart Ouroboros" in payload["error"]
-        # The advice names its cost and its limit: a Pause never returns by itself, and a started review still blocks.
-        assert "Paused work stays paused until you resume it" in payload["error"]
-        assert "a review that is already running can still block the request" in payload["error"]
+        # The turn may itself wait for its owner's answer, so waiting alone is not the advice.
+        assert all(word in payload["error"].lower() for word in ("answer", "question", "try again"))
+        conditional = "If you paused the chat, resume it."
+        assert conditional in payload["error"]
+        rest = payload["error"].replace(conditional, "").lower()
+        assert all(word not in rest for word in ("pause", "restart", "resume"))
         assert "update" not in payload["error"].lower()  # Restore and Replace are refused in the same words
     finally:
         release.set()
         worker.join(timeout=5.0)
         assert not worker.is_alive()
+
+
+@pytest.mark.parametrize("kind,executor,advice", [
+    ("presence", "inline_degraded", "Answer any open question, then try again when the work finishes."),
+    ("direct_chat", "inline_call", "Try again when it finishes."),
+])
+def test_retry_for_presence_or_a_call_never_suggests_pause(tmp_path, monkeypatch, kind, executor, advice):
+    _install_queue(tmp_path, monkeypatch)
+    registry = get_direct_activity_registry()
+    registry.register("turn", 42, kind=kind).executor = executor
+    blockers = control._quiesce_repo_writers("smart")
+    assert blockers == ["active:turn"]
+    body = json.loads(control._fence_failure(blockers).body)
+    assert not body["restart_required"]
+    assert advice in body["error"]
+    assert not any(word in body["error"].lower() for word in ("pause", "resume", "restart"))
+    if executor == "inline_call":
+        assert "question" not in body["error"].lower()
+
+
+@pytest.mark.parametrize("change", ["unregister", "register", "replace", "wake", "brief_park"])
+def test_drain_rechecks_the_registry_after_reading_park_custody(monkeypatch, change):
+    from supervisor import active_activity
+
+    registry = get_direct_activity_registry()
+    old = registry.register("old", 1)
+    if change != "brief_park":
+        registry.mark_parked("old", {"state": "waiting"})
+
+    def check(entry):
+        assert entry is old
+        if change == "brief_park":
+            registry.mark_parked("old", {"state": "waiting"})
+        if change in ("wake", "brief_park"):
+            registry.clear_parked("old")
+        else:
+            registry.unregister("old")
+            if change != "unregister":
+                registry.register("old" if change == "replace" else "new", 2)
+        return change != "unregister"
+
+    monkeypatch.setattr(active_activity, "is_parked_direct_entry", check)
+    expected = {"unregister": [], "register": ["new"], "replace": ["old"], "wake": ["old"], "brief_park": ["old"]}
+    assert workers.drain_repo_writers(0) == expected[change]
+
+
+def test_a_worker_wait_does_not_release_a_live_inline_stack(tmp_path, monkeypatch):
+    """The worker protocol still needs a grant on this stack. Only the direct wait has a gated handoff."""
+    from queue import Queue
+    from supervisor import worker_owner_wait
+
+    _install_queue(tmp_path, monkeypatch)
+    tid = "waiting"
+    write_task_result(tmp_path, tid, STATUS_RUNNING, chat_id=1)
+    get_direct_activity_registry().register(tid, 1).executor = "inline_degraded"
+    slot = workers.Worker(3, SimpleNamespace(pid=None), Queue(), busy_task_id=tid, executor="inline_degraded")
+    workers.WORKERS[3] = slot
+    workers.RUNNING[tid] = {"task": {"id": tid}, "worker_id": 3, "attempt": 1, "started_at": time.time()}
+    wait = {"wait_id": "saved", "task_attempt": 1, "reason": "owner", "source_ref": {"id": "saved"}}
+    worker_owner_wait.handle_owner_wait({**wait, "task_id": tid, "worker_id": 3, "pid": 10,
+                                         "phase": "park", "checkpoint": wait}, workers)
+    assert slot.in_q.get_nowait()["phase"] == "parked"
+    assert workers.RUNNING[tid]["owner_wait"]["state"] == "waiting"
+    get_direct_activity_registry().mark_parked(tid, workers.RUNNING[tid]["owner_wait"], drive_root=tmp_path)
+    assert workers.drain_repo_writers(0) == [tid] and slot.in_q.empty()
+
+
+def test_an_inline_wait_is_never_read_while_the_drain_polls(tmp_path, monkeypatch):
+    """Its thread blocks the drain whatever the store says. A turn the wait can release is still checked."""
+    from supervisor import active_activity
+
+    registry, wait = get_direct_activity_registry(), {"state": "waiting"}
+    for tid, executor in (("degraded", "inline_degraded"), ("call", "inline_call"), ("direct", "")):
+        registry.register(tid, 1).executor = executor
+        registry.mark_parked(tid, wait, drive_root=tmp_path)
+    read = []
+    monkeypatch.setattr(active_activity, "is_parked_owner_wait", lambda tid, *_a, **_kw: read.append(tid) or True)
+    assert workers.drain_repo_writers(0.12) == ["degraded", "call"]
+    assert len(read) > 1 and set(read) == {"direct"}
+    registry.unregister("degraded")
+    registry.unregister("call")
+    assert workers.drain_repo_writers(0) == []
+
+
+@pytest.mark.parametrize("different", [{"task_attempt": 2}, {"wait_id": "new"}])
+def test_a_different_durable_wait_cannot_exempt_the_direct_turn(tmp_path, different):
+    registry = get_direct_activity_registry()
+    registry.register("turn", 1)
+    write_task_result(tmp_path, "turn", STATUS_RUNNING, chat_id=1)
+    wait = {"state": "waiting", "task_attempt": 1, "wait_id": "old", "reason": "owner"}
+    registry.mark_parked("turn", wait, drive_root=tmp_path)
+    owner_wait.set_owner_wait(tmp_path, "turn", {**wait, **different})
+    assert workers.drain_repo_writers(0) == ["turn"]
+
+
+def test_explicit_retry_after_the_inline_turn_leaves_the_registry(tmp_path, monkeypatch):
+    from ouroboros import process_custody
+    from ouroboros.tools import services
+    from supervisor import restart_retention
+
+    _install_queue(tmp_path, monkeypatch)
+    monkeypatch.setattr(git_ops, "DRIVE_ROOT", tmp_path)
+    monkeypatch.setattr(restart_retention, "_update_returns", {})
+    stopped = []
+    monkeypatch.setattr(workers, "kill_workers_for_update", lambda **kw: stopped.append("pool") or [])
+    monkeypatch.setattr(services, "kill_all_services", lambda *a, **kw: stopped.append("services") or [])
+    monkeypatch.setattr(process_custody, "quiesce_custodied_services", lambda *_a: (True, []))
+    registry = get_direct_activity_registry()
+    registry.register("turn", 1).executor = "inline_degraded"
+    assert control._refused_stop("smart").status_code == 409
+    assert not workers.repo_writer_gate_held() and not stopped
+    registry.unregister("turn")
+    assert not stopped
+    assert control._refused_stop("smart") is None
+    assert stopped == ["pool", "services"] and workers.repo_writer_gate_held()
+
+
+@pytest.mark.parametrize("door, stage", [
+    ("smart", "seeded"), ("replace_recovery", "publishing"), ("manual_rollback", "published"),
+    ("smart", "no_pool"), ("smart", "failed_boot"),
+])
+def test_update_leaves_an_unbound_turn_for_its_first_handoff(tmp_path, monkeypatch, door, stage):
+    from supervisor import (conversation_lane as lane, inline_carrier, restart_retention, task_admission,
+                            worker_process, workspace_preparation)
+    from tests.conversation_carrier_support import dispatched_tasks, inline_synchronously, install_lane_spare
+
+    queue, _, _ = _install_queue(tmp_path, monkeypatch)
+    monkeypatch.setattr(git_ops, "DRIVE_ROOT", tmp_path)
+    monkeypatch.setattr(restart_retention, "_update_returns", {})
+    monkeypatch.setattr(workspace_preparation, "_CURRENT", [workspace_preparation.PreparationGeneration()])
+    monkeypatch.setattr(workers, "kill_workers_for_update", lambda **kw: pytest.fail("teardown before handoff"))
+    spare = None if stage in ("failed_boot", "no_pool") else install_lane_spare(workers)
+    monkeypatch.setattr(lane, "_ARMED_TABLE", None if stage == "failed_boot" else id(workers.WORKERS))
+    monkeypatch.setattr(lane, "_SPAWN_REFUSED", ["" if stage == "no_pool" else "carrier_spawn_refused:OSError"])
+    monkeypatch.setattr(lane, "_SPAWN_RETRY_AT", 0.)
+    inline_synchronously(monkeypatch)
+    ran = []
+    monkeypatch.setattr(workers, "_get_chat_agent", SimpleNamespace)
+    monkeypatch.setattr(inline_carrier, "_disclose", lambda *a: None)
+    monkeypatch.setattr(workers, "get_event_q", lambda **kw: None)
+    monkeypatch.setattr(worker_process, "run_worker_task", lambda agent, task, **kw: ran.append(task["id"]))
+    task = {"id": "preparing", "type": "task", "chat_id": 1, "text": "once", "_is_direct_chat": True}
+    with queue._queue_lock, workers._repo_writer_gate_lock:
+        meta = lane.admit_turn(task, chat_id=1)
+    if stage != "publishing":
+        assert lane.publish_awaiting_rows()
+    if stage == "seeded":
+        queue.ensure_control_task_result(task["id"])  # Hurry before a carrier takes the turn
+        assert task_admission.seed_returnable(tmp_path, meta["task"], 1)
+
+    drain = workers.drain_repo_writers
+
+    def before_capture():
+        assert workers.repo_writer_gate_held() and not drain(0)
+        if stage != "publishing":
+            lane.dispatch_admitted_turn(meta)  # a ready worker loses to the closed gate
+        assert meta["worker_id"] is None and not ran and (not spare or not spare.in_q)
+        return []
+
+    monkeypatch.setattr(workers, "drain_repo_writers", before_capture)
+    response = control._refused_stop(door)
+    assert response.status_code == 409
+    body = json.loads(response.body)
+    assert body["reason"] == "update_writer_fence_blocked"
+    assert body["blockers"] == ["conversation_handoff:preparing"] and "active_writers" not in body
+    assert "waiting" in body["error"] and "try again" in body["error"] and "pause" not in body["error"].lower()
+    assert not body["restart_required"] and not workers.repo_writer_gate_held()
+    assert not restart_retention._update_returns and workers.RUNNING[task["id"]] is meta
+    assert not workers.PENDING and not meta.get("retained_for_boot")
+    if not spare:
+        assert ran == [task["id"]]  # no pool tick will revisit it
+        return
+    lane.replenish_after_claim()
+    lane.dispatch_admitted_turn(meta)  # a late return from publication cannot start a second copy
+    assert not ran and [row["id"] for row in dispatched_tasks(spare)] == [task["id"]]
+
+
+@pytest.mark.parametrize("door", ["smart", "manual_rollback"])
+def test_a_turn_held_for_its_project_folder_says_so_only_on_the_folders_own_evidence(tmp_path, monkeypatch, door):
+    """Its lane row waits until the folder is usable, so "try again shortly" alone would send the owner in circles.
+    A placement retry has other causes too, and those claim no folder."""
+    from ouroboros.project_placement import _clear_placement_retry, _note_folder_wait
+    from ouroboros.workspace_admission import WorkspaceRootError
+    from supervisor import conversation_lane as lane, restart_retention
+
+    queue, _, _ = _install_queue(tmp_path, monkeypatch)
+    monkeypatch.setattr(git_ops, "DRIVE_ROOT", tmp_path)
+    monkeypatch.setattr(restart_retention, "_update_returns", {})
+    monkeypatch.setattr(workers, "kill_workers_for_update", lambda **kw: pytest.fail("unexpected teardown"))
+    with queue._queue_lock, workers._repo_writer_gate_lock:
+        lane.admit_turn({"id": "starting", "chat_id": 1}, chat_id=1)
+        moved = lane.admit_turn({"id": "moved", "chat_id": 2}, chat_id=2)
+
+    def refused():
+        body = json.loads(control._refused_stop(door).body)
+        assert body["blockers"] == ["conversation_handoff:starting", "conversation_handoff:moved"]
+        assert "active_writers" not in body and not body["restart_required"] and not workers.repo_writer_gate_held()
+        said = body["error"].lower()
+        assert "no work was stopped" in said and "not changed" in said and "try again" in said
+        assert not any(word in said for word in ("moved", "_placement", "question", "restart", "pause"))
+        return "folder" in said  # the owner's own step, said only when the folder is what the turn waits for
+
+    assert not refused()
+    moved["_placement_retry"] = "bound"
+    assert not refused()
+    _note_folder_wait(moved, WorkspaceRootError("folder offline"))
+    assert refused()
+    _note_folder_wait(moved, ValueError("the next check failed for another reason"))
+    assert moved["_placement_retry"] and not refused()
+    _note_folder_wait(moved, WorkspaceRootError("folder offline"))
+    _clear_placement_retry(moved)
+    assert not refused()
+    # A gate an earlier stop left closed needs Restart first, whatever this turn waits for.
+    _note_folder_wait(moved, WorkspaceRootError("folder offline"))
+    monkeypatch.setattr(workers, "repo_writer_gate_held", lambda: True)
+    held = json.loads(control._fence_failure(["conversation_handoff:moved"]).body)
+    said = held["error"].lower()
+    assert held["restart_required"] and "held" in said and "restart" in said
+    assert "try again" not in said and "folder" not in said
+
+
+def test_update_respects_the_reserving_caller_and_other_holds(tmp_path, monkeypatch):
+    from supervisor import conversation_lane as lane, restart_retention, worker_chat_lane
+
+    queue, _, _ = _install_queue(tmp_path, monkeypatch)
+    monkeypatch.setattr(git_ops, "DRIVE_ROOT", tmp_path)
+    monkeypatch.setattr(restart_retention, "_update_returns", {})
+    monkeypatch.setattr(workers, "kill_workers_for_update", lambda **kw: pytest.fail("unexpected teardown"))
+    monkeypatch.setattr(workers, "send_with_budget", lambda *a, **kw: None)
+    with queue._queue_lock, workers._repo_writer_gate_lock:
+        call = lane.admit_turn({"id": "call", "chat_id": 1}, chat_id=1, reserved=True)
+        assert not lane.awaiting_turns()
+    with monkeypatch.context() as drain:
+        drain.setattr(workers, "drain_repo_writers", lambda: worker_chat_lane.handle_chat_direct(1, "later") or [])
+        body = json.loads(control._refused_stop("manual_rollback").body)
+    assert body["blockers"] == ["conversation_handoff:call"]
+    assert workers.RUNNING["call"] is call and call["_inline_bind"] and call["worker_id"] is None
+    assert [row["text"] for row in workers.PENDING] == ["later"]
+    with queue._queue_lock:
+        workers.RUNNING.pop("call")  # its own caller withdrew
+        for name, hold in (("withdrawn", {"presence_handoff_refusal": "not_started"}),
+                           ("ended", {"_terminal_file_recovery": {}})):
+            workers.RUNNING[name] = {**call, "task": {"id": name}, "_inline_bind": False, **hold}
+    captured = []
+
+    def capture(*args, **kwargs):
+        assert queue._queue_lock._is_owned()
+        captured.append(True)
+        raise OSError("end probe at capture")
+
+    monkeypatch.setattr(restart_retention, "capture_update_returns", capture)
+    assert control._quiesce_repo_writers("smart") == ["saved_work_handoff:OSError: end probe at capture"]
+    assert captured and workers.repo_writer_gate_held()
+
+
+@pytest.mark.parametrize("held", [False, True])
+@pytest.mark.parametrize("block", ["maintenance", "owner_wait", "saved_work"])
+def test_early_refusal_restores_the_previous_gate(tmp_path, monkeypatch, held, block):
+    from ouroboros import maintenance
+    from supervisor import restart_retention
+
+    _install_queue(tmp_path, monkeypatch)
+    monkeypatch.setattr(git_ops, "DRIVE_ROOT", tmp_path)
+    monkeypatch.setattr(restart_retention, "_update_returns", {})
+    monkeypatch.setattr(maintenance.child, "settle", lambda *_a: ["busy"] if block == "maintenance" else [])
+    monkeypatch.setattr(workers, "kill_workers_for_update", lambda **kw: pytest.fail("early refusal"))
+
+    def refuse(*args, **kwargs):
+        raise OSError("wait unreadable")
+
+    monkeypatch.setattr(owner_wait, "prepare_owner_wait_handoffs", refuse)
+    if block == "saved_work":
+        monkeypatch.setattr(restart_retention, "capture_update_returns", refuse)
+    proof = (object(), ("a", "b", "c"))
+    if held:
+        workers.close_repo_writer_admission("previous", "original", boot_quiz_proof=proof)
+    previous = workers._repo_writer_gate_owner
+    body = json.loads(control._refused_stop("smart").body)
+    assert body["restart_required"] is workers.repo_writer_gate_held() is (held or block == "saved_work")
+    assert body["blockers"][0].startswith(block)
+    if held:
+        assert workers._repo_writer_gate_owner is previous
+        assert workers.repo_writer_admission_closed() == "previous"
+        assert workers._repo_writer_return_id == "original" and workers._repo_writer_boot_quiz_proof is proof
+
+
+def test_a_refusal_cannot_release_a_later_restore_with_the_same_gate_reason(monkeypatch):
+    def replace():
+        workers.close_repo_writer_admission("managed_update:manual_rollback")
+        return ["live"]
+
+    monkeypatch.setattr(workers, "drain_repo_writers", replace)
+    body = json.loads(control._refused_stop("manual_rollback").body)
+    assert body["restart_required"] and workers.repo_writer_admission_closed() == "managed_update:manual_rollback"
 
 
 @pytest.mark.parametrize(
@@ -528,7 +824,7 @@ def test_update_handoff_and_boot_retention_for_all_three_parked_direct_wait_kind
         )
         assert resumed_tuple[4] == limit.round_idx
         assert any(
-            "continued from its saved owner wait after a planned restart" in str(m.get("content") or "")
+            "continued from its saved owner wait in a new process" in str(m.get("content") or "")
             for m in messages
         )
         assert owner_wait.OwnerMailboxPeek().pending(tmp_path, task_id, seen, 1) is True
@@ -662,14 +958,14 @@ def test_aborted_update_with_live_parked_direct_turn_keeps_single_live_owner(
 
 
 @pytest.mark.parametrize("gate_reason", ["managed update (smart)", "managed_update_abort_unconfirmed"])
-def test_resume_during_closed_update_admission_refuses_with_notice_and_preserves_pause(
+def test_resume_during_closed_update_admission_refuses_in_its_answer_and_preserves_pause(
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
     gate_reason: str,
 ) -> None:
     """R5: pressing Resume while repo_writer_admission is closed (including on the
-    managed_update_abort_unconfirmed path) is refused with a visible owner notice and
-    typed update_in_progress outcome, leaving the pause fence intact."""
+    managed_update_abort_unconfirmed path) is refused with a typed update_in_progress outcome
+    whose words answer the press itself, with no chat row beside it, leaving the pause fence intact."""
     from supervisor.queue_transitions import resume_budget_paused_task
 
     task_id = f"direct-resume-gate-{gate_reason.split()[0]}"
@@ -707,9 +1003,7 @@ def test_resume_during_closed_update_admission_refuses_with_notice_and_preserves
         assert refused["reason"] == gate_reason
         assert refused["action"] == "resume_after_restart"
         assert "An update is in progress; press Resume after the restart." in refused["message"]
-        assert len(notices) == 1
-        assert "press Resume after the restart" in notices[0][1]
-        assert notices[0][2].get("system_type") == "managed_update_notice"
+        assert notices == []
         assert owner_pause.fence_closed(owner_pause.read_fence(tmp_path, task_id))
         assert worker.is_alive()
 
@@ -775,23 +1069,28 @@ def test_late_finalize_after_admitted_wake_keeps_the_resuming_turn_a_drain_block
         workers.open_repo_writer_admission()
 
 
-def test_update_admission_notice_falls_back_to_the_saved_chat_address(
-    tmp_path: pathlib.Path,
-) -> None:
-    """Review finding (Astra, advisory): a queue row without chat_id still gets the
-    Resume notice through the task's saved chat address."""
-    from supervisor.budget_resume import _restart_or_update_refusal
-
-    task_id = "resume-notice-fallback"
-    write_task_result(tmp_path, task_id, STATUS_RUNNING, chat_id=7, _is_direct_chat=True)
-    sent: list[tuple] = []
-    q = SimpleNamespace(
-        DRIVE_ROOT=tmp_path,
-        repo_writer_admission_closed=lambda: "managed update (smart)",
-        repo_writer_task_allowed=lambda _task: False,
-        send_with_budget=lambda chat_id, text, **kw: sent.append((chat_id, text, kw)),
+def test_a_sleeper_the_host_wakes_during_an_update_is_refused_without_a_chat_row(tmp_path, monkeypatch) -> None:
+    """The host asks again on every pass, so its own refusal is no news to a person (827 rows in one week);
+    the sleep goes on by itself once the update is over."""
+    from supervisor.sleep_wake import wake_ready_sleepers
+    from tests.test_budget_pause_monetary_selection import (
+        CHILD, ROOT, _cold_sleep_park, _fixed_price, _install, _member_ctx, _sup, _tree,
     )
-    refused = _restart_or_update_refusal(q, {"id": task_id}, tmp_path, task_id)
-    assert refused and refused["error"] == "update_in_progress"
-    assert [(chat_id, kw.get("system_type")) for chat_id, _text, kw in sent] == [
-        (7, "managed_update_notice")]
+    from tests.test_model_sleep import _mail
+
+    queue_mod, _state, pool = _tree(tmp_path, monkeypatch)
+    _ctx, limit = _member_ctx(tmp_path)
+    _fixed_price(monkeypatch)
+    _install(_sup(tmp_path, queue_mod, pool), CHILD, _cold_sleep_park(monkeypatch, limit, senders=[ROOT]))
+    _mail(tmp_path, CHILD, "done", sender=ROOT)
+    said: list[tuple] = []
+    pool.close_repo_writer_admission("managed update (smart)")
+    try:
+        for owner in (queue_mod, pool):
+            monkeypatch.setattr(owner, "send_with_budget", lambda *args, **kw: said.append((args, kw)), raising=False)
+        for _pass in range(3):
+            assert [outcome["error"] for outcome in wake_ready_sleepers(queue_mod)] == ["update_in_progress"]
+    finally:
+        pool.open_repo_writer_admission()
+    assert said == []
+    assert [outcome.get("ok") for outcome in wake_ready_sleepers(queue_mod)] == [True]

@@ -287,7 +287,7 @@ def test_reference_read_survives_payload_changes_through_registry(harness, tmp_p
     text = _handle_review_skill(h.ctx, skill="weather", reviewers=["t1"], reason="fixture")
     ref = json.loads(text.rsplit("Review reference: ", 1)[1])
     if collision:
-        from tests.test_skill_exec import _build_skill
+        from tests._skill_review_shared import _build_script_skill as _build_skill
 
         duplicate = _build_skill(tmp_path / "connected", "weather")
         h.monkeypatch.setenv("OUROBOROS_SKILLS_REPO_PATH", str(duplicate.parent))

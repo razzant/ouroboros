@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import json
+import logging
+from dataclasses import dataclass
 from typing import Any, Dict, Mapping
 
 # One delegated-activity record on the progress carrier, serialized. The producer's own
 # preview bounds keep an ordinary record far below it (``delegate_activity``).
 _ACTIVITY_MAX_CHARS = 64_000
+# A helper's row on its task's card is one line: the page's own bound (web/modules/chat_activity.js COLLAPSED_ACTIVITY_MAX).
+LAST_LINE_CHARS = 240
 
 
 SUBAGENT_MESSAGE_FIELDS: tuple[str, ...] = (
@@ -68,6 +72,31 @@ def is_task_card_message(meta: Mapping[str, Any] | None) -> bool:
     source = meta if isinstance(meta, Mapping) else {}
     return (source.get("card_row") in CARD_ROW_PLACEMENTS
             or str(source.get("delegation_role") or "").strip().lower() == "subagent")
+
+
+def last_words(card: Mapping[str, Any], started: Any = None) -> Dict[str, str]:
+    """What a helper said last and when (``last_line``, ``last_line_at``: its card facts, ``task_activity_facts``), as
+    its row on the card takes it; ``{}`` when it has said nothing.
+
+    Longer words are cut as the page cuts a line, after their Markdown is gone, so no mark stays open at the cut.
+    ``started`` (epoch seconds or an ISO time) is the start of the attempt the row stands for: a saved line names no
+    attempt, so one said before that start is an earlier run's and is not shown as this one's."""
+    from ouroboros.deadline_utils import parse_deadline_ts
+    from ouroboros.utils import strip_markdown
+
+    def instant(value: Any) -> float:
+        if isinstance(value, (int, float)):
+            return float(value)
+        return moment.timestamp() if (moment := parse_deadline_ts(value)) else 0.0
+
+    said, at = str(card.get("last_line") or "").strip(), str(card.get("last_line_at") or "")
+    if not said or instant(at) < instant(started):
+        return {}
+    if len(said) > LAST_LINE_CHARS:  # its beginning is all a line shows: a long text is not cleaned whole on every read
+        said = " ".join(strip_markdown(said[:4 * LAST_LINE_CHARS]).split())
+    if len(said) > LAST_LINE_CHARS:
+        said = said[:LAST_LINE_CHARS - 1].rstrip() + "…"
+    return {"last_line": said, **({"last_line_at": at} if at else {})}
 
 
 def _display_api_model_target(target: str) -> str:
@@ -219,6 +248,59 @@ def stamp_progress_observations(
         progress_meta["reasoning"] = True
 
 
+@dataclass(frozen=True)
+class TaskProgress:
+    """A progress destination belongs to one attempt, even after its worker takes another task."""
+
+    queue: Any
+    task_id: str
+    chat_id: int | None
+    metadata: dict
+    attempt: int | None = None
+    record_only: bool = False
+
+    def __call__(self, text: str, *, incident=None, executor_observation=None, delegated_activity=None,
+                 narration=False, reasoning=False, card_row="", card_row_id="", _progress_meta_override=None,
+                 observation_attempt=None) -> bool | None:
+        from ouroboros.utils import utc_now_iso
+        from supervisor.event_observation import PROGRESS_ANCESTORS_FIELD
+
+        if self.record_only and narration:
+            return None
+        if self.queue is None or self.chat_id is None:
+            return False
+        try:
+            event = {
+                "type": "send_message", "chat_id": self.chat_id, "task_id": self.task_id or "",
+                "text": f"💬 {text}", "format": "markdown", "is_progress": True, "ts": utc_now_iso(),
+                "role": "assistant" if narration else "system",
+                "system_type": "model_narration" if narration else "host_progress",
+            }
+            if type(self.attempt) is int:
+                event["task_attempt"] = self.attempt
+            meta = dict(incident or {})
+            if card_row:
+                meta["card_row"] = card_row
+                if card_row_id:
+                    meta["card_row_id"] = card_row_id
+            meta.update(_progress_meta_override or {})
+            meta.update(self.metadata)
+            stamp_progress_observations(
+                meta, task_id=event["task_id"], expected_task_attempt=(
+                    self.attempt if observation_attempt is None else observation_attempt),
+                executor_observation=executor_observation, delegated_activity=delegated_activity,
+                narration=narration, reasoning=reasoning,
+            )
+            if ancestors := meta.pop(PROGRESS_ANCESTORS_FIELD, None):
+                event[PROGRESS_ANCESTORS_FIELD] = ancestors
+            event["progress_meta"] = meta
+            self.queue.put(event)
+            return True
+        except Exception:
+            logging.getLogger(__name__).warning("Failed to emit progress event", exc_info=True)
+            return False
+
+
 def initiator_meta(record: Mapping[str, Any] | None) -> Dict[str, Any]:
     """The turn's origin label — ``initiator`` from a task record or its ``metadata``, with ``place_origin`` for work a
     place started.
@@ -288,6 +370,30 @@ def terminal_subagent_execution_evidence(result: Mapping[str, Any]) -> Dict[str,
     if actual_substrate:
         receipt["actual_substrate"] = actual_substrate
     return receipt
+
+
+def copied_final_delivery_id(task_id: str, attempt: int | None, result: Dict[str, Any], answer_id: str = "") -> str:
+    """The ``delivery_id`` of the child's own final of ``attempt`` that its ended ``result`` repeats, else "": the one
+    rule of its terminal notice and of the task detail that recovers a missed one.
+
+    The stored result proves it, by its task, origin, attempt and whole text (the notice cuts that text later), so an end
+    that comes before the send, naming no ``answer_id``, has it too. Host words, an unrecorded origin, an attempt it
+    does not record, an ``execution_owner`` that does not itself name this task and attempt (another's, or one that
+    cannot be read; an absent or empty one records nothing), and an end that names another send have none: equal words
+    alone never do. It does not say that the final reached the chat."""
+    from ouroboros.project_completion_facts import recorded_attempt
+    from ouroboros.task_finalization import TERMINAL_ORIGIN_MODEL_FINAL
+    from ouroboros.task_results import task_result_ended
+    from ouroboros.terminal_outbox import delivery_id_for
+    from ouroboros.terminal_time import execution_owner_attempt
+
+    words, owner = str(result.get("result") or ""), result.get("execution_owner")
+    if (attempt is None or not words or not task_result_ended(result) or result.get("task_id", task_id) != task_id
+            or result.get("terminal_origin") != TERMINAL_ORIGIN_MODEL_FINAL or recorded_attempt(result) != attempt
+            or (owner and execution_owner_attempt(task_id, owner) != attempt)):
+        return ""
+    copied = delivery_id_for(task_id, words)
+    return copied if answer_id in ("", copied) else ""
 
 
 def subagent_message_meta(

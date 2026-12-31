@@ -113,6 +113,23 @@ def test_ended_call_names_its_close_even_when_the_peer_misses_the_final_state(mo
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("notice", [None, {"code": "input_refused", "template": "The call could not start on {engine}.",
+                                           "values": {"engine": "Synthetic engine"}}], ids=["plain", "typed"])
+def test_a_closed_state_carries_a_refusals_typed_words_only_when_given(notice):
+    async def scenario():
+        hub = LiveCallHub(cp.CallSpec("synthetic-refused", 1, "synthetic", "synthetic"))
+        socket = PeerSocket(hello())
+        door = asyncio.create_task(serve_peer(socket, hub, role=cp.PEER_OWNER))
+        await asyncio.wait_for(_joined(hub), 5)
+        hub.close("input_refused", detail="Synthetic refusal.", action="settings", notice=notice)
+        await asyncio.wait_for(door, 5)
+        final = socket.sent[-1]
+        assert final["type"] == "state" and final["state"] == cp.STATE_CLOSED
+        assert (final["reason"], final["detail"], final["action"]) == ("input_refused", "Synthetic refusal.", "settings")
+        assert final.get("notice") == notice  # absent without one: the message an older page already reads
+    asyncio.run(scenario())
+
+
 def test_send_timeout_keeps_its_close_reason_on_a_live_call():
     class TimedOutPeer(PeerSocket):
         async def send_text(self, text):
@@ -408,6 +425,25 @@ def test_a_slow_uploads_picture_reaches_every_surface_once_and_a_late_one_on_joi
             hub.send_video("blurred", "screen")
         with pytest.raises(ValueError):
             hub.send_video(cp.VIDEO_PAUSED, "window")
+    finally:
+        hub.close("fixture_cleanup")
+
+
+def test_a_surface_that_joins_while_a_tool_runs_is_told_so():
+    """The second window of a call shows the running tool as the first one does; one that ended is no news to it."""
+    hub = LiveCallHub(cp.CallSpec("synthetic-activity", 1, "synthetic", "synthetic"), rates=(24000, 24000))
+
+    def joined(peer_id):
+        hub.join(cp.PeerInfo(peer_id, cp.PEER_OWNER, True, True), 24000)
+        messages = [json.loads(text) for text in iter(lambda: hub.next_outgoing(peer_id), None)]
+        return [message for message in messages if message["type"] == "activity"]
+
+    try:
+        assert joined("owner") == []
+        hub.send_activity("working", "Reading a file")
+        assert joined("late") == [{"type": "activity", "activity": "working", "label": "Reading a file"}]
+        hub.send_activity("idle")
+        assert joined("later") == []
     finally:
         hub.close("fixture_cleanup")
 

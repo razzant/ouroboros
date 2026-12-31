@@ -1,5 +1,7 @@
-"""The two rail destinations, real local gateway and retained requests in a disposable install."""
+"""The Logs library, real local gateway and retained requests in a disposable install."""
 from __future__ import annotations
+
+from pathlib import Path
 
 import pytest
 
@@ -31,15 +33,17 @@ def _seed(root):
             _dispatch(root, task, payload=payload, category=category)
     notes = root / 'memory' / 'knowledge' / 'people'
     notes.mkdir(parents=True, exist_ok=True)
-    (notes / 'observer.md').write_text('---\ntype: person\ntitle: Mira\nsummary: Night observer\n---\n\n' + story,
+    (notes / 'observer.md').write_text('---\ntype: person\ntitle: Mira\nsummary: Night observer\n...\n\n' + story + '\n---\nEnd',
                                       encoding='utf-8')
 
 
-def _visit(page, kind):
+def _visit(page):
     if page.viewport_size['width'] < 720:
         page.locator('.page.active [data-mobile-nav-toggle]:visible').first.click()
-    page.locator(f'[data-nav-page="{kind}"]').click()
-    page.locator(f'#page-{kind}.active').wait_for()
+    page.locator('[data-nav-page="dashboard"]').click()
+    page.locator('[data-dashboard-tab="logs"]').click()
+    page.locator('[data-open-library]').click()
+    page.locator('.library-sheet[open]').wait_for()
 
 
 def _journey(page, url, *, long_read):
@@ -49,22 +53,38 @@ def _journey(page, url, *, long_read):
             images.append(r.url) if 'library-image' in r.url else None)
     page.goto(url, wait_until='domcontentloaded')
     page.locator('#chat-input').wait_for()
-    _visit(page, 'memory')
+    _visit(page)
     page.locator('[data-library-cancel]').click()
-    page.locator('#page-chat.active').wait_for()
+    page.locator('.library-sheet').wait_for(state='detached')
     assert not calls
-    _visit(page, 'memory')
+    page.locator('[data-open-library]').click()
+    page.locator('[data-library-kind=memory]').click()
+    assert 'incomplete or mistaken' in page.locator('.library-gate').inner_text()
     page.locator('[data-library-continue]').click()
+    groups = page.locator('[data-library-group]')
+    groups.locator('option[value=People]').evaluate("el => el.textContent = 'Люди'")
+    groups.select_option('People')
+    groups.locator('option[value=People]').evaluate("el => el.textContent = 'People'")
     page.locator('[data-library-item]').filter(has_text='Mira').first.click()
+    assert any(call.get('group') == 'People' for call in calls)
+    assert not page.locator('[data-library-item="constitution"]').count()
     page.locator('.library-article h1').filter(has_text='winter observatory').wait_for()
     page.locator('.library-article .md-table').wait_for()
 
     def check_measure():
+        assert page.evaluate("""() => [...document.querySelectorAll(
+            '.library-sheet,.library-panel,.library-tools,.library-head,.library-bar,.library-scroll,.library-list'
+        )].every(el => el.scrollWidth <= el.clientWidth + 1)""")
         width = page.locator('.library-article').bounding_box()['width']
-        assert (850 <= width <= 940) if long_read else (320 <= width <= 390)
+        assert (840 <= width <= 910) if long_read else (page.viewport_size['width'] - 55 <= width <= page.viewport_size['width'])
         assert abs(page.locator('.library-bar').bounding_box()['width'] - width) < 12
 
     check_measure()
+    assert 'type: person' not in page.locator('.library-article').inner_text()
+    assert 'Night observer' not in page.locator('.library-meta').inner_text()
+    page.locator('[data-library-view=source]').click()
+    assert 'type: person' in page.locator('.library-article').inner_text()
+    page.locator('[data-library-view=formatted]').click()
     assert page.locator('.library-article').evaluate("el => !!el.closest('[data-i18n-authored]')")
     size = page.locator('[data-library-size]')
 
@@ -81,6 +101,8 @@ def _journey(page, url, *, long_read):
     page.locator('[data-library-expand]').click()
     page.locator('dialog.library-full[open] .library-article').wait_for()
     check_measure()
+    box = page.locator('dialog.library-full').bounding_box()
+    assert abs(box['height'] - page.viewport_size['height']) < 2 and abs(box['width'] - page.viewport_size['width']) < 2
     assert font() == '20px'
     size.select_option('24')
     assert font() == '24px'
@@ -90,8 +112,16 @@ def _journey(page, url, *, long_read):
     if page.viewport_size['width'] < 720:
         page.keyboard.press('Escape')
         page.locator('[data-library-search]').wait_for()
-    _visit(page, 'context')
-    assert not page.locator('#page-memory .library-article').count()
+        original = page.viewport_size
+        page.set_viewport_size({'width': 960, 'height': 720})
+        page.locator('[data-library-expand]').click()
+        page.set_viewport_size(original)
+        page.locator('dialog.library-full[open] [data-library-expand]').click()
+        page.locator('[data-library-back]').click()
+        page.locator('[data-library-search]').wait_for()
+    page.locator('[data-library-kind=context]').click()
+    assert not page.locator('.library-article').count()
+    assert 'Mira' not in page.locator('.library-sheet').inner_text()
     assert all(call['kind'] == 'memory' for call in calls)
     page.locator('[data-library-continue]').click()
     page.locator('[data-library-item]').first.wait_for()
@@ -114,6 +144,11 @@ def _journey(page, url, *, long_read):
         page.locator('[data-library-query]').fill('Звездочёт')
         page.locator('[data-library-count]').filter(has_text='1 / 1').wait_for()
         page.wait_for_function("document.querySelector('.library-scroll').scrollTop > 10000")
+        page.locator('.library-scroll').evaluate('el => el.scrollTop = 0')
+        size.select_option('20')
+        assert page.locator('.library-scroll').evaluate('el => el.scrollTop') == 0
+        page.locator('[data-library-next]').click()
+        size.select_option('18')
         page.locator('[data-library-expand]').click()
         page.wait_for_function("document.querySelector('dialog.library-full .library-scroll')?.scrollTop > 10000")
         assert page.evaluate('''() => {
@@ -121,6 +156,22 @@ def _journey(page, url, *, long_read):
             const rect = range.getBoundingClientRect();
             return range.toString() === 'Звездочёт' && rect.top > 0 && rect.bottom < innerHeight;
         }''')
+    else:
+        page.set_viewport_size({'width': page.viewport_size['width'], 'height': 360})
+        page.locator('[data-library-find]').click()
+        page.locator('[data-library-query]').fill('brass handle')
+        page.locator('[data-library-count]').filter(has_text='1 / 1').wait_for()
+        assert page.evaluate("""() => {
+            const rect = (CSS.highlights?.get('library-match')?.values().next().value ||
+                getSelection().getRangeAt(0)).getBoundingClientRect();
+            const box = document.querySelector('.library-scroll').getBoundingClientRect();
+            return rect.top >= box.top && rect.bottom <= box.bottom && rect.bottom <= innerHeight;
+        }""")
+        page.locator('[data-library-close]').click()
+        page.locator('[data-library-find]').wait_for()
+    page.evaluate("window.dispatchEvent(new PageTransitionEvent('pagehide', {persisted:true}))")
+    assert not page.locator('.library-sheet').count()
+    assert page.evaluate("!CSS.highlights?.has('library-match')")
     assert not errors and not images, (errors, images)
     assert all(r['acknowledged'] is True for r in calls)
     assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
@@ -131,12 +182,14 @@ def _journey(page, url, *, long_read):
 def test_private_libraries(direct_server_with_data):
     pw = pytest.importorskip('playwright.sync_api')
     with pw.sync_playwright() as playwright:
-        for engine, width, height, theme in [(playwright.chromium, 1920, 1009, 'light'),
-                                             (playwright.webkit, 390, 844, 'dark')]:
-            browser = engine.launch()
-            try:
-                page = browser.new_page(viewport={'width': width, 'height': height}, color_scheme=theme,
-                                        has_touch=width < 720)
-                _journey(page, direct_server_with_data['url'], long_read=width > 720)
-            finally:
-                browser.close()
+        for engine, width, height in [(playwright.chromium, 1536, 794), (playwright.webkit, 390, 844),
+                                      (playwright.webkit, 320, 660)]:
+            args = ['--mute-audio', '--disable-audio-output'] if engine.name == 'chromium' else []
+            with engine.launch(args=args) as browser:
+                for theme in ('light', 'dark'):
+                    page = browser.new_page(viewport={'width': width, 'height': height}, color_scheme=theme,
+                                            has_touch=width < 720)
+                    quiet = Path(__file__).parents[1] / 'skills/ui_design/references/browser_quiet.js'
+                    page.add_init_script(quiet.read_text(encoding='utf-8') + f'("{engine.name}")')
+                    _journey(page, direct_server_with_data['url'], long_read=width > 720)
+                    page.close()

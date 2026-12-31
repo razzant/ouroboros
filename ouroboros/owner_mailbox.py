@@ -3,6 +3,7 @@ import json
 import logging
 import os
 import pathlib
+import time
 import uuid
 from typing import Any, Dict, Iterator, List, Optional
 
@@ -141,24 +142,24 @@ def _append_mail(drive_root: pathlib.Path, task_id: str, path: pathlib.Path, ent
     the next settlement holds). Never held across a copy: a publisher's custody lock is a
     different lock, so a long copy-back never blocks a sender. ``admit`` is a check run
     INSIDE the lock before the write (a remote author's intake fact): False writes nothing.
-    A False from the append itself is NOT write-free: bytes of a torn row may have landed. They stay
-    as they are, and the record boundary keeps the next row from being glued onto them. ``once`` (a reminder
+    A False from the append itself is NOT write-free: a whole row may have landed. Half a row is blanked, one a power
+    cut left stays, and the record boundary keeps the next row from being glued onto it. ``once`` (a reminder
     always): a whole row of this id already in this store's mailbox, or its acknowledgement in the ledger beside
-    it, settles a repeat before ``admit``. For a model wait, a held row cannot settle a repeat while a torn tail
+    it, settles a repeat before ``admit``. For either model control, a held row cannot settle a repeat while a torn tail
     withholds the drain: if still admitted, append the same command on a new boundary, never amend the earlier bytes.
     ``require_absent_on_failure`` lets a sole-reader route fall back only if no write began or its row cannot drain.
     A strict owner-text Reply also reads back under this lock so completion can recheck possible input.
     A visible row does not replace the missing write confirmation."""
     from ouroboros.task_custody import task_mail_lock
     attention = (entry.get("work_attention") or {}).get("kind")
-    once = once or attention in {"deadline_expired", "child_resume_refused"}
-    # A late Resume notice retries independently of the admission job whose outcome it describes.
-    lock_options = {"timeout_sec": 0} if attention == "child_resume_refused" else {}
+    once = once or attention in {"deadline_expired", "child_resume_refused", "act_refused"}
+    # A late Resume notice, or a refused act's letter, is written on the supervisor's loop and retried by its own debt.
+    lock_options = {"timeout_sec": 0} if attention in {"child_resume_refused", "act_refused"} else {}
     with task_mail_lock(drive_root, task_id, **lock_options) as locked:
         if not locked:
             return False
         if entry.get("provenance") == "place_event" or once:
-            withheld = entry["kind"] == KIND_MODEL_WAIT and _mailbox_tail_unframed(path)
+            withheld = entry["kind"] in _MODEL_CONTROLS and _mailbox_tail_unframed(path)
             if not withheld and _holds(path, entry["msg_id"]):
                 return True
             if once and _holds(_ack_path(drive_root, task_id), entry["msg_id"]):
@@ -307,6 +308,18 @@ def passive_facts(fact: dict) -> dict:
 def passive_mail(entry: dict) -> bool:
     carried = entry.get("host_carried")
     return isinstance(carried, dict) and bool(passive_facts(carried))
+
+
+def asks_this_work(entry: dict) -> bool:
+    """My human's own ask of this very work (words, an answer, a press, a direct Reply, a model choice) or its parent's
+    letter. A Pause, a Wrap up, a hurry, a closure, a tier act, a peer or service note and a passive copy are none."""
+    if passive_mail(entry):
+        return False
+    kind = entry.get("kind") or KIND_OWNER_TEXT
+    if kind == KIND_TASK_MESSAGE:
+        return str(entry.get("provenance") or "ancestor_task") not in CONTEXT_ONLY_TASK_PROVENANCES
+    return (entry.get("work_reply") is True or kind in {KIND_OWNER_TEXT, KIND_QUIZ_ANSWER, KIND_CARD_INPUT}
+            or kind == KIND_OWNER_MODEL and not tier_only(entry))
 
 
 def member_carriage(fact: dict) -> Optional[tuple]:
@@ -631,6 +644,7 @@ def write_owner_message(
     attachment_route: Optional[Dict[str, Any]] = None,
     require_absent_on_failure: bool = False,
     origin_message_row: Optional[Dict[str, Any]] = None,
+    host_carried: Optional[Dict[str, Any]] = None,
 ) -> bool:
     """Write an owner message or typed control entry to a task's mailbox.
 
@@ -646,12 +660,13 @@ def write_owner_message(
     finished author's card. ``card_delivery`` names the living-card press
     ``{card_id, request_id, canonical_root}`` its read settles. ``admit``: a check run under the
     mail lock before the append (a carried Presence author's intake), False writes nothing.
-    ``once``: a held row or acknowledgement normally settles a repeat (see ``_append_mail`` for model waits).
+    ``once``: a held row or acknowledgement normally settles a repeat (see ``_append_mail`` for model controls).
     The directory comes only with an admitted append; refusal does not recreate retired folder custody.
     ``reply_reference``: the door's typed reference to the message these words reply to.
     ``origin_message_ref`` / ``origin_suppressed``: the door's source or known absence, separate from Reply and ``msg_id``.
     ``require_absent_on_failure`` protects the sole reader when its visible row might outlive a failed append receipt.
     ``origin_message_row``: the verified live door's canonical row by value, in this private mailbox only.
+    ``host_carried``: ``context_only`` keeps a control from ending a wait, in older cores too. The drain applies it.
     """
     from ouroboros.install_identity import StoreForeign, require_owned_root
     from ouroboros.store import StoreError
@@ -701,6 +716,8 @@ def write_owner_message(
         entry["reply_reference"] = dict(reply_reference)
     if isinstance(work_reply_fallback, dict) and work_reply_fallback:
         entry["work_reply_fallback"] = dict(work_reply_fallback)
+    if host_carried:
+        entry["host_carried"] = dict(host_carried)
     if isinstance(client_surface, dict) and client_surface:
         # Owner Surface Fact (additive, like ``ts``): which client surface sent
         # this follow-up, so the loop can note a mid-task device change.
@@ -749,8 +766,8 @@ def write_task_message(
 
     ``relation`` is the peer_task sender's typed place relative to the
     recipient (a ``PEER_RELATION_LABELS`` key); stored only when non-empty.
-    ``sender_origin`` is the sending run's host-recorded origin (a Presence
-    room/event), never the author of the words it quotes. ``place_arrival``
+    ``sender_origin`` is the sending run's own facts (``note_signature``; a letter's
+    link), never the author of the words it quotes. ``place_arrival``
     keeps a place event's typed facts (source event, message, wake) unrendered;
     ``agent_note`` an agent's note's recorded author and row address. ``raise_on_unconfirmed``: an append that began
     without a receipt raises ``MailboxWriteUnconfirmed`` (its row may still be read whole) instead of returning False,
@@ -842,40 +859,61 @@ def owner_attachment_manifest(
     return manifests
 
 
-def _later_work_reply_attachments(drive_root, task_id, canonical_root, lower, entry, accounts):
-    """A direct Reply's original upload names the same staged basename as ``stage_quoted``.
+def addressed_work_reply_source(canonical_root, task_id, entry):
+    """The exact row an addressed work Reply names, never its render or another store's quote."""
+    from ouroboros.owner_relay import KIND_RELAY, owner_row_source
 
-    Only name an existing copy in this recipient's store. The folderless materializer checks its bytes
-    against this identity as it copies; an upload in the chat store alone supplies no file.
-    """
-    from ouroboros.artifacts import _safe_attachment_name, task_artifact_dir_path
+    rows = entry.get("owner_rows")
+    if (entry.get("kind") != KIND_RELAY or entry.get("work_reply") is not True or entry.get("host_carried") is not None
+            or entry.get("source_task_id") or not isinstance(rows, list) or len(rows) != 1):
+        return None
+    row = rows[0]
+    if not isinstance(row, dict) or row.get("source") != "web" or row.get("direction") != "in":
+        return None
+    root = row.get("_owner_source_root") or entry.get("relay_canonical_root") or str(canonical_root)
+    if not isinstance(root, str) or pathlib.Path(root) != canonical_root:
+        return None
+    ref, _ = owner_row_source(row)
+    return ref if entry.get("msg_id") == f"relay:work-reply:{ref['row_sha256']}:{task_id}" else None
+
+
+def addressed_attachment_source(canonical_root, task_id, entry):
+    """Name a file-carrying letter's original. The caller verifies its owner, position and own-room grant."""
+    from ouroboros.project_dialogue import owner_message_ref_is_valid
+
+    if entry.get("kind") != KIND_OWNER_TEXT:
+        return addressed_work_reply_source(canonical_root, task_id, entry)
+    if (entry.get("recorded_kind", KIND_OWNER_TEXT) != KIND_OWNER_TEXT or entry.get("host_carried") is not None
+            or entry.get("origin_suppressed") or entry.get("relay")
+            or not (entry.get("attachment_manifest") or "attachment_manifest_ref" in entry)):
+        return None
+    ref = entry.get("origin_message_ref")
+    return ref if (owner_message_ref_is_valid(ref) and "row_sha256" in ref
+                   and entry.get("client_message_id") == ref["client_message_id"]) else None
+
+
+def addressed_attachment_rows(drive_root, task_id, entry, row):
+    """Read the verified letter's own staged manifest, or its direct Reply's actual staged copies."""
+    from ouroboros.artifacts import _safe_attachment_name, resolve_attachment_manifest, task_artifact_dir_path
     from ouroboros.chat_chain import _FULL_DIGEST
     from ouroboros.chat_uploads import row_attachments, upload_id
-    from ouroboros.owner_held_state import attachment_after_cut
-    from ouroboros.owner_relay import owner_row_source
-    from ouroboros.project_dialogue import owner_message_entry
-    from ouroboros.work_reply import verified_relay_rows
 
-    for _, row, source_root, _ in verified_relay_rows(canonical_root, entry, accounts):
-        if not (row.get("source") == "web" and row.get("attachments")
-                and pathlib.Path(source_root).resolve() == canonical_root):
+    if entry.get("kind") == KIND_OWNER_TEXT:
+        yield from resolve_attachment_manifest(drive_root, task_id, entry)
+        return
+    # stage_quoted uses the original upload id as its staged basename. A canonical upload by
+    # itself supplies no file; the downstream reader/materializer checks this copy's bytes.
+    base = task_artifact_dir_path(drive_root, task_id)
+    for item in row_attachments(row):
+        uid, digest, size = upload_id(item.get("upload")), item.get("sha256"), item.get("size")
+        if (not uid or item.get("unavailable") or not _FULL_DIGEST.fullmatch(str(digest or ""))
+                or type(size) is not int or size < 0):
             continue
-        source, _ = owner_row_source(row)
-        if entry["msg_id"] != f"relay:work-reply:{source['row_sha256']}:{task_id}":
-            continue  # only the host's exact Reply delivery, not a quote about it
-        found = owner_message_entry(canonical_root, source, require_imported=False)
-        if found is None or not attachment_after_cut(lower, found.seq):
-            continue
-        base = task_artifact_dir_path(drive_root, task_id)
-        for item in row_attachments(found.row, canonical_root):
-            uid, digest, size = upload_id(item.get("upload")), item.get("sha256"), item.get("size")
-            if (not uid or item.get("unavailable") or not _FULL_DIGEST.fullmatch(str(digest or ""))
-                    or type(size) is not int or size < 0):
-                continue
-            relpath = f"attachments/{_safe_attachment_name(uid)}"
-            path = base / relpath
-            if not path.is_symlink() and path.is_file():
-                yield {"status": "staged", "root": "artifact_store", "relpath": relpath, "sha256": digest, "size": size}
+        relpath = f"attachments/{_safe_attachment_name(uid)}"
+        path = base / relpath
+        if not path.is_symlink() and path.is_file():
+            yield {"status": "staged", "root": "artifact_store", "relpath": relpath, "sha256": digest, "size": size,
+                   "label": item.get("name"), "mime": item.get("mime"), "is_image": item.get("is_image")}
 
 
 def later_addressed_attachments(drive_root: pathlib.Path, task_id: str, canonical_root: pathlib.Path,
@@ -885,36 +923,40 @@ def later_addressed_attachments(drive_root: pathlib.Path, task_id: str, canonica
     The original chat coordinate distinguishes new ingress from older mail or replays independently of time.
     Only typed addressed mail with an exact, resolvable owner row qualifies; a passive or teller relay is not delivery.
     """
-    from ouroboros.artifacts import resolve_attachment_manifest
     from ouroboros.owner_held_state import attachment_after_cut
-    from ouroboros.owner_relay import KIND_RELAY
     from ouroboros.owner_words import owner_place_accounts, owner_row
-    from ouroboros.project_dialogue import owner_message_entry, owner_message_ref_is_valid
+    from ouroboros.project_dialogue import owner_message_entry
 
-    seen, accounts = set(), {}
-    canonical_key = str(canonical_root)
+    seen, accounts = set(), None
     for entry in iter_mail_records(_mailbox_path(drive_root, task_id)):
-        key, kind = entry.get("msg_id"), entry.get("kind")
-        reply = kind == KIND_RELAY and entry.get("work_reply") is True and entry.get("host_carried") is None
-        if (kind != KIND_OWNER_TEXT and not reply) or not isinstance(key, str) or not key or key in seen:
+        key = entry.get("msg_id")
+        if not isinstance(key, str) or not key or key in seen or not (ref := addressed_attachment_source(canonical_root, task_id, entry)):
             continue
         seen.add(key)
-        if reply:
-            yield from _later_work_reply_attachments(drive_root, task_id, canonical_root, lower, entry, accounts)
-            continue
-        if not (entry.get("attachment_manifest") or "attachment_manifest_ref" in entry):
-            continue
-        ref = entry.get("origin_message_ref")
-        if (not owner_message_ref_is_valid(ref) or "row_sha256" not in ref
-                or entry.get("client_message_id") != ref["client_message_id"]):
-            continue
         found = owner_message_entry(canonical_root, ref, require_imported=False)
         if found is None or not attachment_after_cut(lower, found.seq):
             continue
-        if canonical_key not in accounts:
-            accounts[canonical_key] = owner_place_accounts(canonical_root)
-        if owner_row(found.row, canonical_root, accounts=accounts[canonical_key]):
-            yield from resolve_attachment_manifest(drive_root, task_id, entry)
+        if accounts is None:
+            accounts = owner_place_accounts(canonical_root)
+        if owner_row(found.row, canonical_root, accounts=accounts):
+            yield from addressed_attachment_rows(drive_root, task_id, entry, found.row)
+
+
+def addressed_card_press(root, entry):
+    """One task mailbox's direct living-card delivery, without a physical owner chat row."""
+    from ouroboros.answer_facts import living_card_input
+    from ouroboros.card_store import late_press_ref
+
+    if entry.get("kind") != KIND_CARD_INPUT or not (press := late_press_ref(entry.get("card_press"))):
+        return {}
+    delivery = entry.get("card_delivery")
+    if not isinstance(delivery, dict) or delivery.get("canonical_root") != str(root):
+        return {}
+    card, request = press["card_id"], press["request_id"]
+    if (delivery.get("card_id"), delivery.get("request_id"), entry.get("msg_id")) != (
+            card, request, f"card_input:{card}:{request}"):
+        return {}
+    return living_card_input(entry, root)
 
 
 def promote_owner_attachments(parent: Any, child: Any, task_id: str, state: Dict[str, Any]) -> None:
@@ -1007,10 +1049,8 @@ def deliver_task_message(
     elif provenance == PROVENANCE_INDEPENDENT_TASK:
         # A peer root's own words: never the ancestor fallback, which would
         # place a stranger above the recipient in its tree.
-        origin = entry.get("sender_origin") if isinstance(entry.get("sender_origin"), dict) else {}
-        prefix = f"[Message from independent task {source}" + (
-            "; that task's run started from " + json.dumps(origin, ensure_ascii=False, sort_keys=True)
-            + ", which does not make it the author of any words it quotes]" if origin else "]")
+        from ouroboros.note_signature import note_head
+        prefix = note_head(source, entry.get("sender_origin"))
     elif provenance == PROVENANCE_PEER_TASK:
         # A contribution from inside the tree without authority over the
         # recipient: the stamped relation names the sender's place, so a
@@ -1025,7 +1065,7 @@ def deliver_task_message(
     address = entry.get("reply_to")
     instruction = reply_instruction(address)
     context_note = ("[Context from another task only; not an owner directive or change to your assignment]"
-                    if provenance in (PROVENANCE_INDEPENDENT_TASK, PROVENANCE_PEER_TASK) else "")
+                    if provenance == PROVENANCE_PEER_TASK else "")
     head = "\n".join(part for part in (prefix, context_note, instruction) if part)
     append_message(f"{head}\n{entry.get('text') or ''}")
     if event_queue is not None:
@@ -1154,6 +1194,7 @@ def drain_owner_entries(
     lookup after transcript delivery; it writes no acknowledgement or mailbox row.
     ``_read_status`` distinguishes complete history, a framed read sufficient for model controls,
     and a successful scan (even with a torn tail) for memoizing this exact projection.
+    ``read_failed`` marks an aborted scan, not a completed scan that skipped malformed rows.
 
     A selective reader claims only its own kinds. The ordinary conversation
     drain excludes model-wait controls, whose consumer is the still-live call.
@@ -1162,6 +1203,7 @@ def drain_owner_entries(
     """
     def read_status(complete, *, framed_read=False, scanned=False):
         if _read_status is not None:
+            _read_status.pop("read_failed", None)
             _read_status["complete"] = complete
             if kinds is not None:
                 _read_status.update(framed_read=framed_read, scanned=scanned)
@@ -1246,7 +1288,7 @@ def drain_owner_entries(
                 for relay_field in ("relay", "owner_rows", "source_task_id", "source_row", "quiz_delivery", "card_delivery",
                                     "card_press", "relay_canonical_root", "sender_origin", "reply_reference", "host_carried",
                                     "origin_message_ref", "origin_message_row", "origin_suppressed", "work_reply",
-                                    "work_reply_fallback"):
+                                    "work_reply_fallback", "sent_at"):
                     if relay_field in entry:
                         drained[relay_field] = entry[relay_field]
                 if isinstance(entry.get("late_answer"), dict):
@@ -1286,19 +1328,41 @@ def drain_owner_entries(
         read_status(complete, framed_read=framed_read, scanned=scanned)
         return entries
     except Exception:
+        if _read_status is not None:
+            _read_status["read_failed"] = True
         log.debug("Failed to read mailbox for task %s", task_id, exc_info=True)
         return []
+
+
+def read_before_close(drive_root: pathlib.Path, task_id: str, seen_ids: Optional[set] = None, attempt_key: Any = None,
+                      *, _read_status: Dict[str, bool]) -> List[dict]:
+    """``drain_owner_entries`` before an answer leaves: a read that failed may hide the very words that answer has to
+    wait for, so it is tried twice more. Brief: the conversation's admission is locked meanwhile."""
+    for pause in (0.05, 0.15, 0):
+        entries = drain_owner_entries(drive_root, task_id, seen_ids, attempt_key, _read_status=_read_status)
+        if not _read_status.get("read_failed"):
+            break
+        time.sleep(pause)
+    return entries
 
 
 class OwnerMailboxPeek:
     """One wait's proven-empty mailbox snapshot; never delivery or ACK authority.
 
     ``waking_only`` (an ordinary wait's peek) does not count a ``False`` place arrival
-    (``place_arrival_wake``): it stays unread for the next drain. No peek counts a ``tier_only`` act."""
+    (``place_arrival_wake``): it stays unread for the next drain. No peek counts a ``tier_only`` act.
+    ``once`` (a wait that drains at each wake and sleeps on) answers one unread state once: a row that
+    drain leaves unread cannot spin it. An aborted drain can rearm a reported wake."""
 
-    def __init__(self, *, waking_only: bool = False) -> None:
+    def __init__(self, *, waking_only: bool = False, once: bool = False) -> None:
         self._empty_key: Any = None
-        self._waking_only = waking_only
+        self._told_key: Any = None
+        self._waking_only, self._once = waking_only, once
+
+    def rearm_after_failed_drain(self) -> bool:
+        """Forget one reported wake and say whether it warrants re-entering delivery."""
+        told, self._told_key = self._told_key, None
+        return told is not None
 
     @staticmethod
     def _fingerprint(root: pathlib.Path, task_id: str, attempt: Any, seen: set) -> tuple:
@@ -1316,7 +1380,7 @@ class OwnerMailboxPeek:
             before = self._fingerprint(root, task_id, attempt, seen)
         except OSError:
             before = None
-        if before is not None and before == self._empty_key:
+        if before is not None and before in (self._empty_key, self._told_key):
             return False
         self._empty_key = None
         status: Dict[str, bool] = {}
@@ -1330,6 +1394,7 @@ class OwnerMailboxPeek:
                     self._empty_key = before
             except OSError:
                 pass  # uncertainty never becomes a remembered empty mailbox
+        self._told_key = before if entries and self._once else None
         return bool(entries)
 
 
@@ -1371,7 +1436,7 @@ def cleanup_task_mailbox(drive_root: pathlib.Path, task_id: str, *, canonical_ro
     host-layout owner. ``carry_inputs=False`` copies and hashes nothing (the loop thread): a
     mailbox with inputs to carry or verify is kept for an off-loop owner, whose generation
     ``stop()`` fences every copy, write and unlink. ``bridge`` is that caller's live bus for the receipts this
-    settlement moves (``unanswered_owner_mail``): the drive-custody sweep passes the serving process's, others none.
+    settlement moves (``unanswered_owner_mail``): the reconcile sweep passes the serving process's, others none.
     ``lane`` marks a caller
     that is the supervisor's event FIFO itself (its settlement is ordered past the turn's answers)."""
     from ouroboros.task_custody import custody_anchor, settle_task_mailbox
@@ -1491,7 +1556,7 @@ def sweep_settled_owner_mailboxes(drive_root: pathlib.Path, *, stop: Any = None,
     """Off-loop sweep of canonical mailboxes whose task settled without a cleanup (CPL4-C18:
     a task that never reached the task_done dispatch - crash, lost event, hard kill - leaked
     its mailbox forever) or whose cleanup the loop thread declined because unread rows carry
-    inputs to verify or copy (carried here). The drive-custody pass calls it. A
+    inputs to verify or copy (carried here). The reconcile sweep calls it. A
     mailbox goes only with a settled result, settled post-task work, no pending input copy and
     every unread row in verified canonical custody. No result keeps it. ``stop()`` (the
     maintenance generation) is asked before each mailbox and fences its cleanup's copies,

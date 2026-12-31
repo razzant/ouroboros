@@ -20,6 +20,7 @@ from ouroboros import artifacts, headless, history_retention, owner_keep, task_c
 from ouroboros import payload_release as pr
 from ouroboros import payload_release_state as release_state
 from ouroboros.gateway.task_owner_keep import api_task_owner_keep
+from ouroboros.owner_keep import claim_lock
 from ouroboros.task_results import write_task_result
 from ouroboros.task_store import patch_document, read_document
 from supervisor.queue_transitions import task_settlement_interlock
@@ -792,9 +793,19 @@ def _observe_custody(monkeypatch):
 def test_an_approved_child_release_moves_under_its_own_and_its_roots_custody(real_finished, monkeypatch):
     root, canonical, parent, owner, choice = _child_payload_preview(real_finished, monkeypatch)
     held, at_move, move, kept = _observe_custody(monkeypatch), [], pr._move_selected, _protect(canonical)
-    monkeypatch.setattr(pr, "_move_selected", lambda *args: at_move.append(set(held)) or move(*args))
+    claims = []
+
+    def moving(*args):
+        at_move.append(set(held))
+        for member in (TASK, parent):  # Continue asks for this lock alone
+            with claim_lock(root, member) as free:
+                claims.append(free)
+        return move(*args)
+
+    monkeypatch.setattr(pr, "_move_selected", moving)
     assert _choose(owner, root, choice)["started"]
     assert at_move and {(TASK, task_custody._INTERLOCK_LOCK_TIMEOUT_SEC), (parent, 0)} <= at_move[0]
+    assert claims[:2] == [False, False]
     assert SNAP in _record(root)["released"] and not (canonical / SNAP).exists() and _protect(canonical) == kept
 
 

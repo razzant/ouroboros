@@ -56,10 +56,15 @@ def _newest_read(root, **params):
     return response.status_code, body
 
 
-def test_mains_unreadable_newest_read_names_main_under_the_profile(root, monkeypatch):
-    monkeypatch.setattr(history, "_assemble_history_response", _busy)
+@pytest.mark.parametrize("failure, disclose", [(StoreError, True), (ds.HistoryGap, True), (ds.StoreBusy, False)])
+def test_mains_unreadable_newest_read_names_main_under_the_profile(root, monkeypatch, failure, disclose):
+    def unavailable(*args, **kwargs):
+        raise failure("store busy")
+
+    monkeypatch.setattr(history, "_assemble_history_response", unavailable)
     status, body = _newest_read(root)
-    assert status == 503 and body["reason_code"] == "history_source_unavailable" and body["detail"] == "store busy"
+    assert status == 503 and body["reason_code"] == "history_source_unavailable"
+    assert body["detail"] == "store busy" if disclose else "detail" not in body
     assert body["ordinary_room"] == 1 and body["profile_scope"] == SCOPE and "project_registry" not in body
 
 

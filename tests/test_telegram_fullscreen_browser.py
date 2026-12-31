@@ -15,6 +15,8 @@ import pytest
 from tests._phone_room_shared import (
     VIEWPORT, boot, facts, history, offer_update, shot, tap_center, telegram_page, telegram_sdk,
 )
+from tests._shell_navigation import close_place
+from tests.settings_section_helpers import open_extensions
 from tests.test_design_system_gate_browser import open_nav, rest, seed_page, settle
 from tests.test_shell_interactions_browser import open_drawer, open_project, shell_ui
 from tests.test_subscription_setup_browser import subscription_ui
@@ -197,6 +199,16 @@ TOAST = """async () => {
     return {toast: document.getElementById('toast-stack').getBoundingClientRect().top,
         headerBottom: document.querySelector('#page-chat .app-page-header').getBoundingClientRect().bottom};
 }"""
+# The frame setup runs in, where onboarding_overlay.js puts it.
+SETUP = """() => {
+    const overlay = document.createElement('div');
+    overlay.className = 'onboarding-overlay';
+    overlay.innerHTML = '<div class="onboarding-overlay-backdrop"></div><div class="onboarding-surface"><iframe class="onboarding-frame"></iframe></div>';
+    document.body.append(overlay);
+    const frame = overlay.querySelector('iframe').getBoundingClientRect();
+    overlay.remove();
+    return {top: frame.top, bottom: innerHeight - frame.bottom, width: frame.width};
+}"""
 DIALOG = """async () => {
     const {openConfirmDialog} = await import('/static/modules/confirm_dialog.js');
     openConfirmDialog({title: 'Rename the file', body: 'A new name for it.', input: true});
@@ -223,6 +235,7 @@ def test_overlays_at_the_top_clear_telegrams_fullscreen_band_and_stay_put_in_a_b
     if host == 'telegram':
         page.wait_for_function("() => document.documentElement.dataset.telegramFullscreen === 'active'")
     band, bottom = (93, 34) if host == 'telegram' else (0, 0)
+    assert page.evaluate(SETUP) == {'top': band, 'bottom': bottom, 'width': 390}
     name = f'fullscreen-overlays-{host}-{shell_ui["engine"]}'
     measured = {'reader': page.evaluate(READER, ['markdown', PNG])}
     shot(page, f'{name}-reader')
@@ -242,16 +255,13 @@ def test_overlays_at_the_top_clear_telegrams_fullscreen_band_and_stay_put_in_a_b
     # The heads clear the band by the padding they always had; the bottoms clear the home indicator.
     assert reader['close'] == reader['title'] == band + 8 and reader['bodyBottomPad'] == 24 + bottom, measured
     assert image['close'] == band + 8 and image['bodyTopPad'] == band + 12 and image['bodyBottomPad'] == 16 + bottom, measured
-    if host == 'telegram':
-        assert 7 <= measured['toast'] - measured['headerBottom'] <= 9, measured
-    else:
-        assert measured['toast'] == 76 and measured['toast'] >= measured['headerBottom'] + 8, measured
+    assert 7 <= measured['toast'] - measured['headerBottom'] <= 9, measured  # one step under the room's bar, in any host
     assert measured['dialog']['top'] >= band + 33 and measured['dialog']['bottom'] <= 420, measured
     page.close()
 
 
 def test_a_telegram_room_notice_follows_the_shared_row_when_the_room_changes(shell_ui):
-    """A mounted notice follows the shared Main/Project row, not the reserve kept for a section or the open drawer."""
+    """A mounted notice follows the bar in front: Main's or a Project's shared row, a section's, the open drawer's first row."""
     page = telegram_page(seed_page, shell_ui, 390, 844, telegram_sdk(fullscreen='grant', insets={'top': 47, 'bottom': 34},
                                                           content={'top': 46}))
     boot(page, shell_ui)
@@ -261,6 +271,15 @@ def test_a_telegram_room_notice_follows_the_shared_row_when_the_room_changes(she
     stack = page.locator('#toast-stack')
     main_bar = page.locator('#page-chat.active .chat-page-header')
     project_bar = page.locator('.project-panel.open .project-panel-bar')
+    logs_bar = page.locator('#page-dashboard.active > .app-page-header')
+    drawer_row = page.locator('#primary-sidebar.open .nav-projects-header')
+    refused = []
+
+    def refuse(route):
+        refused.append(route.request.post_data_json)
+        route.fulfill(status=503, json={'error': 'Synthetic write outage'})
+
+    page.route('**/api/projects/gate-0/update', refuse)
 
     def stack_top():
         return stack.evaluate('(el) => el.getBoundingClientRect().top')
@@ -273,6 +292,7 @@ def test_a_telegram_room_notice_follows_the_shared_row_when_the_room_changes(she
         assert 7 <= toast_box['y'] - (box['y'] + box['height']) <= 9, (box, toast_box)
 
     clears_bar(main_bar)
+    assert stack_top() == pytest.approx(47 + 46 + 8, abs=1)
     page.keyboard.press('ControlOrMeta+f')
     search = page.locator('#page-chat .chat-find:not([hidden])')
     search.wait_for()
@@ -284,15 +304,13 @@ def test_a_telegram_room_notice_follows_the_shared_row_when_the_room_changes(she
     clears_bar(main_bar)
 
     open_drawer(page)
-    rest(page)
-    assert stack_top() == pytest.approx(47 + 46 + 76, abs=1)
+    clears_bar(drawer_row)
     page.evaluate('Telegram.WebApp.BackButton.callback()')
     clears_bar(main_bar)
 
     open_nav(page, 'dashboard')
     page.locator('#page-dashboard [data-dashboard-tab="logs"]').click()
-    rest(page)
-    assert stack_top() == pytest.approx(47 + 46 + 76, abs=1)
+    clears_bar(logs_bar)
     assert page.evaluate(ROW_FIT, 'dashboard')['pressable']
 
     open_project(page)  # a Project door can also open from a section
@@ -305,15 +323,18 @@ def test_a_telegram_room_notice_follows_the_shared_row_when_the_room_changes(she
     settle(page)
     # No reported host row: keep the full 44px touch band below the status bar.
     assert stack_top() == pytest.approx(47 + 44 + 8, abs=1)
+    clears_bar(project_bar)
 
     page.evaluate('window.__tg.insets({}, {top: 46})')
     page.evaluate('Telegram.WebApp.BackButton.callback()')
     page.locator('#page-dashboard.active').wait_for()
-    rest(page)
-    assert stack_top() == pytest.approx(47 + 46 + 76, abs=1)
+    clears_bar(logs_bar)
+    # The place came back over the room it lay over: Telegram's Back closes its page, then the place.
+    close_place(page)
+    clears_bar(main_bar)
     # A persistent notice can cover the middle of Main's row in the drawer. Click its visible picture instead.
     open_drawer(page)
-    rest(page)
+    clears_bar(drawer_row)
     assert notice.is_visible()
     shot(page, f'telegram-notice-in-drawer-{shell_ui["engine"]}')
     page.locator('#primary-sidebar .nav-row-main .nav-ouro-ava').click()
@@ -321,7 +342,115 @@ def test_a_telegram_room_notice_follows_the_shared_row_when_the_room_changes(she
     clears_bar(main_bar)
     notice.locator('.toast-dismiss').click()
     notice.wait_for(state='detached')
+
+    # A Pin of the first Project that was refused says so at once, and a finger still opens that Project beside it.
+    open_drawer(page)
+    rest(page)
+    first = page.locator('.nav-project-item[data-nav-project-id="gate-0"]')
+    first.locator('.nav-project-pin').focus()
+    page.keyboard.press('Enter')
+    failure = page.locator('#toast-stack .toast').filter(has_text='Could not save project pin')
+    failure.wait_for()
+    rest(page)
+    assert refused == [{'pinned': True}] and failure.is_visible()
+    shot(page, f'telegram-pin-refused-{shell_ui["engine"]}')
+    tap_center(page, first.locator('.nav-project-row'))
+    page.wait_for_function("() => window.__ouroLayers.top() === 'project'")
     page.close()
+
+
+@pytest.mark.parametrize('host', ['telegram', 'browser'])
+def test_a_notice_leaves_files_filter_and_settings_search_their_taps_under_the_bar(shell_ui, host):
+    """On a phone Files' filter stands under the bar, in Telegram's fullscreen too, as Settings' search heads its list: a
+    standing notice is below either, also after the host's row went and came, and a finger's tap reaches the field."""
+    if host == 'telegram':
+        page = telegram_page(seed_page, shell_ui, 390, 844, telegram_sdk(fullscreen='grant', insets={'top': 47, 'bottom': 34},
+                                                              content={'top': 46}))
+    else:
+        page = seed_page(shell_ui, 390, 844, telegram=False)
+        page.route('**/api/chat/history**', lambda route: route.fulfill(json=history(['A saved reply in a room.'] * 3)))
+    page.route('**/api/files/list*', lambda route: route.fulfill(json={
+        'root_path': '/home', 'path': '.', 'display_path': '/home', 'parent_path': '.', 'breadcrumb': [{'name': '/home', 'path': '.'}],
+        'entries': [{'name': 'notes.md', 'path': 'notes.md', 'type': 'file', 'size': 14}]}))
+    boot(page, shell_ui)
+    if host == 'telegram':
+        page.wait_for_function("() => document.documentElement.dataset.telegramFullscreen === 'active'")
+    page.evaluate(TOAST)
+    notice = page.locator('#toast-stack .toast')
+    seen = {}
+
+    def under(case, place, row):
+        settle(page)
+        rest(page)
+        bar, at = page.locator(f'#page-{place} > .app-page-header').bounding_box(), notice.bounding_box()
+        box = row.bounding_box()
+        assert box['x'] < at['x'] + at['width'] and at['x'] < box['x'] + box['width'], ('the case: the notice would cross it', case)
+        seen[case] = {'bar': bar['y'] + bar['height'], 'row': box, 'notice': at}
+        shot(page, f'notice-under-{case}-{host}-{shell_ui["engine"]}')
+
+    for place, field in (('files', '#files-search'), ('settings', '#settings-search')):
+        open_nav(page, place)
+        row = page.locator(f'#page-{place} .ui-search').filter(has=page.locator(field))
+        under(place, place, row)
+        assert notice.is_visible()
+        tap_center(page, row)
+        assert page.evaluate('(field) => document.activeElement.matches(field)', field), (place, seen)
+        page.evaluate('() => document.activeElement.blur()')
+    if host == 'telegram':
+        # The host's own row goes and comes, the sheet with its filter moves under it, and the notice with them.
+        open_nav(page, 'files')
+        row = page.locator('#page-files .ui-search')
+        page.evaluate('window.__tg.exit()')
+        page.wait_for_function("() => document.documentElement.dataset.telegramFullscreen !== 'active'")
+        under('left-fullscreen', 'files', row)
+        page.evaluate('window.__tg.enter()')
+        page.wait_for_function("() => document.documentElement.dataset.telegramFullscreen === 'active'")
+        under('back-in-fullscreen', 'files', row)
+        assert page.locator('#page-files .files-band .ui-search').count() == 1
+    facts(f'notice-under-rows-{host}-{shell_ui["engine"]}', seen)
+    for case, at in seen.items():
+        assert at['row']['y'] >= at['bar'] - 1, ('the case: the row stands under the bar', case, seen)
+        assert 7 <= at['notice']['y'] - at['row']['y'] - at['row']['height'] <= 9, (case, seen)
+    page.close()
+
+
+# Scrolls the list a field lies in and answers two frames after that scroll has ended (after 2 s where an engine never says so).
+SCROLL_LIST = """([field, top]) => new Promise((done) => {
+    let list = document.querySelector(field);
+    while (!(list.scrollHeight > list.clientHeight + 1 && ['auto', 'scroll'].includes(getComputedStyle(list).overflowY))) list = list.parentElement;
+    const ended = () => requestAnimationFrame(() => requestAnimationFrame(() => done(list.scrollTop)));
+    list.addEventListener('scrollend', ended, { once: true });
+    setTimeout(ended, 2000);
+    list.scrollTop = top;
+})"""
+
+
+def test_a_notice_finds_settings_search_again_where_a_scroll_ends(shell_ui):
+    """On a phone Settings' search scrolls with its list. Scrolled away, it leaves the notice its place under the bar; back at
+    the start it has the notice below it again and takes a tap. The notice is placed where each scroll ends."""
+    page = seed_page(shell_ui, 390, 844, telegram=False)
+    page.route('**/api/chat/history**', lambda route: route.fulfill(json=history(['A saved reply in a room.'] * 3)))
+    boot(page, shell_ui)
+    page.evaluate(TOAST)
+    open_nav(page, 'settings')
+    row = page.locator('#page-settings .ui-search').filter(has=page.locator('#settings-search'))
+    seen = {}
+    for case, top in (('start', None), ('away', 300), ('back', 0)):
+        at = 0 if top is None else page.evaluate(SCROLL_LIST, ['#settings-search', top])
+        settle(page)
+        rest(page)
+        bar, search, notice = (part.bounding_box() for part in (
+            page.locator('#page-settings > .app-page-header'), row, page.locator('#toast-stack .toast')))
+        seen[case] = {'at': at, 'bar': bar['y'] + bar['height'], 'search': search['y'] + search['height'], 'notice': notice['y']}
+    tap_center(page, row)
+    taken = page.evaluate("() => document.activeElement.matches('#settings-search')")
+    facts(f'notice-after-a-scroll-{shell_ui["engine"]}', seen)
+    page.close()
+    away = seen['away']
+    assert away['at'] > 100 and away['search'] < away['bar'], ('the case: the search has left', seen)
+    assert 7 <= away['notice'] - away['bar'] <= 9, ('NOTICE_RETURNS_UNDER_THE_BAR', seen)
+    assert all(7 <= at['notice'] - at['search'] <= 9 for at in (seen['start'], seen['back'])), ('NOTICE_BELOW_THE_SEARCH', seen)
+    assert taken, seen
 
 
 def test_a_notice_leaves_an_open_search_its_presses_when_telegrams_edges_arrive_late(shell_ui):
@@ -682,7 +811,8 @@ def test_a_docked_telegram_reader_and_dialog_stand_below_the_top_band(shell_ui):
     shot(page, f'{name}-dialog')
     reader = measured['reader']
     assert reader['top'] == band + 24 and reader['bottom'] == 768 - 24, measured  # centred in what the band leaves
-    assert measured['toast'] == 76 + band and measured['dialog']['top'] >= band, measured
+    assert 7 <= measured['toast'] - measured['headerBottom'] <= 9 and measured['headerBottom'] > band, measured
+    assert measured['dialog']['top'] >= band, measured
     page.close()
 
 
@@ -770,21 +900,21 @@ def test_page_notices_keep_each_sides_own_inset_in_either_direction(shell_ui, di
     page.close()
 
 
-# Each visible command of Extensions (the rows of its list, which the tabs were, and the actions that end the band of
-# the open page), and what a press at its centre reaches.
-PRESSES = """() => [...document.querySelectorAll('#page-skills [data-extensions-open], #page-skills > .app-page-header .app-page-toolbar button')]
+# Each visible command of Extensions (its rows and their buttons, and the actions that end the band over Skills), and what a
+# press at its centre reaches.
+PRESSES = """() => [...document.querySelectorAll('#page-settings [data-extensions-open], #page-settings > .app-page-header .app-page-toolbar button')]
     .filter(n => n.getClientRects().length).map(n => { const r = n.getBoundingClientRect();
         const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
-        return {name: (n.querySelector('.section-row-title') || n).textContent.trim(), reached: n === hit || n.contains(hit),
+        return {name: (n.querySelector('.connection-name') || n).textContent.trim(), reached: n === hit || n.contains(hit),
                 top: r.top, left: r.left, right: r.right, within: r.left >= 0 && r.right <= innerWidth}; })"""
 
 
 @pytest.mark.parametrize('root', [16, 24])
 def test_a_telegram_sections_tabs_stay_pressable_beside_every_action_that_left_the_row(shell_ui, root):
     """Grok r2: at 320 px Skills' Update (prepended into its toolbar) and Refresh stood over the third tab, so Sources
-    could not be pressed. Extensions (#3921) has no tabs: a phone shows its list alone, and the Skills row opens the page
-    whose band ends with Update and Refresh, on the line under the name below Telegram's row. A press at the centre of
-    each row, then of each action, reaches that control inside the screen, at either root size."""
+    could not be pressed. Extensions, a page of Settings, has no tabs: its rows stand alone on a phone, and the count of skills
+    opens the page whose head ends with Update, Browse the one whose head ends with Refresh, below Telegram's row. A press at the
+    centre of each row, then of each action, reaches that control inside the screen, at either root size."""
     sdk = telegram_sdk(fullscreen='grant', insets={'top': 13}, content={'top': 46})
     page = telegram_page(seed_page, shell_ui, 320, 700, sdk)
     page.route('**/api/extensions', lambda route: route.fulfill(json={'skills': [
@@ -795,30 +925,32 @@ def test_a_telegram_sections_tabs_stay_pressable_beside_every_action_that_left_t
     page.add_init_script(f"document.addEventListener('DOMContentLoaded', () => {{ document.documentElement.style.fontSize = '{root}px'; }})")
     boot(page, shell_ui)
     page.wait_for_function("() => document.documentElement.dataset.telegramFullscreen === 'active'")
-    open_nav(page, 'skills')
-    skills_row = page.locator('#page-skills [data-extensions-open="installed"]')
+    skills_row = open_extensions(page).locator('[data-extensions-open="extensions/skills"]').first
     skills_row.wait_for()
     rest(page)
     rows = page.evaluate(PRESSES)
     shot(page, f'telegram-extensions-list-320-{root}-{shell_ui["engine"]}')
-    skills_row.click()  # one column: the list stands first; the Skills row opens the page that holds Update and Refresh
+    skills_row.click()  # the page that holds Update
     page.locator('#skills-update-all').wait_for()
     rest(page)
     actions = page.evaluate(PRESSES)
-    name_bottom = page.evaluate("() => document.querySelector('#page-skills [data-extensions-lead-name]').getBoundingClientRect().bottom")
     shot(page, f'telegram-skills-header-320-{root}-{shell_ui["engine"]}')
+    page.evaluate("() => void window.__ouroSettings.open('browse')")  # and the one that holds Refresh
+    page.locator('#skills-refresh').wait_for()
+    rest(page)
+    actions += page.evaluate(PRESSES)
     facts(f'telegram-extensions-presses-320-{root}-{shell_ui["engine"]}',
-          {'list': rows, 'page': actions, 'nameBottom': name_bottom})
-    assert [p['name'] for p in rows] == ['Skills', 'MCP servers', 'Browse', 'Sources'], rows
+          {'list': rows, 'page': actions})
+    assert [p['name'] for p in rows][-3:] == ['2 on', '0 switched off', 'Browse more'], rows
     assert [p['name'] for p in actions] == ['Update 2', 'Refresh'], actions
     assert all(p['reached'] and p['within'] for p in rows + actions), (rows, actions)
-    assert all(p['top'] >= name_bottom for p in actions), f'an action starts on the line under the name: {name_bottom}, {actions}'
+    assert all(p['top'] >= 13 + 46 for p in rows + actions), ("clear of Telegram's own row", rows, actions)
 
 
 
 # What a section's band paints as a title or a Back: the place's name, a page's name, the shell's return.
 BAND_WORDS = """() => {
-    const page = document.querySelector('#content > .page.active');
+    const page = document.querySelector('#place-window > .page.active');
     const shown = (el) => { const r = el.getBoundingClientRect(), s = getComputedStyle(el);
         return r.width > 1 && r.height > 1 && s.visibility !== 'hidden' && s.clipPath !== 'inset(50%)'; };
     const header = page.querySelector(':scope > .app-page-header');
@@ -907,12 +1039,11 @@ GERMAN = """async () => { (await import('/static/modules/i18n.js')).applyPayload
 
 
 @pytest.mark.parametrize('width', [390, 416, 430])
-def test_a_telegram_rows_name_ends_before_its_action_as_drawn_or_the_action_takes_the_line_under_it(shell_ui, width):
-    """Owner decision 27.11.2026 (#4373 item 3) put Costs' Refresh in its header, Telegram's shared row on a phone, where
-    a translated "Aktualisieren" covered the end of "Ausgaben" at 416 and 430 px while the row reserved a fixed 96 px for
-    any page's action (review A1). The row is fitted to its action as drawn: the name's ink ends a gap before the action,
-    or, where the row cannot hold the name beside it, the action takes the line under the name. Logs' Clear shares the
-    row. English and translated, at 390, 416 and 430 px: a press at the action's centre reaches it."""
+def test_a_pages_name_ends_before_its_action_as_drawn_under_telegrams_row(shell_ui, width):
+    """Owner decision 27.11.2026 (#4373 item 3) put Costs' Refresh in its header, where a translated "Aktualisieren" once
+    covered the end of "Ausgaben". The head of an open place stands under Telegram's row: the name's ink ends a gap before
+    the action beside it, or the action takes a line of its own. Logs' Clear alike. English and translated, at 390, 416 and
+    430 px, under the Dashboard and under Settings: a press at the action's centre reaches it."""
     page = telegram_page(seed_page, shell_ui, width, 844, telegram_sdk(fullscreen='grant', insets={'top': 47}, content={'top': 46}))
     boot(page, shell_ui)
     page.wait_for_function("() => document.documentElement.dataset.telegramFullscreen === 'active'")
@@ -922,13 +1053,15 @@ def test_a_telegram_rows_name_ends_before_its_action_as_drawn_or_the_action_take
             page.evaluate(GERMAN)
         for tab in ('costs', 'logs'):
             open_nav(page, 'dashboard')
+            if not page.locator(f'#page-dashboard [data-dashboard-tab="{tab}"]').is_visible():  # it came back on its page
+                page.evaluate('Telegram.WebApp.BackButton.callback()')
+                rest(page)
             page.locator(f'#page-dashboard [data-dashboard-tab="{tab}"]').click()
             rest(page)
-            settle(page)  # the row is fitted on the frame after its action is drawn
+            settle(page)
             seen[f'{tab}-{language}'] = fit = page.evaluate(ROW_FIT, 'dashboard')
             shot(page, f'telegram-row-{tab}-{language}-{width}-{shell_ui["engine"]}', clip={'x': 0, 'y': 0, 'width': width, 'height': 200})
-        # Costs is one page that Settings' row opens under Settings too (live_pages.js): its Refresh stands in that
-        # band, and Telegram's row is fitted to it there as under the Dashboard.
+        # Costs is one page that Settings' row opens under Settings too (live_pages.js): its Refresh stands in that head.
         page.evaluate("() => window.__ouroSettings.open('costs', { map: true })")
         page.locator('#page-settings [data-settings-page="costs"] > .dashboard-body').wait_for(state='visible')
         rest(page)
@@ -939,19 +1072,15 @@ def test_a_telegram_rows_name_ends_before_its_action_as_drawn_or_the_action_take
     for key, fit in seen.items():
         assert fit.get('ink') is not None, (key, fit)
         name_top, name_bottom, (_, top, _, bottom) = fit['nameBox'][1], fit['nameBox'][3], fit['actionBox']
-        if top < name_bottom - 0.5:  # beside the name, in the host's row
+        assert name_top >= 47 + 46 and top >= 47 + 46, (key, "clear of Telegram's own row", fit)
+        if top < name_bottom - 0.5:  # beside the name
             assert abs((top + bottom) / 2 - (name_top + name_bottom) / 2) < 1, (key, fit)
             assert fit['ink'] <= fit['actionBox'][0] - fit['gap'] + 0.5, (key, 'the name ends a gap before the action', fit)
         assert fit['pressable'], (key, fit)
     assert seen['costs-de']['label'] == 'Aktualisieren' and seen['costs-de']['name'] == 'Ausgaben', seen
-    # Both placements happen: an inverted or over-tight fit (the action always under the name, or always in the row)
-    # passes every check above (review delta of 02.12.2026).
     beside = {key: fit['actionBox'][1] < fit['nameBox'][3] - 0.5 for key, fit in seen.items()}
     for language in ('en', 'de'):
         under, here = seen[f'settings-costs-{language}'], seen[f'costs-{language}']
         assert (under['name'], under['label'], beside[f'settings-costs-{language}']) == (here['name'], here['label'], beside[f'costs-{language}']), \
             ('the same name, action and placement under either list', under, here)
-    if width == 430:
-        assert beside['costs-en'], ('English Refresh fits beside "Costs" in the row', seen['costs-en'])
-    if width == 416:
-        assert not beside['costs-de'], ('"Aktualisieren" takes the line under "Ausgaben"', seen['costs-de'])
+    assert beside['costs-en'], ('English Refresh fits beside "Costs"', seen['costs-en'])

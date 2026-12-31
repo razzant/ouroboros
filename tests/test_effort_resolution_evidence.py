@@ -160,22 +160,16 @@ def test_final_session_report_reaches_review_ledger_and_last_execution(tmp_path,
     assert any(row.get("effort_resolution") == report for row in rows)
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("reported", [None, "xhigh"])
 @pytest.mark.parametrize("report", REPORTS.values(), ids=REPORTS)
-def test_shared_model_fixture_survives_real_driver_and_monetary_settlement(model_setup, asynchronous, reported, report):
-    import asyncio
-
+def test_shared_model_fixture_survives_real_driver_and_monetary_settlement(model_setup, reported, report):
     root, gateway, client = model_setup
     response = _model_result(cash=0.25, knowledge="exact")
     response.update(effortResolution=report,
                     appliedOptions={"reasoningEffort": reported} if reported else {})
     gateway.results = [response]
     args = ([{"role": "user", "content": "hi"}], MODEL)
-    if asynchronous:
-        _, usage = asyncio.run(client.chat_async(*args, reasoning_effort="ultra"))
-    else:
-        _, usage = client.chat(*args, reasoning_effort="ultra")
+    _, usage = client.chat(*args, reasoning_effort="ultra")
     assert usage["effort_resolution"] == report
     assert usage["effort"]["requested"] == "ultra"
     assert usage["effort"]["reported"] == reported

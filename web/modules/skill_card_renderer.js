@@ -1,4 +1,5 @@
-import { tr } from './i18n.js';
+import { saidMetaParts } from './harness_presentation.js';
+import { fmt, tr, tx } from './i18n.js';
 // Installed skill cards (Extensions › Skills): one head shared with Browse and the
 // detail sheet (name that opens the sheet, marks, purpose, who line), the switch,
 // with a chip beside it only for a state the switch cannot show, Details right
@@ -6,6 +7,8 @@ import { tr } from './i18n.js';
 // each one sentence and its actions — the owner's next step is visible text on
 // every surface, never a hover title. Review history, findings, access and the
 // install record live in Details; a connector's place lives on its sheet, not here.
+// The page's list folds a card to one row (skill_columns.js): its name, its source with what waits there, its chip and
+// its switch, all in the head's first line, so nothing in it moves as the card opens.
 import {
     boundedText,
     escapeHtmlAttr as escapeHtml,
@@ -28,8 +31,8 @@ import { statusMarkHtml } from './status_mark.js';
 import { hasSemanticVerdict, lifecycleMeta } from './review_presentation.js';
 import { signInMetaHtml, signInTray } from './skill_sign_in.js';
 import {
-    buttonHtml, canUpdateWithoutReview, chipHtml, connectsServices, connectsText, countsAsYoursText, declaredPermissionWords, grantPhrases, officialMarkHtml,
-    plural, relativeAge, shortDate, skillIconHtml, skipReviewButtonHtml, trayHtml, updateRejectionSentence, versionText,
+    authored, buttonHtml, canUpdateWithoutReview, chipHtml, connectsServices, connectsText, countsAsYoursText, declaredPermissionWords, grantItemLabel, grantPhrases, officialMarkHtml,
+    plural, relativeAge, shortDate, skillIconHtml, skipReviewButtonHtml, sourceHtml, sourceWords, trayHtml, updateRejectionSentence, versionText,
     manifestUnread, opensDetail, skillDoorNameHtml, skillTitle,
 } from './skill_presentation.js';
 
@@ -95,9 +98,9 @@ function secretConfigTray(skill) {
     const missing = keys('missing');
     const unknown = keys('unknown');
     if (!skill.enabled || grantBlocks(skill) || (!missing.length && !unknown.length)) return { tray: '', needs: false };
-    const sentence = missing.length
-        ? `${escapeHtml(missing.join(', '))} ${missing.length > 1 ? 'are' : 'is'} not set.`
-        : `Saved settings can’t be read now, so whether ${escapeHtml(unknown.join(', '))} ${unknown.length > 1 ? 'are' : 'is'} set is unknown.`;
+    const sentence = escapeHtml(missing.length
+        ? fmt(missing.length > 1 ? '{keys} are not set.' : '{keys} is not set.', { keys: missing.join(', ') })
+        : fmt(`Saved settings can’t be read now, so whether {keys} ${unknown.length > 1 ? 'are' : 'is'} set is unknown.`, { keys: unknown.join(', ') }));
     // An unknown value is not a reason to save again.
     const note = missing.length ? `Save ${missing.length > 1 ? 'them' : 'it'} in Settings › Accounts and keys.` : '';
     // The button names the keys it is about: Accounts and keys opens at the first one's row.
@@ -135,20 +138,46 @@ function repairableSource(skill) {
         && /^skills\/(external|clawhub|ouroboroshub)\//.test(payloadRoot);
 }
 
+// A start refused for a reason outside the skill's files, in the server's own sentences (extension_companion.py): nothing to
+// repair in them, so the switch stays, and the card says each whole and in the page's language, its names as written.
+const START_REFUSALS = [
+    'Port {port} is in use by the skill {skill}. Turn one of the two off.',
+    'Port {port} is in use by {programs}. Ouroboros can’t tell whether it started that program, so it left it running. Close it or ask Ouroboros in chat, then start this skill again.',
+    'Port {port} can’t be opened: {reason}.',
+    'The process {process} that this skill started before had not ended yet. Turn the skill on again once it has.',
+].map((phrase) => [phrase, new RegExp(`^${phrase.replace(/’/g, '\'').replace(/\./g, '\\.').replace(/\{(\w+)\}/g, '(?<$1>.+?)')}`)]);
+const programSaid = (program, pid) => fmt('{program} (process {pid})', { program: program || { own: 'a program' }, pid });
+const programsSaid = (names) => boundedText(saidMetaParts(names.replace(/(\(process \d+\)) and /g, '$1\n').split('\n').map((one) => {
+    const [, program, pid] = /^(.*) \(process (\d+)\)$/.exec(one) || [];
+    return pid ? programSaid(program === 'a program' ? '' : program, pid) : one;
+}), ', '), 200);
+
+/** The refusal's sentence and what the server added after it; null for any other failure, which is shown as written. */
+function startRefusal(skill) {
+    const line = String(skill.load_error || '').split('\n')[0];
+    for (const [phrase, shape] of START_REFUSALS) {
+        const found = shape.exec(line);
+        if (!found) continue;
+        const { programs, ...names } = found.groups;
+        return { sentence: fmt(phrase, { ...names, ...(programs ? { programs: programsSaid(programs) } : {}) }), rest: line.slice(found[0].length).trim() };
+    }
+    return null;
+}
+
 function repairReady(skill) {
     return repairableSource(skill)
         && (skill.review_status === 'blockers'
             || preflightFailed(skill)
-            || (Boolean(skill.load_error) && !missingGrantLoadError(skill) && !packagesInstallable(skill)));
+            || (Boolean(skill.load_error) && !missingGrantLoadError(skill) && !packagesInstallable(skill) && !startRefusal(skill)));
 }
 
 function skillConflictReason(skill) {
     const conflict = skill?.conflict && typeof skill.conflict === 'object' ? skill.conflict : null;
     if (!conflict || conflict.code !== 'skill_conflict') return '';
     const names = Array.isArray(conflict.skills) ? conflict.skills.filter(Boolean) : [];
-    if (!names.length) return 'another skill that is on';
+    if (!names.length) return tx('another skill that is on');
     const omitted = Number(conflict.omitted || 0);
-    return `${names.join(', ')}${omitted > 0 ? ` (+${omitted} more)` : ''}`;
+    return omitted > 0 ? fmt('{names} (+{n} more)', { names: names.join(', '), n: omitted }) : names.join(', ');
 }
 
 const LIFECYCLE_PENDING_LABELS = {
@@ -277,10 +306,12 @@ const REQUIRED_WAIT = {
     warn: 'Ordinary work can continue.',
 };
 
+// Of the host's sentences only these name nothing: any other may hold a name, a key, a path or an error.
+const requiredHtml = (row) => (['review', 'dependencies', 'not_extension', 'changed'].includes(row.reason) ? escapeHtml : authored)(boundedText(row.detail || row.reason || '', 240));
 /** The organization's requirement that this package does not meet here, in its own words (no value, no secret). */
 function requiredTray(required) {
     return trayHtml({ tone: 'warn', attrs: 'data-required-unmet',
-        sentence: `Your organization requires it: ${escapeHtml(boundedText(required.detail || required.reason || '', 240))}`,
+        sentence: `Your organization requires it: ${requiredHtml(required)}`,
         note: escapeHtml(REQUIRED_WAIT[required.when_unmet] || '') });
 }
 
@@ -291,7 +322,7 @@ function requiredTray(required) {
 export function renderRequirementNotice(deployment) {
     const rows = (deployment?.required || []).filter((row) => row?.state === 'unmet');
     if (!rows.length) return '';
-    const items = rows.map((row) => `<li data-required-name="${escapeHtml(row.name)}"><code data-i18n-authored>${escapeHtml(row.name)}</code> · ${escapeHtml(boundedText(row.detail || row.reason || '', 240))}</li>`).join('');
+    const items = rows.map((row) => `<li data-required-name="${escapeHtml(row.name)}"><code data-i18n-authored>${escapeHtml(row.name)}</code> · ${requiredHtml(row)}</li>`).join('');
     const subject = rows.length === 1 ? 'an extension skill that isn’t' : `${rows.length} extension skills that aren’t`;
     const process = rows[0]?.process?.role ? `Seen by the ${escapeHtml(rows[0].process.role)} process; each worker checks its own before it starts work.` : '';
     return `<section class="skills-org-requirements" data-tone="warn" aria-label="Required by your organization" data-skills-org-requirements>
@@ -348,14 +379,15 @@ const skipButton = (name, label = 'Skip review') => skipReviewButtonHtml(actionA
 
 /**
  * One installed skill as owner-facing facts: its run state chip, the attention trays (one sentence + actions each),
- * whether it needs the owner, whether an update waits, whether a review of these files runs (`reviewing`, the fact its
- * Reviewing… chip is drawn from) and why the switch is locked. Pure over the listing row.
+ * whether it needs the owner, whether an update waits, whether its chip says a job under way (`working`), what its folded row
+ * says waits on the card where no chip says it (`waits`), whether a review of these files runs (`reviewing`, the fact its
+ * Reviewing… chip is drawn from), why the switch is locked and what job it waits for (`busy`). Pure over the listing row.
  */
 export function installedSkillModel(skill, { reviewing = false, repairing = false, live = {}, pageModules = {}, signIn = null } = {}) {
     const name = String(skill.name || '');
     const install = installFacts(skill);
     const modified = modifiedFacts(skill);
-    const sourceName = installedSourceLabel(skill);
+    const sourceName = sourceWords(installedSourceLabel(skill));
     const update = install?.update_available && typeof install.update_available === 'object' ? install.update_available : null;
     const withdrawn = install?.withdrawn && typeof install.withdrawn === 'object' ? install.withdrawn : null;
     const conflict = skillConflictReason(skill);
@@ -379,14 +411,15 @@ export function installedSkillModel(skill, { reviewing = false, repairing = fals
     let needs = false;
     let jobFailed = false;
     let lockReason = '';
+    let busy = '';   // the words of a lifecycle job under way: the switch waits for it
+    let work = '';   // the chip of a job under way
+    let tools = '';  // what a folded row says of the skill's own servers
     const pageTray = (kind, page) => kind === 'fault'
-        ? trayHtml({ tone: 'warn', sentence: `Its page module stopped in this window: ${escapeHtml(boundedText(page.reason || 'unknown error', 240))}.`,
+        ? trayHtml({ tone: 'warn', sentence: escapeHtml(fmt('Its page module stopped in this window: {error}.', { error: boundedText(page.reason, 240) || { own: 'unknown error' } })),
             note: 'The skill stays installed; reload or update it to try again.' })
-        : pageRuntimeStopped
-            ? trayHtml({ tone: 'warn', sentence: `Its page module is held in this window (${escapeHtml(HELD_LINES[page.reason] || 'Held back in this window.')})`,
-                note: 'Reload this page to restore it.' })
-            : trayHtml({ tone: 'warn', sentence: `Its page module is held in this window (${escapeHtml(HELD_LINES[page.reason] || 'Held back in this window.')})`,
-                actions: smallButton('Start it', name, 'start_host_module', heldModuleAttrs(page)) });
+        : trayHtml({ tone: 'warn', sentence: `Its page module is held in this window (${escapeHtml(HELD_LINES[page.reason] || 'Held back in this window.')})`,
+            ...(pageRuntimeStopped ? { note: 'Reload this page to restore it.' }
+                : { actions: smallButton('Start it', name, 'start_host_module', heldModuleAttrs(page)) }) });
 
     // An in-flight lifecycle job (serialized lane) takes precedence, so the card
     // shows "Turning off…" instead of the stale persisted state. A job in flight
@@ -394,19 +427,19 @@ export function installedSkillModel(skill, { reviewing = false, repairing = fals
     // the owner's move (Needs access, Not reviewed yet, Review didn't finish).
     if (pending) {
         // An owner action's job names its work; it remains autonomous, not an owner warning.
-        const message = ['enable', 'grant'].includes(String(skill.lifecycle_kind || '')) ? skill.lifecycle_message : '';
-        chip = chipHtml(message || lifecyclePendingLabel(skill.lifecycle_kind), 'neutral', { work: true });
+        busy = (['enable', 'grant'].includes(String(skill.lifecycle_kind || '')) && skill.lifecycle_message) || lifecyclePendingLabel(skill.lifecycle_kind);
+        chip = work = chipHtml(busy, 'neutral', { work: true });
     } else if (skill.lifecycle_status === 'failed') {
         chip = chipHtml(lifecycleFailedLabel(skill.lifecycle_kind), 'danger');
         // The failed job asks for the owner, but it is no readiness fact: what the owner can do next,
         // including the failed action's own retry, comes from the listing below.
         jobFailed = true;
         if (skill.lifecycle_virtual) {
-            trays.push(trayHtml({ tone: 'danger', sentence: escapeHtml(skill.lifecycle_error || 'It didn’t finish.'),
+            trays.push(trayHtml({ tone: 'danger', sentence: skill.lifecycle_error ? authored(skill.lifecycle_error) : 'It didn’t finish.',
                 note: skill.lifecycle_name_level ? '' : 'Nothing was installed.', actions: smallButton('Find in Browse', name, 'find_in_browse') })); // a name-level attempt cannot say what the folders of its name hold
         }
     }
-    if (repairing) chip = chipHtml('Asking Ouroboros…', 'neutral', { work: true });
+    if (repairing) chip = work = chipHtml('Asking Ouroboros…', 'neutral', { work: true });
 
     if (skill.lifecycle_virtual) {
         return { chip, trays, overflow: [], needs: jobFailed, update: false, withdrawn: false, lockReason: '', sourceName, modified, install, pending, reviewing: reviewRunning };
@@ -425,12 +458,12 @@ export function installedSkillModel(skill, { reviewing = false, repairing = fals
             actions: smallButton('Review details', name, 'read_findings') }));
         lockReason = 'The review stopped responding.';
     } else if (install?.pending_update && !otherFiles) {
-        chip = chipHtml('Reviewing…', 'neutral', { work: true });
+        chip = work = chipHtml('Reviewing…', 'neutral', { work: true });
         trays.push(trayHtml({ sentence: `Updating to ${escapeHtml(install.pending_update.version)}: it stays off until the review finishes.`,
             note: escapeHtml(progress) }));
         lockReason = 'Can’t turn on until the review finishes.';
     } else if ((!pending || skill.lifecycle_kind === 'review') && !repairing && reviewRunning) {
-        chip = chipHtml('Reviewing…', 'neutral', { work: true });
+        chip = work = chipHtml('Reviewing…', 'neutral', { work: true });
         trays.push(trayHtml({
             sentence: reviewReady(skill) ? 'Ouroboros is reviewing these files again.'
                 : 'Ouroboros reviews it before it runs or gets your keys.',
@@ -441,14 +474,17 @@ export function installedSkillModel(skill, { reviewing = false, repairing = fals
     } else if (skill.load_error && !missingGrantLoadError(skill)) {
         if (!pending) chip = chipHtml(companionStopped(skill) ? 'Background process stopped' : 'Couldn’t start', 'danger');
         needs = true;
-        trays.push(trayHtml({ tone: 'danger', sentence: escapeHtml(boundedText(String(skill.load_error).split('\n')[0], 240)),
+        const refused = startRefusal(skill);
+        trays.push(trayHtml({ tone: 'danger',
+            sentence: refused ? escapeHtml(refused.sentence) : authored(boundedText(String(skill.load_error).split('\n')[0], 240)),
+            note: refused?.rest ? authored(boundedText(refused.rest, 240)) : '',
             actions: repairReady(skill) ? smallButton('Ask Ouroboros to fix', name, 'repair')
                 : packagesInstallable(skill) ? smallButton('Install packages', name, 'turn_on') : '' }));
         lockReason = repairReady(skill) ? 'Ask Ouroboros to fix it first.' : '';
     } else if (conflict) {
         if (!pending) chip = chipHtml('Conflicts', 'danger');
         needs = true;
-        trays.push(trayHtml({ sentence: `Uses the same tool names as ${escapeHtml(conflict)}. Turn one of them off to use the other.` }));
+        trays.push(trayHtml({ sentence: escapeHtml(fmt('Uses the same tool names as {skills}. Turn one of them off to use the other.', { skills: conflict })) }));
         lockReason = `Conflicts with ${conflict}.`;
     } else if ((skill.review_status === 'blockers' && !skill.review_stale && !reviewReady(skill)) || preflightFailed(skill)) {
         if (!pending) chip = chipHtml('Review found problems', 'danger');
@@ -456,7 +492,7 @@ export function installedSkillModel(skill, { reviewing = false, repairing = fals
         const first = firstProblemSentence(skill);
         trays.push(trayHtml({
             tone: 'danger',
-            sentence: `${escapeHtml(problemCountText(skill))}${first ? ` First: “${escapeHtml(first)}”` : ''}`,
+            sentence: escapeHtml(first ? fmt('{problems} First: “{finding}”', { problems: { own: problemCountText(skill) }, finding: first }) : problemCountText(skill)),
             note: 'Installed, but it doesn’t run and gets no keys until you decide.',
             actions: [smallButton('Read findings', name, 'read_findings'),
                 repairReady(skill) ? smallButton('Ask Ouroboros to fix', name, 'repair') : '',
@@ -474,11 +510,19 @@ export function installedSkillModel(skill, { reviewing = false, repairing = fals
             actions: smallButton(`Open ${page}`, name, engine ? 'open_engines' : 'open_secrets') + smallButton('Try again', name, 'review')
                 + (ownerMayAttest(skill) ? skipButton(name) : '') }));
         lockReason = connection ? 'The reviewer’s connection is unavailable.' : 'The reviewer needs an API key or sign-in.';
+    } else if (!reviewReady(skill) && accessRefusal === 'payload_too_large') {
+        if (!pending) chip = chipHtml('Too large for the reviewer', 'warn');
+        needs = true;
+        trays.push(trayHtml({ sentence: 'Its files don’t fit in one request, and a reviewer set to “Packet” can’t open them itself.',
+            note: 'Use only reviewers that read the work themselves, then try again, or skip the review.',
+            actions: smallButton('Open Agents', name, 'open_reviewers') + smallButton('Try again', name, 'review')
+                + (ownerMayAttest(skill) ? skipButton(name) : '') }));
+        lockReason = 'Too few reviewers could read its files.';
     } else if (didNotFinish) {
         if (!pending) chip = chipHtml('Review didn’t finish', 'warn');
         needs = true;
         const sentence = didNotFinish === 'heartbeat_stale' ? 'The reviewer stopped sending progress. Try the review again.'
-            : `The review didn’t finish: ${escapeHtml(boundedText(didNotFinish, 240))}`;
+            : escapeHtml(fmt('The review didn’t finish: {reason}', { reason: boundedText(didNotFinish, 240) }));
         trays.push(trayHtml({ sentence, note: resumeNote,
             actions: `${resume}${smallButton('Try again', name, 'review')}${ownerMayAttest(skill) ? skipButton(name) : ''}` }));
         lockReason = 'Can’t turn on until a review passes.';
@@ -508,21 +552,25 @@ export function installedSkillModel(skill, { reviewing = false, repairing = fals
         const grants = skill.grants || {};
         const keys = grants.missing_keys || grants.requested_keys || [];
         const permissions = grants.missing_permissions || grants.requested_permissions || [];
-        const parts = [];
-        if (keys.length) parts.push(`Wants to use ${escapeHtml(keys.join(', '))}.`);
-        if (permissions.length) parts.push(`Wants your permission to ${escapeHtml(grantPhrases(permissions).join(', '))}.`);
+        const wants = [keys.length ? 'Wants to use {keys}.' : '', permissions.length ? 'Wants your permission to {permissions}.' : ''].filter(Boolean).join(' ');
+        const phrases = grantPhrases(permissions).map((phrase) => (permissions.includes(phrase) ? { raw: phrase } : phrase));
         // The same fact the readiness line carries: the grant exists, for an earlier version of the files.
         const earlier = new Set(grants.earlier_grant ? [...(grants.earlier_grant.keys || []), ...(grants.earlier_grant.permissions || [])] : []);
         const share = [...keys, ...permissions].every((item) => earlier.has(item)) ? 'this' : 'some of this';
         const saved = (grants.pending_keys || []).filter((key) => keys.includes(key));
-        const note = [earlier.size ? `You granted ${share} to an earlier version of the skill; its files changed since.` : '',
-            saved.length ? `${escapeHtml(saved.join(', '))} ${saved.length === 1 ? 'is' : 'are'} saved in Settings but not granted to this skill.` : ''].filter(Boolean).join(' ');
-        trays.push(trayHtml({ sentence: parts.join(' ') || 'Wants access you haven’t given yet.', note,
+        const note = fmt([earlier.size ? `You granted ${share} to an earlier version of the skill; its files changed since.` : '',
+            saved.length ? `{saved} ${saved.length === 1 ? 'is' : 'are'} saved in Settings but not granted to this skill.` : ''].filter(Boolean).join(' '), { saved: saved.join(', ') });
+        trays.push(trayHtml({ sentence: escapeHtml(fmt(wants || 'Wants access you haven’t given yet.', { keys: saidMetaParts(keys.map(grantItemLabel).map((key) => (keys.includes(key) ? { raw: key } : key)), ', '), permissions: phrases.length === 1 && !phrases[0].raw ? { own: phrases[0] } : saidMetaParts(phrases, ', ') })), note: escapeHtml(note),
             actions: smallButton('Grant access', name, 'grant', `data-keys="${escapeHtml([...keys, ...permissions].join(','))}"`) }));
     }
 
     for (const companion of Object.keys(skill.retained_companions || {})) {
-        trays.push(trayHtml({ sentence: `Waiting for ${escapeHtml(companion)} to exit.` }));
+        trays.push(trayHtml({ sentence: escapeHtml(fmt('Waiting for {process} to exit.', { process: companion })) }));
+    }
+    const left = Object.entries(skill.left_running || {}).map(([pid, program]) => programSaid(program, pid));
+    if (left.length) {
+        trays.push(trayHtml({ sentence: escapeHtml(fmt('Left running: {programs}.', { programs: saidMetaParts(left, ', ') })),
+            note: `This skill started ${left.length === 1 ? 'it' : 'them'} apart from itself. Close ${left.length === 1 ? 'it' : 'them'} yourself if you don’t need ${left.length === 1 ? 'it' : 'them'}.` }));
     }
     const secrets = secretConfigTray(skill);
     if (secrets.tray) trays.push(secrets.tray);
@@ -537,9 +585,11 @@ export function installedSkillModel(skill, { reviewing = false, repairing = fals
     if (skill.enabled && !needs && !pending && !untrusted(skill) && runnable && servers.length) {
         const blocked = servers.find((server) => server.conflict);
         const failed = servers.find((server) => server.configured && server.error);
+        tools = blocked || failed ? 'Tools unavailable' : servers.every((server) => server.configured) ? ''
+            : servers.every((server) => server.bound) ? 'Tools off' : 'Tools not connected';
         if (blocked) {
-            trays.push(trayHtml({ sentence: `Settings already has an MCP server named ${escapeHtml(blocked.id)} that isn’t this skill’s, so its tools can’t be connected.`,
-                note: 'Remove or rename that server in Extensions → MCP servers.' }));
+            trays.push(trayHtml({ sentence: escapeHtml(fmt('Settings already has an MCP server named {server} that isn’t this skill’s, so its tools can’t be connected.', { server: blocked.id })),
+                note: 'Remove or rename that server in Extensions → All MCP servers.' }));
         } else if (servers.some((server) => !server.configured)) {
             trays.push(trayHtml({ sentence: servers.every((server) => server.bound)
                 ? 'Its tools are off. Connect them to turn them on.'
@@ -559,9 +609,8 @@ export function installedSkillModel(skill, { reviewing = false, repairing = fals
         needs = true;
         const when = shortDate(withdrawn.at);
         trays.push(trayHtml({ tone: 'danger',
-            sentence: withdrawn.version
-                ? `Version ${escapeHtml(withdrawn.version)} was withdrawn by ${escapeHtml(sourceName)}${withdrawn.reason ? `: ${escapeHtml(withdrawn.reason)}` : '.'}`
-                : `${escapeHtml(sourceName)} withdrew ${escapeHtml(versionText(install?.release?.version) || 'this version')}${when ? ` on ${escapeHtml(when)}` : ''}${withdrawn.reason ? `: ${escapeHtml(withdrawn.reason)}` : '.'}`,
+            sentence: escapeHtml(fmt(`${withdrawn.version ? 'Version {version} was withdrawn by {source}' : `{source} withdrew {version}${when ? ' on {when}' : ''}`}${withdrawn.reason ? ': {reason}' : '.'}`,
+                { version: withdrawn.version || versionText(install?.release?.version) || { own: 'this version' }, source: sourceName, when: { own: when }, reason: withdrawn.reason })),
             note: withdrawn.version && updateAction
                 ? `You can update to ${escapeHtml(versionText(update.version))}, or uninstall it.`
                 : 'It won’t be installed anew. You can uninstall it.',
@@ -575,15 +624,15 @@ export function installedSkillModel(skill, { reviewing = false, repairing = fals
                 + (['review_blockers', 'preflight_failed'].includes(rejected.reason) ? smallButton('See findings', name, 'read_findings') : '')
                 + (canUpdateWithoutReview(install) ? smallButton('Update without review', name, 'update_without_review') : '') }));
     } else if (update && !install?.pending_update && offersChanges(skill)) {
-        const v = escapeHtml(versionText(update.version) || 'A new version');
+        const version = versionText(update.version) || 'A new version';
         trays.push(modified || install?.base_known === false
-            ? trayHtml({ sentence: `${escapeHtml(sourceName)} has ${v}. ${!modified ? 'Its original files aren’t known' : modified.by === 'owner' ? 'You changed this skill here' : 'This skill was changed here'}, so updating asks what to keep.`,
+            ? trayHtml({ sentence: escapeHtml(fmt(`{source} has {version}. ${!modified ? 'Its original files aren’t known' : modified.by === 'owner' ? 'You changed this skill here' : 'This skill was changed here'}, so updating asks what to keep.`, { source: sourceName, version })),
                 actions: smallButton('Update…', name, 'update') })
-            : trayHtml({ sentence: update.version && update.version === install?.release?.version
-                ? `${escapeHtml(sourceName)} changed the files of ${v} (same version label).`
-                : `${v} is available.`, actions: smallButton('Update', name, 'update') }));
+            : trayHtml({ sentence: escapeHtml(update.version && update.version === install?.release?.version
+                ? fmt('{source} changed the files of {version} (same version label).', { source: sourceName, version })
+                : `${version} is available.`), actions: smallButton('Update', name, 'update') }));
     } else if (install?.left_source) {
-        trays.push(trayHtml({ sentence: `No longer in ${escapeHtml(sourceName)}. It keeps working; it won’t get updates.` }));
+        trays.push(trayHtml({ sentence: escapeHtml(fmt('No longer in {source}. It keeps working; it won’t get updates.', { source: sourceName })) }));
     }
 
     const pageTrays = [];
@@ -603,11 +652,13 @@ export function installedSkillModel(skill, { reviewing = false, repairing = fals
     const requiredTrays = required?.state === 'unmet' ? [requiredTray(required)] : [];
     if (requiredTrays.length) needs = true;
     const allTrays = [...requiredTrays, ...pageTrays, ...trays];
+    const updates = offersChanges(skill) && Boolean(update || withdrawn || install?.update_rejected || install?.pending_update);
     return {
         chip, trays: allTrays.slice(0, 2), overflow: allTrays.slice(2), needs, sourceName, modified, install, pending, reviewingEarlier: otherFiles, reviewing: reviewRunning || Boolean(install?.pending_update && !otherFiles),
         // The switch shows what runs; whether it may be off is the organization's (the toggle refuses it too).
-        lockReason: required ? REQUIRED_LOCK : (skill.enabled ? '' : lockReason),
-        update: offersChanges(skill) && Boolean(update || withdrawn || install?.update_rejected || install?.pending_update), withdrawn: Boolean(withdrawn),
+        lockReason: required ? REQUIRED_LOCK : (skill.enabled ? '' : lockReason), busy,
+        update: updates, withdrawn: Boolean(withdrawn), required: Boolean(required),
+        working: Boolean(work) && chip === work, waits: chip ? '' : needs ? 'Needs you' : tools || (updates ? 'Update available' : ''),
         widgets: skill.enabled && skill.type === 'extension' && skill.live_loaded && hasSkillUiTab(skill, live),
         settings: hasSkillSettings(skill, live),
     };
@@ -615,7 +666,7 @@ export function installedSkillModel(skill, { reviewing = false, repairing = fals
 
 /** «Ouroboros Community · installed v2.12.0 3 months ago · edited by you here (now v3.3.0)». */
 export function installedWhoHtml(skill, model = installedSkillModel(skill)) {
-    const parts = model.sourceName ? [escapeHtml(model.sourceName)] : [];
+    const parts = model.sourceName ? [sourceHtml(installedSourceLabel(skill))] : [];
     const installedVersion = model.install?.release?.version;
     const versionMoved = Boolean(model.modified && installedVersion && skill.version && installedVersion !== skill.version);
     const age = relativeAge(model.install?.installed_at || installedTime(skill));
@@ -652,7 +703,7 @@ export function fillFindingsOnOpen(details, skills = []) {
 /** The findings list a card builds when its block is opened (skills.js), from the row already in memory. */
 export function renderReviewFindingsList(skill) {
     const findings = Array.isArray(skill?.review_findings) ? skill.review_findings : [];
-    if (!findings.length) return '<div class="muted">Findings are not in the current list; Refresh to reload them.</div>';
+    if (!findings.length) return '<div class="muted">Findings are not in the current list. Open this page again to read them.</div>';
     const rows = findings.map((f) => {
         const preflight = preflightFindingText(f);
         const reason = preflight || f.reason || f.message || JSON.stringify(f);
@@ -682,9 +733,9 @@ function reviewFindings(skill) {
 function reviewRunTitle(run) {
     const round = Number(run?.review_round || 1);
     const attempt = Number(run?.snapshot_attempt || 1);
-    const snapshot = String(run?.content_hash || '').slice(0, 12) || 'unknown';
-    const revised = run?.snapshot_revised ? ' — revised snapshot' : '';
-    return `Skill review round ${round} — snapshot ${snapshot} (attempt ${attempt})${revised}`;
+    const snapshot = String(run?.content_hash || '').slice(0, 12) || tx('unknown');
+    return fmt(run?.snapshot_revised ? 'Skill review round {round} — snapshot {snapshot} (attempt {attempt}) — revised snapshot'
+        : 'Skill review round {round} — snapshot {snapshot} (attempt {attempt})', { round, snapshot, attempt });
 }
 
 /**
@@ -708,8 +759,8 @@ function reviewRunOutcome(run) {
 function reviewReasonRow(reason) {
     if (!reason) return '';
     const shown = boundedText(reason, 400);
-    const complete = shown === reason ? '' : `<details class="ui-disclosure skills-review-reason"><summary>Full reason</summary><div>${escapeHtml(reason)}</div></details>`;
-    return `<div class="skills-review-reason">Reason: ${escapeHtml(shown)}</div>${complete}`;
+    const complete = shown === reason ? '' : `<details class="ui-disclosure skills-review-reason"><summary>Full reason</summary><div data-i18n-authored>${escapeHtml(reason)}</div></details>`;
+    return `<div class="skills-review-reason">${escapeHtml(fmt('Reason: {reason}', { reason: shown }))}</div>${complete}`;
 }
 
 function reviewHistory(skill) {
@@ -722,15 +773,15 @@ function reviewHistory(skill) {
     const rows = history.map((run) => {
         const outcome = reviewRunOutcome(run);
         const source = run.source ? ` · ${run.source}` : '';
-        return `<li>${escapeHtml(reviewRunTitle(run))} · ${escapeHtml(outcome.label)}${escapeHtml(source)}${reviewReasonRow(outcome.reason)}</li>`;
+        return `<li>${escapeHtml(`${reviewRunTitle(run)} · ${tx(outcome.label)}${source}`)}${reviewReasonRow(outcome.reason)}</li>`;
     }).join('');
     const omitted = Number(review.history_omitted);
     const historyLabel = Number.isFinite(omitted) && omitted > 0 ? `${history.length} of ${history.length + omitted}` : `${history.length}`;
     const currentOutcome = reviewRunOutcome(current);
     // A local replacement can have the same file hashes and a different verdict. These are in-place jobs only.
     const source = earlierReviewFiles(skill, current) ? 'Earlier files' : 'Last in-place review';
-    const currentTitle = `${source} · ${reviewRunTitle(current)}`;
-    return `<div class="skills-review-current">${escapeHtml(currentTitle)} · ${escapeHtml(currentOutcome.label)}</div>${reviewReasonRow(currentOutcome.reason)}
+    const currentLine = `${tx(source)} · ${reviewRunTitle(current)} · ${tx(currentOutcome.label)}`;
+    return `<div class="skills-review-current">${escapeHtml(currentLine)}</div>${reviewReasonRow(currentOutcome.reason)}
         ${rows ? `<details class="ui-disclosure skills-review-history ui-rich-content"><summary>Review history (${historyLabel})</summary><ol>${rows}</ol></details>` : ''}`;
 }
 
@@ -753,12 +804,12 @@ export function reviewSentence(skill) {
     }
     if (ready && accepted === 'trusted_source') {
         const when = shortDate(install?.installed_at || skill.installed_at);
-        return `Installed without review${when ? ` on ${when}` : ''} because you trust ${installedSourceLabel(skill)}.`;
+        return fmt(when ? 'Installed without review on {when} because you trust {source}.' : 'Installed without review because you trust {source}.', { when: { own: when }, source: sourceWords(installedSourceLabel(skill)) });
     }
     if (ready && accepted === 'owner_edit') return 'Edited by you here; it runs without a new review.';
     if (ready && accepted === 'self_check') {
         const notes = String(install?.check?.notes || '');
-        return `Ouroboros read it before accepting it and recorded why: “${boundedText(notes, 240)}”.`;
+        return fmt('Ouroboros read it before accepting it and recorded why: “{notes}”.', { notes: boundedText(notes, 240) });
     }
     if (ready && skill.review_profile === 'native_seed') return 'Comes with the app; it runs without a separate review.';
     // Allowed to run is not a passed review: the gate's own reasons to run a payload over findings, on its author's
@@ -783,20 +834,20 @@ function accessRows(skill) {
     const granted = [...(grants.granted_keys || []), ...(grants.granted_permissions || [])];
     const missing = [...(grants.missing_keys || []), ...(grants.missing_permissions || [])];
     const status = grants.unsupported_for_skill_type ? 'This skill type cannot receive keys or host permissions.'
-        : missing.length ? `Not allowed yet: ${missing.join(', ')}.` : 'Access granted.';
-    return detailRow('Access', `Asks for ${escapeHtml(requested.join(', '))}${granted.length ? ` · granted ${escapeHtml(granted.join(', '))}` : ''}. ${escapeHtml(status)}`);
+        : missing.length ? 'Not allowed yet: {missing}.' : 'Access granted.';
+    return detailRow('Access', escapeHtml(fmt(`Asks for {asked}${granted.length ? ' · granted {granted}' : ''}. ${status}`,
+        { asked: requested.join(', '), granted: granted.join(', '), missing: missing.join(', ') })));
 }
 
 function toolsRow(skill) {
     const servers = Array.isArray(skill.mcp_servers) ? skill.mcp_servers : [];
-    const line = (server) => `${escapeHtml(server.title || server.id)}: ${!server.configured ? (server.bound ? 'off' : 'not connected')
-        : server.error ? 'configured · unavailable now' : server.listed ? `configured · ${escapeHtml(plural(server.tool_count, 'tool'))} listed`
-            : 'configured · listing its tools'}`;
-    const why = servers.filter((server) => server.configured && server.error).map((server) =>
-        `${servers.length > 1 ? `${escapeHtml(server.title || server.id)}: ` : ''}${escapeHtml(server.error)}`);
-    const notes = servers.filter((server) => server.notes).map((server) =>
-        `${servers.length > 1 ? `${escapeHtml(server.title || server.id)}: ` : ''}${escapeHtml(server.notes)}`);
-    return servers.length ? detailRow('Tools', `${servers.map(line).join('; ')}. The skill’s own instructions say what else its tools need.`)
+    const line = (server) => fmt('{server}: {state}', { server: server.title || server.id, state: { own: !server.configured ? (server.bound ? 'off' : 'not connected')
+        : server.error ? 'configured · unavailable now' : server.listed ? `configured · ${plural(server.tool_count, 'tool')} listed`
+            : 'configured · listing its tools' } });
+    const lead = (server) => (servers.length > 1 ? `${authored(server.title || server.id)}: ` : '');
+    const why = servers.filter((server) => server.configured && server.error).map((server) => `${lead(server)}${authored(server.error)}`);
+    const notes = servers.filter((server) => server.notes).map((server) => `${lead(server)}${escapeHtml(server.notes)}`);
+    return servers.length ? detailRow('Tools', escapeHtml(fmt('{servers}. The skill’s own instructions say what else its tools need.', { servers: servers.map(line).join('; ') })))
         + (why.length ? detailRow('Why unavailable', why.join(' ')) : '')
         + (notes.length ? detailRow('Catalog notes', notes.join(' ')) : '') : '';
 }
@@ -810,19 +861,19 @@ function installRecordRows(skill) {
     if (!install) return detailRow('Folder', `<code>${escapeHtml(skill.payload_root || '—')}</code>`);
     const release = install.release || {};
     const basis = {
-        trusted: `installed without review — you trusted ${escapeHtml(installedSourceLabel(skill))}`,
+        trusted: `installed without review — you trusted ${sourceHtml(installedSourceLabel(skill))}`,
         review: 'reviewed before it runs',
         owner_skip: 'you skipped the review',
         owner_edit: 'edited by you',
         self_check: 'Ouroboros read it and recorded why',
         cyber: 'installed by Ouroboros in Cyber Pro',
     }[install.basis] || escapeHtml(install.basis || 'unknown');
-    const task = install.task_id ? ` · in task ${escapeHtml(install.task_id)}` : '';
-    const reason = install.reason ? ` · because: ${escapeHtml(install.reason)}` : '';
+    const task = install.task_id ? ` · in task ${authored(install.task_id)}` : '';
+    const reason = install.reason ? ` · because: ${authored(install.reason)}` : '';
     return [
-        detailRow('Source', `${escapeHtml(installedSourceLabel(skill))}${install.official ? ' · Official' : ''}`),
-        detailRow('Installed', `${escapeHtml(versionText(release.version) || 'unknown version')}${release.digest ? ` · <code>${escapeHtml(String(release.digest).slice(0, 24))}</code>` : ''} · ${basis}${install.installed_by === 'ouroboros' ? ' · by Ouroboros' : ''}${task}${reason}`),
-        install.check?.notes ? detailRow('Ouroboros’s check', escapeHtml(install.check.notes)) : '',
+        detailRow('Source', `${sourceHtml(installedSourceLabel(skill))}${install.official ? ' · Official' : ''}`),
+        detailRow('Installed', `${escapeHtml(versionText(release.version) || 'unknown version')}${release.digest ? ` · <code data-i18n-authored>${escapeHtml(String(release.digest).slice(0, 24))}</code>` : ''} · ${basis}${install.installed_by === 'ouroboros' ? ' · by Ouroboros' : ''}${task}${reason}`),
+        install.check?.notes ? detailRow('Ouroboros’s check', authored(install.check.notes)) : '',
         install.turn_on_when_ready && !skill.enabled ? detailRow('Turns on', 'by itself once it is reviewed, has its keys and its packages are ready.') : '',
         detailRow('Folder', `<code>${escapeHtml(skill.payload_root || '—')}</code>`),
     ].join('');
@@ -837,7 +888,7 @@ function companionStoppedText(skill) {
     // The typed reason carries every open name, even when the diagnostic is bounded.
     const names = skill.live_reason.slice(skill.live_reason.indexOf(':') + 1).split(',')
         .map((name) => name.trim()).filter(Boolean);
-    return `background process stopped${names.length ? `: ${names.map(escapeHtml).join(', ')}` : ''}`;
+    return `background process stopped${names.length ? `: ${authored(names.join(', '))}` : ''}`;
 }
 
 function liveRow(skill, live) {
@@ -866,7 +917,7 @@ function standingToolsRow(skill, standingSkills) {
     const tokenAttr = safeToken ? ` data-standing-token="${safeToken}"` : '';
     const collidesAttr = skill.standing_name_collides ? ' data-standing-collides="true"' : '';
     const note = !known ? 'Reading…' : pinned ? 'Loaded in Low and Max (next task)' : 'On demand via call_tool';
-    return `<div class="skills-detail-row" data-skill-standing-row><span class="skills-detail-label">Schemas from task start</span><span class="skills-detail-value"><label class="ui-switch"><input type="checkbox" class="skills-standing-toggle" role="switch" data-skill="${safeName}"${tokenAttr}${collidesAttr} ${pinned ? 'checked' : ''} ${known ? '' : 'disabled'} aria-checked="${pinned ? 'true' : 'false'}" aria-label="Schemas from task start for ${safeName}"><span class="ui-switch-track" aria-hidden="true"><span class="ui-switch-thumb"></span></span></label> <span class="skills-detail-note">${note}</span></span></div>`;
+    return `<div class="skills-detail-row" data-skill-standing-row><span class="skills-detail-label">Schemas from task start</span><span class="skills-detail-value"><label class="ui-switch"><input type="checkbox" class="skills-standing-toggle" role="switch" data-skill="${safeName}"${tokenAttr}${collidesAttr} ${pinned ? 'checked' : ''} ${known ? '' : 'disabled'} aria-checked="${pinned ? 'true' : 'false'}" aria-label="${escapeHtml(fmt('Schemas from task start for {name}', { name: skill.name }))}"><span class="ui-switch-track" aria-hidden="true"><span class="ui-switch-thumb"></span></span></label> <span class="skills-detail-note">${note}</span></span></div>`;
 }
 
 function publicationSection(skill) {
@@ -879,7 +930,7 @@ function publicationSection(skill) {
     };
     const line = renderSubmissionHistory(submission);
     const destination = String(published?.destination || published?.repository || '');
-    const row = line && detailRow('Publication', `${line}${destination ? ` · ${escapeHtml(destination)}` : ''} <button type="button" class="skills-link-button ui-hit-area" ${actionAttrs(skill.name, 'forget_publication')}>Forget this record</button>`);
+    const row = line && detailRow('Publication', `${line}${destination ? ` · ${authored(destination)}` : ''} <button type="button" class="skills-link-button ui-hit-area" ${actionAttrs(skill.name, 'forget_publication')}>Forget this record</button>`);
     // Compare the facts that rendered this section, not translated text or a temporarily disabled button.
     return `<div class="skills-details-facts" data-skill-detail-publication="${escapeHtml(JSON.stringify([submission, destination]))}">${row}</div>`;
 }
@@ -888,11 +939,11 @@ function provenanceRows(skill) {
     const prov = sourceTag(skill) === 'clawhub' && skill.provenance && typeof skill.provenance === 'object' ? skill.provenance : null;
     if (!prov) return '';
     const parts = [];
-    if (prov.slug) parts.push(`slug <code>${escapeHtml(prov.slug)}</code>`);
+    if (prov.slug) parts.push(`slug <code data-i18n-authored>${escapeHtml(prov.slug)}</code>`);
     if (prov.license) parts.push(`license ${escapeHtml(prov.license)}`);
     const href = safeExternalUrl(prov.homepage);
     if (href) parts.push(`<a href="${href}" target="_blank" rel="noopener noreferrer" data-skill-external>homepage ${EXTERNAL_LINK_MARK}</a>`);
-    const warnings = (prov.adapter_warnings || []).map((msg) => `<li>${escapeHtml(msg)}</li>`).join('');
+    const warnings = (prov.adapter_warnings || []).map((msg) => `<li data-i18n-authored>${escapeHtml(msg)}</li>`).join('');
     return detailRow('ClawHub', parts.join(' · '))
         + (warnings ? `<details class="ui-disclosure skills-card-warnings"><summary>Adapter warnings</summary><ul>${warnings}</ul></details>` : '');
 }
@@ -921,7 +972,7 @@ function submitHubReady(skill, githubTokenConfigured) {
     if (!visible) return { visible: false, disabled: true, reason: '' };
     if (githubTokenConfigured === false) return { visible: true, disabled: true, needs_key: 'GITHUB_TOKEN',
         reason: 'Publishing needs a GitHub token: Settings › Accounts and keys › GitHub.' };
-    if (githubTokenConfigured !== true) return { visible: true, disabled: true, reason: 'GitHub token status unavailable. Refresh to retry.' };
+    if (githubTokenConfigured !== true) return { visible: true, disabled: true, reason: 'GitHub token status unavailable. Try again at the top of the page.' };
     return { visible: true, publication_ready: false, task_start_allowed: true, disabled: false, reason: '' };
 }
 
@@ -943,7 +994,7 @@ export function revealPublishReason(target) {
 }
 
 function menuHtml(skill, { reviewing, repairing, submit, settings = false, reasonId = '' }) {
-    const name = escapeHtml(skill.name);
+    const name = escapeHtml(skill.name), more = escapeHtml(fmt('More actions for {name}', { name: skill.name }));
     const items = [];
     items.push(`<button type="button" role="menuitem" class="skills-menu-item" ${actionAttrs(skill.name, 'open_detail')}>Details…</button>`);
     if (settings) items.push(`<button type="button" role="menuitem" class="skills-menu-item" ${actionAttrs(skill.name, 'open_settings')}>Settings</button>`);
@@ -960,15 +1011,12 @@ function menuHtml(skill, { reviewing, repairing, submit, settings = false, reaso
         items.push(`<button type="button" role="menuitem" class="skills-menu-item skills-repair-stale" data-skill="${name}" data-skill-action="repair">Ask Ouroboros to fix</button>`);
     }
     if (submit.visible) items.push(publishHtml(skill, submit, reasonId));
-    // The host names the removal it offers (listing `removal`, the rule both removers admit by); the card renders exactly that.
-    if (administered(skill)) {
-        // The administrator's package (required, or delivered for an execution domain): nothing here removes it.
-    } else if (skill.removal === 'uninstall') {
-        items.push(`<button type="button" role="menuitem" class="skills-menu-item skills-uninstall" ${actionAttrs(skill.name, 'uninstall')}>Uninstall</button>`);
-    } else if (skill.removal === 'delete') {
-        items.push(`<button type="button" role="menuitem" class="skills-menu-item skills-delete-local" ${actionAttrs(skill.name, 'delete', `data-payload-root="${escapeHtml(skill.payload_root || '')}"`)}>Delete</button>`);
-    }
-    return `<div class="skills-card-menu"><button type="button" class="btn btn-ghost btn-sm skills-card-menu-trigger" aria-label="More actions for ${name}" title="More actions for ${name}" aria-haspopup="menu" aria-expanded="false" data-skill-menu-trigger>${SHELL_ICONS.more}</button><dialog class="skills-card-menu-dialog" role="menu">${items.join('')}</dialog></div>`;
+    // The host names the removal it offers (listing `removal`, the rule both removers admit by); the card renders exactly that,
+    // and nothing here removes the administrator's package (required, or delivered for an execution domain).
+    const own = !administered(skill);
+    if (own && skill.removal === 'uninstall') items.push(`<button type="button" role="menuitem" class="skills-menu-item skills-uninstall" ${actionAttrs(skill.name, 'uninstall')}>Uninstall</button>`);
+    else if (own && skill.removal === 'delete') items.push(`<button type="button" role="menuitem" class="skills-menu-item skills-delete-local" ${actionAttrs(skill.name, 'delete', `data-payload-root="${escapeHtml(skill.payload_root || '')}"`)}>Delete</button>`);
+    return `<div class="skills-card-menu"><button type="button" class="btn btn-ghost btn-sm skills-card-menu-trigger" aria-label="${more}" title="${more}" aria-haspopup="menu" aria-expanded="false" data-skill-menu-trigger>${SHELL_ICONS.more}</button><dialog class="skills-card-menu-dialog" role="menu">${items.join('')}</dialog></div>`;
 }
 
 function contributionVisibilityHtml(skill, options = {}) {
@@ -979,11 +1027,11 @@ function contributionVisibilityHtml(skill, options = {}) {
     // The Details rows' own layout (label, then value): one row per placed control, its place and Hide/Show.
     const items = rows.map((row) => {
         const key = escapeHtml(row.key || '');
-        const label = row.label || row.skill_label || row.id || 'Skill control';
+        const unnamed = row.skill_label || row.id, label = row.label || unnamed || tx('Skill control');
         const place = row.place || 'In the chat';
         const hidden = row.hidden === true;
-        return `<div class="skills-detail-row" data-contribution-row="${key}"><span class="skills-detail-label">${escapeHtml(label)}</span><span class="skills-detail-value">${escapeHtml(place)}${hidden ? ' · hidden' : ''} <button type="button" class="btn btn-ghost btn-sm" ${actionAttrs(skill.name, 'toggle_contribution',
-            `data-contribution-key="${key}" data-contribution-hidden="${hidden ? 'true' : 'false'}" aria-label="${hidden ? 'Show' : 'Hide'} ${escapeHtml(label)}, ${escapeHtml(place.toLowerCase())}"`)}>${hidden ? 'Show' : 'Hide'}</button></span></div>`;
+        return `<div class="skills-detail-row" data-contribution-row="${key}"><span class="skills-detail-label"${!row.label && unnamed ? ' data-i18n-authored' : ''}>${escapeHtml(label)}</span><span class="skills-detail-value">${escapeHtml(place)}${hidden ? ' · hidden' : ''} <button type="button" class="btn btn-ghost btn-sm" ${actionAttrs(skill.name, 'toggle_contribution',
+            `data-contribution-key="${key}" data-contribution-hidden="${hidden ? 'true' : 'false'}" aria-label="${escapeHtml(fmt(hidden ? 'Show {control}, {place}' : 'Hide {control}, {place}', { control: label, place: { own: place.toLowerCase() } }))}"`)}>${hidden ? 'Show' : 'Hide'}</button></span></div>`;
     }).join('');
     return `<div class="skills-details-facts" data-skill-detail-contributions>${detailRow('Shown in chat', 'Each control can be hidden without turning the skill off.')}${items}</div>`;
 }
@@ -1016,6 +1064,18 @@ export function installedSkillRowKey(skill) {
     return skill.collision_row_id ? `collision:${skill.collision_row_id}` : skill.lifecycle_name_level ? `attempt:${skill.name}` : skill.name;
 }
 
+// A purpose the app, a hub or a registry publishes translates; a skill made or kept here, and a queued job, are described in someone's words.
+const purposeMark = (skill) => ((skill.lifecycle_virtual ? skill.lifecycle_name_level : isBuiltIn(skill) || ['hub', 'registry'].includes(installFacts(skill)?.source?.kind)
+    || ['clawhub', 'ouroboroshub'].includes(sourceTag(skill))) ? '' : ' data-i18n-authored');
+/** The one fact a card says beside its name while it is a row: its chip where it has one, what waits on it, why its switch is
+ *  locked on, and only then where the skill came from. The open card says them all. */
+function rowWordsHtml(skill, model) {
+    if (skill.lifecycle_virtual || model.chip) return '';
+    if (model.needs) return chipHtml(model.waits, 'warn');
+    const waits = model.waits || (model.required ? 'Required by your organization' : '');
+    return waits ? `<span class="skills-card-waits">${escapeHtml(waits)}</span>` : `<span class="skills-card-source">${sourceHtml(installedSourceLabel(skill))}</span>`;
+}
+
 /** One installed card. `options.githubTokenConfigured` gates Publish; `live` names loaded UI tabs. */
 export function renderInstalledSkillCard(skill, reviewingSkills = new Set(), repairingSkills = new Set(), live = {}, options = {}) {
     const safeName = escapeHtml(skill.name);
@@ -1035,7 +1095,7 @@ export function renderInstalledSkillCard(skill, reviewingSkills = new Set(), rep
     const idStem = safeRowKey || safeName.replace(/[^A-Za-z0-9_-]/g, '_');
     const trayId = `skill-trays-${idStem}`;
     const toggle = skill.lifecycle_virtual ? '' : `<label class="ui-switch ${toggleLocked ? 'is-locked' : ''}">
-        <input type="checkbox" class="skills-toggle" role="switch" data-skill="${safeName}" ${toggleOn ? 'checked' : ''} ${toggleLocked ? 'disabled' : ''} aria-checked="${toggleOn ? 'true' : 'false'}" aria-label="${escapeHtml(skill.name)}${lifecyclePending ? ` (${escapeHtml(lifecyclePendingLabel(skill.lifecycle_kind))})` : ''}"${model.trays.length ? ` aria-describedby="${trayId}"` : ''}>
+        <input type="checkbox" class="skills-toggle" role="switch" data-skill="${safeName}" ${toggleOn ? 'checked' : ''} ${toggleLocked ? 'disabled' : ''} aria-checked="${toggleOn ? 'true' : 'false'}" aria-label="${escapeHtml(`${skill.name}${lifecyclePending ? ` (${tx(lifecyclePendingLabel(skill.lifecycle_kind))})` : ''}`)}" data-i18n-skip-attrs${model.trays.length ? ` aria-describedby="${trayId}"` : ''}>
         <span class="ui-switch-track" aria-hidden="true"><span class="ui-switch-thumb"></span></span>
     </label>`;
     const marks = [
@@ -1050,14 +1110,14 @@ export function renderInstalledSkillCard(skill, reviewingSkills = new Set(), rep
         model.settings ? buttonHtml('Settings', { tone: 'ghost', attrs: actionAttrs(skill.name, 'open_settings') }) : ''].join('');
     const widgetsButton = quiet && !model.trays.length ? `<div class="skills-card-quiet-actions">${quiet}</div>` : '';
     const errors = [
-        skill.lifecycle_status === 'failed' && skill.lifecycle_error && !skill.lifecycle_virtual ? `<div class="skills-load-error">${escapeHtml(skill.lifecycle_error)}</div>` : '',
-        skill.health_regressed ? `<div class="skills-load-error">Regression: was live at ${escapeHtml(String((skill.last_known_good || {}).version || '?'))} (${escapeHtml(String((skill.last_known_good || {}).sha || '').slice(0, 12))}); broken after a code update.</div>` : '',
+        skill.lifecycle_status === 'failed' && skill.lifecycle_error && !skill.lifecycle_virtual ? `<div class="skills-load-error" data-i18n-authored>${escapeHtml(skill.lifecycle_error)}</div>` : '',
+        skill.health_regressed ? `<div class="skills-load-error">${escapeHtml(fmt('Regression: was live at {version} ({sha}); broken after a code update.', { version: skill.last_known_good?.version || '?', sha: String(skill.last_known_good?.sha || '').slice(0, 12) }))}</div>` : '',
     ].join('');
     const reviewBody = `${reviewHistory(skill)}${reviewFindings(skill)}`;
     // Details: independently updated facts and the review block (kept while its key holds).
     // Its first row holds the whole purpose once the two lines on the card are measured to cut it (foldInstalledPurposes).
-    const details = skill.lifecycle_virtual ? '' : `<details class="ui-disclosure skills-details"><summary>Details</summary><div class="skills-details-body">
-            <div class="skills-detail-row" data-skill-detail-purpose hidden><span class="skills-detail-label">Purpose</span><span class="skills-detail-value"></span></div>
+    const details = skill.lifecycle_virtual ? '' : `<div class="skills-card-details"><details class="ui-disclosure skills-details"><summary>Details</summary><div class="skills-details-body">
+            <div class="skills-detail-row" data-skill-detail-purpose hidden><span class="skills-detail-label">Purpose</span><span class="skills-detail-value"${purposeMark(skill)}></span></div>
             <div class="skills-details-facts" data-skill-detail-review>${detailRow('Review', `${escapeHtml(reviewSentence(skill))} ${statusBadge(runsOver(skill) === 'no_review_verdict' ? '' : skill.review_status, skill.review_gate, skill.review_profile)}`)}</div>
             <div class="skills-review-block" data-review-key="${escapeHtml(reviewBlockKey(reviewBody))}">${reviewBody}</div>
             <div class="skills-details-overflow" data-skill-detail-overflow>${(model.overflow || []).join('')}</div>
@@ -1076,15 +1136,16 @@ export function renderInstalledSkillCard(skill, reviewingSkills = new Set(), rep
                 ${submit.visible && submit.disabled && submit.reason ? detailRow('Publishing', escapeHtml(submit.reason)) : ''}
                 ${provenanceRows(skill)}
             </div>
-        </div></details>`;
+        </div></details><button type="button" class="btn btn-ghost btn-sm skills-card-fold" data-skill-fold aria-expanded="true">Show less</button></div>`;
     const title = `<span data-i18n-authored>${escapeHtml(skillTitle(skill))}</span>`;
     const headName = !opensDetail(skill) ? `<span class="skills-card-name" tabindex="-1">${title}</span>`
         : `<button type="button" class="skills-card-name ui-hit-area" ${actionAttrs(skill.name, 'open_detail')}>${skillDoorNameHtml(skill)}</button>`;
-    return `<article class="ui-card skills-card skills-installed-card" data-skill="${safeName}"${safeRowKey ? ` data-skill-row="${safeRowKey}"` : ''}${skill.lifecycle_virtual ? ' data-lifecycle-virtual' : ''}${model.needs ? ' data-needs-you' : ''}${reviewing ? ' data-reviewing="1"' : ''}${repairing ? ' data-repairing="1"' : ''}>
+    const controls = skill.lifecycle_virtual ? '' : `${menuHtml(skill, { reviewing: model.reviewing || model.reviewingEarlier, repairing, submit, settings: model.settings, reasonId: `skill-publish-reason-${idStem}` })}${toggle}`;
+    return `<article class="skills-card skills-installed-card" data-skill="${safeName}"${safeRowKey ? ` data-skill-row="${safeRowKey}"` : ''}${skill.lifecycle_virtual ? ' data-lifecycle-virtual' : ''}${model.needs ? ' data-needs-you' : ''}${reviewing ? ' data-reviewing="1"' : ''}${repairing ? ' data-repairing="1"' : ''}>
         <header class="skills-card-head">
             <div class="skills-card-title">
-                <div class="skills-card-head-row"><div class="skills-head-title">${connectsServices(skill).length ? `<span class="skills-card-icon" aria-hidden="true">${skillIconHtml(skill.icon, 18)}</span>` : ''}${headName}<span class="skills-card-marks">${marks}</span></div><span class="skills-card-status">${model.chip}</span><div class="skills-card-toggle">${toggle}${skill.lifecycle_virtual ? '' : menuHtml(skill, { reviewing: model.reviewing || model.reviewingEarlier, repairing, submit, settings: model.settings, reasonId: `skill-publish-reason-${idStem}` })}</div></div>
-                ${description ? `<p class="skills-card-purpose">${escapeHtml(description)}</p>` : ''}
+                <div class="skills-card-head-row"><div class="skills-card-words"><div class="skills-head-title">${connectsServices(skill).length ? `<span class="skills-card-icon" aria-hidden="true">${skillIconHtml(skill.icon, 18)}</span>` : ''}${headName}<span class="skills-card-marks">${marks}</span></div><span class="skills-card-row">${rowWordsHtml(skill, model)}</span><span class="skills-card-status">${model.chip}</span></div><div class="skills-card-toggle">${controls}</div></div>
+                ${description ? `<p class="skills-card-purpose"${purposeMark(skill)}>${escapeHtml(description)}</p>` : ''}
                 <div class="skills-card-who">${installedWhoHtml(skill, model)}${signInMetaHtml(skill.name, options.signIn)}</div>
                 ${countsAsYoursText(skill) ? `<p class="skills-card-facts">${escapeHtml(countsAsYoursText(skill))}</p>` : ''}
             </div>
@@ -1162,7 +1223,9 @@ export function patchInstalledSkillEnrichment(card, skill, reviewing, repairing,
     // place: the element (and the focus in it) stays where the reader left it, only its words change.
     const heading = card.querySelector('.skills-card-name'), nextHeading = next.querySelector('.skills-card-name');
     if (heading && nextHeading && heading.innerHTML !== nextHeading.innerHTML) heading.innerHTML = nextHeading.innerHTML;
-    for (const selector of ['.skills-card-status', '[data-skill-trays]', '[data-skill-errors]', '.skills-card-who', '.skills-card-marks', '.skills-card-purpose',
+    const [more, nextMore] = [card, next].map((node) => node.querySelector('[data-skill-menu-trigger]'));  // its phrase follows the interface's language
+    if (nextMore && more?.getAttribute('title') !== nextMore.getAttribute('title')) for (const name of ['aria-label', 'title']) more?.setAttribute(name, nextMore.getAttribute(name));
+    for (const selector of ['.skills-card-status', '.skills-card-row', '[data-skill-trays]', '[data-skill-errors]', '.skills-card-who', '.skills-card-marks', '.skills-card-purpose',
         '[data-skill-detail-review]', '[data-skill-detail-overflow]', '[data-skill-detail-contributions]', '[data-skill-detail-facts]', '[data-skill-detail-source-notes]']) {
         const target = card.querySelector(selector), source = next.querySelector(selector);
         if (!target && source) {

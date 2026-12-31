@@ -95,6 +95,9 @@ def _review_gate_sentence(skill: Any, drive_root: Path, gate: dict[str, Any]) ->
     if job.get("dispatch_refusal_code") == "connection_unavailable":
         page = "Claudexor engines" if job.get("dispatch_refusal_settings") == "engines" else "Accounts and keys"
         return f"Check the reviewer’s connection under Settings › {page}, then retry the review."
+    if job.get("dispatch_refusal_code") == "payload_too_large":
+        return ("Its files don’t fit in one request, and a reviewer set to “Packet” can’t open them itself. Under Settings › Agents "
+                "use only reviewers that read the work themselves and retry the review, or choose Skip review.")
     if gate.get("reviewed_content_hash") and gate.get("stale"):
         return "Its files changed since the last review. Review the current files before turning it on."
     if not gate.get("reviewed_content_hash") and not review.get("current") and not review.get("history"):
@@ -270,32 +273,26 @@ _REVERSIBLE_DISABLE_ACTORS = frozenset({"load_error_revert"})
 
 
 def turn_on_blocker(drive_root: Path, skill_name: str) -> str:
-    """Why an install's turn-on-when-ready request is not open: ``not_requested``, ``already_on``
-    or ``owner_choice`` (``enabled.json`` written by anyone but a load-error revert); ``""`` while
-    the request stands. The one owner of that intent: turn-on and the startup pass share it."""
+    """Why an install's turn-on-when-ready request is not open: ``not_requested``, ``already_on``, ``owner_choice``
+    (an Off saved by anyone but a load-error revert) or ``switch_unreadable`` (nobody can tell what was chosen);
+    ``""`` while the request stands. The one owner of that intent: turn-on and the startup pass share it."""
     from ouroboros.skill_install_record import read_install_record
-    from ouroboros.skill_loader import load_enabled
 
     drive = Path(drive_root)
     if (read_install_record(drive, skill_name) or {}).get("turn_on_when_ready") is not True:
         return "not_requested"
-    if load_enabled(drive, skill_name):
-        return "already_on"
-    choice = read_json_dict(skill_state_dir_path(drive, skill_name) / "enabled.json")
-    return "owner_choice" if choice is not None and choice.get("actor") not in _REVERSIBLE_DISABLE_ACTORS else ""
+    return {"on": "already_on", "off": "owner_choice", "unknown": "switch_unreadable"}.get(owner_switch(drive, skill_name), "")
 
 
 def off_chosen_since(drive_root: Path, skill_name: str, since: str) -> bool:
-    """An explicit Off (anyone's but a load-error revert) recorded at or after ``since`` (``""``: at any time)."""
+    """An explicit Off (anyone's but a load-error revert) recorded at or after ``since`` (``""``: at any time), or a
+    switch nobody can read: an earlier consent writes over neither."""
     from ouroboros.deadline_utils import parse_deadline_ts
 
-    choice = read_json_dict(skill_state_dir_path(Path(drive_root), skill_name) / "enabled.json")
-    if not isinstance(choice, dict) or choice.get("enabled") is not False:
-        return False
-    if choice.get("actor") in _REVERSIBLE_DISABLE_ACTORS:
-        return False
-    if not since:
-        return True
+    switch = owner_switch(Path(drive_root), skill_name)
+    if switch != "off" or not since:
+        return switch in {"off", "unknown"}
+    choice = read_json_dict(skill_state_dir_path(Path(drive_root), skill_name) / "enabled.json") or {}
     chosen, consented = parse_deadline_ts(choice.get("updated_at")), parse_deadline_ts(since)
     return chosen is None or consented is None or chosen >= consented  # an unreadable time keeps the Off
 
@@ -780,7 +777,8 @@ def run_skill_action(
                         return None, _refusal("the owner disabled this skill after the referenced request; use a newer owner instruction", 403)
         if (_keep_off_since is not None and action in {"grant", "enable"}
                 and off_chosen_since(drive, skill_name, _keep_off_since)):
-            return None, _refusal("this skill was turned off after the consent; it stays off", code="owner_choice")
+            return None, _refusal("this skill was turned off after the consent, or its switch cannot be read; it stays as it was",
+                                  code="owner_choice")
         if _while_auto_grant and action in {"grant", "enable"}:
             from ouroboros.config import get_auto_grant_enabled
 

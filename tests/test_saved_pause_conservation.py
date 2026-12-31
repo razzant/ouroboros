@@ -12,7 +12,9 @@ import pytest
 from ouroboros import budget_pause, store, task_results
 from ouroboros.artifacts import read_actor_source_bytes
 from supervisor import queue_snapshot
-from tests._budget_pause_exact_helpers import _install_queue, _pause
+from supervisor.continuation_admission import admit_continuation
+from tests._budget_pause_exact_helpers import _idle_worker, _install_queue, _pause
+from tests._owner_continue_helpers import NONCE, _interrupted
 from tests._store_journal_shared import exclusive_hold
 from tests._store_shared import unreadable_result
 from tests.test_owner_wait_restart import restart_case  # noqa: F401
@@ -260,6 +262,279 @@ def test_only_a_never_started_held_row_outlives_an_unreadable_card(tmp_path, mon
     assert kept["_terminalization_retry"]["status"] == "failed"
 
 
+def _unissued_continue(root, monkeypatch, queue, workers):
+    """A real Continue waiting for its predecessor's child. Its receipt was lost: the queued row is its only record."""
+    from ouroboros.work_stop import writer_wait
+
+    _interrupted(root)
+    task_results.write_task_result(root, "pred-child", "running", chat_id=7)
+    workers.RUNNING["pred-child"] = {"worker_id": 0, "attempt": 1, "task": {
+        "id": "pred-child", "chat_id": 7, "type": "task", "_attempt": 1,
+        "root_task_id": "pred-1", "parent_task_id": "pred-1"}}
+    write = task_results.write_task_result
+
+    def lose_receipt(*args, **kwargs):
+        if "continuation_admission" in kwargs:
+            raise OSError("receipt unavailable")
+        return write(*args, **kwargs)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(task_results, "write_task_result", lose_receipt)
+        assert admit_continuation("pred-1", action_nonce=NONCE)["unconfirmed"]
+    workers.RUNNING.clear()
+    task_results.write_task_result(root, "pred-child", "completed", result="done")
+    assert queue.persist_queue_snapshot(reason="unissued-continue")
+    [row] = workers.PENDING
+    assert row["_continuation_prepared"] and writer_wait(row) and row["admitted_dispatch"] == "none"
+    return row
+
+
+def _start_over_a_busy_card(root, monkeypatch, queue, workers, task_id, **options):
+    """The next start reads its saved records, then the base is busy while it admits the saved rows."""
+    admit = queue_snapshot._restore_retained
+
+    def busy(*args, **kwargs):
+        with _result_gap(root, monkeypatch, "busy", task_id=task_id):
+            return admit(*args, **kwargs)
+
+    workers.PENDING.clear()
+    # A second start must not inherit this process's decision on the first snapshot.
+    monkeypatch.setattr(queue_snapshot, "_RESTORED", set())
+    monkeypatch.setattr(queue_snapshot, "_RESTORING", {})
+    monkeypatch.setattr(queue_snapshot, "_RESTORE_FAILED", {})
+    queue.init(root, restore_owed=True)
+    assert queue_snapshot.saved_queue_undecided()
+    with monkeypatch.context() as start:
+        start.setattr(queue_snapshot, "_restore_retained", busy)
+        restored = queue.restore_pending_from_snapshot(**options)
+    [row] = workers.PENDING
+    return row, restored
+
+
+def _pause_over_an_unread_panic(root, monkeypatch, queue, workers):
+    """A Panic reached that Continue's card, the next Restart could not read it, then the owner paused the work."""
+    from ouroboros import delegate_recovery
+    from supervisor.owner_pause_control import request_owner_pause
+    from supervisor.restart_retention import retained_pending
+    from supervisor.restart_returns import pending_boot_stop
+
+    row = _unissued_continue(root, monkeypatch, queue, workers)
+    assert retained_pending(row, sleep_hold_reason="panic_hold")  # on its card; the saved queue still has the wait
+    delegate_recovery.prepare_owner_restart(root, legacy=True)
+    row, _restored = _start_over_a_busy_card(root, monkeypatch, queue, workers, row["id"])
+    delegate_recovery.consume_owner_restart(root, delegate_recovery.owner_restart_held(root))
+    assert pending_boot_stop(row)
+    assert request_owner_pause(row["id"], request_id="pause")["snapshot_persisted"]
+    assert not row.get("_budget_pause_hold")
+    return row
+
+
+def _across_result_gap(tmp_path, monkeypatch, queue, workers, row, entry):
+    from supervisor import dispatch_choice
+
+    tid, before = row["id"], copy.deepcopy(row)
+    if entry == "live":
+        with _result_gap(tmp_path, monkeypatch, "busy", task_id=tid), queue._queue_lock:
+            assert workers._drop_cancelled_pending()
+        assert workers.PENDING == [row] and row == before
+    else:
+        row, restored = _start_over_a_busy_card(tmp_path, monkeypatch, queue, workers, tid, max_age_sec=-1)
+        assert restored == 1
+        for key in ("_continuation_prepared", "_budget_pause_hold", "admitted_dispatch", "_attempt", "root_task_id"):
+            assert row.get(key) == before.get(key), key
+    assert not row.get("_terminalization_retry") and not row.get("_project_admission_restore_hold")
+    assert dispatch_choice.choose(queue, 10) == []
+    return row
+
+
+@pytest.mark.parametrize("entry", ["live", "old-snapshot"])
+@pytest.mark.parametrize("paused", [False, True], ids=["writer-wait", "pause-over-unread-panic"])
+def test_an_unissued_continue_outlives_an_unreadable_card(tmp_path, monkeypatch, paused, entry):
+    """One unissued attempt survives the same gap before and after publication. A writer wait names no
+    release, and a Pause takes the hold away. Only the earlier writer settling or Resume lets it start."""
+    from supervisor import dispatch_choice
+    from supervisor.continuation_admission import recheck_held_continuations
+    from supervisor.owner_pause_control import request_owner_pause
+
+    queue, state, workers = _install_queue(tmp_path, monkeypatch)
+    monkeypatch.setattr(state, "budget_remaining", lambda *_a, **_k: 5.0)
+    prepare = _pause_over_an_unread_panic if paused else _unissued_continue
+    row = prepare(tmp_path, monkeypatch, queue, workers)
+    row = _across_result_gap(tmp_path, monkeypatch, queue, workers, row, entry)
+    tid = row["id"]
+
+    answer = admit_continuation("pred-1", action_nonce=NONCE)
+    assert answer.get("ok") and answer["held"] and answer["recovered"], answer
+    card = task_results.load_task_result(tmp_path, tid)
+    assert card["continuation_admission"]["binding"]["action_nonce"] == NONCE
+    assert card["reason_code"] == ("panic_hold" if paused else "continuation_writer_unsettled")
+    assert workers.PENDING == [row] and not row.get("_continuation_prepared")
+    if paused:
+        assert queue.resume_budget_paused_task(tid)["error"] == "panic_requires_owner_resume"
+        return
+
+    row = _across_result_gap(tmp_path, monkeypatch, queue, workers, row, entry)
+    replay = admit_continuation("pred-1", action_nonce=NONCE)
+    assert replay["task_id"] == tid and replay["held"] and not replay["recovered"]
+    assert task_results.load_task_result(tmp_path, tid) == card and workers.PENDING == [row]
+    if entry == "live":
+        pause = request_owner_pause(tid, request_id="after-publication")
+        assert pause["snapshot_persisted"] and not row.get("_budget_pause_hold")
+        _across_result_gap(tmp_path, monkeypatch, queue, workers, row, entry)
+        assert not recheck_held_continuations() and queue.BUDGET_ROOT_FENCES[tid]["fence_id"] == pause["fence_id"]
+        assert queue.resume_budget_paused_task(tid)["owner_pause_released"]
+    else:
+        with _result_gap(tmp_path, monkeypatch, "busy", task_id=tid):
+            assert not recheck_held_continuations() and workers.PENDING == [row]
+        assert recheck_held_continuations() == [tid]
+    assert not recheck_held_continuations() and dispatch_choice.choose(queue, 10) == [row]
+    assert admit_continuation("pred-1", action_nonce=NONCE)["held"] is False and workers.PENDING == [row]
+    sent = []
+    _idle_worker(workers, sent)
+    workers.assign_tasks()
+    workers.assign_tasks()
+    assert [task["id"] for task in sent] == [tid] and not workers.PENDING
+
+
+@pytest.mark.parametrize(("hold", "dispatch"), [
+    ("writer-wait", "attempt"), ("writer-wait", "legacy"),
+    ("pause-over-wait", "attempt"), ("pause-only", "attempt"), ("pause-only", "none"),
+])
+def test_a_published_continue_rechecks_its_card_before_release(tmp_path, monkeypatch, hold, dispatch):
+    """A delayed snapshot can still say 'none' after the card recorded a possible dispatch.
+    Neither the writer check nor an owner's Resume may repeat it after a busy boot."""
+    from ouroboros.control_actor import owner_door
+    from ouroboros.work_stop import writer_wait
+    from supervisor import dispatch_choice, task_admission
+    from supervisor.continuation_admission import recheck_held_continuations
+    from supervisor.owner_pause_control import request_owner_pause
+    from supervisor.restart_retention import prepare_restart_returns
+    from tests._restart_saved_work_helpers import _ack
+
+    queue, state, workers = _install_queue(tmp_path, monkeypatch)
+    monkeypatch.setattr(state, "budget_remaining", lambda *_a, **_k: 5.0)
+    if hold == "pause-only":
+        _interrupted(tmp_path)
+        assert not admit_continuation("pred-1", action_nonce=NONCE)["held"]
+        [row] = workers.PENDING
+        pause = request_owner_pause(row["id"], request_id="before-boot", by={"actor": "owner"})
+        assert pause["snapshot_persisted"] and not row.get("_budget_pause_hold")
+        # Name the return so boot adds no application-stop hold beside the owner's Pause.
+        prepare_restart_returns(tmp_path, workers.RUNNING, workers.PENDING, transaction_id="paused-continue")
+        _ack(tmp_path, "paused-continue")
+    else:
+        row = _unissued_continue(tmp_path, monkeypatch, queue, workers)
+        assert admit_continuation("pred-1", action_nonce=NONCE)["held"] and writer_wait(row)
+    tid = row["id"]
+    assert row["_project_scope_none"] is True and not row.get("_continuation_prepared")
+    if dispatch == "attempt":
+        assert task_admission.record_project_dispatch_possible(row)
+    elif dispatch == "legacy":  # Earlier launchers recorded only the possibility on the card.
+        task_results.write_task_result(tmp_path, tid, "scheduled", admitted_dispatch="possible")
+    if dispatch != "none":
+        card = task_results.load_task_result(tmp_path, tid, strict=True)
+        assert card["admitted_dispatch"] == "possible"
+        assert card.get("admitted_dispatch_attempt") == (1 if dispatch == "attempt" else None)
+
+    row = _across_result_gap(tmp_path, monkeypatch, queue, workers, row, "old-snapshot")
+    assert row["id"] == tid and row["admitted_dispatch"] == "none"
+    if hold == "pause-over-wait":
+        pause = request_owner_pause(tid, request_id="after-boot", by={"actor": "owner"})
+        assert pause["snapshot_persisted"] and not writer_wait(row)
+    if hold != "writer-wait":
+        assert queue.BUDGET_ROOT_FENCES[tid]["fence_id"] == pause["fence_id"]
+    assert not recheck_held_continuations() and not dispatch_choice.choose(queue, 10)
+    with owner_door("api_task_resume"):
+        answer = queue.resume_budget_paused_task(tid)
+    if dispatch == "none":
+        assert answer["owner_pause_released"] and dispatch_choice.choose(queue, 10) == [row]
+    else:
+        assert answer["error"] == "dispatch_outcome_unknown" and answer["refusal_basis"] == "dispatch_unconfirmed"
+        if hold == "writer-wait":
+            assert writer_wait(row)
+        else:
+            assert queue.BUDGET_ROOT_FENCES[tid]["fence_id"] == pause["fence_id"]
+    sent = []
+    _idle_worker(workers, sent)
+    workers.assign_tasks()
+    workers.assign_tasks()
+    if dispatch == "none":
+        assert [task["id"] for task in sent] == [tid] and not workers.PENDING
+    else:
+        assert not sent and workers.PENDING == [row] and not recheck_held_continuations()
+        kept = task_results.load_task_result(tmp_path, tid, strict=True)
+        assert kept["status"] == "scheduled" and kept["admitted_dispatch"] == "possible"
+
+
+@pytest.mark.parametrize("published", [False, True], ids=["prepared", "published"])
+@pytest.mark.parametrize("damage", ["possible-dispatch", "retry", "another-predecessor", "another-digest", "token"])
+def test_a_preparation_that_proves_nothing_keeps_the_ordinary_ending(tmp_path, monkeypatch, damage, published):
+    """The writer wait alone proves nothing about identity or dispatch at either entry."""
+    queue, _state, workers = _install_queue(tmp_path, monkeypatch)
+    row = _unissued_continue(tmp_path, monkeypatch, queue, workers)
+    if published:
+        assert admit_continuation("pred-1", action_nonce=NONCE)["held"] and not row.get("_continuation_prepared")
+    if damage == "possible-dispatch":
+        row["admitted_dispatch"] = "possible"
+    elif damage == "retry":
+        row["_attempt"] = 2
+    elif damage == "token":
+        row["_admission_owner_token"] = "another"
+    elif damage == "another-predecessor":
+        row["metadata"]["continuation"]["predecessor_task_id"] = "another-root"
+    elif published:
+        row["metadata"]["continuation"]["admission"]["binding_sha256"] = "another-digest"
+    else:
+        row["_continuation_prepared"] = "another-digest"
+    assert queue.persist_queue_snapshot(reason="damaged-preparation")
+    at_start, restored = _start_over_a_busy_card(tmp_path, monkeypatch, queue, workers, row["id"], max_age_sec=-1)
+    assert restored == 0
+    workers.PENDING[:] = [row]
+    with _result_gap(tmp_path, monkeypatch, "busy", task_id=row["id"]), queue._queue_lock:
+        assert workers._drop_cancelled_pending()
+    [live] = workers.PENDING
+    for ended in (at_start, live):
+        assert ended["_terminalization_retry"]["trigger"] == "pending_result_authority"
+        assert ended["_terminalization_retry"]["status"] == "failed"
+
+
+def test_a_published_continue_without_a_wait_cannot_dispatch_on_an_unknown_status(tmp_path, monkeypatch):
+    from supervisor import dispatch_choice
+
+    queue, _state, workers = _install_queue(tmp_path, monkeypatch)
+    _interrupted(tmp_path)
+    assert not admit_continuation("pred-1", action_nonce=NONCE)["held"]
+    [row] = workers.PENDING
+    assert dispatch_choice.choose(queue, 10) == [row]
+    with _result_gap(tmp_path, monkeypatch, "busy", task_id=row["id"]), queue._queue_lock:
+        assert workers._drop_cancelled_pending()
+    assert not dispatch_choice.choose(queue, 10)
+
+
+@pytest.mark.parametrize("published", [False, True], ids=["prepared", "published"])
+def test_the_owners_stop_outranks_a_kept_unissued_continue(tmp_path, monkeypatch, published):
+    """An unreadable card only postpones an open Stop: the next readable pass leaves the kept row to that Stop, whose
+    own custody ends it as cancelled."""
+    from ouroboros.cancel_intents import request_cancel
+
+    queue, _state, workers = _install_queue(tmp_path, monkeypatch)
+    monkeypatch.setattr(workers, "STOP_OWED", set())  # every test's Continue of this press has the same id
+    row = _unissued_continue(tmp_path, monkeypatch, queue, workers)
+    tid = row["id"]
+    if published:
+        assert admit_continuation("pred-1", action_nonce=NONCE)["held"]
+    queue.ensure_control_task_result(tid)
+    request_cancel(tmp_path, tid, reason="owner Stop")
+    with _result_gap(tmp_path, monkeypatch, "busy", task_id=tid), queue._queue_lock:
+        assert workers._drop_cancelled_pending()
+    assert workers.PENDING == [row] and not row.get("_terminalization_retry") and not workers.STOP_OWED
+    with queue._queue_lock:
+        assert workers._drop_cancelled_pending()
+    assert workers.PENDING == [row] and workers.STOP_OWED == {tid}
+    assert queue.drive_cancel_intent_scope(tid, deliver=False) == "cancelled"
+    assert workers.PENDING == [] and task_results.load_task_result(tmp_path, tid)["status"] == "cancelled"
+
+
 def test_accepted_project_without_exact_pause_keeps_project_verification_hold(tmp_path, monkeypatch):
     queue, _state, workers = _install_queue(tmp_path, monkeypatch)
     task_results.write_task_result(tmp_path, "saved", "scheduled")
@@ -290,6 +565,8 @@ def test_saved_pause_does_not_override_known_terminal_or_stop(tmp_path, monkeypa
     else:
         with queue._queue_lock:
             assert workers._drop_cancelled_pending()
+        assert [row["id"] for row in workers.PENDING] == ["saved"], "it ran: its Stop saves what it left, off this lock"
+        assert queue.drive_cancel_intent_scope("saved")
     assert workers.PENDING == []
     if outcome == "completed":
         row = task_results.load_task_result(tmp_path, "saved")

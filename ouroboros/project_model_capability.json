@@ -1,0 +1,16 @@
+{
+  "version": 1,
+  "reads": [
+    "room_model", "room_tier", "work_tier", "chosen_follow", "rules",
+    "remote_consent", "remote_media", "consent_wait_or_fallback", "local_fallback_only",
+    "cited_lead", "exact_ultrafast", "bound_tier", "bound_room_tier", "bound_helper_tier",
+    "bound_role_tier", "accepted_bound_tier", "helper_override", "ignores_connection_tier", "compatible_fallback"
+  ],
+  "providers": [
+    "claudexor", "openrouter", "openai", "anthropic", "deepseek", "zai",
+    "minimax", "aimlapi", "cloudru", "gigachat", "openai-compatible"
+  ],
+  "profiles": ["qwencloud", "kimi-code", "kimi-payg", "hopscotch"],
+  "lead_sources": ["main", "room", "owner", "owner_words", "owner_press", "mind", "place", "circle", "rules"],
+  "tiers": ["standard", "fast", "economy", "ultrafast"]
+}

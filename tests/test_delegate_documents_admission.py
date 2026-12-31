@@ -128,6 +128,24 @@ def test_a_scheduled_selection_crosses_admission_queue_and_worker_to_the_first_s
     assert [row["relpath"] for row in copied] == ["attachments/brief.md"] and material == material_id(copied[0])
 
 
+def test_declared_mixed_selection_survives_schedule_restore_in_request_order(chain, monkeypatch):
+    rt, _parent, engine, _sid = chain
+    engine.inputs.append({"kind": "image", "mime_types": ["image/png"], "max_bytes": 4096,
+                          "max_count": 1, "transport": "file_path"})
+    paths = ["attachments/photo.png", "attachments/brief.md"]
+    event = _scheduled_event(chain, attachment_paths=paths)
+    _admit(rt, event)
+    payload = _restore(rt)
+    copied = payload["task_contract"]["attachment_manifest"]
+    assert {row["relpath"] for row in copied} == set(paths)
+    receipt = json.loads(_worker_bootstrap(chain, monkeypatch, payload)[1])
+    assert receipt["status"] == "configured_session_started", receipt
+    assert [(call[2]["name"], call[2]["kind"]) for call in engine.of("import") if "content" in call[2]] == [
+        ("photo.png", "image"), ("brief.md", "file")]
+    (_, _, body), = engine.of("run")
+    assert body["attachments"] == [{"resourceId": "res_1"}, {"resourceId": "res_2"}]
+
+
 def test_without_the_intent_registry_entries_the_selection_never_reaches_the_first_start(chain, monkeypatch):
     """Negative control: the registry is the one carrier. Without its document entries the same
     event loses the selection in admission, so the first start attaches nothing and its work order

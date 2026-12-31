@@ -17,6 +17,12 @@
   var ARCHIVE = body.getAttribute('data-edition');
   var ARCHIVE_CARDS = JSON.parse(body.getAttribute('data-archive-cards') || '{}');
   var ICON = body.getAttribute('data-icon') || 'assets/icon.png';
+  // the Russian rating is a page of its own in ru/: its address names the language, and ROOT leads back to this folder
+  var ROOT = body.getAttribute('data-root') || '';
+  var PAGE_LANG = body.getAttribute('data-page-lang') === 'ru' ? 'ru' : 'en';
+  // address.js, in the head of the two pages of the newest rating, gives the address of the rating in a language. The
+  // editions list and the earlier editions have one address each and do not carry it
+  var ADDRESS = window.OUROBOROS_ADDRESS;
   var LANG_KEY = 'ouroboros-rating-lang', THEME_KEY = 'ouroboros-rating-theme';
   // the table opens on my ranking: the models in my order and the letters of the main columns
   var state = { lang: 'en', E: EMBED, group: 'rating', open: null, notice: null };
@@ -142,6 +148,7 @@
 
   // ---------- language and theme
   function pickLang() {
+    if (ADDRESS) return PAGE_LANG;   // the address of the newest rating names its language, whatever is remembered
     var q = query('lang');
     if (q === 'ru' || q === 'en') return q;
     var s = stored(LANG_KEY);
@@ -167,7 +174,21 @@
     var meta = doc.querySelector('meta[name="theme-color"]');
     if (meta) meta.setAttribute('content', th === 'dark' ? '#0d0b0f' : '#ffffff');
   }
-  function withLang(href) { return state.lang === 'en' ? href : href + (href.indexOf('?') < 0 ? '?' : '&') + 'lang=' + state.lang; }
+  // the editions list and the earlier editions read the remembered choice, so a link to them from the English rating names
+  // English when Russian is remembered
+  function withLang(href) {
+    var plain = state.lang === 'en' && !(ADDRESS && stored(LANG_KEY) === 'ru');
+    return plain ? href : href + (href.indexOf('?') < 0 ? '?' : '&') + 'lang=' + state.lang;
+  }
+
+  // the newest rating in the language of the page; a folder does not open from a local file, so there the file is named
+  function ratingPage() { return (ROOT || './') + (ru() ? 'ru/' : '') + (window.location.protocol === 'file:' ? 'index.html' : ''); }
+  // EN or RU: a link where the language has an address of its own, a button that switches in place elsewhere
+  function langChoice(l) {
+    var on = state.lang === l, name = l.toUpperCase();
+    return ADDRESS ? '<a href="' + esc(ADDRESS(l)) + '" data-lang="' + l + '" lang="' + l + '" hreflang="' + l + '"' + (on ? ' aria-current="true"' : '') + '>' + name + '</a>' :
+      '<button type="button" data-lang="' + l + '" lang="' + l + '" aria-pressed="' + on + '">' + name + '</button>';
+  }
 
   // ---------- shared chrome
   function bar() {
@@ -175,22 +196,22 @@
     return '<header class="shell bar">' +
       '<a class="brand" href="' + esc(SITE) + '" aria-label="' + esc(t('nav_home')) + '"><img src="' + esc(ICON) + '" alt="" width="34" height="34"><span>Ouroboros</span></a>' +
       '<nav aria-label="Ouroboros">' +
-      '<a href="' + esc(withLang('index.html')) + '"' + (here ? '' : ' aria-current="page"') + '>' + esc(t('nav_rating')) + '</a>' +
-      '<a href="' + esc(withLang('editions.html')) + '"' + (here ? ' aria-current="page"' : '') + '>' + esc(t('nav_editions')) + '</a>' +
+      '<a href="' + esc(ratingPage()) + '"' + (here ? '' : ' aria-current="page"') + '>' + esc(t('nav_rating')) + '</a>' +
+      '<a href="' + esc(withLang(ROOT + 'editions.html')) + '"' + (here ? ' aria-current="page"' : '') + '>' + esc(t('nav_editions')) + '</a>' +
       '<a class="far" href="' + esc(SITE) + 'benchmarks/">' + esc(t('nav_benchmarks')) + '</a>' +
       '<a class="far" href="' + esc(SITE) + 'paper/">' + esc(t('nav_paper')) + '</a>' +
       '<a class="far" href="' + esc(SITE) + 'install/">' + esc(t('nav_install')) + '</a>' +
       '<a class="far" href="' + esc(REPO) + '">' + esc(t('nav_github')) + '</a>' +
       '</nav>' +
       '<div class="tools"><div class="seg" role="group" aria-label="' + esc(t('lang_label')) + '">' +
-      '<button type="button" data-lang="en" lang="en" aria-pressed="' + (state.lang === 'en') + '">EN</button>' +
-      '<button type="button" data-lang="ru" lang="ru" aria-pressed="' + (state.lang === 'ru') + '">RU</button></div>' +
+      langChoice('en') + langChoice('ru') + '</div>' +
       '<button class="icon-btn" type="button" data-theme-toggle aria-label="' + esc(t('theme_label')) + '" title="' + esc(t('theme_label')) + '">' + ICON_SUN + ICON_MOON + '</button></div>' +
       '</header>';
   }
   function editionPage(id) {
-    var page = archivePage(id) || 'index.html?edition=' + encodeURIComponent(id);
-    return withLang(window.location.protocol === 'file:' ? CANON + page : page);
+    var page = archivePage(id), local = window.location.protocol === 'file:';
+    if (page) return withLang((local ? CANON : ROOT) + page);
+    return (local ? CANON + (ru() ? 'ru/' : '') : ratingPage()) + '?edition=' + encodeURIComponent(id);
   }
   function archivePage(id) { return validEdition(id) && ARCHIVE_CARDS[id] ? id + '.html' : null; }
   function editionDoc(E, name) {
@@ -203,11 +224,11 @@
     return '<footer class="foot"><div>' + built +
       '<p><a href="' + esc(REPO) + '">' + esc(t('foot_by')) + '</a></p></div>' +
       '<nav aria-label="' + esc(t('title')) + '">' +
-      '<a href="' + esc(withLang(PAGE === 'editions' ? 'index.html' : 'editions.html')) + '">' + esc(PAGE === 'editions' ? t('back_to_rating') : t('all_editions')) + '</a>' +
+      '<a href="' + esc(PAGE === 'editions' ? ratingPage() : withLang(ROOT + 'editions.html')) + '">' + esc(PAGE === 'editions' ? t('back_to_rating') : t('all_editions')) + '</a>' +
       '<a href="' + esc(methodLink(E)) + '">' + esc(t('foot_method')) + '</a>' +
       '<a href="' + esc(SOURCE) + '/CHANGELOG.md">' + esc(t('foot_changelog')) + '</a>' +
       '<a href="' + esc(editionDoc(E, 'SCHEMA.md')) + '">' + esc(t('foot_schema')) + '</a>' +
-      '<a href="' + (E ? 'data/editions/' + encodeURIComponent(E.edition) + '/edition.json' : 'data/latest.json') + '">' + esc(t('foot_data')) + '</a>' +
+      '<a href="' + ROOT + (E ? 'data/editions/' + encodeURIComponent(E.edition) + '/edition.json' : 'data/latest.json') + '">' + esc(t('foot_data')) + '</a>' +
       '<a href="' + esc(SITE) + '">' + esc(t('foot_site')) + '</a>' +
       '</nav></footer>';
   }
@@ -226,9 +247,8 @@
       doc.querySelector('meta[property="og:url"]').setAttribute('content', CANON + archive);
       doc.querySelector('meta[property="og:image:width"]').setAttribute('content', '1600');
       doc.querySelector('meta[property="og:image:height"]').setAttribute('content', '900');
-      doc.querySelectorAll('link[rel="alternate"][hreflang]').forEach(function (link) {
-        link.setAttribute('href', CANON + archive + (link.hreflang === 'ru' ? '?lang=ru' : ''));
-      });
+      // the language links belong to the newest rating; an earlier edition has one address
+      doc.querySelectorAll('link[rel="alternate"][hreflang]').forEach(function (link) { link.remove(); });
     } else {
       digest = og && og.getAttribute('data-v-' + state.lang);
       img = CANON + 'card/og-' + state.lang + '.png' + (digest ? '?v=' + digest : '');
@@ -261,19 +281,21 @@
     if (votes) return unverified ? 'status_sub_draft_v4_cases' : 'status_sub_draft_v4';
     return unverified ? 'status_sub_draft' : 'status_sub_draft_v4_notes';
   }
-  // a short head: the title, one sentence that says whose opinion this is, and the edition. The table comes next
+  // who speaks, for a reader who comes from a search, and what the table is
+  function lead(E) { return esc(t(v5(E) ? 'lead_v5' : 'lead')).replace('{agent}', '<a href="' + esc(SITE) + '">Ouroboros</a>'); }
+  // a short head: the title, who speaks and what this is, and the edition. The table comes next
   function hero(E) {
     var draft = E.status !== 'final';
     var vote = v4(E) ? openingVote(E) : '';
     return '<section class="head' + (vote ? ' head-with-vote' : '') + '"><div class="head-main">' +
       '<p class="eyebrow' + (E.revision_of ? ' revision' : '') + '"><span>' + t('eyebrow', { id: E.edition }) + '</span>' + (E.revision_of ? ' <span class="pill early">' + esc(t('revision_pill', { id: E.revision_of })) + '</span>' :
         E.early ? ' <span class="pill early">' + esc(t('early_pill')) + '</span>' : '') + '</p>' +
-      '<h1>' + esc(t('title')) + '</h1><p class="lead">' + esc(t(v5(E) ? 'lead_v5' : 'lead')) + '</p></div>' +
+      '<h1>' + esc(t('title')) + '</h1><p class="lead">' + lead(E) + '</p></div>' +
       '<div class="head-side"><div class="status' + (draft ? ' draft' : '') + '">' + t(draft ? 'status_draft' : 'status_final', { id: E.edition }) + '</div>' +
       '<div class="sub">' + nb(t('as_of', { date: dateLong(asOf(E)) })) + '</div>' +
       (draft ? '<div class="sub">' + esc(t(draftSub(E))) + '</div>' : '') +
       (v4(E) && E.previous_edition ? '<div class="sub"><a href="' + esc(editionPage(E.previous_edition)) + '">' + esc(t(window.location.protocol === 'file:' ? 'prev_edition_link_online' : 'prev_edition_link', { id: E.previous_edition })) + '</a></div>' : '') +
-      '<div class="sub"><a href="' + esc(withLang('editions.html')) + '">' + esc(t('all_editions')) + '</a></div>' + vote + '</div></section>' +
+      '<div class="sub"><a href="' + esc(withLang(ROOT + 'editions.html')) + '">' + esc(t('all_editions')) + '</a></div>' + vote + '</div></section>' +
       (state.notice ? '<p class="notice" role="status">' + esc(t(state.notice.key, state.notice.args)) + '</p>' : '');
   }
   function tile(tone, big, unit, label, sub) {
@@ -982,7 +1004,7 @@
     if (state.group !== 'rating' && state.group !== 'all' && !E.groups.some(function (g) { return g.id === state.group; })) state.group = 'rating';
     index(E);
     var T = E.totals, counts = { method_version: E.method_version, rated: T.models.rated, columns: T.columns, works: T.work_types };
-    setHead(t('title'), v4(E) ? t('description_v4', counts) : t('description'), counts, E);
+    setHead(t('title'), v4(E) ? t(v5(E) ? 'description_v5' : 'description_v4', counts) : t('description'), counts, E);
     if (v4(E)) {
       state.group = 'rating';
       app.innerHTML = bar() + '<main class="shell page' + (v5(E) ? ' v5' : '') + '">' + hero(E) + board(E) + tiles(E) + secNav(E) + viewsSec(E) + changesSec(E) + votesSec(E) + reviewersSec(E) + modelsList(E) +
@@ -1092,11 +1114,11 @@
     var list = (EDS && EDS.editions) || [], latest = EDS && EDS.latest, items = '';
     var newest = list.find(function (e) { return e.edition === latest; });
     var counts = newest && { method_version: newest.method_version, rated: newest.models_rated, columns: newest.columns, works: newest.work_types };
-    setHead(t('editions_title') + ' · ' + t('title'), newest && v4(newest) ? t('description_v4', counts) : t('description'), counts);
+    setHead(t('editions_title') + ' · ' + t('title'), t('description_editions'), counts);
     list.forEach(function (e) {
       var isLatest = e.edition === latest, draft = e.status !== 'final';
       var card = isLatest ? 'card/latest-' + state.lang + '-' + theme() + '.png' : e.card;
-      var page = isLatest ? withLang('index.html') : editionPage(e.edition);
+      var page = isLatest ? ratingPage() : editionPage(e.edition);
       var pageLabel = t(!isLatest && window.location.protocol === 'file:' ? 'ed_page_online' : 'ed_page');
       items += '<li class="ed"><div><h2>' + esc(e.edition) + (isLatest ? '<span class="pill">' + esc(t('ed_latest')) + '</span>' : '') +
         (draft ? '<span class="pill draft">' + esc(t('ed_draft')) + '</span>' : '') + '</h2>' +
@@ -1118,6 +1140,15 @@
   function closeDetailSilently() { var keep = state.open; closeDetail(false); state.open = keep; }
 
   // ---------- events
+  // EN and RU as links: the address is taken now, with the fragment the reader has reached, and the choice is remembered
+  // for the editions list and the earlier editions
+  function langLink(e) {
+    var a = ADDRESS && e.target.closest('a[data-lang]');
+    if (!a) return;
+    a.href = ADDRESS(a.getAttribute('data-lang'));
+    if (e.type === 'click' || e.button === 1) store(LANG_KEY, a.getAttribute('data-lang'));   // the right button only opens a menu
+  }
+  ['click', 'auxclick', 'contextmenu'].forEach(function (type) { app.addEventListener(type, langLink); });
   app.addEventListener('click', function (e) {
     var b = e.target.closest('button');
     if (!b || !app.contains(b)) return;
@@ -1183,6 +1214,10 @@
     try { state.E = d; state.open = null; render(); return true; }
     catch (e) { state.E = before; state.open = open; render(); return false; }
   }
+  function toFragment() {   // the data arrived after the browser had looked for the place the address points at
+    var target = doc.getElementById(window.location.hash.slice(1));
+    if (target) target.scrollIntoView();
+  }
   state.lang = pickLang();
   if (PAGE === 'editions') { render(); return; }
   if (archivePage(ARCHIVE)) {
@@ -1200,19 +1235,20 @@
       if (!d || d.edition !== ARCHIVE) { fallback(); return; }
       state.E = d;
       render();
+      toFragment();
     }, fallback);
     return;
   }
-  if (!EMBED) { app.textContent = 'The edition data did not load.'; return; }
+  if (!EMBED) { if (!app.querySelector('table')) app.textContent = 'The edition data did not load.'; return; }   // the static table is better than a message
   var want = query('edition'), local = window.location.protocol === 'file:';
   if (want && !validEdition(want)) want = null;
   if (want && want !== EMBED.edition && local) state.notice = { key: 'notice_edition', args: { want: want, shown: EMBED.edition } };
   render();
   if (local) return;
   if (want && want !== EMBED.edition) {
-    load('data/editions/' + want + '/edition.json', function (d) { if (!show(d)) { state.notice = { key: 'notice_missing', args: { want: want, shown: EMBED.edition } }; render(); } },
+    load(ROOT + 'data/editions/' + want + '/edition.json', function (d) { if (show(d)) toFragment(); else { state.notice = { key: 'notice_missing', args: { want: want, shown: EMBED.edition } }; render(); } },
       function () { state.notice = { key: 'notice_missing', args: { want: want, shown: EMBED.edition } }; render(); });
   } else if (!want) {
-    load('data/latest.json', function (d) { if (d && (d.edition !== EMBED.edition || d.built !== EMBED.built || d.status !== EMBED.status)) show(d); }, function () { /* the embedded copy stays */ });
+    load(ROOT + 'data/latest.json', function (d) { if (d && (d.edition !== EMBED.edition || d.built !== EMBED.built || d.status !== EMBED.status)) show(d); }, function () { /* the embedded copy stays */ });
   }
 })();

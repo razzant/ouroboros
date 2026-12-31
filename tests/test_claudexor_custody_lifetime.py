@@ -15,6 +15,7 @@ import re
 import subprocess
 import sys
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -138,6 +139,11 @@ def worker_with_daemon(tmp_path, monkeypatch):
             kill_pid_tree(daemon["pid"])
 
 
+def _as_pool_process(worker):
+    """The one question a POSIX worker kill asks of a pool's own Process, answered by this test's Popen."""
+    return SimpleNamespace(is_alive=lambda: worker.poll() is None)
+
+
 @_POSIX
 def test_worker_tree_kill_spares_the_daemon_and_a_new_manager_stops_it(tmp_path, monkeypatch, worker_with_daemon):
     from supervisor.worker_pool_lifecycle import kill_worker_tree
@@ -148,7 +154,7 @@ def test_worker_tree_kill_spares_the_daemon_and_a_new_manager_stops_it(tmp_path,
     monkeypatch.setattr(process_custody, "_SESSION_ID", "next-server-generation")
     assert process_custody.reap_orphaned_processes(
         tmp_path, retained_purposes={claudexor_daemon.CUSTODY_PURPOSE}) == []
-    kill_worker_tree(worker.pid)
+    kill_worker_tree(worker.pid, proc=_as_pool_process(worker))
     worker.wait(timeout=5)
     assert _echoes(daemon["port"]), "the daemon's work must survive its spawning worker"
     assert [entry["pid"] for entry in process_custody._read_ledger(tmp_path)] == [daemon["pid"]]
@@ -172,14 +178,14 @@ def test_cancel_and_timeout_kill_spares_the_daemon_beside_kept_services(tmp_path
     from supervisor.worker_pool_lifecycle import kill_worker_tree
 
     worker, daemon = worker_with_daemon
-    kill_worker_tree(worker.pid, keep_services=True)
+    kill_worker_tree(worker.pid, proc=_as_pool_process(worker), keep_services=True)
     worker.wait(timeout=5)
     assert _echoes(daemon["port"])
 
 
 @_POSIX
 def test_stop_and_sparing_refuse_a_row_whose_live_identity_does_not_match(tmp_path, monkeypatch):
-    """A live pid under a daemon row is not a daemon: the recorded command hash must match."""
+    """A live pid under a daemon row is not a daemon: the recorded birth must be this process's."""
     import ouroboros.config as config_mod
     from ouroboros.platform_layer import subprocess_new_group_kwargs
 
@@ -191,7 +197,7 @@ def test_stop_and_sparing_refuse_a_row_whose_live_identity_does_not_match(tmp_pa
             tmp_path, pid=stranger.pid, cmd=["sleep"], purpose=claudexor_daemon.CUSTODY_PURPOSE,
             scope="daemon",
         )
-        entry["fingerprint"]["cmd_sha256"] = "0" * 64
+        entry["fingerprint"] = {**process_custody.process_fingerprint(os.getpid()), "cmd_sha256": "0" * 64}
         process_custody._rewrite_ledger(tmp_path, [entry])
         assert process_custody.live_daemon_root_pids(tmp_path) == set()
         assert process_custody.stop_ledgered_processes(
@@ -273,6 +279,95 @@ def _function_source(module_path: pathlib.Path, name: str) -> str:
     raise AssertionError(f"{name} not found in {module_path.name}")
 
 
+@pytest.mark.parametrize("windows", [False, True])
+def test_a_pool_teardown_signals_no_number_of_a_dead_worker(monkeypatch, windows):
+    """A slot parked after failed starts keeps the number of a worker long dead: on macOS and Linux a stranger may bear
+    it by the time of a restart. On Windows the number stays that worker's, and leads to the processes it left."""
+    from supervisor import worker_process, workers
+
+    ended = []
+    monkeypatch.setattr(workers, "IS_WINDOWS", windows)
+    monkeypatch.setattr(workers, "kill_worker_tree", lambda pid, **_kw: ended.append(pid))
+    monkeypatch.setattr(workers, "_kill_survivors", lambda _doomed: None)
+    monkeypatch.setattr(worker_process, "close_worker_stop_channel", lambda _proc: None)
+    workers._tear_down_slots([
+        SimpleNamespace(proc=SimpleNamespace(pid=pid, is_alive=lambda alive=alive: alive, join=lambda timeout: None))
+        for pid, alive in ((4001, False), (4002, True))])
+    assert ended == ([4001, 4002] if windows else [4002])
+
+
+@pytest.mark.parametrize("windows", [False, True])
+@pytest.mark.parametrize("state", ["alive", "ended", "unknown", "no process"])
+def test_the_worker_kill_itself_signals_no_number_of_an_ended_worker(monkeypatch, state, windows):
+    """For every caller, also one that did not ask first. Windows ends through the handle, which keeps the number."""
+    from ouroboros import platform_layer
+    from supervisor import queue, worker_pool_lifecycle
+
+    def is_alive():
+        if state == "unknown":
+            raise ValueError("process object is closed")
+        return state == "alive"
+
+    proc = None if state == "no process" else SimpleNamespace(pid=4001, is_alive=is_alive)
+    asked = []
+    monkeypatch.setattr(platform_layer, "IS_WINDOWS", windows)
+    monkeypatch.setattr(queue, "_retained_daemon_pids", lambda: {4002})
+    monkeypatch.setattr(platform_layer, "process_start_time", lambda _pid: "its birth")
+    monkeypatch.setattr(platform_layer, "kill_pid_tree",
+                        lambda pid, *, exclude_pids, birth, **_how: asked.append((pid, exclude_pids, birth)))
+    monkeypatch.setattr(platform_layer, "windows_end_tree",
+                        lambda pid, _born, spared, *, force, own: asked.append((pid, spared, own)) or True)
+
+    def kill():
+        return worker_pool_lifecycle.kill_worker_tree(4001, proc=proc, force=True)
+
+    if windows:
+        assert kill() is True and asked == [(4001, {4002}, proc)]
+    elif state == "unknown":
+        with pytest.raises(ValueError, match="closed"):
+            kill()
+        assert asked == []
+    else:
+        assert kill() is None and asked == ([(4001, {4002}, "its birth")] if state == "alive" else [])
+
+
+@pytest.mark.parametrize("force", [True, False])
+@pytest.mark.parametrize("runs", [True, False, None])
+def test_the_worker_kill_asks_a_held_child_itself_and_never_an_unproven_number(monkeypatch, caplog, runs, force):
+    """``is_alive`` says yes each time: no forkserver has told of an end. ``runs`` None: nothing proves whose the number
+    is. A stop that forces then leaves the asking to the worker's own ``kill``, which says what it could not do; an
+    update, which must not lose the proof, asks nobody. Either way that worker stays on record. The birth that the tree
+    is asked by comes from the launch: nobody looks at the number for it."""
+    from ouroboros import platform_layer
+    from ouroboros.platform_process_target import HeldChild
+    from supervisor import queue, worker_pool_lifecycle
+
+    asked, refused = [], []
+
+    def kill():
+        refused.append(4001)
+        raise OSError("it was only asked, on its channel, to end")
+
+    popen = type("Popen", (HeldChild,), {"runs": lambda _self: runs, "began": 0 if runs is None else 4242})()
+    proc = SimpleNamespace(pid=4001, exitcode=None, is_alive=lambda: True, _popen=popen, kill=kill)
+    monkeypatch.setattr(platform_layer, "IS_WINDOWS", False)
+    monkeypatch.setattr(queue, "_retained_daemon_pids", lambda: {4002})
+    monkeypatch.setattr(platform_layer, "process_start_time", lambda pid: pytest.fail(f"{pid} was looked at"))
+    monkeypatch.setattr(platform_layer, "_proc_boot_id", lambda: "the-boot")
+    monkeypatch.setattr(platform_layer, "kill_pid_tree", lambda pid, *, exclude_pids, birth, left, force, child: (
+        asked.append((pid, exclude_pids, birth, force, child)) or True))
+
+    answer = worker_pool_lifecycle.kill_worker_tree(4001, proc=proc, force=force)
+
+    assert asked == ([(4001, {4002}, "4242.the-boot", force, popen)] if runs else [])
+    assert answer is (False if runs is None else None) and refused == ([4001] if runs is None and force else [])
+    assert worker_pool_lifecycle._LEFT_RUNNING == ({4001: {4001: ""}} if runs is None else {})
+    warnings = [record for record in caplog.records if record.args == (4001,) and record.levelname == "WARNING"]
+    assert len(warnings) == int(runs is None)
+    if warnings:
+        assert bool(warnings[0].exc_info) is bool(refused)
+
+
 def test_every_supervisor_worker_tree_kill_is_the_shared_one():
     """The chokepoint: no supervisor path reaches ``kill_pid_tree`` except the one owner."""
     root = pathlib.Path(__file__).resolve().parent.parent
@@ -319,7 +414,6 @@ def test_both_server_sweeps_preserve_legacy_daemon_records(tmp_path, monkeypatch
 
     calls, threads = [], []
     monkeypatch.setattr(server_maintenance, "DATA_DIR", tmp_path)
-    monkeypatch.setattr(server_maintenance, "_installed_skill_names", lambda: None)
     # Not this fixture's duty: the real child's own thread would outlive the test (it has its own tests).
     monkeypatch.setattr(server_maintenance, "_tick_maintenance_child", lambda: None)
     monkeypatch.setattr(server_maintenance, "_reconcile_delegated_runs", lambda *a, **kw: None)
@@ -375,7 +469,7 @@ def test_worker_teardown_retains_a_legacy_session_daemon(tmp_path, worker_with_d
     entries = process_custody._read_ledger(tmp_path)
     entries[0]["scope"] = "session"
     process_custody._rewrite_ledger(tmp_path, entries)
-    kill_worker_tree(worker.pid)
+    kill_worker_tree(worker.pid, proc=_as_pool_process(worker))
     worker.wait(timeout=5)
     assert _echoes(child["port"])
     assert claudexor_daemon.OwnedClaudexorDaemon().stop() is True

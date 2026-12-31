@@ -172,14 +172,14 @@ def _finished_where_nothing_remains(data, task, folder, h, seen, answer):
     assert "still absent, so nothing remains there to capture" in manifest["note"]
     # Its consumers: the terminal files are ready (nothing stays owed), and once the post-task stage this
     # harness stubs out has closed, the status fold the owner reads (``log_events.js`` paints the same)
-    # says error, never done.
+    # says Done with warnings: the answer stands and its files are missing, never a plain Done.
     from ouroboros.headless import terminal_task_files_ready
     from ouroboros.project_dialogue import outcome_phase
 
     assert terminal_task_files_ready(data, task, stored) is True
     closed = {**stored, "root_phase_checkpoint": {**(stored.get("root_phase_checkpoint") or {}),
                                                   "post_task_synthesis": "completed"}}
-    assert outcome_phase(closed, {"type": "task_done", "task_id": task["id"]}) == "error"
+    assert outcome_phase(closed, {"type": "task_done", "task_id": task["id"]}) == "warn"
 
 
 def test_a_mind_that_cannot_go_on_without_its_folder_finishes_without_recreating_it(due, tmp_path, monkeypatch):

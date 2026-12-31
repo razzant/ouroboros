@@ -3,7 +3,7 @@
 The helper's logic (``macos_native.act_in_window`` / ``op_act``) runs for real against a fake ``_AX`` surface: a
 dict-shaped element graph with retain/release accounting, per-element actions, settable flags and action outcomes.
 Only the ctypes boundary is faked, so the choice rules (several matches, an unfinished walk, a redrawn view), the
-preconditions, the three outcomes (completed, unknown after the app's timeout, failed) and the readback are the
+preconditions, the two outcomes (completed, unknown after any AX error) and the readback are the
 production code paths. The plugin tests fake the process boundary as the targeting tests do and pin that the tool
 never activates, never falls back to the pointer, and reports a helper that gave no answer as unknown.
 """
@@ -17,139 +17,10 @@ import pytest
 
 from skills.unix_computer_use import macos_native as native
 from tests._unix_computer_use import KEYNOTE, SAFARI, app_dict, inputs, mac, receipt
+from tests._unix_window_fakes import LONG_BEFORE, LONG_LABEL, LONG_TEXT, NORMALIZED, TIMEOUT, FakeAX, deck, long_field
 from tests.test_unix_computer_use_effects import marked, ssh_mac
 
 # --- a fake accessibility surface --------------------------------------------------------------------------------
-
-TIMEOUT = -25204
-
-
-class FakeAX:
-    """The ``_AX`` surface over a dict graph. Elements are string ids; ``("ref", id)`` is a retained reference as
-    ``attr`` answers one. ``retained`` counts outstanding retains per element (the app element included)."""
-
-    def __init__(self, nodes: dict, *, windows: list[str], focused: str | None = None, trusted: bool = True,
-                 perform=None, on_set=None):
-        self.nodes, self.windows, self.focused, self.trusted = nodes, list(windows), focused, trusted
-        self.perform_rule = perform or (lambda el, action: 0)
-        self.on_set = on_set or (lambda el, value: self.nodes[el].__setitem__("value", value))
-        self.retained: dict[str, int] = {}
-        self.performed: list[tuple[str, str]] = []
-        self.sets: list[tuple[str, str]] = []
-        self.timeouts: list[float] = []
-        self.AXUIElementGetWindow = object()  # the private symbol is present unless a test removes it
-
-    # process-level
-    def AXIsProcessTrusted(self):
-        return self.trusted
-
-    def AXUIElementCreateApplication(self, pid):
-        self.retained["app"] = self.retained.get("app", 0) + 1
-        return "app"
-
-    def set_timeout(self, elem, seconds):
-        self.timeouts.append(seconds)
-
-    # Ordinary AppKit applications need no opt-in. Cold Electron cases exercise the real method
-    # at the ctypes boundary in test_unix_computer_use_ax_exposure.py.
-    def request_manual_accessibility(self, app):
-        return {"attribute": "AXManualAccessibility", "requested": True, "code": -25205,
-                "status": "unsupported", "result": "AttributeUnsupported"}
-
-    def CFRetain(self, ref):
-        self.retained[ref] = self.retained.get(ref, 0) + 1
-        return ref
-
-    def CFRelease(self, ref):
-        assert self.retained.get(ref, 0) > 0, f"release of {ref!r} without a retain"
-        self.retained[ref] -= 1
-
-    # element reads
-    def _vals(self, el, names):
-        node = self.nodes.get(el)
-        if node is None:
-            return -25202, []
-        if node.get("busy"):
-            return TIMEOUT, []
-        out = []
-        for name in names:
-            key = {"AXRole": "role", "AXSubrole": "subrole", "AXTitle": "title", "AXDescription": "description",
-                   "AXValue": "value", "AXPosition": "pos", "AXSize": "size", "AXEnabled": "enabled",
-                   "AXFocused": "focused", "AXIdentifier": "identifier", "AXURL": "url"}[name]
-            if key in node.get("unread", ()):
-                out.append(("axerror", -25200))
-            else:
-                out.append(node.get(key))
-        return 0, out
-
-    def multi(self, el, names):
-        return self._vals(el, names)
-
-    def attr(self, el, name):
-        if el == "app":
-            if name in ("AXFocusedWindow", "AXMainWindow"):
-                if self.focused and name == "AXFocusedWindow":
-                    return ("ref", self.CFRetain(self.focused)), 0
-                return None, -25212
-            raise AssertionError(f"unexpected app attribute {name}")
-        err, vals = self._vals(el, [name])
-        if err == 0 and isinstance(vals[0], tuple) and vals[0][0] == "axerror":
-            return None, vals[0][1]  # as the real ``attr``: a failed attribute is (None, its AXError)
-        return (vals[0] if err == 0 else None), err
-
-    def children(self, el, limit):
-        kids = list(self.nodes[el].get("children", []))
-        return 0, [self.CFRetain(k) for k in kids[:limit]], len(kids)
-
-    def window_refs(self, app):
-        return [self.CFRetain(w) for w in self.windows], 0
-
-    def window_id(self, win):
-        return self.nodes.get(win, {}).get("window_id") if self.AXUIElementGetWindow is not None else None
-
-    # actions
-    def action_names(self, el):
-        return list(self.nodes[el].get("actions", [])), 0
-
-    def settable(self, el, name):
-        return self.nodes[el].get("settable", False), 0
-
-    def perform(self, el, action):
-        self.performed.append((el, action))
-        code = self.perform_rule(el, action)
-        if code == 0:
-            after = self.nodes[el].get("after_press")
-            if after == "gone":
-                del self.nodes[el]
-            elif isinstance(after, dict):
-                self.nodes[el].update(after)
-        return code
-
-    def set_string(self, el, name, value):
-        self.sets.append((el, value))
-        code = self.perform_rule(el, "set_value")
-        if code in (0, TIMEOUT):
-            self.on_set(el, value)
-        return code
-
-    def balanced(self) -> bool:
-        return all(count == 0 for count in self.retained.values())
-
-
-def deck() -> dict:
-    """A Keynote-like window: a toolbar with two Play buttons, a text field, a disabled button, a checkbox."""
-    return {
-        "win": {"role": "AXWindow", "title": "Deck.key", "window_id": 39, "children": ["bar", "field", "web"], "pos": (0, 0), "size": (800, 600)},
-        "bar": {"role": "AXToolbar", "children": ["play", "play2", "stop", "share"]},
-        "play": {"role": "AXButton", "title": "Play", "identifier": "toolbar.play", "actions": ["AXPress", "AXShowMenu"], "enabled": True, "pos": (10, 10), "size": (40, 20)},
-        "play2": {"role": "AXButton", "description": "Play", "identifier": "toolbar.play.b", "actions": ["AXPress"], "enabled": True, "pos": (60, 10), "size": (40, 20)},
-        "stop": {"role": "AXButton", "title": "Stop", "actions": ["AXPress"], "enabled": False},
-        "share": {"role": "AXButton", "title": "Share", "actions": ["AXShowMenu"], "enabled": True},
-        "field": {"role": "AXTextField", "title": "Presenter notes", "value": "old", "settable": True, "enabled": True, "focused": False},
-        "web": {"role": "AXWebArea", "children": ["weblink"]},
-        "weblink": {"role": "AXLink", "title": "Play", "actions": ["AXPress"]},
-    }
-
 
 def act(ax: FakeAX, do: str, select: dict, *, pid=200, max_nodes=600, timeout_ms=3000, fronts=None) -> dict:
     reads = iter(fronts or [app_dict(SAFARI), app_dict(SAFARI)])
@@ -303,16 +174,14 @@ def test_preconditions_refuse_a_disabled_element_a_missing_action_and_an_unsetta
     assert ax.balanced()
 
 
-def test_the_outcome_after_the_apps_timeout_is_unknown_and_a_refused_call_is_failed_neither_carries_the_mark():
-    ax = FakeAX(deck(), windows=["win"], focused="win", perform=lambda el, a: TIMEOUT)
+@pytest.mark.parametrize(("code", "name"), [(TIMEOUT, "CannotComplete"), (-25200, "Failure"), (-25205, "AttributeUnsupported")])
+def test_any_ax_error_after_the_call_is_an_unknown_outcome_without_the_mark_or_a_repeat(code, name):
+    ax = FakeAX(deck(), windows=["win"], focused="win", perform=lambda el, a: code)
     out = act(ax, "press", {"identifier": "toolbar.play"})
     assert out["ok"] is False and out["dispatched"] is True and out["action_outcome"] == "unknown" and out["reason"] == "outcome_unknown"
-    assert out["ax_error"] == "CannotComplete" and not marked(out) and "may still act" in out["note"] and "do not retry blindly" in out["note"]
+    assert out["ax_error"] == name and not marked(out) and "may still act" in out["note"] and "do not retry blindly" in out["note"]
     assert "element_after" in out, "the element is still read back: the app may have acted"
-    failed = act(FakeAX(deck(), windows=["win"], focused="win", perform=lambda el, a: -25200), "press", {"identifier": "toolbar.play"})
-    assert failed["ok"] is False and failed["dispatched"] is True and failed["action_outcome"] == "failed" and failed["ax_error"] == "Failure"
-    assert not marked(failed) and "nothing is known to have changed" in failed["note"]
-    assert ax.balanced()
+    assert ax.performed == [("play", "AXPress")] and ax.balanced(), "one call, never repeated"
 
 
 def test_set_value_is_verified_by_readback_and_a_completed_action_survives_a_failed_readback():
@@ -337,23 +206,11 @@ def normalizing_gone(ax: FakeAX, el: str, _value: str) -> None:
 
 
 # Past 200 characters, with combining marks and an astral character so that no cut lands on a clean boundary.
-LONG_LABEL = "N" + "e\u0301\u0302\U0001d11e" * 80 + " [label-end]"
-LONG_BEFORE = "\u2192 " + "ab\u0301\U0001d11e" * 70 + " [before-end]"
-LONG_TEXT = "set: " + "x\u0302\U0001d11e" * 100 + " [text-end]"
-NORMALIZED = " [app-normalized-suffix]"
-
-
-def long_field() -> dict:
-    nodes = deck()
-    nodes["field"].update(title=LONG_LABEL, value=LONG_BEFORE)
-    return nodes
-
-
 def test_a_set_value_receipt_keeps_the_complete_label_before_value_and_normalized_readback(monkeypatch, capsys):
     nodes = long_field()
     ax = FakeAX(nodes, windows=["win"], focused="win", on_set=lambda el, v: nodes[el].__setitem__("value", v + NORMALIZED))
     real = native.op_act
-    monkeypatch.setattr(native, "op_act", lambda pid, do, sel, nodes_, ms: real(pid, do, sel, nodes_, ms, ax=ax, front=lambda: None, settle=lambda _s: None))
+    monkeypatch.setattr(native, "op_act", lambda *a, **k: real(*a, **k, ax=ax, front=lambda: None, settle=lambda _s: None))
     selector = {"role": "TextField", "label": LONG_LABEL, "text": LONG_TEXT}
     assert native.main(["act", "200", "set_value", json.dumps(selector)]) == 0
     line = capsys.readouterr().out.strip().splitlines()[-1]
@@ -377,7 +234,11 @@ def test_refusal_and_candidate_rows_keep_the_complete_label_and_value():
     assert ambiguous["reason"] == "element_ambiguous" and len(ambiguous["candidates"]) == 2
     nodes = long_field()
     nodes["play2"].update(title=LONG_LABEL, value=LONG_BEFORE, unread=["description"])
-    unreadable = act(FakeAX(nodes, windows=["win"], focused="win"), "press", {"role": "Button", "label": LONG_LABEL})
+    ax = FakeAX(nodes, windows=["win"], focused="win")
+    exact = act(ax, "press", {"role": "Button", "label": LONG_LABEL})
+    assert exact["ok"] is True and ax.performed == [("play2", "AXPress")]
+    unreadable = act(ax, "press", {"role": "Button", "label": "Play"})
+    assert ax.performed == [("play2", "AXPress")] and ax.balanced()
     assert unreadable["reason"] == "candidates_unread" and len(unreadable["unreadable_candidates"]) == 1
     nodes = long_field()
     nodes["field"]["enabled"] = False
@@ -413,13 +274,10 @@ def test_a_press_that_removes_its_element_is_completed_and_a_raising_readback_ke
     assert out["ok"] is True and marked(out) and out["element_after"] == {"unread": {"element": "InvalidUIElement"}}
     raising = FakeAX(deck(), windows=["win"], focused="win")
     real_multi = raising.multi
-    calls = {"n": 0}
 
     def multi(el, names):
-        if el == "play" and names == native._ELEMENT_ATTRS:
-            calls["n"] += 1
-            if calls["n"] == 2:
-                raise RuntimeError("provider went away")
+        if el == "play" and raising.performed:  # the readback, the one read after the press
+            raise RuntimeError("provider went away")
         return real_multi(el, names)
 
     raising.multi = multi
@@ -567,8 +425,8 @@ def test_the_selector_admits_identity_only_and_the_untrusted_process_refuses_fir
         assert sel == {} and fragment in err, (bad, err)
     assert native.choose(1, None, True) == "one" and native.choose(1, None, False) == "incomplete"
     assert native.choose(2, None, True) == "ambiguous" and native.choose(0, None, False) == "incomplete" and native.choose(2, 2, False) == "incomplete"
-    assert native.matches({"role": "button"}, "AXButton", None, None, None) is True
-    assert native.matches({"identifier": "a.b"}, "AXButton", None, None, "a.c") is False
+    assert native._semantic.selector_match({"role": "button"}, "AXButton", None, None, None) is True
+    assert native._semantic.selector_match({"identifier": "a.b"}, "AXButton", None, None, "a.c") is False
     untrusted = FakeAX(deck(), windows=["win"], focused="win", trusted=False)
     out = act(untrusted, "press", {"identifier": "toolbar.play"})
     assert out == {"pid": 200, "do": "press", "select": {"identifier": "toolbar.play"}, "ok": False, "reason": "accessibility_untrusted", "dispatched": False}
@@ -583,13 +441,15 @@ def test_the_selector_admits_identity_only_and_the_untrusted_process_refuses_fir
 def test_the_helper_cli_dispatches_act_and_answers_one_json_line(monkeypatch, capsys):
     seen = {}
 
-    def fake_act(pid, action, selector, max_nodes, timeout_ms):
-        seen.update(pid=pid, action=action, selector=selector, max_nodes=max_nodes, timeout_ms=timeout_ms)
+    def fake_act(pid, action, selector, max_nodes, timeout_ms, *, modal_tracking):
+        seen.update(pid=pid, action=action, selector=selector, max_nodes=max_nodes, timeout_ms=timeout_ms,
+                    modal_tracking=modal_tracking)
         return {"ok": False, "reason": "element_not_found", "dispatched": False}
 
     monkeypatch.setattr(native, "op_act", fake_act)
     assert native.main(["act", "200", "press", '{"role": "Button"}', "50", "700"]) == 1
-    assert seen == {"pid": 200, "action": "press", "selector": '{"role": "Button"}', "max_nodes": 50, "timeout_ms": 700}
+    assert seen == {"pid": 200, "action": "press", "selector": '{"role": "Button"}', "max_nodes": 50,
+                    "timeout_ms": 700, "modal_tracking": "allow"}
     assert json.loads(capsys.readouterr().out.strip())["reason"] == "element_not_found"
     assert native.main(["act", "200", "press"]) == 1 and seen["max_nodes"] == 600 and seen["timeout_ms"] == 3000
 
@@ -680,7 +540,10 @@ def test_element_act_is_local_macos_only(tmp_path, monkeypatch):
 def test_element_act_is_registered_as_an_identity_addressed_action(tmp_path, monkeypatch):
     module, api, state = mac(tmp_path, monkeypatch)
     meta = api.meta["element_act"]
-    assert meta["schema"]["required"] == ["app", "do", "select"] and meta["schema"]["properties"]["do"]["enum"] == ["press", "set_value"]
+    assert meta["schema"]["required"] == ["app", "do", "select"]
+    assert meta["schema"]["properties"]["do"]["enum"] == [
+        "press", "set_value", "confirm", "increment", "decrement", "show_menu", "scroll_to_visible", "select_item"]
+    assert meta["schema"]["properties"]["modal_tracking"] == {"type": "string", "enum": ["never", "allow"]}
     assert set(meta["schema"]["properties"]["select"]["properties"]) == {"role", "label", "identifier", "nth"}
     assert meta["schema"]["properties"]["select"]["additionalProperties"] is False
     assert "app" not in meta["schema"]["properties"]["select"]["properties"] and meta["timeout_sec"] >= 45
@@ -720,4 +583,44 @@ def test_native_qa_requests_follow_the_schema_through_real_selector_logic(tmp_pa
     assert ambiguous["reason"] == "element_ambiguous" and ambiguous["dispatched"] is False
     second = _act(call, target, "press", role="Button", label="Play", nth=2)
     assert second["action_outcome"] == "completed" and ax.performed == [("play", "AXPress"), ("play2", "AXPress")]
+    menu = {"app": "pid:200", "window": "Deck.key", "do": "show_menu", "select": {"role": "Button", "label": "Share"}}
+    refused = call("element_act", **menu)
+    assert (refused["reason"], refused["dispatched"]) == ("modal_menu_tracking_refused", False) and len(ax.performed) == 2
+    opened = call("element_act", **menu, modal_tracking="allow")
+    assert opened["action_outcome"] == "completed" and ax.performed[2:] == [("share", "AXShowMenu")]
     assert inputs(state) == [] and ax.balanced()
+
+
+@pytest.mark.parametrize(("do", "tracking", "opened"), [
+    ("press", None, True), ("press", "", True), ("press", "allow", True),
+    ("press", "never", False), ("show_menu", None, False)])
+def test_a_standalone_press_keeps_its_established_default_and_never_still_restricts(monkeypatch, do, tracking, opened):
+    nodes = deck()
+    nodes["share"] = {"role": "AXMenuButton", "title": "Share", "actions": ["AXPress", "AXShowMenu"], "enabled": True}
+    ax = FakeAX(nodes, windows=["win"], focused="win")
+    monkeypatch.setattr(native, "op_resolve", lambda q: {"ok": True, "query": q, "candidates": [app_dict(KEYNOTE)]})
+    spec = {"app": "Keynote", "do": do, "select": {"role": "MenuButton", "label": "Share"}}
+    if tracking is not None:
+        spec["modal_tracking"] = tracking
+    out = native.op_element(spec, ax=ax, front=lambda: app_dict(SAFARI), settle=lambda _s: None)
+    if opened:
+        assert (out["action_outcome"], out["menu_tracking"]) == ("completed", "menu_control"), out
+        assert ax.performed == [("share", "AXPress")]
+    else:
+        assert (out["reason"], out["dispatched"]) == ("modal_menu_tracking_refused", False), out
+        assert ax.performed == []
+    assert ax.balanced()
+
+
+def test_helper_cli_keeps_ordinary_press_without_opting_into_the_new_show_menu(monkeypatch, capsys):
+    nodes = deck()
+    nodes["share"] = {"role": "AXMenuButton", "title": "Share", "actions": ["AXPress", "AXShowMenu"], "enabled": True}
+    ax = FakeAX(nodes, windows=["win"], focused="win")
+    real = native.op_act
+    monkeypatch.setattr(native, "op_act", lambda *a, **k: real(*a, **k, ax=ax, front=lambda: None, settle=lambda _s: None))
+    select = json.dumps({"role": "MenuButton", "label": "Share"})
+    assert native.main(["act", "200", "press", select]) == 0
+    assert json.loads(capsys.readouterr().out.strip())["action_outcome"] == "completed"
+    assert native.main(["act", "200", "show_menu", select]) == 1
+    assert json.loads(capsys.readouterr().out.strip())["reason"] == "modal_menu_tracking_refused"
+    assert ax.performed == [("share", "AXPress")] and ax.balanced()

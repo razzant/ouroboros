@@ -169,6 +169,21 @@ def test_a_local_main_lends_the_helpers_no_router_key_its_id_still_names():
     assert [remote[row_id] for row_id in ids] == [f"openrouter@byok::{model}" for model in models]
 
 
+@pytest.mark.parametrize(("rows", "connection"), [
+    ((WORK, HOME), "openai@home::"), ((BYOK, {**BYOK, "name": "home"}), "openrouter@home::"),
+], ids=["direct-keys", "router-keys"])
+def test_a_local_main_that_names_none_of_several_keys_keeps_light_beside_it(rows, connection):
+    """Beside a local Main under its own name nothing says which of several named keys pays: Light follows Main onto
+    this computer and no spare model is named, rather than ids on a built-in key the install does not hold. An id Main
+    still keeps on one of the keys names that key, and one key alone needs no naming."""
+    def roles(main, *rows):
+        proposals = provider_slot_proposals(_doc(*rows, OUROBOROS_MODEL=main, USE_LOCAL_MAIN=True, LOCAL_MODEL_SOURCE="/m.gguf"))
+        return [proposals[key] for key in MODEL_SLOTS[1:]]
+
+    assert roles("qwen", *rows) == ["", ""]
+    assert all(model.startswith(connection) for model in (*roles(f"{connection}fixture", *rows), *roles("qwen", rows[1])))
+
+
 def test_no_row_stands_in_for_a_network_main_that_a_row_would_run_on_this_computer():
     """An agent row has no local box, so its label is its lane. A network Main whose native id ends in that label gets
     no row (the factory's, or the migration's stand-in for Light) even with a local model set up; the same text with
@@ -196,9 +211,9 @@ def test_a_helper_on_mains_route_is_one_row_however_the_route_is_spelled():
                             "USE_LOCAL_MAIN": True, "LOCAL_MODEL_SOURCE": "/models/m.gguf"})
     assert (local["primary-builder"], local["analysis-critic"]) == (f"{glm} (local)", glm)
     processed = {"OPENROUTER_API_KEY": "k", "OUROBOROS_MODEL": glm,
-                 "OUROBOROS_MODEL_PROCESSING_PREFERENCES": {"main": "fast"}}
+                 "OUROBOROS_MODEL_PROCESSING_PREFERENCES": {"main": "economy"}}
     rows = {row["subagent_id"]: row for row in factory_actor_rows(processed)}
-    assert rows["primary-builder"]["processing_preference"] == "fast"
+    assert rows["primary-builder"]["processing_preference"] == "economy"
     critic = rows["analysis-critic"]
     assert critic["route"]["target_id"] == glm and not critic.get("processing_preference")
     named = _actor_targets(_doc(BYOK, OPENROUTER_API_KEY="k", OUROBOROS_MODEL="google/gemini-4-hydrogen",
@@ -369,6 +384,7 @@ def settings_read(tmp_path, monkeypatch, document, **environ):
 
     import server as srv
     from ouroboros import config as cfg
+    from ouroboros import pricing
 
     data_dir = tmp_path / "data"
     data_dir.mkdir(exist_ok=True)
@@ -378,6 +394,10 @@ def settings_read(tmp_path, monkeypatch, document, **environ):
         monkeypatch.delenv(key, raising=False)
     for key, value in environ.items():
         monkeypatch.setenv(key, value)
+    # An installation that has read no catalogue: neither the record in the run's shared folder nor the prices this
+    # process holds, which other tests leave there (a price for a picture makes Vision one the limits cannot count).
+    monkeypatch.setenv("OUROBOROS_DATA_DIR", str(data_dir))
+    monkeypatch.setattr(pricing, "_cached_pricing", {})
     (data_dir / "settings.json").write_text(json.dumps(document), encoding="utf-8")
     app = Starlette(routes=[Route("/api/settings", endpoint=srv.api_settings_get, methods=["GET"])])
     app.state.drive_root, app.state.repo_dir = data_dir, tmp_path
@@ -438,7 +458,7 @@ def test_the_bootstrap_names_the_slots_no_document_or_operator_variable_sets(mon
     """``automaticModels``: the wizard proposes and retargets these alone. A saved value, blank included, and an
     operator's own variable are choices; this process tree's own projection of a value is not an operator's."""
     from ouroboros import settings_integrity as integrity
-    from ouroboros.settings_setup_contract import build_setup_bootstrap
+    from ouroboros.setup_bootstrap import build_setup_bootstrap
 
     def automatic(document, **environ):
         for key in ("OUROBOROS_MODEL", "OUROBOROS_MODEL_LIGHT", "OUROBOROS_MODEL_VISION", "OUROBOROS_MODEL_FALLBACKS",
@@ -470,7 +490,7 @@ def test_the_bootstrap_names_the_slots_no_document_or_operator_variable_sets(mon
 
 def test_the_wizard_has_every_direct_providers_own_defaults():
     from ouroboros.provider_models import DIRECT_PROVIDER_DEFAULTS
-    from ouroboros.settings_setup_contract import build_setup_bootstrap
+    from ouroboros.setup_bootstrap import build_setup_bootstrap
 
     shipped = build_setup_bootstrap({}, "web")["modelDefaults"]
     for kind, defaults in DIRECT_PROVIDER_DEFAULTS.items():
@@ -554,7 +574,7 @@ def _key(kind, name, **extra):
 
 
 def _initial(settings):
-    from ouroboros.settings_setup_contract import build_initial_setup_state
+    from ouroboros.setup_bootstrap import build_initial_setup_state
 
     return build_initial_setup_state(settings)
 
@@ -743,10 +763,12 @@ def _router(name=""):
     (_doc(BYOK, LAB, OUROBOROS_MODEL=LAB_MAIN["OUROBOROS_MODEL"]), _router("byok")),
     (_doc({"kind": "deepseek", "name": "default", "enabled": False}, **TWO_DIRECT),
      (ANTHROPIC_DIRECT_DEFAULTS["light"], ANTHROPIC_DIRECT_DEFAULTS["fallback"])),
-    # One direct kind beside the legacy URL keeps the shipped ids it always had (``exclusive_direct_kind``).
-    ({"ANTHROPIC_API_KEY": "k-a", "OPENAI_BASE_URL": STRAY_URL}, _router()),
+    # The legacy address without its key is nobody's access: the one direct kind, named or not, proposes its own ids.
+    ({"ANTHROPIC_API_KEY": "k-a", "OPENAI_BASE_URL": STRAY_URL},
+     (ANTHROPIC_DIRECT_DEFAULTS["light"], ANTHROPIC_DIRECT_DEFAULTS["fallback"])),
+    (_doc(WORK, OPENAI_BASE_URL=STRAY_URL), ("openai@work::gpt-5.6-luna", "openai@work::gpt-5.6-sol")),
 ], ids=["router", "named-router", "compatible-beside-router", "named-compatible-beside-named-router",
-        "second-kind-off", "one-kind-beside-url"])
+        "second-kind-off", "one-kind-beside-url", "one-named-kind-beside-url"])
 def test_a_router_or_one_direct_kind_keeps_its_proposals(tmp_path, monkeypatch, document, expected):
     _clear_provider_and_slot_env(monkeypatch)
     body = settings_read(tmp_path, monkeypatch, document)
@@ -1059,7 +1081,7 @@ def test_a_launch_key_reads_launch_backed_saved_or_not_and_an_ordinary_row_does_
 def test_launch_ids_come_from_the_operators_own_variable_never_our_projection(monkeypatch):
     from ouroboros import settings_integrity as integrity
     from ouroboros.provider_connections import launch_connection_ids
-    from ouroboros.settings_setup_contract import build_initial_setup_state
+    from ouroboros.setup_bootstrap import build_initial_setup_state
 
     raw = json.dumps([KIMI, {"kind": "openai", "name": "default", "api_key": "k"}, {"kind": "unknown", "name": "x"}])
     assert launch_connection_ids({CONNECTIONS_KEY: raw}) == {"openai-compatible@kimi-code"}

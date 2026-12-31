@@ -210,11 +210,11 @@ class RendererWatch:
             actions.append(("Copy details", lambda: _copy(watched.gui, face.details, status)))
         if face.logs is not None:
             def open_logs():
-                ok = face.logs().get("ok")
+                answer = face.logs()
 
                 def report():
                     if not watched.closed and status.get_toplevel() is native:
-                        status.set_text("" if ok else "The logs folder did not open. Its path is in the details.")
+                        status.set_text("" if answer.get("ok") else f"The logs folder did not open: {answer.get('path')}")
 
                 watched.gui.glib.idle_add(report)
 

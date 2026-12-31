@@ -257,7 +257,6 @@ def test_a_pass_reads_only_owing_tasks_among_completed_history(notices, monkeypa
     """Two-sided: 300 completed results and a long chat history cost nothing; the owing task is served."""
     import ouroboros.task_store as task_store
     import ouroboros.task_results as results
-    import ouroboros.utils as utils
     root, sent = notices
     for index in range(300):
         write_task_result(root, f"done{index}", "completed", chat_id=1, result="ok")
@@ -267,7 +266,6 @@ def test_a_pass_reads_only_owing_tasks_among_completed_history(notices, monkeypa
             handle.write(json.dumps({"direction": "in", "chat_id": 1, "text": f"old {index}"}) + "\n")
     monkeypatch.setattr(task_store, "list_documents", lambda *a, **k: pytest.fail("results enumerated"))
     monkeypatch.setattr(task_store, "task_facts", lambda *a, **k: pytest.fail("results enumerated"))
-    monkeypatch.setattr(utils, "iter_jsonl_chain_objects", lambda *a, **k: pytest.fail("chat history read"))
     monkeypatch.setattr(results, "list_task_results", lambda *a, **k: pytest.fail("results listed"))
     loaded = []
     real_load = results.load_task_result

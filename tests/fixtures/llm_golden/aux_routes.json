@@ -538,7 +538,7 @@
     },
     {
       "id": "aux.vision.query_route",
-      "route": "vision_query builds image blocks and rides the no_proxy chat path",
+      "route": "vision_query builds image blocks and sends by a client of one call",
       "spec": {
         "env": {
           "OPENROUTER_API_KEY": "or-fixture-key"

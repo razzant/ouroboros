@@ -167,10 +167,11 @@ def test_started_task_result_reaches_live_call_but_other_room_does_not(choice, r
         assert 'start_task' in {schema['function']['name'] for schema in host.schemas}
         receipt = await invoke('start_task', {'objective': 'Find the synthetic answer while we talk.',
                                             'title': 'Call research', 'workspace': 'none'})
-        assert 'accepted and durably scheduled' in str(receipt)
+        receipt = receipt[0]['content']
+        assert receipt.startswith('Queued to start: separate task') and 'its whole assignment is saved' in receipt
         # A call reads the result without parking: its receipt names get_task_result, never wait_task.
         [task] = started
-        assert 'wait_task' not in str(receipt) and f"get_task_result(task_id={task['id']!r})" in str(receipt)
+        assert 'wait_task' not in receipt and f"get_task_result(task_id={task['id']!r})" in receipt
         assert task['chat_id'] == chat_id
         assert task['project_id'] == ('' if in_main else 'alpha')
         # What the new work will run on is decided at admission, including a change during this same call.

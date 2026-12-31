@@ -18,9 +18,10 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, replace
-from typing import Any, Dict, Mapping, Optional, Tuple
+from types import SimpleNamespace
+from typing import Any, Callable, Dict, Mapping, Optional, Tuple
 
-from ouroboros.context_budget import MAIN_REPLY_RESERVE_TOKENS
+from ouroboros.context_budget import MAIN_REPLY_RESERVE_TOKENS, REFUSED_RETRY_ROOM_TOKENS
 from ouroboros.context_fit import reclaim_low_water_margin
 
 #: This conversation's own size anchors (model key -> its last accepted request) and accepted-input floors in
@@ -29,6 +30,7 @@ from ouroboros.context_fit import reclaim_low_water_margin
 INPUT_ANCHOR_KEY = "_context_input_anchor"
 ACCEPTED_INPUTS_KEY = "_context_accepted_inputs"
 REFUSED_INPUTS_KEY = "_context_refused_inputs"  # model key -> the smallest estimate it refused in this task
+REFUSED_MODELS_KEY = "_context_refused_models"  # {"round", "models"}: who refused that round a request without a number
 ANCHOR_ESTIMATOR_VERSION = 2  # v2: canonical P projects wire reasoning once (matches B)
 
 
@@ -86,6 +88,15 @@ def _anchor_model_key(plan: Any) -> str:
     return f"{key}|{tokenizer}" if tokenizer else key
 
 
+def _counts_only(plan: Any) -> bool:
+    """An engine route whose source names no account (Claude Code): its confirmed replies count this conversation's bytes
+    on their own tokenizer and witness no window, so neither an accepted floor nor an account's row comes of them."""
+    from ouroboros.response_limits import claude_code_route
+
+    return (not getattr(plan, "window_witness_bound", True) and getattr(plan, "provider", "") == "claudexor"
+            and bool(getattr(plan, "density_scope", "")) and claude_code_route(getattr(plan, "model", ""), False))
+
+
 def record_input_anchor(usage: Dict[str, Any], plan: Any, *, round_idx: int, rewrite_epoch: int = 0,
                         estimate_tokens: Optional[int], candidate: Any = None, start_price: Any = None) -> Any:
     """Make the Main request just accepted this conversation's size anchor and raise its accepted floor.
@@ -96,7 +107,8 @@ def record_input_anchor(usage: Dict[str, Any], plan: Any, *, round_idx: int, rew
     estimate of the transcript (``_context_raw_input_tokens``). A response another model served, an input
     total whose cache semantics are unknown, a gateway total that counts the cache read twice, a count an
     order of magnitude away from the raw estimate of the same bytes, or a missing count or B
-    leaves the previous anchor and floor as they were: unknown stays unknown.
+    leaves the previous anchor and floor as they were: unknown stays unknown. Of a Claude Code launch U is its first
+    response's own count (``density_input_tokens``), never the launch's total, and it moves no floor (``_counts_only``).
     Return the same plan unless an answered native receipt changes its tokenizer scope. The view and
     load policy stay; the next fit reads only that scope's anchor and never an old private count.
     """
@@ -106,11 +118,12 @@ def record_input_anchor(usage: Dict[str, Any], plan: Any, *, round_idx: int, rew
         return plan
     from ouroboros.context_window import observation_scope, observed_plan, record_observation, record_start_answer
     record_start_answer(usage, candidate, round_idx)  # raw candidate evidence needs no provider usage
-    next_plan = plan
+    next_plan, observed = plan, getattr(candidate, "density_scope", None)
     plan = observed_plan(plan, usage, candidate)
     if plan is None or not getattr(plan, "window_witness_bound", True):
-        return next_plan
-    observed = getattr(candidate, "density_scope", None)
+        if not _counts_only(next_plan) or observed != next_plan.density_scope:
+            return next_plan
+        plan = next_plan
     if getattr(plan, "provider", "") == "local" and observed is not None:
         # A new launch or a lost binding retires the old count even if the reply names no tokens.
         if not observed or observed != getattr(plan, "density_scope", ""):
@@ -127,7 +140,9 @@ def record_input_anchor(usage: Dict[str, Any], plan: Any, *, round_idx: int, rew
     if native_receipt and tokenizer != planned:
         plan = next_plan = replace(plan, density_scope=tokenizer, cold_sample=None)
         planned = tokenizer
-    real, estimate, transcript = last.get("prompt_tokens"), estimate_tokens, usage.get("_context_raw_input_tokens")
+    real = last.get("density_input_tokens") if _counts_only(plan) else last.get("density_input_tokens", last.get("prompt_tokens"))
+    estimate = estimate_tokens
+    transcript = usage.get("_context_raw_input_tokens")
     if not isinstance(real, int) or not isinstance(estimate, int) or real <= 0 or estimate <= 0:
         return next_plan
     if not estimate / 10 <= real <= estimate * 10:
@@ -159,17 +174,18 @@ def record_input_anchor(usage: Dict[str, Any], plan: Any, *, round_idx: int, rew
     # The answer, its paid usage and any density witness stay recorded either way.
     # No statement at all is an ordinary provider's: floor and row are written as before.
     order = pair[1] if pair and type(pair[1]) is int else None
-    if statement is None or order is not None:
+    witness = getattr(plan, "window_witness_bound", True) and (statement is None or order is not None)
+    if witness:
         floors, slot = usage.setdefault(ACCEPTED_INPUTS_KEY, {}), key if statement is None else f"{key}|{order}"
         floors[slot] = max(int(floors.get(slot) or 0), accepted)
-    if getattr(plan, "route_fp", "") and getattr(plan, "window_witness_bound", True):
+    if getattr(plan, "route_fp", ""):
         from ouroboros.capability_evidence import canonical_evidence_root, record_token_density, MAIN_DENSITY_BASIS
         from ouroboros.density_identity import section_scope
         from ouroboros.provider_models import normalize_model_identity
         root = canonical_evidence_root()
         # Only this accepted wire may teach the next local start. A rounded usage count is not its exact price.
         carried = start_price if provider == "local" and getattr(candidate, "prompt_tokens_exact", None) == real else None
-        if statement is None or order is not None:
+        if witness:
             record_observation(root, scope, accepted=accepted, kind="input",
                                reserve=int(usage.get("_context_response_reserve_tokens", plan.output_reserve_tokens) or 0),
                                transmitted=int(getattr(candidate, "max_completion_tokens", 0)  # what was sent, else planned
@@ -193,7 +209,8 @@ def main_input_anchor(usage: Optional[Mapping[str, Any]], plan: Any, *,
     the floor is the largest input accepted under the runner's current statement (``context_window.load_order``): an
     answer of an earlier load, or one that names none, still anchors the estimate and floors nothing.
     """
-    if not isinstance(usage, Mapping) or plan is None or not getattr(plan, "window_witness_bound", True):
+    if not isinstance(usage, Mapping) or plan is None or not (
+            getattr(plan, "window_witness_bound", True) or _counts_only(plan)):
         return None, None
     if getattr(plan, "provider", "") == "local" and getattr(plan, "density_scope", None) == "":
         return None, None  # do not revive a legacy unscoped anchor on a same-port restart
@@ -213,7 +230,7 @@ def main_input_anchor(usage: Optional[Mapping[str, Any]], plan: Any, *,
             rewritten=stale_p or rewrite_epoch is None or int(row.get("rewrite_epoch") or 0) != rewrite_epoch,
             transcript_tokens=int(row["estimate_tokens"] if stale_p else (row.get("transcript_tokens") or row["estimate_tokens"])),
         )
-    return anchor, (int(floor) if floor else None)
+    return anchor, (int(floor) if floor and not _counts_only(plan) else None)
 
 
 def sent_reply_tokens(candidate: Any) -> int:
@@ -273,8 +290,12 @@ def record_refused_input(usage: Dict[str, Any], plan: Any, estimate_tokens: int,
     A measured, numberless text Chat refusal informs only a future start's composition (at its own raw size).
     Otherwise ``measured`` permits the existing window observation, exact local counts included.
     Confirmation of a declared total, numeric provider limits and task-local recovery are independent. A request whose
-    numeric reply was raised past the Main reserve leaves no refused input here: that reply may alone have been refused."""
-    if plan is None or int(estimate_tokens or 0) <= 0:
+    numeric reply was raised past the Main reserve leaves no refused input here: that reply may alone have been refused.
+    Nor does one whose input Claude Code counted: it counts only an input it took, and lost the reply it had begun."""
+    from ouroboros.size_refusal import for_usage
+
+    if plan is None or int(estimate_tokens or 0) <= 0 or (
+            unsaid_limit(plan) and (fact := for_usage(usage)).requested and not fact.window):
         return
     from ouroboros.context_budget import MAIN_REPLY_RESERVE_TOKENS
     from ouroboros.context_window import observed_plan, planned_chat, record_refusal, record_start_refusal
@@ -330,6 +351,58 @@ def refused_request_density(usage: Optional[Mapping[str, Any]], refused: Any, me
     return stated / estimate if sent and sent == getattr(measurement, "route_fp", None) else None
 
 
+def _refused_candidate(facts: Dict[str, Any]) -> Any:
+    """A pre-dispatch size refusal/prediction as this round's own comparison candidate."""
+    from ouroboros.physical_attempt_context import PhysicalAttemptContext
+
+    physical = facts.get("physical_context")
+    return SimpleNamespace(**{**facts, "physical_context": PhysicalAttemptContext(**physical) if physical else None,
+                              "refused_before_dispatch": True})
+
+
+def _failed_capture_is_comparable(capture: Any) -> bool:
+    return bool(
+        capture is not None
+        and (getattr(capture, "state", None) in {"dispatched", "settled", "unresolved"}
+             or getattr(capture, "refused_before_dispatch", False))
+        and capture.candidate_measurement_kind == "canonical_json_v1"
+        and capture.candidate_raw_sha256
+        and capture.candidate_context_size_bytes is not None
+        and capture.physical_context is not None
+    )
+
+
+def _strict_context_shrink_predicate(failed: Any, *, same_round: bool = True, moved: bool = False,
+                                     exact: bool = False) -> Callable[[Any], bool]:
+    """Admit only a strictly smaller candidate of the same provider/model, or a refused raised reply resent at the reserve.
+    ``moved``: a start whose work went to its exact source; no failed reply ceiling, and its exact tokens where counted.
+    ``exact``: its exact tokens where counted, the failed reply ceiling kept (a refreshed whole input, Astra r28).
+
+    Size recovery also binds the round. Output recovery may carry its exact
+    comparison with an unsent prepared view in the saved task across rounds.
+
+    The account vetoes no retry: a same-model Auto rotation seen on the refusal cannot veto it
+    semantically, and a local instance only picks tokens or bytes (``retry_smaller``). Its fresh
+    capacity still binds the retry physically: the dispatcher rebinds the plan to the observed
+    route, and the retry is measured and sent under that route's own ``physical_context``.
+    """
+    def predicate(request: Any) -> bool:
+        return bool(
+            request.candidate_measurement_kind == "canonical_json_v1"
+            and request.provider == failed.provider
+            and request.model == failed.model
+            and (moved or request.max_completion_tokens <= failed.max_completion_tokens)  # the failed allowance
+            and (not same_round or None not in (request.physical_context, failed.physical_context)
+                 and request.physical_context.round_id == failed.physical_context.round_id)
+            and request.candidate_raw_sha256 != failed.candidate_raw_sha256
+            and request.candidate_context_size_bytes is not None
+            and (retry_smaller(failed, request, exact=moved or exact, one_notice=same_round)
+                 or same_round and reserve_retry_smaller(failed, request))  # may carry the host's report of the refusal
+        )
+
+    return predicate
+
+
 def reservation_refusal(usage: Optional[Mapping[str, Any]], refused: Any, measurement: Any) -> bool:
     """A provider called the request ``measurement`` sized too large (``request_too_large``), and that request went out
     inside the reply reservation of a stated total nothing has proved (``probes_reply_reservation``).
@@ -372,6 +445,16 @@ def cited_limit_refusal(usage: Dict[str, Any], refused: Any, measurement: Any, p
                                           "basis": "number_equals_declared", "limit": number, "limit_kind": kind,
                                           "declaration": source}
     return True
+
+
+def own_size_refusal(ctx: Any, failed: Any, measurement: Any, sized: bool = False) -> bool:
+    """Name the ``failed`` attempt a size refusal where its own words, on the request ``measurement`` sized, say so: the
+    stated total's own refusal in a size's words, which stays one through the round's retries (``sized``), or a cited limit."""
+    usage = ctx.accumulated_usage
+    own = reservation_refusal(usage, failed, measurement) or sized and usage.get("_last_llm_error_kind") == "request_too_large"
+    if own or cited_limit_refusal(usage, failed, measurement, ctx.context_fit_plan):
+        usage["_last_llm_error_kind"] = "context_overflow"
+    return sized or own
 
 
 def measured_units(refused_density: Optional[float], measurement: Any,
@@ -419,12 +502,13 @@ def lapse_round_refusal(ctx: Any, cost: Any) -> Tuple[Any, Any, str]:
 
 def _route_fit_key(key: str) -> bool:
     """Route-fit state a failed candidate's walk must not leave behind. The conversation's per-model
-    facts (anchors, accepted floors, refused sizes) and the latest size refusal are evidence, not route state.
+    facts (anchors, accepted floors, refused sizes, the round's refusals) and the latest size refusal are evidence, not
+    route state.
     Renewal authority belongs to the restored route, not an unadopted candidate."""
     from ouroboros.context_view_facts import SIZE_REFUSAL_KEY
 
     return key.startswith("_context_") and key not in {
-        INPUT_ANCHOR_KEY, ACCEPTED_INPUTS_KEY, REFUSED_INPUTS_KEY, SIZE_REFUSAL_KEY}
+        INPUT_ANCHOR_KEY, ACCEPTED_INPUTS_KEY, REFUSED_INPUTS_KEY, REFUSED_MODELS_KEY, SIZE_REFUSAL_KEY}
 
 
 def _snapshot_context_fit_usage(usage: Dict[str, Any]) -> Dict[str, Any]:
@@ -441,6 +525,37 @@ def _restore_context_fit_usage(
     usage.update(snapshot)
 
 
+def unsaid_limit(plan: Any, record: Any = None) -> int:
+    """The largest input Claude Code takes, where its size refusal names no number: the window it stated of this login
+    (``record``), else its documented maximum or the smaller one my human set or confirmed; 0 for every other route. It
+    counts the input alone: one that nearly fills the stated window is still answered."""
+    from ouroboros.capability_evidence import SOURCE_OWNER_ACK, SOURCE_USER_SETTING
+    from ouroboros.response_limits import preparation_limit
+    from ouroboros.server_window import SOURCE_PROVIDER_METADATA
+
+    limit = preparation_limit(str(getattr(plan, "model", "") or ""), getattr(plan, "provider", "") == "local")
+    declared = getattr(record, "declared", ())
+    stated = [row.tokens for row in declared if row.source == SOURCE_PROVIDER_METADATA]
+    owners = [row.tokens for row in declared if row.source in {SOURCE_OWNER_ACK, SOURCE_USER_SETTING}]
+    return min(stated or (limit, *owners)) if limit else 0
+
+
+def _refused_models(ctx: Any) -> dict:
+    """The round's shared list of the models (each named with its engine) that refused it a request without a number. It lies
+    in the usage, so a second entry into the round, in a fresh view or in Nano, and a tried route read the same one."""
+    usage = ctx.accumulated_usage
+    this = f"{usage.get('execution_id') or ''}:{getattr(ctx, 'round_idx', None)}"
+    kept = usage.get(REFUSED_MODELS_KEY) or {}
+    return kept if kept.get("round") == this else {"round": this, "models": []}
+
+
+def refused_limit(ctx: Any, record: Any = None) -> int:
+    """``unsaid_limit`` once this model refused a request of this round, until the round ends; else 0. Of the model, not of
+    its route: a retry is bound anew, often to another login or after new engine facts."""
+    plan = getattr(ctx, "context_fit_plan", None)
+    return unsaid_limit(plan, record) if plan is not None and getattr(plan, "model", None) in _refused_models(ctx)["models"] else 0
+
+
 def _refusal_window(ctx: Any, fit: Any, refused: Any = None, *,
                     own: bool = False) -> Tuple[Optional[int], int, int, int, int]:
     """``(stated limit or None, the refused input, the return-after-fold slack, the reply it reserved, sent)``.
@@ -452,9 +567,14 @@ def _refusal_window(ctx: Any, fit: Any, refused: Any = None, *,
     stands. The return-after-fold eighth (L33 2=A) uses the stated window, else the admitted frame, then the
     reading or acceptance. ``_refusal_target`` uses the physical boundary once a numberless excess is measured.
     ``own`` reads only the refusal's number. A native load or a reply reservation may still size the passes.
+    Claude Code names none: its ``unsaid_limit`` stands in, against the input it counted beside the reply it began, or
+    against an estimate on any witnessed density, with one ordinary round's room beside either, since an estimate may be
+    a few percent low. For that reason an estimate up to that room below the limit was refused at the limit. One further
+    below measures nothing here: the window may be a smaller one that nobody stated. Nor does a count that far below,
+    unless that login stated its window beside it.
     """
     from ouroboros.context_window import load_order, observation_scope
-    from ouroboros.size_refusal import refusal_measure
+    from ouroboros.size_refusal import for_usage, refusal_measure
 
     measurement = fit.measurement
     plan = ctx.context_fit_plan
@@ -464,6 +584,14 @@ def _refusal_window(ctx: Any, fit: Any, refused: Any = None, *,
     stated, reply, provider_size = refusal_measure(ctx.accumulated_usage, allowance, response_only=own, load_statement=load)
     sent = int(getattr(refused, "prompt_tokens_bounded_estimate", 0) or 0)  # the refused attempt's own bytes, in this
     sent = math.ceil(sent * measurement.measurement_density) if sent else 0  # measurement's units, never a rebound view
+    if not (own or stated) and (limit := unsaid_limit(plan, getattr(measurement, "window_record", None))):
+        fact = for_usage(ctx.accumulated_usage)
+        limit = fact.launch_window or limit  # the login that lost the reply may hold less than anything stated before
+        size = fact.requested or sent or measurement.estimated_input_tokens
+        if fact.launch_window and fact.requested or size >= limit - REFUSED_RETRY_ROOM_TOKENS and (
+                fact.requested or measurement.measurement_basis != "cold_estimate"):
+            size = fact.requested or max(size, limit)
+            return limit, size, reclaim_low_water_margin(None, limit), fact.reply + REFUSED_RETRY_ROOM_TOKENS, sent
     # A limit alone answers whether the provider named one. Sizing the excess also needs its input count
     # or an anchored estimate of the refused request.
     if not own and not provider_size and measurement.anchor_input_tokens is None:
@@ -479,6 +607,16 @@ def _refusal_window(ctx: Any, fit: Any, refused: Any = None, *,
     return stated, size, reclaim_low_water_margin(None, window) if window else 0, reply, sent
 
 
+def reply_ran_out(ctx: Any, refused: Any) -> bool:
+    """Whether Claude Code took the ``refused`` request and the reply it began was cut off where the window ended
+    (``claudexor_model_source.reply_end``). The same reply is cut off again unless the retry leaves it room."""
+    from ouroboros.claudexor_model_source import REPLY_CUT, BegunReply, reply_end
+    from ouroboros.size_refusal import for_usage
+
+    fact = for_usage(ctx.accumulated_usage) if getattr(refused, "predicted_free_tokens", None) is None else None
+    return fact is not None and reply_end(BegunReply(fact.requested, fact.reply, fact.launch_window)) == REPLY_CUT
+
+
 def _refusal_target(ctx: Any, fit: Any, refused: Any = None, *, rebound: bool = False) -> Tuple[Optional[int], int]:
     """``(tokens the next candidate sheds, the slack in them)`` measured on this refusal; None: nothing measures it.
 
@@ -486,21 +624,35 @@ def _refusal_target(ctx: Any, fit: Any, refused: Any = None, *, rebound: bool = 
     refused request, or an anchored estimate (a cold one beside a limit measures nothing). Without one, the
     anchored estimate E over the largest input this model accepted here, A, gives ``E - A``; E at or below A
     contradicts the reading, and a cold E compares with nothing: unknown. Both add the return-after-fold
-    slack. The refused input is recorded, so the facts state no optimistic room for this model again.
+    slack. A refused input is recorded, so the facts state no optimistic room for this model again.
+    Once Claude Code refused without a number, its ``unsaid_limit`` holds for the rest of the round (``refused_limit``).
     """
+    from ouroboros.size_refusal import for_usage
+
     measurement = fit.measurement
     ctx.refused_density = refused_request_density(ctx.accumulated_usage, refused, measurement)  # passes measure at it
     predicted_free = getattr(refused, "predicted_free_tokens", None)
     if predicted_free is not None:  # a prediction never becomes a provider-refused size in the task's history
+        if limit := refused_limit(ctx, getattr(measurement, "window_record", None)):  # as its refusal of this size would be
+            slack = reclaim_low_water_margin(None, limit)
+            over = refused.estimated_input_tokens + REFUSED_RETRY_ROOM_TOKENS - limit
+            return max(0, -predicted_free, max(0, over) + slack), slack  # and never back above the frame that forecast it
         slack = refused.predicted_slack_tokens
         return max(0, -predicted_free) + slack, slack
     stated, size, slack, reply, sent = _refusal_window(ctx, fit, refused)
+    if unsaid_limit(ctx.context_fit_plan) and _refusal_window(ctx, fit, refused, own=True)[0] is None:
+        told, model = _refused_models(ctx), ctx.context_fit_plan.model
+        ctx.accumulated_usage[REFUSED_MODELS_KEY] = {**told, "models": sorted({*told["models"], model})}
     record_refused_input(ctx.accumulated_usage, ctx.context_fit_plan, size,  # the provider's count when stated
                          measured=measurement.anchor_input_tokens is not None, candidate=refused,
                          round_id=getattr(measurement, "round_id", ""))
-    shed = max(0, sent - measurement.estimated_input_tokens) if rebound else 0  # a view rebound since already dropped it
-    if stated:
-        return max(0, size + min(reply, MAIN_REPLY_RESERVE_TOKENS) - stated - shed) + slack, slack  # memory pays no raised reply
+    counted = unsaid_limit(ctx.context_fit_plan) and for_usage(ctx.accumulated_usage).requested  # with the reply it began
+    shed = max(0, sent - measurement.estimated_input_tokens) if rebound or counted else 0  # a change since already dropped it
+    if shed and counted:
+        shed = shed * size // sent  # in the provider's own count, as the rest of that target
+    if stated:  # memory pays no raised reply, which was only allowed to be that long; a counted one was written
+        over = size + (reply if counted else min(reply, MAIN_REPLY_RESERVE_TOKENS)) - stated
+        return max(0, over - shed) + slack, slack if over > 0 or not counted else 0  # counts that fit explain nothing: the slack is all it asks
     accepted = measurement.accepted_input_tokens
     if measurement.anchor_input_tokens is None or not accepted or size <= accepted:
         return None, slack

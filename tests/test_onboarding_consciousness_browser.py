@@ -1,11 +1,11 @@
-"""The first-run Consciousness step on a real server, through the real wizard (owner decision 2026-11-20).
+"""The first-run Consciousness switch on a real server, through the real setup (owner decision 2026-11-20).
 
 A contained candidate checkout serves each case over its own data root, with the scripted loopback model as its only
 provider and a skill-source list naming only the built-in source, so no hub is fetched. Every claim is read back from
-the server: the completion request carries the switch's position, the page sends no command, the first state is born
-with consciousness on, and Main holds no System row after a first message and a restart; a later Stop wins across a
-restart. An older install that already has a state shows no step and stays as its state says, and a completed setup
-shows no step. Screenshots go to ``OUROBOROS_UI_EVIDENCE_DIR`` when a launcher names one, else to the test's own
+the server: the completion request carries the switch's position, the page
+sends no command, the first state is born with consciousness on, and Main holds no System row after a first message
+and a restart; a later Stop wins across a restart. An older install that already has a state shows no switch and stays
+as its state says. Screenshots go to ``OUROBOROS_UI_EVIDENCE_DIR`` when a launcher names one, else to the test's own
 temporary directory.
 """
 
@@ -26,7 +26,7 @@ import pytest
 from tests.candidate_checkout import case_checkout, require_candidate_interpreter, verify_checkout
 from tests.fixtures_mock_llm import MockLLMServer
 from tests.test_onboarding_attempt_browser import _start, _to_summary
-from tests._wizard_walk import step_order
+from tests._wizard_walk import press_step, sign_in_by_server, walk
 from tests.test_ui_smoke_playwright import (
     REPO_ROOT, _assert_served_candidate, _fixture_interpreter, _fixture_python, _free_port, _wait_health,
     _wait_supervisor_ready,
@@ -34,7 +34,6 @@ from tests.test_ui_smoke_playwright import (
 from tests.ui_console_errors import PageErrors
 from ouroboros.test_environment import isolated_environment, owned_process_temp
 from ouroboros.test_evidence import keep_startup_log
-from ouroboros.consciousness_view import FIRST_RUN
 
 pytestmark = [pytest.mark.ui_browser]
 
@@ -46,14 +45,8 @@ OFFLINE = {
     "OUROBOROS_MAX_WORKERS": 1, "OUROBOROS_RUNTIME_MODE": "light",
 }
 MOCK_MODEL = "openai-compatible::mock-model"
-STEP = "[data-consciousness-step]"
-LIMITS = ("While it's on Autonomy: Acts. Also acts on its own: starts work, runs commands, speaks and acts in places. It "
-          "does not change itself. Up to $15.00 a day in recorded spending. Subscription quota is separate. At most 2 of "
-          "its own tasks at once.")
-# The step's words are the host's (consciousness_view.first_run_words, owner 15.11, 5A): its question leads as its copy,
-# and each position says what it does while the owner is away.
-STEP_TEXT = (f"Off {FIRST_RUN['off']} {FIRST_RUN['offAway']} On {FIRST_RUN['on']} {FIRST_RUN['onAway']} {LIMITS} "
-             f"{FIRST_RUN['door']}")
+SWITCH = "[data-limits-life]"
+ROW = '[data-limits-row="life"]'
 
 
 def _provider(llm_url: str) -> dict:
@@ -126,7 +119,7 @@ def setup_server(tmp_path, ui_candidate_checkout):
                 (data_dir / "settings.json").write_text(json.dumps(settings), encoding="utf-8")
 
         try:
-            yield types.SimpleNamespace(url=url, data_dir=data_dir, llm_url=llm.base_url, start=start, stop=stop,
+            yield types.SimpleNamespace(url=url, data_dir=data_dir, llm_url=llm.base_url, start=start, stop=stop, env=env,
                                         seed=seed, prove=prove, live=live)
         finally:
             stop()
@@ -198,36 +191,6 @@ def _record(page) -> dict:
     return seen
 
 
-def _fresh_accounts_and_models(page, llm_url: str) -> None:
-    """Accounts → Models on a providerless first setup: the compatible endpoint, Main and Light on its model; then
-    Access, and the Consciousness step."""
-    from playwright.sync_api import expect
-
-    page.locator('details[data-collapse="api-access"] > summary').click()
-    card = page.locator('[data-provider-card="compatible"]')
-    toggle = card.locator('[data-provider-toggle]')
-    if toggle.get_attribute("aria-expanded") != "true":
-        toggle.click()
-    row = card.locator('[data-connection-row][data-builtin="1"]')
-    row.locator('[data-connection-field="base_url"]').fill(llm_url)
-    row.locator('[data-connection-field="api_key"]').fill("ui-smoke-key")
-    page.locator("#next-btn:not([disabled])").click(timeout=30_000)
-    expect(page.locator('[data-model-role="main"]')).to_be_visible(timeout=30_000)
-    for role in ("main", "light"):
-        slot = page.locator(f'[data-model-role="{role}"]')
-        slot.locator("[data-model-role-source]").select_option("api:openai-compatible")
-        slot.locator("[data-model-role-model]").fill("mock-model")
-    _next(page, 2)  # Models → Access → Consciousness
-    page.wait_for_selector(STEP, timeout=30_000)
-
-
-def _next(page, steps: int) -> None:
-    for _ in range(steps):
-        title = page.locator(".step-title").inner_text()
-        page.locator("#next-btn:not([disabled])").click(timeout=60_000)
-        page.wait_for_function("t => document.querySelector('.step-title')?.textContent !== t", arg=title, timeout=30_000)
-
-
 def _meetings(data_dir: pathlib.Path) -> list:
     """The rows ``supervisor.first_meeting`` wrote to ``logs/events.jsonl``: one a start that tried."""
     events = data_dir / "logs" / "events.jsonl"
@@ -277,21 +240,19 @@ def test_a_first_setup_is_born_on_with_no_command_and_main_holds_no_system_row(s
         try:
             seen = _record(page)
             page.goto(srv.url + "/onboarding", wait_until="networkidle", timeout=60_000)
-            _fresh_accounts_and_models(page, srv.llm_url)
-            assert page.locator(".step-title").inner_text() == "Consciousness"
-            assert _text(page, ".step-copy") == FIRST_RUN["lead"]
-            assert _text(page, STEP) == STEP_TEXT
-            assert page.locator('[data-consciousness-choice="on"]').get_attribute("aria-pressed") == "true"
-            page.screenshot(path=str(out / "first-setup-consciousness-step-webkit-light.png"), full_page=True)
-            order = step_order(page)  # Consciousness → (Skills, while the starter list never ran) → Budget → Summary
-            _next(page, order.index("summary") - order.index("consciousness"))
-            row = page.locator(".summary-kv").filter(has=page.get_by_text("Consciousness", exact=True))
-            assert " ".join(row.inner_text().split()) == f"Consciousness On · {FIRST_RUN['on']}"
+            sign_in_by_server(page, srv.llm_url, key="ui-smoke-key")
+            press_step(page, "budget")
+            assert page.locator(SWITCH).is_checked(), "on, unless the person turns it off"
+            assert "While you\u2019re away I find work myself." in _text(page, ROW)
+            page.screenshot(path=str(out / "first-setup-limits-webkit-light.png"), full_page=True)
+            walk(page, "budget", "summary")
+            assert "Consciousness Up to $15 a day" in _text(page, ".review-rows")
             seen["errors"].watch(page)  # Finish hands off to the app: leaving may cut off the page's own reads
             _start(page, seen["completions"])  # a click while the preview updates sends nothing; it is pressed again
             page.wait_for_url(srv.url + "/", timeout=240_000)
             assert seen["commands"] == [], "the builtin page sends no /bg"
             assert len(seen["completions"]) == 1 and seen["completions"][0]["consciousness"] is True
+            assert seen["completions"][0].get("OUROBOROS_MONTHLY_BUDGET_USD") is None, "a document stood before setup: the limit that rules there stays"
             assert not seen["errors"].unexpected(), seen["errors"].report()
             _wait_control(srv.url, True)
             page.fill("#chat-input", "Respond with exactly OK")  # the owner's first message binds the owner
@@ -332,9 +293,9 @@ def test_a_first_setup_is_born_on_with_no_command_and_main_holds_no_system_row(s
     assert _control(srv.url) is False
 
 
-def test_an_older_install_with_a_state_shows_no_step_and_stays_as_its_state_says(setup_server, tmp_path):
+def test_an_older_install_with_a_state_shows_no_switch_and_stays_as_its_state_says(setup_server, tmp_path):
     """Settings present, a provider ready, setup never completed, and a state that says off (a markerless older
-    install): the wizard has no Consciousness step, Finish sends no field and no command, and consciousness stays
+    install): Limits has no switch and says where one is, Finish sends no field and no command, and consciousness stays
     off; Dashboard › Consciousness is where it changes."""
     pytest.importorskip("playwright.sync_api", reason="Playwright is not installed")
     from playwright.sync_api import sync_playwright
@@ -349,8 +310,11 @@ def test_an_older_install_with_a_state_shows_no_step_and_stays_as_its_state_says
             seen = _record(page)
             page.goto(srv.url + "/onboarding?builtin=1", wait_until="networkidle", timeout=60_000)
             _to_summary(page, pro=False)
-            assert page.locator(".wizard-step").count() == 5 and page.locator(STEP).count() == 0
-            assert page.locator(".summary-kv").filter(has=page.get_by_text("Consciousness", exact=True)).count() == 0
+            assert page.locator(".review-row-title").all_inner_texts() == ["Sign-in", "Skills", "Access", "Spending limit"]
+            press_step(page, "budget")
+            assert page.locator(SWITCH).count() == 0
+            assert "Off now. Dashboard \u203a Consciousness turns it on." in _text(page, ROW)
+            walk(page, "budget", "summary")
             seen["errors"].watch(page)
             _start(page, seen["completions"])  # a click while the preview updates sends nothing; it is pressed again
             page.wait_for_url(srv.url + "/", timeout=120_000)

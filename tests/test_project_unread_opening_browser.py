@@ -19,6 +19,7 @@ from urllib.parse import parse_qs, urlparse
 import pytest
 
 from ouroboros.gateway.history_paging import _ARRIVAL_SEARCH_ROWS, _RECENT_WINDOW_ROWS, _unpack_cursor
+from tests._shell_navigation import HOLD_CLOSING, LET_CLOSE, close_place, open_nav, rest
 from tests.test_project_unread_read_band_browser import PANEL, _client, _unread, _wait_for
 from tests.test_ui_smoke_playwright import direct_server_with_data as direct_server_with_data
 from tests.ui_chat_viewport_smoke import _SETTLE_RESTORE_FRAMES, _emit_ws_frame
@@ -228,16 +229,40 @@ _WINDOW = """hidden => {
     } else { delete document.hidden; delete document.visibilityState; }
     document.dispatchEvent(new Event('visibilitychange'));
 }"""
-# Leaving the room: its own close, or another page (showPage closes the open Project).
-_LEAVE = {"close": "#project-panel-close", "settings": '[data-nav-page="settings"]'}
 
 
-@pytest.mark.parametrize("move", ["wheel", "box", "close", "settings", "window"])
+@pytest.mark.parametrize("engine", ["chromium", "webkit"])
+def test_a_place_over_the_room_moves_no_reader_and_earns_no_read(direct_server_with_data, monkeypatch, engine):
+    """Settings opened while the second older page is in flight: the Project goes on living under the window and may finish
+    its reach, but nothing under it is read. The window closed, the same Project stands there on the reply, and reads it."""
+    from playwright.sync_api import sync_playwright
+
+    data = direct_server_with_data["data_dir"]
+    _buried_room(data, monkeypatch, "covered-room", 480)
+    with sync_playwright() as pw:
+        browser = getattr(pw, engine).launch()
+        try:
+            room = _Room(browser, direct_server_with_data["url"], "covered-room", hold=2)
+            room.open()
+            assert _wait_for(room.page, lambda: len(room.held) == 1, attempts=200), room.older
+            open_nav(room.page, "settings")
+            room.release()
+            room.settled(1200)
+            assert room.seen() == [] and _unread(room.row).count() == 1, ("no credit under the window", room.acks)
+            close_place(room.page)
+            assert room.page.locator("#project-panel.open").count() == 1
+            assert _wait_for(room.page, lambda: _on_screen(room.shown()), attempts=200), room.shown()
+            assert _wait_for(room.page, lambda: room.seen() != [], attempts=200), room.acks
+        finally:
+            browser.close()
+
+
+@pytest.mark.parametrize("move", ["wheel", "box", "close", "window"])
 @pytest.mark.parametrize("engine", ["chromium", "webkit"])
 def test_the_readers_own_move_ends_the_reach(direct_server_with_data, monkeypatch, engine, move):
     """While the second older page is in flight the reader wheels the feed, scrolls a bounded box,
-    closes the room, goes to Settings or switches to another tab: that page may still be drawn, but
-    nothing more is asked or landed, even once Chat or the tab is shown again and read, and the dot
+    closes the room or switches to another tab: that page may still be drawn, but
+    nothing more is asked or landed, even once the tab is shown again and read, and the dot
     stays until the reply is shown."""
     from playwright.sync_api import sync_playwright
 
@@ -250,24 +275,21 @@ def test_the_readers_own_move_ends_the_reach(direct_server_with_data, monkeypatc
             room.open()
             assert _wait_for(room.page, lambda: len(room.held) == 1, attempts=200), room.older
             room.settled(200)
-            if move in _LEAVE:
-                room.page.locator(_LEAVE[move]).evaluate("el => el.click()")
+            if move == "close":
+                room.page.locator("#project-panel-close").evaluate("el => el.click()")
             elif move == "window":
                 room.page.evaluate(_WINDOW, True)
             else:
                 _wheel(room, move == "box")
                 room.page.evaluate(_SETTLE_RESTORE_FRAMES)
-            before = None if move in _LEAVE else room.messages.evaluate("n => n.scrollTop")
+            before = None if move == "close" else room.messages.evaluate("n => n.scrollTop")
             room.release()
             room.settled()
-            if move in ("settings", "window"):
-                if move == "window":
-                    room.page.evaluate(_WINDOW, False)
-                else:
-                    room.page.locator('[data-nav-page="chat"]').evaluate("el => el.click()")
+            if move == "window":
+                room.page.evaluate(_WINDOW, False)
                 _emit_ws_frame(room.page, {"type": "projects_changed"})
                 room.settled(800)
-            landed = None if move in _LEAVE else room.shown()
+            landed = None if move == "close" else room.shown()
             name = f"unread-opening-{engine}-moved-{move}"
             evidence = _evidence(data, name, landed=landed, older=room.older, acks=room.acks, before=before)
             room.page.screenshot(path=str(evidence / f"{name}.png"))
@@ -529,20 +551,6 @@ def test_a_failed_page_ends_the_reach_and_its_repair_moves_no_one(direct_server_
 # page (a desk's sidebar, a phone's ☰ drawer) or a Project closed over it. Before, it went to its bottom and read the
 # reply there unseen. Real server, real producer seam, real history endpoint and read cursor.
 MAIN_REPLY = "MAIN REPLY: show this when Main opens"
-# Freeze only Main's arriving cover, leaving the drawer transform and its inert release to finish naturally.
-_HOLD_MAIN_COVER = """() => {
-    const animate = Element.prototype.animate;
-    Element.prototype.animate = function (...args) {
-        const a = animate.apply(this, args);
-        if (this.matches('#page-chat > .shell-cover') && args[0]?.[0]?.opacity === 1) {
-            Element.prototype.animate = animate;
-            a.pause();
-            a.currentTime = 0;
-            window.__heldMainCover = a;
-        }
-        return a;
-    };
-}"""
 _MAIN_SHOWN = """(messages, text) => {
     const header = document.querySelector('#page-chat .chat-page-header');
     const composer = document.getElementById('chat-input-area');
@@ -659,7 +667,7 @@ def test_docked_project_credits_a_shared_notice_only_after_arrival(direct_server
 
 
 @pytest.mark.parametrize("opening, engine", [("start", "chromium"), ("files", "chromium"), ("files-phone", "webkit"),
-                                             ("late-cursor", "chromium"),
+                                             ("late-cursor", "chromium"), ("cursor-under-files", "chromium"),
                                              ("project-closed", "webkit"), ("pressed-again", "chromium")])
 def test_an_unread_main_opens_on_the_reply_its_cards_buried(direct_server_with_data, monkeypatch, opening, engine):
     from ouroboros.projects_registry import create_project
@@ -704,9 +712,9 @@ def test_an_unread_main_opens_on_the_reply_its_cards_buried(direct_server_with_d
             load(lambda: page.goto(url, wait_until="domcontentloaded"))
             news = revision()
             assert _wait_for(page, lambda: news in writes, attempts=200), "Main opened read"
-            if opening == "late-cursor":
-                # The first preferences read outlasts a round-trip through Files. Returning while the
-                # cursor is unknown must not count as a jump to a place the reader chose in the feed.
+            if opening in ("late-cursor", "cursor-under-files"):
+                # The first preferences read outlasts a round-trip through Files, or comes while Files still lies over
+                # Main: the start's own landing waits until Main can be seen.
                 _bury_main(bus, cards=160)
                 news = revision()
                 held = []
@@ -721,12 +729,17 @@ def test_an_unread_main_opens_on_the_reply_its_cards_buried(direct_server_with_d
                 page.route("**/api/ui/preferences", hold_cursor)
                 load(lambda: page.reload(wait_until="domcontentloaded"), '#chat-messages[data-history-hydrated="true"]')
                 go("files")
-                go("chat")
+                if opening == "late-cursor":
+                    close_place(page)
                 assert held and news not in writes
                 holding = False
                 for route in held:
                     route.continue_()
                 page.unroute("**/api/ui/preferences", hold_cursor)
+                if opening == "cursor-under-files":
+                    page.wait_for_timeout(1500)
+                    assert news not in writes, ("nothing is read under the window", writes)
+                    close_place(page)
             elif opening == "start":
                 _bury_main(bus, cards=160)  # came while the app was closed: drawn folded, so a card per word
                 news = revision()
@@ -737,36 +750,29 @@ def test_an_unread_main_opens_on_the_reply_its_cards_buried(direct_server_with_d
                     page.wait_for_function("() => document.getElementById('project-panel')?.classList.contains('open')")
                 elif opening == "files" or phone:
                     go("files")
-                # Main behind another page is away (room_retire.js) and draws what came from saved history on its
-                # return, folded as at the start, so a card per word; docked beside a Project or shown, it hears it live.
+                # Main under a phone's sheet is away (room_retire.js) and draws what came from saved history on its
+                # return, folded as at the start, so a card per word; under a window, beside a Project or shown, it hears it live.
                 _bury_main(bus, cards=160 if opening == "files" or phone else 40)
                 news = revision()
                 _emit_ws_frame(page, {"type": "projects_changed"})
                 if opening == "pressed-again":  # news while the owner is on Main: drawn, no count, nothing moves
                     page.locator("#chat-messages [data-history-id]", has_text=MAIN_REPLY).wait_for(
                         state="attached", timeout=15_000)
-                else:
+                elif opening == "project-closed":
                     page.locator(badge).wait_for(state="attached", timeout=15_000)
-                page.wait_for_timeout(800)
+                page.wait_for_timeout(1500)
                 facts["read_while_away"] = news in writes
                 if opening == "project-closed":
                     page.locator("#project-panel-close").evaluate("el => el.click()")
-                else:
-                    if phone:
-                        page.evaluate(_HOLD_MAIN_COVER)
+                elif opening == "pressed-again":
                     go("chat")
-                    if phone:
-                        page.wait_for_function("""text => {
-                            const room = document.querySelector('#page-chat.active');
-                            const cover = room?.querySelector(':scope > .shell-cover');
-                            const feed = room?.querySelector('#chat-messages');
-                            return cover && getComputedStyle(cover).opacity === '1' && !feed.closest('[inert]')
-                                && document.hasFocus() && feed.textContent.includes(text);
-                        }""", arg=MAIN_REPLY)
-                        page.evaluate(_SETTLE_RESTORE_FRAMES)
-                        assert page.locator("#chat-messages").evaluate(_MAIN_SHOWN, MAIN_REPLY)["onScreen"]
-                        assert news not in writes, ("the feed is still behind an opaque cover", writes)
-                        page.evaluate("() => window.__heldMainCover.cancel()")
+                else:  # its × alone; while the window is on its way out Main is still behind it
+                    assert page.locator(badge).count() == 0, "a place over Main counts nothing on its row"
+                    assert page.evaluate(HOLD_CLOSING)
+                    page.wait_for_timeout(500)
+                    assert news not in writes, ("the feed is still behind the window", writes)
+                    page.evaluate(LET_CLOSE)
+                    rest(page)
             facts["read"] = _wait_for(page, lambda: news in writes, attempts=200)
             page.evaluate(_SETTLE_RESTORE_FRAMES)
             facts["shown"] = page.locator("#chat-messages").evaluate(_MAIN_SHOWN, MAIN_REPLY)
@@ -837,17 +843,18 @@ def test_a_main_left_reading_older_history_returns_there_unread_until_its_reply_
                 page.locator('.nav-project-row[data-project-id="side-room"]').evaluate("el => el.click()")
                 page.wait_for_function("() => document.getElementById('project-panel')?.classList.contains('open')")
             else:
-                page.locator('#primary-sidebar [data-nav-page="files"]').click()
-                page.locator("#page-files.active").wait_for(state="attached")
+                open_nav(page, "files")
             bus.send_with_budget(1, MAIN_REPLY)
             news = revision()
             _emit_ws_frame(page, {"type": "projects_changed"})
-            page.locator(badge).wait_for(state="attached", timeout=15_000)
+            if left == "project-closed":
+                page.locator(badge).wait_for(state="attached", timeout=15_000)
+            else:
+                page.wait_for_timeout(1500)
             if left == "project-closed":
                 page.locator("#project-panel-close").evaluate("el => el.click()")
             else:
-                page.locator('#primary-sidebar [data-nav-page="chat"]').click()
-                page.locator("#page-chat.active").wait_for(state="attached")
+                close_place(page)
             page.evaluate(_SETTLE_RESTORE_FRAMES)
             page.wait_for_timeout(1200)
             facts["back"] = page.evaluate(_MAIN_TOP_ROW)

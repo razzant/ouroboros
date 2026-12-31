@@ -25,6 +25,7 @@ from ouroboros.serving_preferences import (
     list_serving_preferences,
     save_serving_preference,
 )
+from tests._safety_fixtures import settings_install as settings_install
 
 
 def _ep(
@@ -509,16 +510,27 @@ def test_switch_reply_proof_uses_zero_input_reply_room(raised_switch, only, lowe
 ], ids=["return-standard", "wait-standard", "return-fast-real-loss", "options-only-acting-fast", "pending-return"])
 def test_switch_reply_proof_uses_the_returned_primary_tier(raised_switch, tmp_path, monkeypatch,
                                                           primary, tier, lowered, separate):
+    from ouroboros import config
+    from ouroboros.provider_connections import live_connection_account
     from ouroboros.serving_preferences import work_route_state
     from ouroboros.tools.control_runtime import _switch_model
     from tests._shared import saved_settings
+    from tests._task_settings_helpers import save_role_choices
 
     ctx, catalog = raised_switch
     model = ctx.primary_route["model"]
     ctx.active_model = "openrouter::vendor/fallback"
     ctx.context_fit_plan = SimpleNamespace(model_role="fallback:0")
-    saved_settings(monkeypatch, tmp_path, OUROBOROS_MODEL=model, OUROBOROS_MODEL_FALLBACKS=ctx.active_model,
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path)
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    saved_settings(monkeypatch, tmp_path, OPENROUTER_API_KEY="fixture", OUROBOROS_MODEL=model,
+                   OUROBOROS_MODEL_FALLBACKS=ctx.active_model,
                    OUROBOROS_MODEL_PROCESSING_PREFERENCES={"main": tier, "fallback": ["fast"]})
+    save_role_choices({"fallback:0": (ctx.active_model, False), **({"main": (model, False)} if tier == "fast" else {})})
+    monkeypatch.setattr("ouroboros.llm_routing.resolve_target", lambda m: {
+        "provider": "openrouter", "model": m.split("::")[-1], "base_url": "https://openrouter.ai/api/v1",
+        "provider_routing": {"require_parameters": True}, "dispatch_account": live_connection_account(m),
+    })
     for tag, limit in (("standard", 131_072), ("fast", 262_144)):
         catalog[tag] = _ep(tag, tag, max_completion_tokens=limit, context_length=1_048_576)
         catalog[tag].source["processing"] = tag
@@ -681,6 +693,62 @@ def test_awareness_prefix_tariff_errors_usage_index_cost_period_and_consciousnes
     assert "install uncached input" not in cache_writes_text(empty_dir)
 
 
+def test_inspect_route_filters_the_fallback_catalog_by_its_effective_fast(settings_install, monkeypatch):
+    from ouroboros.model_slots import resolve_processing_preference
+    from ouroboros.route_inspection import inspect_route
+    from tests._task_settings_helpers import save_role_choices
+
+    model = "openrouter::vendor/model"
+    settings_install.write_text(json.dumps({
+        "OPENROUTER_API_KEY": "fixture", "OUROBOROS_MODEL_FALLBACKS": model,
+        "OUROBOROS_MODEL_PROCESSING_PREFERENCES": {"fallback": ["fast"]}}))
+    catalog = {tag: _ep(tag, tag) for tag in ("standard", "fast")}
+    for tag, endpoint in catalog.items():
+        endpoint.source["processing"] = tag
+    monkeypatch.setattr("ouroboros.pricing.read_openrouter_endpoint_catalog", lambda *a, **kw: (catalog, ""))
+
+    def admitted(role):
+        view = inspect_route(role=role, drive_root=settings_install.parent)
+        return {ep["tag"] for ep in view["catalog_claims"]["endpoints"] if ep["admitted_now"]}
+
+    assert resolve_processing_preference("fallback:0") == "fast"
+    assert admitted("fallback:0") == {"standard"}
+    save_role_choices({"fallback:0": (model, False)})
+    assert admitted("fallback") == {"standard", "fast"}
+
+
+def test_inspect_route_filters_by_the_selected_agents_confirmed_tier(settings_install, monkeypatch):
+    from ouroboros.remote_placement import bind_agent_fast
+    from ouroboros.route_inspection import inspect_route
+    from ouroboros.settings_integrity import task_settings_scope, task_settings_snapshot
+    from tests._helper_owner_words_shared import _api_row, _settings
+
+    model = "openrouter::vendor/model"
+    settings = _settings({**_api_row("reader", model), "processing_preference": "fast"})
+    settings_install.write_text(json.dumps({"OPENROUTER_API_KEY": "fixture"}))
+    revision = "a" * 32
+    monkeypatch.setattr("ouroboros.route_health.live_connection_revision_key",
+                        lambda *a, **kw: "api:openrouter#" + revision)
+    catalog = {tag: _ep(tag, tag) for tag in ("standard", "fast")}
+    for tag, endpoint in catalog.items():
+        endpoint.source["processing"] = tag
+    monkeypatch.setattr("ouroboros.pricing.read_openrouter_endpoint_catalog", lambda *a, **kw: (catalog, ""))
+
+    def admitted(**kwargs):
+        view = inspect_route(subagent_id="reader", drive_root=settings_install.parent, **kwargs)
+        return {ep["tag"] for ep in view["catalog_claims"]["endpoints"] if ep["admitted_now"]}
+
+    with task_settings_scope(task_settings_snapshot(settings, {})):
+        assert admitted() == {"standard"}  # an old Fast without a payer
+    bind_agent_fast(settings, "reader", {"before": {}, "after": {"openrouter": revision}},
+                    confirmed_connection="openrouter")
+    with task_settings_scope(task_settings_snapshot(settings, {})):
+        assert admitted() == {"standard", "fast"}
+        assert admitted(role="main") == {"standard", "fast"}
+        revision = "b" * 32
+        assert admitted() == {"standard"}
+
+
 def test_inspect_route_cross_lane_and_gateway_api(tmp_path, monkeypatch):
     from starlette.applications import Starlette
     from starlette.routing import Route
@@ -721,6 +789,9 @@ def test_inspect_route_cross_lane_and_gateway_api(tmp_path, monkeypatch):
     client = TestClient(app)
     obs = client.get("/api/route-observation?route=openai::gpt-5&period=24h")
     assert obs.status_code == 200 and obs.json()["ok"] is True
+    from ouroboros.gateway.management_contracts import RouteObservationResponse
+    assert "context_window" in RouteObservationResponse.__annotations__
+    assert isinstance(obs.json()["context_window"], dict)
     assert client.get("/api/route-observation?period=bad").status_code == 400
 
     cb = client.get("/api/cost-breakdown")
@@ -915,10 +986,13 @@ def test_r1_review_local_role_named_conn_isolation_and_atomic_switch(tmp_path, m
     from ouroboros.route_inspection import inspect_route
     from ouroboros.tools.control_models import SwitchOutcome
     from ouroboros.tools.control_route_options import apply_switch_model_route_options, run_cited_switch_with_route_options
+    from tests._usage_store_testing import fresh_tariff_reads
 
     monkeypatch.setenv("OUROBOROS_DATA_DIR", str(tmp_path))
     monkeypatch.setattr("ouroboros.config.DATA_DIR", tmp_path)
     monkeypatch.delenv("OUROBOROS_SETTINGS_SHA256", raising=False)
+    # A catalogue an earlier test left in this process would price the call seeded below without a cost.
+    fresh_tariff_reads(monkeypatch)
 
     # 1. Local-only Main via USE_LOCAL_MAIN=true -> zero OpenRouter HTTP and provider == 'local'.
     or_fetches: list[str] = []
@@ -1080,8 +1154,11 @@ def test_r2_review_regressions_owner_words_merge_suffix_tiers_cyber_pro_privacy(
     floor = compose_openrouter_routing(model="openrouter::z-ai/glm-5.3:floor", work_options={"only": ["flex/fp4"]}, catalog=tier_cat)
     assert floor.provider["only"] == ["flex/fp4"]
 
-    # 4. Neon P1-2: Settings OUROBOROS_PROCESSING_PREFERENCE="economy" (Flex) enforces K8a & admits Flex endpoints.
-    monkeypatch.setattr("ouroboros.model_slots.resolve_processing_preference", lambda *a, **kw: "economy")
+    # 4. Neon P1-2: Settings main processing tier "economy" (Flex) enforces K8a & admits Flex endpoints.
+    from tests._shared import saved_settings
+
+    saved_settings(monkeypatch, tmp_path, OUROBOROS_MODEL="openrouter::z-ai/glm-5.3",
+                   OUROBOROS_MODEL_PROCESSING_PREFERENCES={"main": "economy"})
     monkeypatch.setattr("ouroboros.pricing.read_openrouter_endpoint_catalog", lambda *a, **kw: (tier_cat, "2026-12-05"))
     clear_serving_preference("openrouter::z-ai/glm-5.3", drive_root=tmp_path)
     ctx_flex = SimpleNamespace(

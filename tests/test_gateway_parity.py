@@ -6,7 +6,7 @@ carries no JSDoc copy of them. What this file pins:
 - every wire guarantee the old mirror used to carry, read from the Python
   contract itself (fields, requiredness, literal sets, nested shapes);
 - the release-version carrier in ``web/modules/api_types.js`` (RES-15a: it is
-  the RELEASE version, not the ABI version) and the three UI limits that live
+  the RELEASE version, not the ABI version) and the two UI limits that live
   modules import — that file's surviving byte-exact constants;
 - no same-name, field-identical wire copies in the shared browser type carriers.
   A local JSDoc name is not an API claim.
@@ -122,8 +122,8 @@ def _copied_wire_shapes(text: str) -> set[str]:
 
 
 def test_shared_browser_types_do_not_copy_gateway_wire_shapes():
-    """The four shared carriers keep UI shapes, not a second declaration of the API."""
-    for carrier in ("api_types.js", "client_contract_types.js", "place_contract_types.js", "task_activity_types.js"):
+    """The shared carriers keep UI shapes, not a second declaration of the API."""
+    for carrier in ("api_types.js", "place_contract_types.js", "task_activity_types.js"):
         copies = _copied_wire_shapes(API_TYPES.with_name(carrier).read_text(encoding="utf-8"))
         assert not copies, f"{carrier} repeats gateway wire shapes: {sorted(copies)}"
 
@@ -191,6 +191,7 @@ def test_provider_test_gateway_contract_shape_is_exact():
         "connection": {"type": "string"},
         "api_key_setting": {"enum": ["OPENAI_COMPATIBLE_API_KEY", "OPENAI_API_KEY"]},
         "connection_edit": {"type": "string"},
+        "connections_if_unchanged": {"type": "string"},
         "draft_only": {"type": "boolean"},
     }
     # The published schema represents mappings as objects; Python also pins the flat string values.
@@ -205,7 +206,7 @@ def test_provider_test_gateway_contract_shape_is_exact():
         "error": {"type": "string"},
         "caution": {"type": "string"},
         "code": {"enum": ["ollama_guard_consent", "ollama_guard_held", "ollama_guard_unavailable"]},
-        "model": {"type": "string"},  # additive: a Kimi Code Test's requested model ID
+        "model": {"type": "string"},  # additive: the model ID a Kimi or Hopscotch Test requested
     }
 
 
@@ -265,11 +266,6 @@ def test_gateway_contract_endpoint_index_matches_router_and_types(tmp_path):
         "connections", "main_connection_choice", "known_spend_gaps", "partly_counted_spend", "effects", "tokens",
     }
     assert settings_meta_fields <= set(SettingsMeta.__annotations__)
-    api_client = (REPO / "web" / "modules" / "api_client.js").read_text(encoding="utf-8")
-    assert "openAICompatibleModels" in api_client
-    # D-8: the wizard's ONE atomic completion call must exist on the browser client.
-    assert "completeOnboarding" in api_client
-    assert "'/api/onboarding/complete'" in api_client
 
     assert UpdatePreflightResponse.__required_keys__ == frozenset({"merge_plan"})
 
@@ -351,22 +347,30 @@ def test_gateway_contract_endpoint_index_matches_router_and_types(tmp_path):
         "timeout_retry_from", "original_task_id", "finalization_recovery", "terminal_origin",
         "finishing_reviews", "late_work", "can_resume", "close_expired", "cancelable", "presence_pause",
         "run_title", "last_line", "last_line_at", "tool_calls", "detached", "place_origin", "project_name", "lead", "processing",
-    }, "ActiveChatActivity adds optional outcome/retry/review evidence without changing required activity facts"
+        "model_routing_result",
+    }, "ActiveChatActivity adds optional outcome, routing, retry and review evidence without changing required activity facts"
     from ouroboros.physical_attempt_context import ContextAttemptFact
 
     activity_fields = get_type_hints(ActiveChatActivity, include_extras=True)
-    question_keys = {"required_question", "required_question_unavailable", "project_admission_hold", "pause_cause", "owner_wait"}
-    question_keys |= {"status", "outcome_axes", "reason_code", "cancel_origin", "delegated_runs_unreconciled", "root_phase_checkpoint",
-                      "timeout_retry_from", "original_task_id", "finalization_recovery", "terminal_origin"}
-    question_keys |= {"finishing_reviews", "late_work", "can_resume", "close_expired", "cancelable", "presence_pause"}
-    question_keys |= {"run_title", "last_line", "last_line_at", "tool_calls", "detached", "place_origin", "project_name"}
-    assert {key: value for key, value in activity_fields.items() if key not in question_keys} == get_type_hints(ActiveDirectTurn, include_extras=True), (
+    census_only = {"required_question", "required_question_unavailable", "project_admission_hold", "pause_cause", "owner_wait"}
+    census_only |= {"status", "outcome_axes", "reason_code", "cancel_origin", "delegated_runs_unreconciled", "root_phase_checkpoint",
+                    "timeout_retry_from", "original_task_id", "finalization_recovery", "terminal_origin"}
+    census_only |= {"finishing_reviews", "late_work", "can_resume", "close_expired", "cancelable", "presence_pause"}
+    census_only |= {"run_title", "last_line", "last_line_at", "tool_calls", "detached", "place_origin", "project_name", "model_routing_result"}
+    assert {key: value for key, value in activity_fields.items() if key not in census_only} == get_type_hints(ActiveDirectTurn, include_extras=True), (
         "ActiveChatActivity must mirror ActiveDirectTurn's field shape so one client reducer hydrates both"
     )
     from ouroboros.gateway.schema import json_schema_for
+    from ouroboros.gateway.work_contracts import ModelRoutingResult, Work
 
     activity_schema = json_schema_for(ActiveChatActivity).copy()
     activity_schema["properties"] = activity_schema["properties"].copy()
+    routing_result = activity_schema["properties"].pop("model_routing_result")
+    assert routing_result == json_schema_for(ModelRoutingResult)
+    for shape in (Work, TaskDetailResponse):
+        schema = json_schema_for(shape)
+        assert schema["properties"]["model_routing_result"] == routing_result
+        assert "model_routing_result" not in schema.get("required", ())
     context_schema = activity_schema["properties"]["context_attempt"]
     assert set(context_schema["properties"]["previous"]["properties"]) == set(ContextAttemptFact.__annotations__) - {"previous"}
     assert activity_schema["properties"].pop("required_question")["type"] == "object"
@@ -393,7 +397,7 @@ def test_gateway_contract_endpoint_index_matches_router_and_types(tmp_path):
         "own_time_title": {"enum": [True]},  # Optional stamp of host origin, not the spelling of the title.
     }
     assert run_title["properties"]["own_time_title"]["enum"][0] is True
-    assert not question_keys & set(activity_schema["required"])
+    assert not census_only & set(activity_schema["required"])
     assert activity_schema == json_schema_for(ActiveDirectTurn), (
         "the shared activity shape must preserve flat keys, types and requiredness"
     )
@@ -596,26 +600,19 @@ def test_max_quiz_options_pinned_across_python_and_js():
     assert int(match.group(1)) == _MAX_QUIZ_OPTIONS
 
 
-def test_decision_comment_limit_and_optional_index_pinned_across_python_and_js():
-    """The verbatim-comment cap is ONE number in both languages (the ingress
-    refuses a longer comment instead of truncating it, so the card must not
-    offer to send one — api_types.js keeps the constant), and the request
-    contract must declare option_index as OPTIONAL: an owner's own answer
-    (no option taken) carries no index at all."""
-    from ouroboros.gateway.task_decision import _COMMENT_MAX
-
-    text = API_TYPES.read_text(encoding="utf-8")
-    match = re.search(r"^export const MAX_DECISION_COMMENT = (\d+);", text, flags=re.MULTILINE)
-    assert match, "api_types.js missing MAX_DECISION_COMMENT"
-    assert int(match.group(1)) == _COMMENT_MAX
-
+def test_decision_request_declares_the_option_index_optional():
+    """An owner's own answer (no option taken) carries no index at all."""
     optional = {
         name for name, annotation in DecisionRequest.__annotations__.items()
         if (getattr(annotation, "__forward_arg__", None) or str(annotation)).startswith("NotRequired[")
     }
-    assert optional == {"option_index", "comment", "reason", "revision", "action", "auto_continue",
+    assert optional == {"option_index", "comment", "reply_excerpt", "reason", "revision", "action", "auto_continue",
                         "model", "credential_profile_id", "use_local", "persist_role", "recipient_confirmation",
                         "values", "entered", "recover"}
+    from ouroboros.gateway.schema import json_schema_for
+    for shape in (DecisionRequest, DecisionResponse):  # the part of the card an answer quotes, with its place or without one
+        place = json_schema_for(shape)["properties"]["reply_excerpt"]["properties"]["start_utf16"]
+        assert place == {"anyOf": [{"type": "integer"}, {"type": "null"}]}
 
     # The settled quiz card replayed from history carries the recorded answer:
     # the chosen index when there was one, and the owner's verbatim words —

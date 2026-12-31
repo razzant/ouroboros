@@ -7,8 +7,13 @@ from __future__ import annotations
 from typing import Any, Dict, List, Optional, Union
 
 from ouroboros.gateway.claudexor_contracts import ClaudexorStatusResponse
+from ouroboros.gateway.mcp_contracts import (
+    McpLatestCall, McpListingAttempt, McpListingResult, McpRefreshRequest, McpRefreshResponse, McpServerStatus,
+    McpSignIn, McpSignInRequest, McpSignInResponse, McpStatusResponse, McpTestRequest, McpTestResponse,
+)
 from ouroboros.gateway.reference_contracts import ReplyExcerpt
 from ouroboros.gateway.skill_mcp_contracts import SkillMcpServerFact
+from ouroboros.gateway.update_contracts import ActiveWriter
 from ouroboros.gateway.widgets import ExtensionLiveSnapshot
 from ouroboros.gateway.contributions import UiContributionsResponse
 
@@ -59,6 +64,7 @@ class InstalledSkill(TypedDict, total=False):
     live_loaded: bool
     live_reason: str
     retained_companions: Dict[str, str]  # registered names awaiting confirmed exit, with supervisor reasons
+    left_running: Dict[str, str]  # PID to program: what a companion had set apart from itself and its stop left running
     process: str  # "", server or worker
     server_reconcile: str
     health_regressed: bool
@@ -90,10 +96,12 @@ class InstalledSkill(TypedDict, total=False):
     widget_title: str  # the title its manifest's widget declares (ui_tab.title); "" none
     search_names: List[str]  # other full names for search (place labels, this folder's live widget headers, a ClawHub row's registry name); absent: none
     connects: List[str]  # the services it connects ("Slack"), [] none
+    destination: str  # the word at the top of its manifest: device, host or vendor:<Name>, the service it belongs to; absent: none
     icon: Dict[str, str]  # its icon_spec; {} the fallback
     category: List[str]  # the category ids of the entry presenting it (catalog_id), [] none
     catalog_id: Optional[str]  # <source_id>/<name> of the item listing its own source's entry, read at the address its record names (never another source's, nor a reused id's other repository); null: none, no catalog sheet
     catalog_title: str  # that entry's title; absent: none
+    catalog_pitch: str  # that entry's short line; absent: none
     # A deployment policy requires this name: the server's requirement row with its when_unmet (client
     # SettingsDeploymentRequirement); the switch is the organization's and no removal, update or repair is offered.
     deployment: Dict[str, Any]
@@ -148,7 +156,8 @@ class SkillToggleRequest(TypedDict):
 
 
 class SkillRevisionRequest(TypedDict, total=False):
-    """A body naming the skill revision the owner saw (``POST /api/owner/skills/{skill}/attest-review``)."""
+    """A body naming the skill revision the owner saw (``POST /api/owner/skills/{skill}/attest-review``,
+    ``POST /api/skills/{skill}/uninstall``)."""
 
     expected_content_hash: str
 
@@ -439,7 +448,8 @@ class ClawHubPreviewResponse(TypedDict):
 
 class MarketplaceInstallRequest(TypedDict):
     """``POST /api/marketplace/clawhub/install``. Installing reviews the skill unless ``auto_review``
-    is false; an existing skill is replaced only with ``overwrite``."""
+    is false; an existing skill is replaced only with ``overwrite``. ``slug`` is ``<author>/<name>``; a name alone
+    is enough while one author publishes it, else 409 names them."""
 
     slug: str
     version: NotRequired[str]
@@ -448,9 +458,11 @@ class MarketplaceInstallRequest(TypedDict):
 
 
 class MarketplaceUpdateRequest(TypedDict, total=False):
-    """``POST /api/marketplace/clawhub/update/{name}``."""
+    """``POST /api/marketplace/clawhub/update/{name}``. ``author`` is whose skill a copy follows from now on, when its
+    record names none."""
 
     version: str
+    author: str
 
 
 class MarketplaceInstallResponse(TypedDict, total=False):
@@ -460,6 +472,7 @@ class MarketplaceInstallResponse(TypedDict, total=False):
     ok: Required[bool]
     sanitized_name: str
     error: Optional[str]
+    code: str  # of a refusal: author_needed, another_author, name_taken, ...
     target_dir: str
     summary: Optional[MarketplaceSkillSummary]
     archive: Dict[str, Any]  # {sha256, size_bytes, version}
@@ -863,7 +876,7 @@ class ClaudexorLoginRequest(TypedDict):
     harness: str
     profile_id: NotRequired[str]  # a named account; created if needed
     transport: NotRequired[Literal["client_pty"]]
-    login_flow: NotRequired[str]  # codex only, for example device_auth
+    login_flow: NotRequired[str]  # codex only: device_auth (a one-time code) or browser_callback (its ordinary page, on this computer)
 
 
 class ClaudexorLoginInputRequest(TypedDict):
@@ -896,7 +909,7 @@ class ReviewPoolResponse(TypedDict):
     pool_without_credentials: List[Any]
 
 
-# --- Local model, MCP and the model catalog ----------------------------------------------------
+# --- Local model and the model catalog ---------------------------------------------------------
 
 class ModelPriceTier(TypedDict):
     """Effective USD per 1M tokens above ``min_prompt_tokens`` until the next threshold is exceeded."""
@@ -935,7 +948,7 @@ class ModelCatalogItem(TypedDict, total=False):  # the local row: `id` names it;
     label: str
     source_id: str
     credential_profile_id: str
-    account_fingerprint: str
+    account_fingerprint: Optional[str]
     context_window: Any
     max_context_window: Any
     max_output_tokens: Any
@@ -972,11 +985,13 @@ class ModelCatalogResponse(TypedDict, total=False):
     """Subscription declarations (``view=sources``), raw models (``source_id``), a native agent inventory
     (``harness_id``) or one API/local connection (``provider_id``). A whole read keeps completed results and
     named errors at its 20-second deadline. ``account_catalogs`` retain per-account evidence;
-    ``partial`` marks an incomplete view; ``store_id`` names the store from the engine handshake."""
+    ``partial`` marks an incomplete view; ``model_sources_complete`` separately attests the source list;
+    ``store_id`` names the store from the engine handshake."""
 
     items: Required[List[ModelCatalogItem]]
     errors: Required[List[Dict[str, Any]]]  # {provider_id, error, stage?, duration_ms?, source_id?, code?, ...}
     model_sources: Required[List[Dict[str, Any]]]
+    model_sources_complete: bool
     api_sources: List[ModelCatalogApiSource]
     account_catalogs: List[Dict[str, Any]]
     session_catalog: Dict[str, Any]  # Native harness row; distinct from subscription model transports.
@@ -1022,160 +1037,12 @@ class OpenAICompatibleModelsRequest(TypedDict):
 
 
 class OpenAICompatibleModelsResponse(TypedDict):
-    """``POST /api/openai-compatible/models``: upstream ``data[].id`` in upstream order."""
+    """``POST /api/openai-compatible/models``: upstream ``data[].id`` in upstream order, and the context window of each
+    whose item states one."""
 
     models: List[str]
+    windows: NotRequired[Dict[str, int]]
     error: NotRequired[str]
-
-
-class McpListingAttempt(TypedDict):
-    """The latest listing attempt, independent of any retained successful listing."""
-
-    at: str
-    ok: bool
-    error: str
-    partial: bool
-
-
-class McpSignIn(TypedDict, total=False):
-    """A remote server's sign-in (``mcp_oauth.status``), present once it asked for one."""
-
-    state: Required[str]  # signed_in | sign_in_required
-    reason: str  # not_signed_in | refresh_rejected | token_rejected | expired | insufficient_scope | signed_out ...
-    since: Optional[str]
-    issuer: str
-    pending: bool  # a sign-in was begun and not completed
-    required_scope: str  # with insufficient_scope: what a new sign-in asks for
-    required_scope_since: Optional[str]  # with insufficient_scope: when that gap opened (None when an old record kept none); ISO timestamp, absent outside an open scope requirement.
-
-
-class McpServerStatus(TypedDict, total=False):
-    """One server identity. A rejected row reports its config error and zero tools."""
-
-    id: Required[str]
-    name: str
-    enabled: Required[bool]
-    configured_count: int  # MCP_ID_AMBIGUOUS groups all configured entries claiming this identity
-    transport: str
-    url: str  # credentials redacted
-    auth_header: Any
-    auth_configured: bool
-    header_names: List[str]
-    allowed_tools: List[str]
-    cwd: str
-    env_from_settings: Any
-    configuration_warnings: List[str]
-    schemas_at_start: bool  # the owner's pin: ask for call schemas from task start (Low/Max); grants and model limits apply
-    task_session: bool  # stdio: one task loop's calls share one session (listings stay per call)
-    browser_policy: bool  # that session's process may ask the host's browser policy per request
-    skill: str  # owning skill name, or "" for a server configured directly
-    skill_error: str  # why the skill-owned server is unavailable, or ""
-    instructions: str  # the server's own usage text from initialize, untrusted
-    map_tokens: int  # this server's part of the connections map (Main, Low/Max)
-    schema_tokens: int  # all its call schemas, loaded or not
-    tool_count: Required[int]
-    tools: List[Dict[str, Any]]  # {name, prefixed_name, description}
-    tool_name_collisions: List[Dict[str, Any]]
-    last_error: Required[Optional[str]]
-    last_refreshed: Any
-    last_attempted: Any
-    listed_at: Optional[str]
-    latest_attempt: Optional[McpListingAttempt]
-    complete: bool
-    publication_error: str
-    code: str
-    sign_in: McpSignIn
-
-
-class McpStatusResponse(TypedDict):
-    """``GET /api/mcp/status``: configuration and the last listed tools; makes no network call."""
-
-    enabled: bool
-    sdk_available: bool
-    sdk_error: Any
-    tool_timeout_sec: Any
-    servers: List[McpServerStatus]
-    weights: Dict[str, int]  # {tools, map_tokens, schema_tokens_from_task_start}: catalog potential
-
-
-class McpRefreshRequest(TypedDict, total=False):
-    """``POST /api/mcp/refresh``: one server, or every server without ``server_id``. Safe to repeat."""
-
-    server_id: str
-
-
-class McpRefreshResponse(TypedDict, total=False):
-    """One server: ``{server_id, ok, tool_count, ...}``, failure ``{server_id, ok: false, error,
-    code?, not_started?}``. Every server: ``{refreshed: {server_id: one-server answer}}``, plus
-    ``error`` when MCP is disabled."""
-
-    server_id: str
-    ok: bool
-    published: bool
-    publication_error: str
-    tool_count: int
-    configuration_warnings: List[str]
-    tool_name_collisions: List[Dict[str, Any]]
-    tools: List[Dict[str, Any]]
-    error: str
-    code: str
-    not_started: bool
-    refreshed: Dict[str, Any]
-
-
-class McpSignInRequest(TypedDict, total=False):
-    """``POST /api/mcp/sign-in``: ``begin`` (answers the provider page to open), ``complete`` (the provider's
-    return: ``state`` with ``code`` or ``error``, or the address the browser stopped on as ``returned_url``) or
-    ``sign_out``. ``client_id``/``client_secret``: the owner's own registration where a provider has no other."""
-
-    action: Required[str]
-    server_id: str
-    state: str
-    code: str
-    iss: str
-    error: str
-    error_description: str
-    returned_url: str
-    client_id: str
-    client_secret: str
-
-
-class McpSignInResponse(TypedDict, total=False):
-    """``ok: false`` carries ``code`` (``MCP_AUTH_REQUIRED`` with its ``reason``, or ``MCP_UNAVAILABLE`` with reason
-    ``not_sent``: stopped here before anything changed at the provider, its technical ``detail`` apart) and ``error``."""
-
-    ok: Required[bool]
-    server: str
-    url: str
-    redirect_uri: str
-    scope: str
-    revoked: Optional[bool]
-    listing: Dict[str, Any]
-    code: str
-    reason: str
-    error: str
-    detail: str
-
-
-class McpTestRequest(TypedDict, total=False):
-    """``POST /api/mcp/test``: connect once and list tools; saves nothing. ``server`` is a draft
-    server entry; with ``server_id`` its masked secrets are filled from that saved server."""
-
-    server_id: str
-    server: Dict[str, Any]
-
-
-class McpTestResponse(TypedDict, total=False):
-    """A failed test is 200 with ``ok: false``."""
-
-    ok: Required[bool]
-    server_id: str
-    tool_count: int
-    configuration_warnings: List[str]
-    pagination_truncated: bool
-    tools: List[Dict[str, Any]]  # {name, description}
-    code: str
-    error: str
 
 
 # --- Updates and core control ------------------------------------------------------------------
@@ -1204,6 +1071,7 @@ class UpdateProgress(TypedDict, total=False):
     concluded_by: Literal["executor", "boot"]
     reason: str
     blockers: List[str]
+    active_writers: Dict[str, ActiveWriter]
     work_stop: Literal["", "none", "invoked"]
     base_sha: str
     target_sha: str
@@ -1307,6 +1175,7 @@ class UpdateStatusResponse(TypedDict, total=False):
     checked_target_sha: str
     from_cache: bool
     managed_by_deployment: str  # its administrator replaces the serving program: why in-app updates refuse
+    packaged_installation: str  # its package installer does (``uv tool upgrade``), outside Ouroboros: the same
 
 
 class CommandRequest(TypedDict):
@@ -1516,6 +1385,7 @@ class CostBreakdownResponse(TypedDict, total=False):
     period: Dict[str, Any]
     project_days: Union[ProjectDaysView, ProjectDaysUnavailable]  # ``?project_days=<selector>&days=7|30`` only
     route_preferences: List[Dict[str, Any]]  # saved per-route provider preferences (even on zero-spend/offline routes)
+    route_preferences_error: str  # they exist and cannot be read, so nothing is sent through OpenRouter: what to do
 
 
 class CostProjectDaysResponse(TypedDict):
@@ -1523,6 +1393,82 @@ class CostProjectDaysResponse(TypedDict):
     its refusal answers 200 as in the combined response."""
 
     project_days: Union[ProjectDaysView, ProjectDaysUnavailable]
+
+
+class _DayMoney(TypedDict):
+    spent_usd: Optional[float]  # known dollars, confirmed and estimated; null when only calls without a price are here
+    unpriced: int  # paid calls without a known price, in no sum; subscription and local calls are never counted
+
+
+class CostCalendarDay(_DayMoney):
+    day: str  # YYYY-MM-DD in the view's zone
+    pending_usd: float  # the most that calls without a final outcome may still add
+
+
+class CostMonthView(TypedDict):
+    """One month of the calendar, from stored day sums. ``spent_usd``, ``unpriced`` and ``days`` are null together, and
+    ``no_days`` says why: ``counting`` and ``not_counted`` (the first count runs, or is owed), ``before_count`` (the
+    month is before ``now.since``)."""
+
+    available: Literal[True]
+    month: str  # YYYY-MM
+    today: str  # YYYY-MM-DD in ``now.zone``, the zone of every day here
+    now: Dict[str, Any]  # the running month as ``/api/state`` says it in ``accounting.month``, from the same reading
+    spent_usd: Optional[float]
+    unpriced: Optional[int]
+    days: Optional[List[CostCalendarDay]]  # each from the first to today or the month's end; without spending 0.0
+    no_days: Optional[Literal["counting", "not_counted", "before_count"]]
+    earlier_usd: Optional[float]  # known dollars outside the days: before ``now.since`` or without a time; null uncounted
+
+
+class CostMonthUnavailable(TypedDict):
+    available: Literal[False]
+    month: str
+    error_code: Literal["unknown_month", "ledger_unavailable"]
+
+
+class CostMonthResponse(TypedDict):
+    """``GET /api/cost-breakdown?view=month[&month=YYYY-MM]``; a refusal answers 200 too."""
+
+    cost_month: Union[CostMonthView, CostMonthUnavailable]
+
+
+class CostDayWork(_DayMoney):
+    """A whole work, its helpers and continuations inside it."""
+
+    task_id: str
+    name: Optional[str]  # as its card shows it; null when no record names it
+    chat_id: Optional[int]  # Main or the active Project its card stands in; null when there is no place to open
+
+
+class CostDayRest(_DayMoney):
+    works: int
+
+
+class CostDayView(_DayMoney):
+    """One day by work. Works, Consciousness, calls of no task and the rest add up to the day; a row that has no paid
+    call is null, and works that ran on subscriptions or local models alone are not among them."""
+
+    available: Literal[True]
+    day: str
+    zone: str
+    pending_usd: float
+    works: List[CostDayWork]  # the four largest
+    consciousness: Optional[_DayMoney]  # its wake-ups, its places and the work it started
+    outside: Optional[_DayMoney]  # calls that belong to no task
+    more: Optional[CostDayRest]
+
+
+class CostDayUnavailable(TypedDict):
+    available: Literal[False]
+    day: str
+    error_code: Literal["unknown_day", "not_counted", "ledger_unavailable"]
+
+
+class CostDayResponse(TypedDict):
+    """``GET /api/cost-breakdown?view=day&day=YYYY-MM-DD``; a refusal answers 200 too."""
+
+    cost_day: Union[CostDayView, CostDayUnavailable]
 
 
 class CostAccountingUnavailable(TypedDict):
@@ -1539,6 +1485,7 @@ class CostBreakdownUnavailableResponse(TypedDict):
     error: str  # "Physical-attempt accounting unavailable"
     accounting: CostAccountingUnavailable
     route_preferences: NotRequired[List[Dict[str, Any]]]
+    route_preferences_error: NotRequired[str]
     project_days: NotRequired[ProjectDaysUnavailable]
 
 
@@ -1550,6 +1497,7 @@ class RouteObservationResponse(TypedDict, total=False):
     target: Dict[str, Any]
     controls: Dict[str, Any]
     catalog_claims: Dict[str, Any]
+    context_window: Dict[str, Any]
     empirical: Dict[str, Any]
     configured: Dict[str, Any]
     start: Dict[str, Any]
@@ -1588,13 +1536,15 @@ __all__ = [
     "ModelPriceTier", "ModelPrice",
     "ModelCatalogItem", "ModelCatalogApiSource", "ModelCatalogResponse", "ModelProcessingEndpoint", "ModelProcessing",
     "ModelProcessingResponse", "OpenAICompatibleModelsRequest", "OpenAICompatibleModelsResponse",
-    "McpListingAttempt", "McpSignIn", "McpServerStatus", "McpStatusResponse",
+    "McpLatestCall", "McpListingAttempt", "McpListingResult", "McpSignIn", "McpServerStatus", "McpStatusResponse",
     "McpRefreshRequest", "McpRefreshResponse", "McpSignInRequest", "McpSignInResponse", "McpTestRequest",
     "McpTestResponse",
     "UpdateProgress", "UpdateLetter", "UpdateTransactionState", "UpdateStatusResponse",
     "CommandRequest", "AgentNoteAuthor", "AgentNoteRequest", "AgentNoteResponse", "CommandResponse", "CommandRefusal",
     "GitRollbackRequest", "GitRollbackResponse", "GitPromoteResponse",
     "ResetRequest", "ResetResponse", "CostBreakdownResponse", "CostAccountingUnavailable", "CostBreakdownUnavailableResponse",
+    "CostMonthResponse", "CostMonthView", "CostMonthUnavailable", "CostCalendarDay",
+    "CostDayResponse", "CostDayView", "CostDayUnavailable", "CostDayWork", "CostDayRest",
     "CostProjectDaysResponse", "ProjectDayCost", "ProjectDaysView", "ProjectDaysUnavailable",
     "RouteObservationResponse", "RoutePreferencesClearResponse",
 ]

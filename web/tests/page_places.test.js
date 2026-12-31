@@ -104,7 +104,7 @@ test('a page shown in place of another, and a Dashboard tab in place of another,
         { classList: { add: () => shown.add(name), remove: () => shown.delete(name) } }]));
     const context = vm.createContext({
         state: { activePage: 'chat' }, navState: { activeProjectId: null }, projectInstances: new Map(), restorePlaces,
-        mainChat: { closeTransient() {} }, rooms: { suspend() {}, rememberSelection() {} },
+        roomsOnScreen: () => [], coverRooms() {}, placeWindow: { show() {}, takeFocus() {} }, supersedeLandings() {},
         document: { querySelectorAll: () => [...pages.values()], getElementById: (id) => pages.get(id) || null },
         window: { dispatchEvent() {} }, CustomEvent: class { constructor(type, init) { Object.assign(this, { type, ...init }); } },
         updateUnreadBadge() {}, enterMain() {}, closeProjectPanel() {}, syncNavigationState() {},
@@ -119,15 +119,17 @@ test('a page shown in place of another, and a Dashboard tab in place of another,
     const content = new NodeStub(); content.id = 'content'; mount.append(content);
     const seen = [];
     let dashboard = null;
+    const layers = new Map();
     const open = () => ['logs', 'costs', 'activity'].filter((name) => !dashboard.page.querySelector(`#dashboard-panel-${name}`).hidden);
     dashboard = initDashboard({ state: { activePage: 'dashboard', dashboardActiveSubtab: 'logs' },
+        layers: { push: (layer) => layers.set(layer.id, layer), remove: (id) => layers.delete(id) },
         places: { take: () => { if (dashboard) seen.push([dashboard.page.dataset.sectionView, open()]); } } });
     try {
         dashboard.activateTab('costs');
         assert.deepEqual([seen, open()], [[['auto', ['logs']]], ['costs']], 'a Dashboard tab: read while the tab going still shows');
         dashboard.activateTab('activity');
         seen.length = 0;
-        dashboard.pressedAgain();  // a sidebar press keeps the same page, so app.js does not flush it
+        layers.get('dashboard-level').onClose();  // its own Back keeps the same place, so app.js does not flush it
         assert.deepEqual(seen, [['page', ['activity']]], 'take Activity’s pending scroll while its pane still shows');
         assert.equal(dashboard.page.dataset.sectionView, 'auto', 'one column returns to the list');
     } finally { dashboard.destroy(); }
@@ -150,7 +152,7 @@ test('a kept room\'s inner box returns with the room; its feed and the Logs list
 });
 
 test('a forward landing resets visible ordinary scrollers, and a captured return still restores its own position', () => {
-    const w = world(), root = w.page('page-skills');
+    const w = world(), root = w.page('page-files');
     const list = w.box(root), hidden = w.box(root), feed = w.box(root, { owned: true });
     Object.assign(root, { matches: () => false, querySelectorAll: () => [list, hidden, feed], getClientRects: () => [1] });
     for (const box of [list, hidden, feed]) Object.assign(box, { getClientRects: () => [1],
@@ -226,7 +228,7 @@ test('disposal releases a room\'s places even before another page restore', () =
 });
 
 test('each return restores its own nested scrolls and pressed row, falling back when that row is removed', () => {
-    const w = world(), root = w.page('page-skills');
+    const w = world(), root = w.page('page-files');
     const box = w.box(root);
     Object.assign(root, { matches: () => false, querySelectorAll: () => [box] });
     Object.assign(box, { scrollHeight: 1000, clientHeight: 100, scrollWidth: 700, clientWidth: 100 });
@@ -247,7 +249,7 @@ test('each return restores its own nested scrolls and pressed row, falling back 
 });
 
 test('a returned row takes focus for either input, but only a keyboard return paints its ring', () => {
-    const w = world(), root = w.page('page-skills');
+    const w = world(), root = w.page('page-files');
     Object.assign(root, { matches: () => false, querySelectorAll: () => [] });
     const handlers = new Map(), attrs = new Map();
     let focused = 0;

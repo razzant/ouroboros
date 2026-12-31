@@ -1,31 +1,25 @@
 #!/usr/bin/env python3
 """Autonomous SWE-Pro range runner with retry-on-network-transient behavior.
 
-Runs run_pro.py one task at a time. After each task:
-  - LEGIT (patch exists, OR a demonstrably-executed genuine 0-byte failure): snapshot
-    last-good volumes and continue.
-  - TRANSIENT (the task demonstrably never ran: empty patch AND (>=3 network api
-    errors, or fewer than 2 solve events)): restore last-good volumes, sleep
-    --retry-wait, retry the same task.
-Transient means the LLM/provider channel failed to sustain the agent run; see the
-network-transient retry policy. A genuine 0-byte failure (agent ran, produced no
-patch) is recorded as LEGIT and never retried — retrying it would silently turn
-pass@1 into conditional best-of-N.
-last-good at start is the current volume state (= post-(start-1)).
+Runs run_pro.py one task at a time. A patch or a genuine empty answer advances
+the checkpoint. A provider cutoff can follow paid work, even with no patch.
+Only code and memory roll back. The volume's usage store covers every attempt.
 
-Parallel shards: pass a unique --volume-suffix per shard (isolates obo-repo/obo-data
+Parallel shards: pass a unique --volume-suffix and --out-dir per shard (isolates obo-repo/obo-data
 volumes, container names, and container cleanup to this shard). Completed indices
 leave a sentinel in <out-dir>/done_idx/ so a restarted shard never re-solves an
-already-recorded task (k=1 integrity). Every attempt's timeline row is appended to
+already-recorded task (k=1 integrity). A restart with another model, settings, checkout or
+task order is refused (exit 78) and leaves the recorded results as they are. <out-dir>/ledger.jsonl
+counts every task of the range from the start, solved or not. Every attempt's timeline row is appended to
 <out-dir>/timeline_all.jsonl before run_pro rewrites timeline.jsonl, and a retried
-attempt's artifacts are archived to <instance>/attempt_N/ — retry disclosure needs
+attempt's artifacts move to <instance>/attempt_<its id>-*/ — retry disclosure needs
 the failed attempts themselves, not just their count.
 
   OPENROUTER_API_KEY=<fallback .env> python3 pro/auto_run.py --start 27 --end 50 \
       --out-dir runs/pro_e1_27_50 --volume-suffix -w01 --full-set
 """
 from __future__ import annotations
-import argparse, json, os, pathlib, shutil, subprocess, sys, time
+import argparse, json, os, pathlib, subprocess, sys, time
 from datetime import datetime, timezone
 
 if __package__ in {None, ""}:
@@ -38,6 +32,25 @@ from devtools.benchmarks.common.manifests import (
     finalize_run_manifest,
 )
 from devtools.benchmarks.common.run_roots import assert_outside_repo
+from devtools.benchmarks.swe_bench_pro import run_records
+from devtools.benchmarks.swe_bench_pro.e1v2.run_pro import (
+    BUDGET_EXHAUSTED,
+    BUDGET_EXHAUSTED_EXIT,
+    BUDGET_UNOBSERVED,
+    DATA_ROOT_UNPROVEN,
+    SETTINGS_MISMATCH,
+    SETTINGS_REFUSED_EXIT,
+    SettingsRefused,
+    child_refusal,
+    parse_args,
+    read_csv_order,
+    read_full_order,
+    read_spent_usd,
+    requested_run,
+    run_volume_suffix,
+    served_settings_summary,
+)
+from devtools.benchmarks.swe_bench_pro.e1v2.run_settings import provider_environment
 from ouroboros.platform_layer import kill_process_tree, subprocess_new_group_kwargs
 
 HARN = pathlib.Path(__file__).resolve().parent
@@ -48,56 +61,94 @@ RUN_PRO = HARN / "run_pro.py"
 # still run (an image/env problem is specific to that instance).
 PERMANENT_INFRA = {"pyexpat_abi_mismatch", "server_import_failed", "pip_bootstrap_failed", "libc_skip"}
 
-# CAMPAIGN-fatal refusals (owner Q8 = hard stop). These are properties of the VOLUME plus the
-# mounted seed, identical for every task in the shard: recording them per task would restore the
-# same broken volume N times, burn the whole wall clock and still exit 0 with a zero headline.
-# The named escape is OBO_ALLOW_EVOLVED_VOLUME=1 (honoured inside the container).
+
+class BudgetUnobserved(SystemExit):
+    """run_pro stopped before dispatch because the usage store could not be read."""
+
+
 def log(msg: str) -> None:
     t = time.strftime("%m-%d %H:%M:%S")
     print(f"[auto {t}] {msg}", file=sys.stderr, flush=True)
 
 
+# Only these two trees participate in rollback. Keep state/, including SQLite
+# journals, the root's birth record, and the evidence of every physical attempt.
+_CHECKPOINT = ("obo-memory.tgz", "obo-repo.tgz")
+_SNAPSHOT = """
+cd "$1"
+if [ -d memory ]; then
+    test ! -L memory
+    tar czf "$3/obo-memory.tgz.partial" memory
+else
+    test ! -e memory && test ! -L memory || exit 1
+    empty=$(mktemp -d)
+    tar czf "$3/obo-memory.tgz.partial" -C "$empty" .
+fi
+tar czf "$3/obo-repo.tgz.partial" -C "$2" .
+"""
+_RESTORE = """
+stage=$(mktemp -d)
+tar xzf "$3/obo-memory.tgz" -C "$stage"
+tar tzf "$3/obo-repo.tgz" >/dev/null
+cd "$2"
+for entry in * .[!.]* ..?*; do rm -rf -- "$entry"; done
+tar xzf "$3/obo-repo.tgz"
+rm -rf -- "$1/memory"
+if [ -d "$stage/memory" ]; then mv "$stage/memory" "$1/memory"; fi
+"""
+
+
+def _checkpoint(folder: pathlib.Path, vsuf: str, *, saving: bool) -> bool:
+    volumes, files = (":ro", "") if saving else ("", ":ro")
+    try:
+        result = subprocess.run([
+            "docker", "run", "--rm", "--pull=never", "-v", f"obo-data{vsuf}:/data{volumes}",
+            "-v", f"obo-repo{vsuf}:/repo{volumes}", "-v", f"{folder}:/dump{files}",
+            "--entrypoint", "sh", "alpine:3", "-ec", _SNAPSHOT if saving else _RESTORE,
+            "checkpoint", "/data", "/repo", "/dump",
+        ], capture_output=True, timeout=1800)
+        return result.returncode == 0
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        log(f"checkpoint unavailable ({type(exc).__name__})")
+        return False
+
+
 def snapshot(dst: pathlib.Path, vsuf: str) -> bool:
-    """Dump live obo-data/obo-repo volumes into dst/*.tgz (last-good rollback point).
-    Returns True only when BOTH volumes were captured — a caller that starts the run
-    (or records a last-good) on a partial snapshot would roll back to blank state."""
+    """Advance only after the complete pair was captured."""
     dst.mkdir(parents=True, exist_ok=True)
-    ok = True
-    for vol, name in ((f"obo-data{vsuf}", "obo-data.tgz"), (f"obo-repo{vsuf}", "obo-repo.tgz")):
-        tmp = dst / (name + ".partial")
-        r = subprocess.run(["docker", "run", "--rm", "--pull=never", "-v", f"{vol}:/src:ro", "-v", f"{dst}:/dump",
-                            "--entrypoint", "tar", "alpine:3", "czf", f"/dump/{name}.partial", "-C", "/src", "."],
-                           capture_output=True, timeout=1800)
-        if r.returncode == 0 and tmp.exists():
-            os.replace(tmp, dst / name)
-        else:
-            tmp.unlink(missing_ok=True)
-            log(f"!! snapshot {name} FAILED rc={r.returncode}")
-            ok = False
-    return ok
+    if not _checkpoint(dst, vsuf, saving=True):
+        return False
+    for name in _CHECKPOINT:
+        os.replace(dst / (name + ".partial"), dst / name)
+    return True
 
 
 def restore(src: pathlib.Path, vsuf: str) -> bool:
-    """Restore obo-data/obo-repo volumes from src/*.tgz. Returns True on full
-    success. A missing snapshot tgz or a failed extract must NOT silently leave an
-    empty recreated volume (the retry would then run on blank state): skip the
-    volume when its snapshot is absent, and log LOUD + return False when an extract
-    fails so the caller can treat the retry state as unreliable rather than clean."""
-    ok = True
-    for vol, name in ((f"obo-data{vsuf}", "obo-data.tgz"), (f"obo-repo{vsuf}", "obo-repo.tgz")):
-        tgz = src / name
-        if not tgz.is_file():
-            log(f"restore SKIP {name}: no snapshot at {tgz} — leaving existing {vol} untouched")
-            ok = False
-            continue
-        subprocess.run(["docker", "volume", "rm", "-f", vol], capture_output=True)
-        subprocess.run(["docker", "volume", "create", vol], capture_output=True)
-        r = subprocess.run(["docker", "run", "--rm", "--pull=never", "-v", f"{vol}:/d", "-v", f"{src}:/src:ro",
-                            "alpine:3", "tar", "xzf", f"/src/{name}", "-C", "/d"], capture_output=True, timeout=1800)
-        if r.returncode != 0:
-            log(f"restore FAILED {name} rc={r.returncode}: {vol} may be empty — retry state is unreliable")
-            ok = False
-    return ok
+    """Leave both volumes in place. Never extract a data-volume archive over live accounting."""
+    return all((src / name).is_file() for name in _CHECKPOINT) and _checkpoint(src, vsuf, saving=False)
+
+
+def _rollback(lastgood: pathlib.Path, vsuf: str, row: dict, budget: float) -> str:
+    """Do not let a restart turn a partial restore into the next baseline."""
+    volume = f"obo-data{vsuf}"
+    # Image / bootstrap failures may precede the first server boot. A missing
+    # timeline or an executed task cannot establish that a blank volume is fresh.
+    preboot = row.get("infra_reason") in PERMANENT_INFRA | {"image_unavailable"}
+    pending = lastgood.parent / run_records.RESTORE_PENDING
+    pending.touch(exist_ok=False)
+    before = read_spent_usd(volume, require_store=not preboot)
+    reported = row.get("spent_after_usd")
+    if before is None or (reported is not None and before < reported):
+        return BUDGET_UNOBSERVED
+    if before >= budget:
+        pending.unlink()
+        return BUDGET_EXHAUSTED
+    if not restore(lastgood, vsuf):
+        return "lastgood_restore_failed"
+    if read_spent_usd(volume, require_store=not preboot) != before:
+        return "usage_changed_during_restore"
+    pending.unlink()
+    return ""
 
 
 def seed_stamp(vsuf: str) -> str:
@@ -164,16 +215,12 @@ def _append_timeline_all(out_dir: pathlib.Path, row: dict, idx: int, attempt: in
         log(f"!! timeline_all append failed: {e}")
 
 
-def run_one(i: int, out_dir: pathlib.Path, args, attempt: int) -> dict:
-    """Run run_pro once for 1-based task index `i`.
-
-    Returns {"pb": patch_bytes|None, "ae": api_errors|None, "iid": instance_id,
-    "degraded": bool, "permanent_skip": bool, "row": timeline_row|None}.
-    pb None => run_pro failure / non-executed task (caller retries)."""
-    cmd = [sys.executable, str(RUN_PRO), "--start", str(i), "--limit", "1",
+def child_argv(i: int, out_dir: pathlib.Path, args) -> list[str]:
+    """run_pro's command line for the 1-based task index `i`."""
+    cmd = ["--start", str(i), "--limit", "1",
            "--out-dir", str(out_dir), "--total-budget", str(args.total_budget),
            "--per-task-cost", str(args.per_task_cost), "--pause-on-api-err", "-1"]
-    if args.volume_suffix:
+    if args.volume_suffix is not None:
         # `=` form: the suffix conventionally starts with a dash (-w01) and argparse
         # would otherwise parse it as an option flag.
         cmd += [f"--volume-suffix={args.volume_suffix}"]
@@ -199,6 +246,45 @@ def run_one(i: int, out_dir: pathlib.Path, args, attempt: int) -> dict:
         cmd += ["--baseline"]
     if getattr(args, "allow_dirty_seed", False):
         cmd += ["--allow-dirty-seed"]
+    return cmd
+
+
+def claim_range(args, out_dir: pathlib.Path, done_dir: pathlib.Path, source: dict) -> tuple[dict, list[int]]:
+    """Check that what the folder holds belongs to this shard, then count its whole range as assigned.
+
+    Runs before docker is touched and in the children's own terms: run_pro's parser reads the command
+    line they will get. Returns the settings record and requested indices. Raises `SettingsRefused` or `ResultsFromAnotherRun`
+    with the recorded results unchanged."""
+    request = parse_args(child_argv(args.start, out_dir, args))
+    _template, _actors, record, configuration = requested_run(request, source)
+    order = read_full_order() if request.full_set else read_csv_order(pathlib.Path(request.csv).expanduser())
+    if twice := run_records.duplicate_assignments(order):
+        raise run_records.ResultsFromAnotherRun("duplicate_assignments", instance_id=twice[0])
+    assigned = dict(enumerate(order[args.start - 1:args.end], args.start))
+    folder = run_records.RunFolder(out_dir, configuration)
+    folder.open({})
+    for index, instance_id in assigned.items():
+        try:
+            marker = json.loads((done_dir / f"{index}.json").read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError, AttributeError):
+            raise run_records.ResultsFromAnotherRun("unreadable_done_marker", index=index) from None
+        detail = (folder.rows.get(instance_id) or {}).get("details") or {}
+        if (not isinstance(marker, dict) or marker.get("instance_id") != instance_id
+                or not detail.get("attempt_id") or marker.get("attempt_id") != detail["attempt_id"]):
+            raise run_records.ResultsFromAnotherRun("unbound_done_marker", index=index, instance_id=instance_id)
+    folder.assign(assigned.values())
+    return record, list(assigned)
+
+
+def run_one(i: int, out_dir: pathlib.Path, args, attempt: int) -> dict:
+    """Run run_pro once for 1-based task index `i`.
+
+    Returns {"pb": patch_bytes|None, "ae": api_errors|None, "iid": instance_id,
+    "degraded": bool, "permanent_skip": bool, "row": timeline_row|None}.
+    pb None => run_pro failure / non-executed task (caller retries)."""
+    cmd = [sys.executable, str(RUN_PRO), *child_argv(i, out_dir, args)]
     env = dict(os.environ)
     for p in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
         env.pop(p, None)
@@ -210,8 +296,9 @@ def run_one(i: int, out_dir: pathlib.Path, args, attempt: int) -> dict:
     # (run_pro + its docker client + zstd children), not just the direct child —
     # otherwise a hung teardown keeps contending with the next task.
     proc = subprocess.Popen(cmd, env=env, **subprocess_new_group_kwargs())
+    exit_code = None
     try:
-        proc.wait(timeout=args.task_wall_timeout)
+        exit_code = proc.wait(timeout=args.task_wall_timeout)
     except subprocess.TimeoutExpired:
         # Almost always a post-solve teardown stall (volume dump / next image
         # load), NOT the solve itself. Kill the whole process tree (cross-platform),
@@ -222,13 +309,28 @@ def run_one(i: int, out_dir: pathlib.Path, args, attempt: int) -> dict:
         log(f"idx{i} TASK-WALL-TIMEOUT after {args.task_wall_timeout}s — killing run_pro process tree + shard containers; continuing")
         kill_process_tree(proc)
         try:
-            proc.wait(timeout=10)
+            exit_code = proc.wait(timeout=10)
         except Exception:
             pass
         _rm_obopro_containers(args.volume_suffix)
+    if exit_code == BUDGET_EXHAUSTED_EXIT:
+        raise SystemExit(BUDGET_EXHAUSTED_EXIT)
+    if exit_code == SETTINGS_REFUSED_EXIT:
+        log(f"FATAL: run_pro refused its configuration at idx{i}; correct the settings and resume.")
+        raise SystemExit(SETTINGS_REFUSED_EXIT)
+    if exit_code == 2:
+        try:
+            extra = json.loads((out_dir / "run_manifest.json").read_text(encoding="utf-8"))["extra"]
+        except (OSError, ValueError, KeyError, TypeError):
+            extra = {}
+        if isinstance(extra, dict) and extra.get("stop_reason") == BUDGET_UNOBSERVED:
+            log(f"STOP: cannot read cumulative spend at idx{i}; keeping recorded answers")
+            raise BudgetUnobserved(2)
+    if exit_code == 2 and not tl.exists() and (refusal := child_refusal(out_dir, exit_code)):
+        log(f"FATAL: run_pro refused the shard at idx{i}: {refusal['reason']}")
+        raise SystemExit(exit_code)
     try:
-        rows = [json.loads(l) for l in tl.read_text().splitlines() if l.strip()]
-        last = rows[-1]
+        last = run_records.read_rows(tl)[-1]
         _append_timeline_all(out_dir, last, i, attempt)
         if last.get("secret_opt_in_required"):
             # Hard configuration error, NOT a transient: run_pro refused to inject the
@@ -248,6 +350,14 @@ def run_one(i: int, out_dir: pathlib.Path, args, attempt: int) -> dict:
                     f"(fix the volume/seed, or set OBO_ALLOW_EVOLVED_VOLUME=1 to run against a "
                     f"deliberately evolved volume and record it).")
                 raise SystemExit(2)
+            if reason == SETTINGS_MISMATCH:
+                # The container's server serves other settings, or an open web route: so will the next one.
+                log("FATAL: the task's server does not run on this shard's settings; stopping the shard "
+                    f"(served_settings.json in the task's folder names what differs) :: {base['iid'][:46]}")
+                raise SystemExit(2)
+            if reason == DATA_ROOT_UNPROVEN:
+                log("FATAL: data root ownership is unproven; use fresh volumes or reset them explicitly.")
+                raise SystemExit(2)
             if reason in PERMANENT_INFRA:
                 log(f"idx{i} permanent infra_suspect reason={reason}; recording non-run and continuing without retry")
                 return {**base, "pb": 0, "ae": 0, "permanent_skip": True}
@@ -261,37 +371,6 @@ def run_one(i: int, out_dir: pathlib.Path, args, attempt: int) -> dict:
         log(f"!! timeline was not written after idx{i} (run_pro failure): {e}")
         return {"pb": None, "ae": None, "iid": "?", "degraded": False,
                 "permanent_skip": False, "row": None}
-
-
-def _archive_attempt(out_dir: pathlib.Path, iid: str, attempt: int) -> None:
-    """Move a failed attempt's per-instance artifacts to <instance>/attempt_N/ so the
-    retry cannot overwrite them (they ARE the retry disclosure). Per-file moves: one
-    failure must not abort the rest. patch.diff is force-cleared at the end even if
-    its move failed — a stale patch.diff would make run_pro's resume path RESUME the
-    failed attempt instead of retrying it."""
-    if not iid or iid == "?":
-        return
-    cdir = out_dir / str(iid).replace("/", "_")
-    if not cdir.is_dir():
-        return
-    adir = cdir / f"attempt_{attempt}"
-    try:
-        adir.mkdir(exist_ok=True)
-    except Exception as e:
-        log(f"!! attempt archive mkdir failed for {iid}: {e}")
-        adir = None
-    if adir is not None:
-        for p in list(cdir.iterdir()):
-            if p.name.startswith("attempt_"):
-                continue
-            try:
-                shutil.move(str(p), str(adir / p.name))
-            except Exception as e:
-                log(f"!! attempt archive move failed for {iid}/{p.name}: {e}")
-    try:
-        (cdir / "patch.diff").unlink(missing_ok=True)
-    except Exception as e:
-        log(f"!! could not clear stale patch.diff for {iid}: {e}")
 
 
 def main() -> int:
@@ -317,7 +396,7 @@ def main() -> int:
                     help="kill run_pro + its obopro container and continue if one task exceeds this wall-clock "
                          "(s). The captured patch.diff is already on disk and run_pro writes the timeline row "
                          "before teardown, so a teardown stall under a loaded docker daemon does not hang the run.")
-    ap.add_argument("--volume-suffix", default="", help="unique per parallel shard, e.g. -w01")
+    ap.add_argument("--volume-suffix", help="explicit volume namespace; default: derived from --out-dir")
     ap.add_argument("--full-set", action="store_true", help="forward to run_pro (HF-split order)")
     ap.add_argument("--csv", default="", help="forward a custom task-order CSV to run_pro")
     ap.add_argument("--settings", default="", help="forward the settings profile to run_pro")
@@ -360,11 +439,11 @@ def main() -> int:
             "With parallel workers this ceiling is a bounded in-flight overshoot, "
             "not a strict per-task guarantee.")
 
-    if not os.environ.get("OPENROUTER_API_KEY", "").strip():
-        log("error: OPENROUTER_API_KEY is not set"); return 2
+    if not provider_environment():
+        log("error: neither OPENROUTER_API_KEY nor OPENAI_API_KEY is set"); return 2
 
-    vsuf = args.volume_suffix
     out_dir = assert_outside_repo(pathlib.Path(args.out_dir).expanduser(), REPO_ROOT)
+    args.volume_suffix = vsuf = run_volume_suffix(out_dir, args.volume_suffix)
     lastgood = out_dir / "_lastgood"
     done_dir = out_dir / "done_idx"
 
@@ -386,6 +465,7 @@ def main() -> int:
         dataset="ScaleAI/SWE-bench_Pro",
         output_paths={"run_root": str(out_dir), "manifest": str(manifest_path),
                       "summary": str(out_dir / "auto_summary.json"),
+                      "ledger": str(out_dir / run_records.LEDGER),
                       "timeline_all": str(out_dir / "timeline_all.jsonl")},
         harness={"driver": "e1v2/auto_run.py", "volume_suffix": vsuf,
                  "solve_model": args.solve_model,
@@ -403,10 +483,16 @@ def main() -> int:
     with finalize_run_manifest(manifest_path, manifest, outcome="completed") as final:
         def _finish(code: int, *, outcome: str, stopped_at=None, refusal=None) -> int:
             """Name the FINAL outcome; the shared seam writes the retained manifest."""
+            try:
+                ledger = run_records.read_ledger(out_dir / run_records.LEDGER) or {}
+            except ValueError:
+                ledger = {}
             manifest["extra"].update({
                 "stopped_at": stopped_at,
                 "task_count": len(results),
                 "n_with_patch": sum(1 for r in results if int(r.get("patch_bytes") or 0) > 0),
+                "assigned_count": len(ledger),
+                "task_statuses": run_records.status_counts(ledger),
             })
             final.update({"outcome": outcome, "exit_code": int(code)})
             if refusal:
@@ -429,6 +515,13 @@ def main() -> int:
             return _finish(2, outcome="refused",
                            refusal={"stage": "seed_shape", "exit_code": 2,
                                     "reason": refused.reason})
+        try:
+            manifest["settings_source"], indices = claim_range(args, out_dir, done_dir, manifest.get("source") or {})
+        except (SettingsRefused, run_records.ResultsFromAnotherRun) as refused:
+            log(f"REFUSED: {refused}. The recorded results were not changed; correct the settings, use a new "
+                "--out-dir, or move this folder aside.")
+            return _finish(SETTINGS_REFUSED_EXIT, outcome="refused",
+                           refusal={**refused.refusal, "exit_code": SETTINGS_REFUSED_EXIT})
         done_dir.mkdir(parents=True, exist_ok=True)
 
         # The utility image backs every snapshot/restore (below) and run_pro's state
@@ -452,13 +545,10 @@ def main() -> int:
         own_images: list[str] = []   # image refs of completed own tasks, oldest first
         cleaned: set[str] = set()
         consecutive_exhausted = 0
-        for i in range(args.start, args.end + 1):
+        for i in indices:
             marker = done_dir / f"{i}.json"
             if marker.exists():
-                try:
-                    rec = json.loads(marker.read_text(encoding="utf-8"))
-                except Exception:
-                    rec = {"idx": i, "instance_id": "?", "patch_bytes": -1}
+                rec = json.loads(marker.read_text(encoding="utf-8"))
                 results.append(rec)
                 log(f"idx{i} SKIP-DONE (sentinel exists; not re-solving) :: {str(rec.get('instance_id'))[:46]}")
                 continue
@@ -468,6 +558,15 @@ def main() -> int:
                 try:
                     r = run_one(i, out_dir, args, attempt=tries)
                 except SystemExit as exc:
+                    if exc.code == BUDGET_EXHAUSTED_EXIT or isinstance(exc, BudgetUnobserved):
+                        reason = BUDGET_EXHAUSTED if exc.code == BUDGET_EXHAUSTED_EXIT else BUDGET_UNOBSERVED
+                        log(f"STOP: {reason} before idx{i}; keeping recorded answers and volumes")
+                        final["stop_reason"] = reason
+                        _write_summary(out_dir, results, stopped_at=i)
+                        return _finish(exc.code, outcome="stopped_early", stopped_at=i)
+                    if exc.code == SETTINGS_REFUSED_EXIT:
+                        return _finish(SETTINGS_REFUSED_EXIT, outcome="refused", stopped_at=i,
+                                       refusal=child_refusal(out_dir))
                     # run_one raises SystemExit on a CAMPAIGN-fatal stop (volume-wide provenance
                     # refusal, missing container secret opt-in). That is a deliberate refusal, not
                     # a crash, and it carries the shard's real exit status — record both, then let
@@ -479,36 +578,29 @@ def main() -> int:
                                      "reason": "run_one_campaign_fatal"})
                     raise
                 pb, ae, row = r["pb"], r["ae"], (r.get("row") or {})
-                # Genuine 0-byte failure = the agent demonstrably ran (>=2 solve events),
-                # the provider channel was healthy enough (<3 network transients), and the
-                # run was not cut short by infra (OOM kill / host timeout leave an empty
-                # patch that says nothing about the agent). Anything weaker is a non-run
-                # and gets retried; anything recorded here is final (k=1).
+                # run_pro writes the ledger before its timeline. Event counts alone can't tell
+                # a genuine empty answer from a task that the provider ended after two events.
+                ledger = run_records.read_ledger(out_dir / run_records.LEDGER) or {}
+                recorded = ledger.get(r["iid"]) or {}
                 infra_cut = bool(row.get("oom")) or ("TIMEOUT" in (row.get("flags") or []))
-                genuine_0b = (pb == 0 and not r["permanent_skip"]
-                              and (ae is not None and ae < 3)
-                              and int(row.get("n_events", 0)) >= 2
-                              and not infra_cut)
+                genuine_0b = pb == 0 and not r["permanent_skip"] and run_records.genuine_no_patch(recorded)
                 ok = (pb is not None) and (pb > 0 or genuine_0b or r["permanent_skip"])
+                if not ok or r["permanent_skip"]:
+                    reason = _rollback(lastgood, vsuf, row, args.total_budget)
+                    if reason:
+                        final["stop_reason"] = reason
+                        _write_summary(out_dir, results, stopped_at=i)
+                        if reason == BUDGET_EXHAUSTED:
+                            log(f"STOP: shard budget exhausted at idx{i}; keeping the attempt and volumes")
+                            return _finish(BUDGET_EXHAUSTED_EXIT, outcome="stopped_early", stopped_at=i)
+                        log(f"STOP: {reason} at idx{i}. No retry. Check {vsuf} volumes and usage.sqlite "
+                            "before resuming. An interrupted restore requires recovery or an explicit reset.")
+                        code = 2 if reason == BUDGET_UNOBSERVED else 4
+                        return _finish(code, outcome="stopped_early", stopped_at=i,
+                                       refusal={"stage": "restore_lastgood", "exit_code": code, "reason": reason})
                 if not ok:
                     kind = "run_pro-failure" if pb is None else \
                         f"TRANSIENT(0B,api_err={ae},n_events={row.get('n_events', '?')},infra_cut={infra_cut})"
-                    # Archive under the attempt number that just ran (matches the
-                    # `attempt` field written to timeline_all.jsonl), THEN bump.
-                    _archive_attempt(out_dir, r["iid"], tries)
-                    if not restore(lastgood, vsuf):
-                        # Baseline tgz is guaranteed present (start-of-run gate), so a
-                        # False here is a failed extract (docker transient). Retry once;
-                        # if it still fails, the volume state is unreliable and any
-                        # further attempt would corrupt k=1 provenance — stop the shard
-                        # (append-only + done_idx make it resumable) rather than proceed.
-                        time.sleep(30)
-                        if not restore(lastgood, vsuf):
-                            log(f"FATAL: restore of last-good failed twice at idx{i} — volume state "
-                                f"unreliable; stopping shard to preserve provenance (resume via done_idx).")
-                            return _finish(4, outcome="stopped_restore_failed", stopped_at=i,
-                                           refusal={"stage": "restore_lastgood", "exit_code": 4,
-                                                    "reason": "lastgood_restore_failed_twice"})
                     tries += 1
                     if tries > args.max_retries:
                         # Retries exhausted on a task that keeps failing to execute
@@ -520,28 +612,33 @@ def main() -> int:
                             f"failure (patch=0B) and continuing :: {str(r['iid'])[:46]}")
                     else:
                         log(f"idx{i} {kind} - retry {tries}/{args.max_retries} after "
-                            f"{args.retry_wait}s; attempt archived + restore last-good")
+                            f"{args.retry_wait}s; restored last-good")
                         time.sleep(args.retry_wait)
                         continue
                 if ok and r["permanent_skip"]:
-                    if not restore(lastgood, vsuf):
-                        log(f"!! restore of last-good failed after permanent-skip idx{i}; next task starts "
-                            f"from current (un-rolled-back) volume state — treat downstream results with care.")
                     log(f"idx{i} SKIP_PERMANENT_INFRA: patch={pb}B api_err={ae} degraded={r['degraded']} :: {str(r['iid'])[:46]}")
                 elif ok:
-                    snapshot(lastgood, vsuf)  # new last-good = post-idx_i
+                    if not snapshot(lastgood, vsuf):
+                        log(f"STOP: incomplete checkpoint after idx{i}; keeping the recorded answer and volumes")
+                        return _finish(3, outcome="stopped_early", stopped_at=i,
+                                       refusal={"stage": "snapshot", "exit_code": 3,
+                                                "reason": "lastgood_snapshot_incomplete"})
                     tag = "LEGIT" if pb > 0 else "LEGIT-0B(genuine)"
                     log(f"idx{i} {tag}: patch={pb}B api_err={ae} n_events={row.get('n_events', '?')} "
                         f"knowledge_rows={knowledge_revisions(vsuf)} degraded={r['degraded']} :: {str(r['iid'])[:46]}")
                 # exhausted path: volumes already restored above
-                rec = {"idx": i, "instance_id": r["iid"], "patch_bytes": pb if pb is not None else 0,
+                attempt_id = (recorded.get("details") or {}).get("attempt_id")
+                rec = {"idx": i, "instance_id": r["iid"], "attempt_id": attempt_id,
+                       "patch_bytes": pb if pb is not None else 0,
                        "api_err": ae, "retries": min(tries, args.max_retries),
                        "evolution_degraded": r["degraded"],
                        "permanent_skip": r["permanent_skip"], "genuine_0b": genuine_0b,
-                       "exhausted_retries": exhausted, "infra_cut": infra_cut}
+                       "exhausted_retries": exhausted, "infra_cut": infra_cut,
+                       "served_settings": row.get("served_settings") or {"available": False}}
                 results.append(rec)
                 try:
-                    marker.write_text(json.dumps(rec, ensure_ascii=False), encoding="utf-8")
+                    if attempt_id:
+                        marker.write_text(json.dumps(rec, ensure_ascii=False), encoding="utf-8")
                 except Exception as e:
                     log(f"!! done-sentinel write failed for idx{i}: {e}")
                 ref = str(row.get("image_ref") or "")
@@ -567,13 +664,14 @@ def main() -> int:
 
 
 def _write_summary(out_dir: pathlib.Path, results: list, stopped_at) -> None:
-    s = {"completed": results, "stopped_at": stopped_at,
+    s = {"completed": [{k: v for k, v in row.items() if k != "served_settings"} for row in results],
+         "served_settings": served_settings_summary(results), "stopped_at": stopped_at,
          "n_done": len(results), "n_with_patch": sum(1 for r in results if r.get("patch_bytes", 0) > 0),
          "n_genuine_0b": sum(1 for r in results if r.get("genuine_0b")),
          "n_permanent_skip": sum(1 for r in results if r.get("permanent_skip")),
          "n_exhausted_retries": sum(1 for r in results if r.get("exhausted_retries")),
          "total_retries": sum(r.get("retries", 0) for r in results)}
-    (out_dir / "auto_summary.json").write_text(json.dumps(s, ensure_ascii=False, indent=2))
+    (out_dir / "auto_summary.json").write_text(json.dumps(s, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
 if __name__ == "__main__":

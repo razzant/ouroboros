@@ -112,6 +112,19 @@ def test_a_defective_matrix_keeps_its_fail_rows_as_discarded_diagnostics():
         ("implicit_contracts", "critical", "FAIL", "m", "s1")]
     assert "discarded" not in parse_two_part_answer(_b(coupling=_matrix(fail="implicit_contracts")), BOTH)["coupling"]
     assert parse_two_part_answer(_b(coupling=_matrix(reason="")), BOTH)["coupling"]["discarded"] == []
+    # A FAIL the matrix itself refuses is kept the same way: an unknown question, no weight, no reason.
+    for row in ({"item": "scope_creep", "verdict": "FAIL", "severity": "critical", "reason": "drops the table"},
+                {"item": "implicit_contracts", "verdict": "FAIL ", "severity": "high", "reason": "drops the table"},
+                {"item": "implicit_contracts", "verdict": "FAIL", "severity": "critical"}):
+        refused = parse_two_part_answer(_b(coupling=[*_matrix()[:-1], row]), BOTH)["coupling"]
+        assert refused["status"] == "unanswered"
+        assert [(d["item"], d["severity"], d["reason"]) for d in refused["discarded"]] == [
+            (row["item"], row["severity"], row.get("reason", ""))]
+
+
+def test_a_part_said_twice_is_no_answer():
+    twice = '{"change": [%s], "change": [], "change_clean": true, "coupling": %s}' % (json.dumps(_READABLE), json.dumps(_matrix()))
+    assert parse_two_part_answer(twice, BOTH) is None
 
 
 def test_a_retired_question_id_answers_for_its_survivor_without_voiding_the_block():
@@ -178,11 +191,11 @@ def test_a_non_empty_change_block_with_no_readable_entry_is_unanswered(clean):
     assert answers["coupling"]["status"] == "responded" and answers["coupling"]["verdict"] == "PASS"
 
 
-def test_one_readable_entry_among_unreadable_ones_is_the_answer():
+def test_a_readable_critical_among_unreadable_entries_is_the_answer():
     answers = parse_two_part_answer(_b(change=[*_UNREADABLE, _READABLE], coupling=_matrix()), BOTH)
     assert answers["change"]["status"] == "responded" and answers["change"]["verdict"] == "FAIL"
     assert [f["item"] for f in answers["change"]["findings"]] == ["secrets_check"]
-    assert "error" not in answers["change"]
+    assert answers["change"]["error"].startswith("2 of its 3 entries") and len(answers["change"]["discarded"]) == 2
     clean = parse_two_part_answer(_b(coupling=_matrix()), BOTH)["change"]
     assert clean["status"] == "responded" and clean["verdict"] == "PASS" and "error" not in clean
 

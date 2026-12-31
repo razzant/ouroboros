@@ -335,7 +335,8 @@ def test_skill_process_output_preserves_effects_and_failure(invoke, monkeypatch,
 @pytest.mark.parametrize("case", ["grant", "argv"])
 def test_skill_preparation_refusal_never_starts_process(invoke, tmp_path, monkeypatch, case):
     from ouroboros.tools import skill_exec
-    from tests.test_skill_exec import _build_skill, _mark_reviewed_and_enabled
+    from tests._skill_review_shared import _build_script_skill as _build_skill
+    from tests.test_skill_exec import _mark_reviewed_and_enabled
     skills = tmp_path / "skills"
     directory = _build_skill(skills, "hello")
     _mark_reviewed_and_enabled(invoke.ctx.drive_root, directory, "hello")
@@ -479,9 +480,8 @@ def test_tool_enablement_distinguishes_total_refusal_from_partial_effect(invoke,
 
 
 @pytest.mark.parametrize("handler", ["_list_available_tools", "_enable_tools"])
-def test_unbound_discovery_is_unavailable(invoke, monkeypatch, handler):
+def test_unbound_discovery_is_unavailable(invoke, handler):
     from ouroboros.tools import tool_discovery
-    monkeypatch.setattr(tool_discovery, "_registry", None)
     assert invoke(getattr(tool_discovery, handler)).code == "LEGACY_UNAVAILABLE"
 
 

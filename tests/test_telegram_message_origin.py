@@ -463,6 +463,19 @@ def test_file_and_audio_label_keeps_html_on_the_wire(wired, kind, caption):
         assert text == caption and all(part["parse_mode"] == "HTML" for part in spilled)
 
 
+@pytest.mark.parametrize("caption,texts", [("a" * 1024, 0), ("a" * 1025, 1), ("[link](https://example.com/page) " * 60, 0)],
+                         ids=["fits", "one too many", "long only as markup"])
+def test_a_direct_files_caption_is_measured_as_telegram_shows_it(wired, caption, texts):
+    """Without a label too: over 1024 shown characters Telegram refuses the whole message, media included."""
+    w = wired
+    write_task_result(w.data, "direct", "running", _is_direct_chat=True, title="Hello", chat_id=1)
+    w.bus.send_photo(1, b"photo", caption=caption, task_id="direct")
+    assert [method for method, _data in w.calls] == ["sendMessage"] * texts + ["sendPhoto"]
+    said = w.calls[0][1]["text" if texts else "caption"]
+    assert w.transport._telegram_html_to_plain(said) == w.transport._telegram_html_to_plain(
+        w.transport.markdown_to_telegram_html(caption))
+
+
 def test_long_caption_kept_as_ordered_text_before_media(wired):
     w = wired
     child = tasks(w)

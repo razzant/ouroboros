@@ -105,10 +105,14 @@ def test_capture_failure_reports_already_written_file_without_retry(tmp_path, mo
     target = ctx.workspace_root / "out.txt"
     target.write_bytes(b"before\n")
     calls = []
+    from ouroboros import artifacts
+    real = artifacts.copy_artifact_file
     def failed_copy(source, dest, **kwargs):
+        if "previous_versions" in str(dest):  # what the file held is kept first, or nothing is written
+            return real(source, dest, **kwargs)
         calls.append(str(source))
         raise OSError("artifact destination unavailable")
-    monkeypatch.setattr("ouroboros.artifacts.copy_artifact_file", failed_copy)
+    monkeypatch.setattr(artifacts, "copy_artifact_file", failed_copy)
     args = {
         "write_file": {"path": "out.txt", "content": "after\n"},
         "edit_text": {"path": "out.txt", "old_str": "before", "new_str": "after"},
@@ -129,14 +133,13 @@ def test_partial_batch_keeps_successful_file_artifact(tmp_path, monkeypatch, too
     folder = ctx.workspace_root
     for name in ("first.txt", "second.txt"):
         (folder / name).write_text("before\n", encoding="utf-8")
-    from ouroboros.tools import edit_ops, git
-    writer_module = git if tool == "write_file" else edit_ops
-    original = writer_module.write_text
+    from ouroboros.tools import git_repo_edit
+    original = git_repo_edit.write_text_atomic
     def write_once(path, content):
         if Path(path).name == "second.txt":
             raise OSError("second target unavailable")
         return original(path, content)
-    monkeypatch.setattr(writer_module, "write_text", write_once)
+    monkeypatch.setattr(git_repo_edit, "write_text_atomic", write_once)
     args = {
         "write_file": {"files": [{"path": name, "content": "after\n"} for name in ("first.txt", "second.txt")]},
         "apply_patch": {"patch": "*** Update File: first.txt\n-before\n+after\n*** Update File: second.txt\n-before\n+after\n"},

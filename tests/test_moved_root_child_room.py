@@ -3,12 +3,12 @@
 A move binds the moved root alone (``project_placement``): the parent's running row, its worker's scope
 (``ctx.project_id``) and its current attempt keep the room they started in. A child scheduled now reads its
 lineage's nearest binding once, before its drive and inputs are prepared; admission refuses it as never admitted
-if that room changed since, and a parent's legacy basis (a room the queue recaptured) proves no admission for new
-work, nor an absence it recorded once its lineage is bound to a room of that id. A parent gone from RUNNING gives
-its lineage (its root included) and its room (a positive id, or an absence its host attested) from its own record
-alone, never from the request's root. With no binding in that lineage, the room the parent is in (its running
-scope, or a room its record names) is the only one its child is admitted to, none included. Real
-``schedule_subagent`` and supervisor admission on synthetic rooms; nothing launches.
+if that room changed since, and a parent's legacy basis (a room the queue recaptured) proves no admission for
+new work, nor does an absence it recorded. A parent gone from RUNNING gives its lineage (its root included) and
+its room (a positive id, or an absence its host attested) from its own record alone, never from the request's
+root. With no binding in that lineage, the room the parent is in (its running scope, or a room its record names)
+is the only one its child is admitted to, none included. Real ``schedule_subagent`` and supervisor admission on
+synthetic rooms; nothing launches.
 """
 
 from __future__ import annotations
@@ -40,7 +40,7 @@ def _tree(tmp_path, *, bound_to="room-b"):
     return repo, drive
 
 
-def _schedule(monkeypatch, repo, drive, *, scope="", by="parent"):
+def _schedule(monkeypatch, repo, drive, *, scope="", by="parent", lineage=None):
     """``schedule_subagent`` from ``by``'s running worker, whose scope is still ``scope``; returns
     (its answer, the event it emitted or None, the rooms its child drive was prepared for)."""
     from ouroboros.tools import control_scheduling
@@ -53,7 +53,7 @@ def _schedule(monkeypatch, repo, drive, *, scope="", by="parent"):
         return real(root, tid, mode, project_id=project_id)
 
     monkeypatch.setattr(control_scheduling, "prepare_task_drive", spy)
-    metadata = {"root_task_id": "parent"}
+    metadata = {"root_task_id": "parent", **(lineage or {})}
     if by == "kid":
         metadata.update(parent_task_id="parent", delegation_role="subagent")
     ctx = ToolContext(repo_dir=repo, drive_root=drive, task_id=by, current_chat_id=7,
@@ -64,12 +64,16 @@ def _schedule(monkeypatch, repo, drive, *, scope="", by="parent"):
     return answer, (events[0] if events else None), prepared
 
 
-def _admit(drive, event, *, by="parent", running=None):
+def _admit(drive, event, *, by="parent", running=None, stored=None):
+    """Admit ``event`` with its parent ``by`` still running on its row, or gone with only the record ``stored``."""
     from supervisor import events
 
     supervisor = _supervisor(drive)
     lineage = {"parent_task_id": "parent", "root_task_id": "parent"} if by == "kid" else {"root_task_id": "parent"}
-    supervisor.RUNNING.update({by: {"task": {"id": by, **lineage, **(running or {})}}})
+    if stored is None:
+        supervisor.RUNNING.update({by: {"task": {"id": by, **lineage, **(running or {})}}})
+    else:
+        seed_result(drive, by, {"status": "running", "type": "task", **stored})
     events._handle_schedule_task(event, supervisor)
     return supervisor
 
@@ -133,6 +137,78 @@ def test_an_unmoved_lineage_keeps_its_workers_scope(tmp_path, monkeypatch, scope
     assert task.get("_project_admission") == (admitted or None)  # the parent's own admission, unchanged
 
 
+@pytest.mark.parametrize("where", ["running", "stored"])
+@pytest.mark.parametrize("labels", [
+    {"original_task_id": "parent"},
+    {"timeout_retry_from": "parent"},
+    {"original_task_id": "parent", "timeout_retry_from": "parent"},
+    {"original_task_id": "parent", "timeout_retry_from": "other"},
+], ids=["original-only", "timeout-only", "matching-labels", "conflicting-labels"])
+def test_client_retry_labels_do_not_move_a_helper_to_another_project(tmp_path, monkeypatch, where, labels):
+    """An unbound root works in room-a. Its client labels name an unrelated task bound to room-b."""
+    repo, drive = _tree(tmp_path)
+    metadata = {"root_task_id": "caller", "delegation_role": "root", **labels}
+    answer, event, prepared = _schedule(monkeypatch, repo, drive, by="caller", scope="room-a", lineage=metadata)
+    assert event is not None and event["project_id"] == "room-a" and prepared == ["room-a"], answer
+
+    row = {"root_task_id": "caller", "delegation_role": "root", "project_id": "room-a", "metadata": metadata}
+    [task] = _admit(drive, event, by="caller", **{where: row}).PENDING
+    assert task["project_id"] == task["_project_admission"]["project_id"] == "room-a"
+    assert task["_prepared_lineage"] == ["caller"]
+
+
+@pytest.mark.parametrize(("where", "named"), [("running", "previous"), ("stored", "other")],
+                         ids=["running-with-host-labels", "stored-with-client-labels"])
+def test_a_root_retrys_helper_joins_the_room_of_the_attempt_it_repeats(tmp_path, monkeypatch, where, named):
+    """An old automatic retry runs a root again under a new id, and its root is the attempt it repeats. That attempt was
+    moved to room-b while the retry works in room-a: the retry's helper joins room-b through that root, by its running
+    row with the labels its host wrote, and by the record it left with a client's labels, which name a task of room-a.
+    The retry is its helper's only progress ancestor."""
+    repo, drive = _tree(tmp_path, bound_to="")
+    registry.bind_task_to_project(drive, "previous", "room-b", origin=MOVED)
+    registry.bind_task_to_project(drive, "other", "room-a", origin=MOVED)
+    lineage = {"root_task_id": "previous", "delegation_role": "root"}
+    labels = {"original_task_id": named, "timeout_retry_from": named}
+    answer, event, prepared = _schedule(monkeypatch, repo, drive, by="retry", scope="room-a",
+                                        lineage={**lineage, **labels})
+    assert event is not None and event["project_id"] == "room-b" and prepared == ["room-b"], answer
+
+    row = {**lineage, "project_id": "room-a", **(labels if where == "running" else {"metadata": labels})}
+    [task] = _admit(drive, event, by="retry", **{where: row}).PENDING
+    assert task["project_id"] == task["_project_admission"]["project_id"] == "room-b"
+    assert task["_prepared_lineage"] == ["retry", "previous"]
+    assert task["_progress_ancestors"] == ("retry",)
+
+
+def test_only_a_parent_gone_from_running_has_its_saved_task_read_for_a_room(tmp_path, monkeypatch):
+    """A worker knows its own lineage and a running parent's row holds it: preparation and admission find the moved room
+    without the saved task, which may be stale or unreadable. A parent gone from RUNNING gives its lineage from that
+    record alone, read once and strictly."""
+    from types import SimpleNamespace
+
+    from ouroboros.tools.control_scheduling import _child_project
+    from supervisor.events_schedule_task import _admitted_child_project
+
+    repo, drive = _tree(tmp_path)
+    reads = []
+
+    def spy(root, task_id, **options):
+        reads.append((task_id, options))
+        return load_task_result(root, task_id, **options)
+
+    monkeypatch.setattr("ouroboros.task_results.load_task_result", spy)
+    ctx = ToolContext(repo_dir=repo, drive_root=drive, task_id="parent", project_id="room-a",
+                      task_metadata={"root_task_id": "parent"})
+    room, refusal, _acting = _child_project(ctx, ctx.task_metadata, "parent", drive)
+    assert (room, refusal, reads) == ("room-b", "", [])
+
+    row = {"id": "parent", "root_task_id": "parent", "project_id": "room-a"}
+    for running, expected in (({"parent": {"task": row}}, []), ({}, [("parent", {"strict": True})])):
+        room, _basis, refusal, _lineage, _ancestors = _admitted_child_project(
+            {"project_id": "room-b"}, SimpleNamespace(RUNNING=running, DRIVE_ROOT=drive), None, "parent")
+        assert (room, refusal, reads) == ("room-b", None, expected)
+
+
 def test_a_parents_legacy_basis_is_no_admission_for_new_work(tmp_path, monkeypatch):
     """A parent readmitted after the move (a crash retry) runs in the moved room on the basis the queue recaptured."""
     repo, drive = _tree(tmp_path)
@@ -145,18 +221,18 @@ def test_a_parents_legacy_basis_is_no_admission_for_new_work(tmp_path, monkeypat
     assert basis["project_id"] == "room-b" and not basis.get("legacy_basis") and basis is not recaptured
 
 
-@pytest.mark.parametrize("bound", [True, False])
-def test_a_parents_recorded_absence_gives_way_only_to_a_room_its_lineage_is_bound_to(tmp_path, monkeypatch, bound):
-    """An API task started in a scope no room had yet; a room of that id was created since. Placed into it (a binding
-    of its lineage), a new helper gets that room's registered basis while the running parent keeps its own lease;
-    with no binding the same name proves nothing: the helper carries the absence its parent recorded (the queue's
-    final guard then refuses it as a changed room)."""
+@pytest.mark.parametrize(("created", "bound"), [(True, True), (True, False), (False, False)])
+def test_a_parents_recorded_absence_is_no_basis_to_lend(tmp_path, monkeypatch, created, bound):
+    """An API task started in a scope no room had yet. A new helper is new work: it is admitted on what the registry
+    says of that scope now, a room created since included, whether or not its lineage was placed into it. The running
+    parent keeps its own lease. Lent the old absence, the queue's final guard would refuse every helper it asks for."""
     import copy
 
     repo, drive = _tree(tmp_path, bound_to="")
     absent = registry.project_admission_view(drive, "room-n", allow_unregistered=True, frozen=True)
     assert absent["project"] is None
-    registry.create_project(drive, "room-n", name="room-n")
+    if created:
+        registry.create_project(drive, "room-n", name="room-n")
     if bound:
         registry.bind_task_to_project(drive, "parent", "room-n", origin=MOVED)
     lease = copy.deepcopy(absent)
@@ -167,19 +243,19 @@ def test_a_parents_recorded_absence_gives_way_only_to_a_room_its_lineage_is_boun
     [task] = supervisor.PENDING
     basis = task["_project_admission"]
     assert task["project_id"] == basis["project_id"] == "room-n" and not basis.get("legacy_basis")
-    assert (basis["project"] or {}).get("id") == ("room-n" if bound else None)
-    assert basis == (registry.project_admission_view(drive, "room-n", frozen=True) if bound else lease)
+    assert (basis["project"] or {}).get("id") == ("room-n" if created else None)
+    assert basis == registry.project_admission_view(drive, "room-n", allow_unregistered=True, frozen=True)
     assert supervisor.RUNNING["parent"]["task"]["_project_admission"] == lease  # the parent's own lease, intact
 
 
 def test_a_parent_gone_from_running_gives_its_lineage_from_its_own_record(tmp_path):
-    """Its child was still being prepared when the parent's attempt left RUNNING: the retry ids and parent its
-    admission reads (and reads again under Q) come from the parent's own stored record, never from the request."""
+    """The stored parent is a subagent. Neither its retry labels nor the request's root can choose the room."""
     from types import SimpleNamespace
 
     from supervisor.events_schedule_task import _admitted_child_project
 
     _repo, drive = _tree(tmp_path)
+    registry.bind_task_to_project(drive, "kid-1", "room-a", origin=MOVED)
     seed_result(drive, "kid-2", {"status": "running", "type": "task", "delegation_role": "subagent",
                                  "parent_task_id": "parent", "root_task_id": "parent",
                                  "original_task_id": "kid-1", "timeout_retry_from": "kid-1"})
@@ -187,8 +263,8 @@ def test_a_parent_gone_from_running_gives_its_lineage_from_its_own_record(tmp_pa
     project_id, basis, refusal, lineage, ancestors = _admitted_child_project(
         event, SimpleNamespace(RUNNING={}, DRIVE_ROOT=drive), None, "kid-2")
     assert refusal is None and project_id == basis["project_id"] == "room-b"
-    assert lineage == ["kid-2", "kid-1", "kid-1", "parent", "parent"]
-    assert ancestors == ("kid-2", "parent")  # the old physical attempt is a room alias, not a parent
+    assert lineage == ["kid-2", "parent"]  # its parent is also its root
+    assert ancestors == ("kid-2", "parent")
 
 
 @pytest.mark.parametrize(("record", "named", "refused"), [
@@ -229,9 +305,8 @@ def test_a_parent_gone_from_running_names_its_room_by_its_own_record_alone(tmp_p
 @pytest.mark.parametrize("bound", [False, True])
 def test_a_parent_gone_from_running_lends_its_recorded_basis_as_a_running_one_does(tmp_path, recorded, bound):
     """The parent left RUNNING before its child's admission; its stored record keeps the basis it was admitted on.
-    The child inherits that record for the same room exactly as from a running row: an absence it recorded stays
-    the child's unless a binding of its lineage names the room now, a registered basis is lent as it was, and a
-    legacy stamp proves no admission (a fresh read of the room)."""
+    The child inherits that record for the same room exactly as from a running row: a registered basis is lent as it
+    was, while an absence it recorded and a legacy stamp are no basis to lend (a fresh read of the room)."""
     from types import SimpleNamespace
 
     from supervisor.events_schedule_task import _admitted_child_project
@@ -252,21 +327,15 @@ def test_a_parent_gone_from_running_lends_its_recorded_basis_as_a_running_one_do
         {"project_id": room}, SimpleNamespace(RUNNING={}, DRIVE_ROOT=drive), None, "gone")
     assert refusal is None and project_id == basis["project_id"] == room and not basis.get("legacy_basis")
     fresh = registry.project_admission_view(drive, room, frozen=True)
-    lent = recorded == "registered" or recorded == "absent" and not bound
-    assert basis == (own if lent else fresh)
+    assert basis == (own if recorded == "registered" else fresh)
 
 
 def _parent_elsewhere(drive, where, event, room):
     """Admit ``event`` with its parent running in ``room``, or gone from RUNNING with its record naming ``room``."""
-    from supervisor import events
-
     if where == "running":
         admitted = registry.project_admission_view(drive, room, frozen=True) if room else None
         return _admit(drive, event, running={"project_id": room, **({"_project_admission": admitted} if room else {})})
-    seed_result(drive, "parent", {"status": "running", "type": "task", "delegation_role": "root", "project_id": room})
-    supervisor = _supervisor(drive)
-    events._handle_schedule_task(event, supervisor)
-    return supervisor
+    return _admit(drive, event, stored={"delegation_role": "root", "project_id": room})
 
 
 def _refused(drive, supervisor, event):

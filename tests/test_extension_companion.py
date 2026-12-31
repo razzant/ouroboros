@@ -304,7 +304,7 @@ class _FakeCompanionProcess:
 
     def __init__(self, argv):
         self.args, self.pid, self.stdout, self.stderr = list(argv), next(_FAKE_COMPANION_PIDS), None, None
-        self.returncode, self._ended, self.job = None, threading.Event(), None
+        self.returncode, self._ended = None, threading.Event()
 
     def poll(self):
         return self.returncode
@@ -331,17 +331,10 @@ class _FakeSpawns(list):
         return dict(self.demo_settings)
 
 
-class _FakeJob:
-    """A Windows Job Object stand-in: the one fake companion assigned to it, and how often it was closed."""
-
-    def __init__(self):
-        self.member, self.closed = None, 0
-
-
 def _supervise_fake_companions(monkeypatch, drive_root: pathlib.Path):
     """The real supervisor (monitor, restart budget, health writes, stop) over fake processes: a stop ends the fake
-    itself, no OS signal is ever sent, and no synthetic pid reaches the custody ledger or a platform Job: the Windows
-    branch (a native Windows run, whose launcher variable ``tests/conftest.py`` strips) gets a fake Job instead."""
+    itself, no OS signal is ever sent, and no synthetic pid reaches the custody ledger. Nothing holds a fake's tree
+    (``contained_popen`` passes a patched class through), so its own exit is all that settles it."""
     from ouroboros import extension_companion, process_custody
 
     spawned = _FakeSpawns()
@@ -357,39 +350,22 @@ def _supervise_fake_companions(monkeypatch, drive_root: pathlib.Path):
 
     def stopped(proc, *_args, **_kwargs):
         assert isinstance(proc, _FakeCompanionProcess), "a stop reached something other than a fake companion"
-        proc.end(-15)
+        if not proc._ended.is_set():  # a process that ended by itself keeps its own exit code
+            proc.end(-15)
+
+    def forced(pid, **_kwargs):
+        stopped(next(proc for proc in spawned if proc.pid == pid))
 
     def signalled(*_args, **_kwargs):
         raise AssertionError("a fake companion supervisor reached an OS signal")
-
-    def assigned(job, pid):
-        member = next((proc for proc in spawned if proc.pid == pid), None)
-        assert isinstance(job, _FakeJob) and job.member is None and member is not None, (
-            "a Job assignment reached something other than a new fake Job and a fake companion")
-        job.member, member.job = member, job
-        return True
-
-    def job_stopped(job, *_args):
-        assert isinstance(job, _FakeJob), "a Job stop reached something other than a fake Job"
-        if job.member.poll() is None:
-            job.member.end(-15)
-        return ""
-
-    def job_closed(job):
-        assert isinstance(job, _FakeJob), "a Job close reached something other than a fake Job"
-        job.closed += 1
-        return ""
 
     monkeypatch.setattr(extension_companion, "subprocess", types.SimpleNamespace(
         Popen=popen, DEVNULL=subprocess.DEVNULL, PIPE=subprocess.PIPE))
     monkeypatch.setattr(extension_plugin_api, "companion_spawn_env", build_spawn_env)
     for name in ("terminate_process_tree", "kill_process_tree"):
         monkeypatch.setattr(extension_companion, name, stopped)
-    for name in ("request_process_tree_kill", "kill_process_on_port"):
-        monkeypatch.setattr(extension_companion, name, signalled)
-    for name, fake in (("create_kill_on_close_job", _FakeJob), ("assign_pid_to_job", assigned),
-                       ("terminate_job", job_stopped), ("close_job", job_closed)):
-        monkeypatch.setattr(extension_companion, name, fake)
+    monkeypatch.setattr(extension_companion, "kill_pid_tree", forced)
+    monkeypatch.setattr(extension_companion, "request_process_tree_kill", signalled)
     monkeypatch.setattr(process_custody, "record_process", lambda *_args, **_kwargs: None)
     for stamp in ("code_stamp", "fresh_code_stamp"):
         monkeypatch.setattr(extension_health, stamp, lambda: ("test", "test-sha"))
@@ -420,6 +396,11 @@ def _exhaust(supervisor: CompanionSupervisor, key: str, code: int = 7) -> None:
         supervisor._restart_history[key] = [time.monotonic()] * runtime.descriptor.max_restarts
     runtime.process.end(code)
     _until(lambda: key not in supervisor.snapshot(), f"{key}'s monitor never settled its exhaustion")
+
+
+def _await_exit(runtime) -> None:
+    """As a completed stop leaves a process whose death it has not seen: retired, and settled by its monitor."""
+    runtime.retiring, runtime.stop_unconfirmed = "stop requested", True
 
 
 def _running(supervisor: CompanionSupervisor, key: str) -> bool:
@@ -761,6 +742,38 @@ def test_a_failed_replacement_start_keeps_the_exhaustion_its_monitor_observed(
         assert _companion_events(supervisor.data_dir) == [("extension_companion_exhausted", 7, None)]
 
 
+@pytest.mark.parametrize("way", ["in_process", "out_of_process", "recovery"])
+def test_a_refused_port_is_the_whole_sentence_of_the_card_whatever_started_the_companion(tmp_path, monkeypatch, way):
+    """The card shows a failed load's words as they are, and keeps its switch usable when they begin with the port: every
+    way a start can be refused records that sentence alone, without the loader's own words before it."""
+    from ouroboros import extension_process_runner
+    from ouroboros.extension_companion import CompanionRefused
+
+    init_server_process_pid()
+    loaded, repo, drive = _reviewed_companion_skill(tmp_path)
+    supervisor, _spawned = _supervise_fake_companions(monkeypatch, drive)
+    said = "Port 4321 is in use by node (process 812). Close it or ask Ouroboros in chat, then start this skill again."
+
+    def refused(*_args, **_kwargs):
+        raise CompanionRefused(said)
+
+    def load():
+        return extension_loader.reconcile_extension(loaded.name, drive, lambda: {}, repo_path=str(repo))
+
+    try:
+        if way == "recovery":
+            assert load()["live_loaded"]
+            supervisor.stop(loaded.name, "daemon")
+        elif way == "out_of_process":
+            monkeypatch.setattr(extension_process_runner, "extension_requires_process_isolation", lambda *_: True)
+            monkeypatch.setattr(extension_process_runner, "catalog_extension_surfaces", refused)
+        monkeypatch.setattr(supervisor, "start", refused)
+        assert load()["load_error"] == said
+        assert _listed_skill(drive, repo, loaded.name)["load_error"] == said
+    finally:
+        extension_loader.unload_extension(loaded.name)
+
+
 def test_failed_refresh_before_monitor_classifies_exit_keeps_exhaustion(tmp_path, monkeypatch):
     from ouroboros import extension_companion
 
@@ -1068,8 +1081,8 @@ def test_a_later_start_closes_an_older_write_landing_after_its_check_as_of_that_
     """An exhausted runtime's monitor passes its check and holds the record's lock, its write not yet landed, while a
     later start succeeds. That start's own close waits for the record, outside the supervisor's lock, and closes the
     landed failure once, as of its own start, never the old monitor by a later look: the same whether the later
-    process still runs, exited cleanly before its monitor even ran (meanwhile the code the start's own snapshot poll
-    cached makes it missing, without another poll; nothing stays open after), or exited with code 9 that its monitor
+    process still runs, exited cleanly before its monitor even ran (meanwhile the code a snapshot's poll cached makes
+    it missing, without another poll; nothing stays open after), or exited with code 9 that its monitor
     reaped but has not stored (that failure is its own, recorded after and never cleared by its older start). Panic
     meanwhile returns at once, and a close after it records no recovery."""
     from ouroboros import extension_companion
@@ -1120,7 +1133,8 @@ def test_a_later_start_closes_an_older_write_landing_after_its_check_as_of_that_
         newer = spawned[-1]
         with supervisor._lock:
             started = supervisor._runtimes[key].started_utc
-        if later == "clean_exit":  # no monitor yet: the code start's snapshot poll cached is the one fact read
+        if later == "clean_exit":  # no monitor yet: the code this one poll caches is the one fact read
+            supervisor.snapshot()
             assert (newer.polls, newer.returncode, supervisor.companion_ownership("demo", ["bridge"]),
                     supervisor.retained_companions("demo", None), newer.polls) == (1, 0, (["bridge"], {}), {}, 1)
         if later == "panic":
@@ -1586,7 +1600,7 @@ def test_an_exhaustion_whose_health_write_does_not_land_is_written_again(
         if armed.is_set():  # the retry reached the writer, but has yet to acquire the health lock
             armed.clear()
             with supervisor._lock:
-                supervisor._runtimes[f"{loaded.name}:peer"].retiring = "stop requested"
+                _await_exit(supervisor._runtimes[f"{loaded.name}:peer"])
             extension_loader.reconcile_extension(loaded.name, drive_root, lambda: {}, repo_path=str(repo_root))
             latest = extension_health.read_extension_health(drive_root, loaded.name)["last_observed"]
             observed_during_retry.append(latest.get("retained_companions"))
@@ -1781,7 +1795,7 @@ def test_a_retained_sibling_does_not_keep_a_running_companion_s_lost_close(tmp_p
         with supervisor._lock:  # as stop() leaves beta while its death is not observed yet: no current start
             supervisor._last_descriptors.pop(beta, None)
             supervisor._unreplaced.pop(beta, None)
-            supervisor._runtimes[beta].retiring = "stop requested"
+            _await_exit(supervisor._runtimes[beta])
         warning = {"beta": "stop requested"}
         row = listed()
         assert row["retained_companions"] == warning and row["live_reason"] == "retained_unresolved"
@@ -1838,7 +1852,7 @@ def test_a_companion_s_own_health_write_names_the_processes_awaiting_exit_as_see
         with supervisor._lock:
             waiting = supervisor._runtimes[beta_key]
             if beta == "exited":
-                waiting.retiring = "stop requested"
+                _await_exit(waiting)
         real_update = extension_health.update_json_locked
 
         def change_before_write(path, mutator, **kwargs):
@@ -1846,7 +1860,7 @@ def test_a_companion_s_own_health_write_names_the_processes_awaiting_exit_as_see
                 waiting.process.end(0)
             else:
                 with supervisor._lock:
-                    waiting.retiring = "stop requested"
+                    _await_exit(waiting)
             return real_update(path, mutator, **kwargs)
 
         with monkeypatch.context() as patch:
@@ -2966,35 +2980,6 @@ def test_a_grant_still_short_of_its_requests_keeps_the_switch_and_this_folder_s_
         _end_fake_companions(supervisor, spawned, loaded.name)
 
 
-def test_a_windows_start_under_the_fake_companion_harness_reaches_only_its_fake_jobs(
-    tmp_path: pathlib.Path, monkeypatch,
-) -> None:
-    """The Windows shape, simulated: ``IS_WINDOWS`` on and no launcher, as ``tests/conftest.py`` leaves a native
-    Windows run. Each start the harness serves gets its own fake Job holding exactly that start's synthetic pid, a stop
-    ends the companion through that Job, and each death closes it once: no platform Job call sees a synthetic pid."""
-    from ouroboros import extension_companion
-
-    init_server_process_pid()
-    monkeypatch.delenv("OUROBOROS_MANAGED_BY_LAUNCHER", raising=False)
-    monkeypatch.setattr(extension_companion, "IS_WINDOWS", True)
-    loaded, repo_root, drive_root = _reviewed_companion_skill(tmp_path)
-    supervisor, spawned = _supervise_fake_companions(monkeypatch, drive_root)
-    key = f"{loaded.name}:daemon"
-    try:
-        assert extension_loader.load_extension(
-            loaded, lambda: {}, drive_root=drive_root, skills=[loaded], repo_path=str(repo_root),
-        ) is None
-        _exhaust(supervisor, key)
-        recovered = extension_loader.reconcile_extension(loaded.name, drive_root, lambda: {}, repo_path=str(repo_root))
-        assert recovered["companions"]["action"] == "started_missing" and _running(supervisor, key)
-        extension_loader.unload_extension(loaded.name)  # the running companion's stop goes through its Job
-        _until(lambda: all(process.job.closed for process in spawned), "a dead companion's Job was never closed")
-        assert [(process.job.member is process, process.returncode, process.job.closed) for process in spawned] == [
-            (True, 7, 1), (True, -15, 1)]
-    finally:
-        _end_fake_companions(supervisor, spawned, loaded.name)
-
-
 def test_publish_out_of_process_registration_host_spawns_declared_name(tmp_path: pathlib.Path, monkeypatch) -> None:
     """Out-of-process catalog -> host spawns the manifest-declared companion; an
     undeclared cataloged name is rejected at the host trust boundary, and an
@@ -3014,7 +2999,6 @@ def test_publish_out_of_process_registration_host_spawns_declared_name(tmp_path:
                 state_dir=state_dir,
                 settings_reader=lambda: {},
                 granted_keys=[],
-                dependency_site_dirs_enabled=False,
             )
         with pytest.raises(ExtensionRegistrationError, match="escaped manifest"):
             extension_loader._publish_out_of_process_registration(
@@ -3023,7 +3007,6 @@ def test_publish_out_of_process_registration_host_spawns_declared_name(tmp_path:
                 state_dir=state_dir,
                 settings_reader=lambda: {},
                 granted_keys=[],
-                dependency_site_dirs_enabled=False,
                 current_hash=loaded.content_hash,
             )
         assert fake.started == []
@@ -3038,7 +3021,6 @@ def test_publish_out_of_process_registration_host_spawns_declared_name(tmp_path:
             state_dir=state_dir,
             settings_reader=lambda: {},
             granted_keys=[],
-            dependency_site_dirs_enabled=False,
             current_hash=loaded.content_hash,
             repo_path=str(repo_root),
         )
@@ -3076,7 +3058,6 @@ def test_recovery_publication_requires_a_pre_existing_live_bundle(tmp_path: path
                 state_dir=state_dir,
                 settings_reader=lambda: {},
                 granted_keys=[],
-                dependency_site_dirs_enabled=False,
                 expected_generation="0" * 32,
             )
         assert fake.started == []
@@ -3776,12 +3757,10 @@ def test_windows_companion_start_does_not_request_console_process_group(tmp_path
             return 0
 
     monkeypatch.setattr("ouroboros.extension_companion.IS_WINDOWS", True)
-    monkeypatch.setattr("ouroboros.extension_companion.create_kill_on_close_job", lambda: object())
-    monkeypatch.setattr("ouroboros.extension_companion.assign_pid_to_job", lambda _job, _pid: True)
-    monkeypatch.setattr("ouroboros.extension_companion.close_job", lambda _job: None)
 
     def fake_popen(command, **kwargs):
-        captured.update(kwargs)
+        if command[0] != "ps":  # the custody record asks ps about the pid, in this process's own environment
+            captured.update(kwargs)
         return FakeProcess()
 
     monkeypatch.setattr("ouroboros.extension_companion.subprocess.Popen", fake_popen)
@@ -4290,9 +4269,9 @@ def _utf16(path) -> int:
 
 def test_companion_starts_from_a_deep_staged_import_directory(tmp_path_factory, monkeypatch):
     """Where the two-digest leaf would put the working directory past MAX_PATH while every path the launch reads
-    fits, the real companion imports its neighbour and reads a cwd-relative file, then says READY through that
-    runtime's own pipe without a restart (the printer's pid is not compared: a Windows venv launcher runs the script
-    in a child); unload stops it and releases the tree."""
+    fits, the real companion imports its neighbour and reads a cwd-relative file, then says READY (into a file that
+    stands for the null device here) without a restart (the printer's pid is not compared: a Windows venv launcher
+    runs the script in a child); unload stops it."""
     import os
     import uuid
 
@@ -4314,7 +4293,9 @@ def test_companion_starts_from_a_deep_staged_import_directory(tmp_path_factory, 
     base = root / ("d" * (depth - below - _utf16(root) - 1))
     base.mkdir()
     nonce = uuid.uuid4().hex
-    supervisor = None
+    supervisor, heard = None, (root / "heard").open("w+b")
+    monkeypatch.setattr("ouroboros.extension_companion.subprocess",
+                        types.SimpleNamespace(Popen=subprocess.Popen, DEVNULL=heard))
     try:
         _, supervisor, _, _, loaded = _refreshable_skill(base, monkeypatch, "synthetic", payload={
             "scripts/daemon.py": _DEEP_DAEMON, "scripts/near.py": f"VALUE = 'near:{nonce}'\n",
@@ -4324,11 +4305,11 @@ def test_companion_starts_from_a_deep_staged_import_directory(tmp_path_factory, 
         assert cwd == staged_cwd(base, extension_loader.extension_import_identity(loaded)) and _utf16(cwd) == depth
         assert max(_utf16(cwd.joinpath(*parts)) for parts in reads) < _MAX_PATH < _utf16(cwd) + earlier
         deadline = time.monotonic() + 60
-        while b"\n" not in runtime.stdout and runtime.process.poll() is None and time.monotonic() < deadline:
+        while b"\n" not in (out := (root / "heard").read_bytes()) and runtime.process.poll() is None:
+            assert time.monotonic() < deadline, out[:512]
             time.sleep(0.05)
-        out = bytes(runtime.stdout)  # the supervisor's drainer owns the pipe
         line = out.split(b"\n", 1)[0]
-        assert b"\n" in out and line.startswith(b"READY "), (out[:512], bytes(runtime.stderr))
+        assert b"\n" in out and line.startswith(b"READY "), out[:512]
         ready = json.loads(line[len(b"READY "):])
         assert (ready["near"][0], ready["resource"]) == (f"near:{nonce}", f"resource:{nonce}")
         assert os.path.samefile(ready["cwd"], cwd) and _utf16(ready["cwd"]) == depth
@@ -4337,11 +4318,11 @@ def test_companion_starts_from_a_deep_staged_import_directory(tmp_path_factory, 
         assert runtime.process.poll() is None and not supervisor._restart_history
         extension_loader.unload_extension("tgdemo")
         assert runtime.process.poll() is not None and supervisor.snapshot() == {}
-        assert not (cwd.parent / "owners" / str(os.getpid())).exists()
     finally:
         extension_loader.unload_extension("tgdemo")
         if supervisor is not None:
             supervisor.stop_all(timeout_sec=1)
+        heard.close()
 
 
 def test_plugin_api_refresh_applies_a_saved_token_through_the_same_api_and_controls_win(tmp_path, monkeypatch):

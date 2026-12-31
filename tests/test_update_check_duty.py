@@ -97,7 +97,6 @@ def _build_managed_repo(monkeypatch, tmp_path, *, channel="development", initial
     monkeypatch.setattr(config, "DATA_DIR", data)
     monkeypatch.setattr("ouroboros.server_process.server_source_baseline", lambda: _git(local, "rev-parse", "HEAD"))
     monkeypatch.setattr(llm.LLMClient, "chat", _no("probe must never call a model"))
-    monkeypatch.setattr(llm.LLMClient, "chat_async", _no("probe must never call a model"))
     monkeypatch.setattr(ul, "request_description", _no("probe must never request a description"))
     monkeypatch.setattr(update_qualification, "_get_json", _no("probe must never hit GitHub HTTP"))
     monkeypatch.setattr(deployment_policy, "body_replacement_refusal", lambda: "")
@@ -174,7 +173,8 @@ def test_cadence_default_and_serving_lifespan_wiring(monkeypatch):
             pass
 
     monkeypatch.setattr(server_boot.threading, "Thread", FakeThread)
-    monkeypatch.setattr("ouroboros.execution_domain.measure_generation_identity", lambda: None)
+    said = []
+    monkeypatch.setattr("ouroboros.execution_domain.say_what_panic_leaves", lambda: said.append("panic"))
     monkeypatch.setattr("ouroboros.desktop_autostart.follow_moved_app", lambda: None)
     monkeypatch.setattr("ouroboros.provider_models.configured_kinds", lambda _s: set())
     stop, r1, r2, r3 = (threading.Event() for _ in range(4))
@@ -182,6 +182,7 @@ def test_cadence_default_and_serving_lifespan_wiring(monkeypatch):
         {}, local_model=False, boot_managed_update=lambda: None, warm_daemon=False,
         update_check=(stop, r1, r2, r3),
     )
+    assert said == ["panic"], "every start says what a Panic would leave running"
     duty = [t for t in started if t.name == "update-check"]
     assert len(duty) == 1 and duty[0].daemon is True
     assert duty[0].target is server_boot.update_check_cadence

@@ -315,9 +315,178 @@ def test_overload_stops_bounded_allocator_with_largest_member(tmp_path, owned, s
     assert "overload_stop: machine under its reserve" in diagnostic
     assert f"largest pid={child[0]}" in diagnostic
     assert "tree_rss=" in diagnostic and "floor=67108864" in diagnostic
+    assert container.peak_rss_bytes > 67108864  # the largest sample stays with the container
     assert container.reap() == diagnostic, "repeated cleanup must not erase an overload stop"
+    # The whole tree is proven gone, so the stop is all this answer says and nothing holds the run's folder.
+    assert container.unproven == "" and str(container.overload_stop) == diagnostic
     _until(lambda: not _live(child))  # Windows ends Job members asynchronously
     assert _live(sentinel)
+
+
+@pytest.mark.parametrize("short,trouble,left", [
+    (True, "", ""),
+    (True, "scan", "pid 7 is still alive"),
+    (True, "signal", "tree stop unconfirmed: no signal; contained tree stop unconfirmed: no signal; "
+                     "pid 7 is still alive"),
+    (True, "guardian", "the guardian did not answer"),
+    (True, "join", "overload watch stop unconfirmed: no join"),
+    (False, "join", "overload watch stop unconfirmed: no join"),  # a watch that failed is no memory stop
+    (True, "job", "TerminateJobObject failed"),  # Windows: only the watch's own stop failed, while it was being joined
+])
+def test_a_memory_stop_and_what_was_not_proven_gone_are_two_answers(monkeypatch, short, trouble, left):
+    from ouroboros import host_memory, process_overload
+
+    gib, job_errors = 1024 ** 3, ["TerminateJobObject failed"]
+    container = ProcessContainer(overload=True)  # it spawned nothing: what its teardown meets is injected
+    watch = container._watch = process_overload.OverloadWatch(container)
+    join, sampling = watch.stop, threading.Event()
+
+    def sample(_container, detached=None):
+        sampling.set()
+        watch._done.wait()  # decided only once ``reap`` is joining the watch
+        return [process_overload.MemberMemory(7, watch.floor_bytes + 1, "runaway")]
+
+    def refuse(words):
+        raise RuntimeError(words)
+
+    monkeypatch.setattr(process_overload, "token_members", lambda _container: set())
+    monkeypatch.setattr(process_overload, "member_memory", sample)
+    monkeypatch.setattr(host_memory, "physical_memory",
+                        lambda: host_memory.MemorySnapshot(16 * gib, (1 if short else 8) * gib))
+    if trouble == "job":
+        monkeypatch.setattr(pl, "IS_WINDOWS", True)
+        monkeypatch.setattr(pl, "job_members_running", lambda _job, _held: False)
+        monkeypatch.setattr(pl, "release_job_members", lambda _held: None)
+        monkeypatch.setattr(pl, "terminate_job", lambda _job: job_errors.pop() if job_errors else "")
+        monkeypatch.setattr(pl, "close_job", lambda _job: "")
+        container._job = 1
+    else:
+        monkeypatch.setattr(pl, "IS_WINDOWS", False)
+        container.stop_tree = lambda **_kw: refuse("no signal") if trouble == "signal" else None
+        container._reap = lambda: "pid 7 is still alive" if trouble in {"scan", "signal"} else ""
+    if trouble == "guardian":
+        container._lifeline = SimpleNamespace(finish=lambda released: "the guardian did not answer" if released else "")
+    elif trouble == "join":
+        watch.stop = lambda: join() or refuse("no join")
+    try:
+        watch.start()
+        assert sampling.wait(60), "the watch took no sample"  # a reap that comes before the first one ends it without any
+        answer, stop = container.reap(), container.overload_stop
+    finally:
+        join()  # whatever failed above, the watch's thread ends here
+
+    assert container.unproven == left and (stop is not None) is short
+    assert answer == container.reap() == "; ".join(filter(None, (str(stop or ""), left)))
+    assert container.peak_rss_bytes == watch.floor_bytes + 1
+    if short:
+        assert (stop.tree_bytes, stop.available_bytes, stop.largest.pid) == (watch.floor_bytes + 1, gib, 7)
+
+
+@pytest.mark.parametrize("case", [
+    "settled", "timeout", "late-wake", "late-poll", "unreadable-before", "unreadable-after", "raised", "poll-and-close",
+    "no-job", "no-hold", "ordinary",
+])
+def test_memory_stop_awaits_the_windows_job_handles_taken_before_termination(monkeypatch, case):
+    from ouroboros import host_memory, process_containment, process_overload
+
+    container = ProcessContainer(overload=True)
+    watch = container._watch = process_overload.OverloadWatch(container)
+    container._job = None if case == "no-job" else object()
+    events, member = [], object()
+    elapsed, deadline = 0.0, 0.075
+
+    def sample(*args):
+        watch._done.set()  # one sample, even if the watch fails to stop the tree
+        return [process_overload.MemberMemory(7, watch.floor_bytes + 1, "runaway")]
+
+    def sleep(seconds):
+        nonlocal elapsed
+        if not 0 < seconds <= deadline - elapsed:
+            pytest.fail("the Job wait exceeded the reap deadline or stopped advancing")
+        elapsed = deadline + 0.01 if case == "late-wake" else elapsed + seconds
+
+    def read(job, held):
+        nonlocal elapsed
+        if not events:
+            events.append("hold")
+            held[7] = member
+            if case == "raised":
+                raise OSError("query failed")
+            return None if case == "unreadable-before" else True
+        # The list emptied on termination. Only the handle still sees the exiting process.
+        events.append("poll")
+        if case == "unreadable-after":
+            return None
+        if case == "poll-and-close":
+            raise OSError("poll failed")
+        if case == "late-poll" and elapsed:
+            elapsed = deadline + 0.01  # exit was seen only after the poll crossed the deadline
+        return held.get(7) is member and (case == "timeout" or not elapsed)
+
+    monkeypatch.setattr(pl, "IS_WINDOWS", True)
+    monkeypatch.setattr(pl, "force_kill_pid", lambda pid: pytest.fail("a Job member was signalled by PID"))
+    monkeypatch.setattr(pl, "job_members_running", read)
+    monkeypatch.setattr(pl, "terminate_job", lambda job: events.append("terminate") or "")
+    monkeypatch.setattr(pl, "release_job_members", lambda held: events.append(("release", held.pop(7))))
+    close_error = "close failed" if case == "poll-and-close" else ""
+    monkeypatch.setattr(pl, "close_job", lambda job: events.append("close") or close_error)
+    monkeypatch.setattr(process_containment, "time", SimpleNamespace(monotonic=lambda: elapsed, sleep=sleep))
+    monkeypatch.setattr(process_containment, "_REAP_DEADLINE_SEC", deadline)
+    monkeypatch.setattr(host_memory, "physical_memory", lambda: host_memory.MemorySnapshot(16 << 30, 1 << 30))
+    monkeypatch.setattr(process_overload, "member_memory", sample)
+    if case == "no-hold":
+        container.stop_tree = lambda **_kw: None  # the watch recorded pressure but lost its first observation
+    if case != "ordinary":
+        watch._run()
+    answer, stop = container.reap(), container.overload_stop
+    assert container.reap() == answer == "; ".join(filter(None, (str(stop or ""), container.unproven)))
+    assert (stop is None) == (case == "ordinary")
+    assert bool(container.unproven) == (case not in {"settled", "ordinary"}), answer
+    if case in {"ordinary", "no-hold"}:
+        assert set(events) == {"terminate", "close"}
+    elif case == "no-job":
+        assert not events
+    else:
+        assert events[:2] == ["hold", "terminate"] and events[-2:] == [("release", member), "close"]
+        if case == "settled":
+            assert elapsed > 0 and events.count("poll") >= 2
+        if case == "timeout":
+            assert elapsed == deadline
+        if case in {"late-wake", "late-poll"}:
+            assert elapsed > deadline and events.count("poll") == (1 if case == "late-wake" else 2)
+        if case == "unreadable-after":
+            assert elapsed == 0 and events.count("poll") == 1
+        if case == "raised":
+            assert "query failed" in answer
+        if case == "poll-and-close":
+            assert "poll failed" in answer and "close failed" in answer
+
+
+@pytest.mark.parametrize("fault", ["watch", "owner", "no-token", "no-table"])
+def test_only_a_confirmed_posix_reap_resolves_a_memory_stop_error(monkeypatch, caplog, fault):
+    from ouroboros import process_containment, process_lifeline, process_overload
+
+    container = ProcessContainer(overload=True)
+    stop = process_overload.OverloadStop("pressure", 9, 6, 1, 2, process_overload.MemberMemory(7, 9, "runaway"))
+    container._watch = SimpleNamespace(stopped=stop, peak_bytes=9,
+                                       stop=lambda: "" if fault == "owner" else "watch failed")
+
+    def request(*args):
+        if fault == "owner":
+            raise RuntimeError("owner failed")
+
+    monkeypatch.setattr(pl, "IS_WINDOWS", False)
+    monkeypatch.setattr(process_lifeline, "kill_attributed_tree", request)
+    monkeypatch.setattr(process_containment, "pids_with_env_marker", lambda *_: None if fault == "no-table" else [])
+    monkeypatch.setattr(process_containment, "_REAP_SETTLE_SEC", 0)
+    if fault == "no-token":
+        container._token = ""
+    answer = container.reap()
+    assert answer == container.reap() and str(stop) in answer
+    if fault in {"watch", "owner"}:
+        assert container.unproven == "" and f"{fault} failed" in caplog.text
+    else:
+        assert "watch failed" in container.unproven and container.unproven in answer
 
 
 @pytest.mark.parametrize("unreadable", ["sampler", "memory"])

@@ -57,7 +57,7 @@ def test_only_this_starts_own_output_is_shown_never_an_earlier_starts(tmp_path):
 @pytest.mark.parametrize("recycled", [False, True], ids=["first-child-exits", "successor-fails-before-spawn"])
 def test_the_page_reports_only_the_generation_it_names(native_guard, tmp_path, monkeypatch, recycled):
     """The real lifecycle loop and ``start_agent`` over a fake child. A first child that exits before serving keeps
-    its exit code and its own output. A healthy child recycled (the first-run settings recycle) whose successor's
+    its exit code and its own output. A healthy child that restarted (exit 42) whose successor's
     preparation fails before its spawn leaves no output and no exit code: the healthy generation's lines are never
     attributed to a start that never ran."""
     import launcher
@@ -70,14 +70,15 @@ def test_the_page_reports_only_the_generation_it_names(native_guard, tmp_path, m
 
     class Child:
         pid = 4242
-        returncode = 0 if recycled else 3
+        returncode = 42 if recycled else 3
 
         def __init__(self):
             self.stdout = io.BytesIO(b"generation 1: serving\n" if recycled else
                                      b"Traceback (most recent call last):\nModuleNotFoundError: No module named 'x'\n")
 
-        def wait(self):  # the owner's recycle of a serving child, or a child that died before serving
-            (launcher._agent_restart_requested if recycled else launcher._shutdown_event).set()
+        def wait(self):  # a serving child's own restart, or a child that died before serving
+            if not recycled:
+                launcher._shutdown_event.set()
             return self.returncode
 
     def load_settings():
@@ -88,8 +89,9 @@ def test_the_page_reports_only_the_generation_it_names(native_guard, tmp_path, m
     for name, value in {
         "IS_WINDOWS": False, "DATA_DIR": tmp_path, "REPO_DIR": repo, "EMBEDDED_PYTHON": sys.executable,
         "_shutdown_event": threading.Event(), "_agent_exit_before_ready": threading.Event(),
-        "_agent_restart_requested": threading.Event(), "_agent_proc": None, "_agent_start": None,
-        "_start_output": None, "_generation_port": None, "_external_host_result": {},
+        "sync_existing_repo_from_bundle": lambda *a: None, "_bootstrap_context": lambda: None,
+        "install_deps": lambda *a: True, "launcher_sources_changed": lambda *a, **kw: False, "_agent_proc": None, "_agent_start": None,
+        "_start_output": None, "_generation_at": None, "_external_host_result": {},
         "_pre_generation_cleanup": lambda: [], "automatic_launch_allowed": lambda *a: True,
         "_clear_port_file": lambda: True, "update_external_host": lambda *a: {},
         "_shell_facts": lambda: {"bundle_version": ""}, "_load_settings": load_settings,

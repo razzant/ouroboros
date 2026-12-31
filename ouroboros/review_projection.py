@@ -1,13 +1,9 @@
-"""Panel identity and the compact, redacted projection of a review run.
+"""Compact, redacted projections of review runs and review-ledger records.
 
-Owns the outward-facing view of a completed panel: transport-failure
-classification, redaction of model-authored reason text, the per-actor and
-per-panel projections that task results and the UI consume (review-ledger
-records included), the enforcement impact label, the panel-identity hash over
-the actor rows, and the tolerant readers of task-acceptance records written
-before the result review replaced that machine. Extracted from
-ouroboros/review_substrate.py (v7 D06 split, re-cut on the v7next tip);
-review_substrate.py re-exports every name.
+Builds the per-actor and per-panel views that task results and the UI read:
+transport-failure class, redacted reasons, historical enforcement labels, and
+the panel identity hashed from actor rows. Also reads task-acceptance records
+older than result review. review_substrate.py re-exports selected names.
 """
 
 from __future__ import annotations
@@ -20,7 +16,7 @@ from dataclasses import asdict
 from datetime import datetime
 from typing import Any, Dict, List, TYPE_CHECKING
 
-from ouroboros.review_execution_projection import ledger_seat_executions, ledger_seat_for_read, ledger_seat_model, plan_ledger_quorum, plan_panel_availability, plan_saved_tally, saved_compact_actor
+from ouroboros.review_execution_projection import ledger_seat_executions, ledger_seat_for_read, ledger_seat_model, plan_ledger_quorum, plan_panel_availability, plan_saved_tally, saved_compact_actor, seat_marks
 from ouroboros.review_records import review_slot_awaiting, review_slot_unresolved
 
 # A slot released at the dispatch barrier has no transport or parse event:
@@ -356,7 +352,8 @@ def _ledger_seat_actor(seat: Dict[str, Any], record: Dict[str, Any]) -> Dict[str
         findings += listed
         counted[part] = {"status": str(answer.get("status") or ""), "verdict": str(answer.get("verdict") or ""),
                          "findings": len(listed), "critical": int(answer.get("critical") or 0),
-                         "coverage": str(answer.get("coverage") or "")}
+                         "coverage": str(answer.get("coverage") or ""),
+                         **({"uncounted": len(lost)} if (lost := answer.get("discarded")) else {})}
     contributes = status in _LEDGER_PARSE and not seat.get("additional")
     ref = next((item.get("ref") for item in seat.get("source_refs") or []
                 if isinstance(item, dict) and item.get("role") == "observability_response"), None)
@@ -377,7 +374,7 @@ def _ledger_seat_actor(seat: Dict[str, Any], record: Dict[str, Any]) -> Dict[str
                                 if status not in _LEDGER_PARSE else ""),
         "executions": executions,
     }
-    actor.update({key: _sub().redact_projection(seat[key]).value for key in _sub().TYPED_FAILURE_FACT_KEYS if seat.get(key) not in (None, "")})
+    actor.update(seat_marks(seat) | {key: _sub().redact_projection(seat[key]).value for key in _sub().TYPED_FAILURE_FACT_KEYS if seat.get(key) not in (None, "")})
     # The browser gets a selector, never a filesystem path. The source door
     # re-reads the owning record/seat and verifies the exact saved source.
     actor["sources"] = [
@@ -406,19 +403,22 @@ def seat_verdicts(record: Dict[str, Any]) -> List[Dict[str, Any]]:
     ``verdict`` is the record's own word for the seat (``verdict.per_row``: PASS, FAIL, ``pending``,
     ``unanswered``, ``NOT_DISPATCHED``), never reduced again here; ``critical`` counts the criticals of the parts
     the seat was asked; ``model`` is the observed one, "" while execution is unknown, beside the requested one
-    (``_ledger_seat_actor``, the card's own adapter). An added adviser is marked: heard, never counted. A seat whose
+    (``_ledger_seat_actor``, the card's own adapter). An added adviser is marked: heard, never counted. What a reader is
+    told beside a verdict rides too (``seat_marks``). A seat whose
     host preparation failed carries its bare ``service_gap`` beside its verdict, never as one."""
     from ouroboros.helper_receipt import service_gap_fact
 
     per_row = (record.get("verdict") or {}).get("per_row") or {}
     rows = []
     for seat in record.get("rows") or []:
+        if not isinstance(seat, dict):
+            continue
         actor = _ledger_seat_actor(seat, record)
         rows.append({"seat_id": actor["slot_id"], "model": actor["observed_model"],
                      "requested_model": actor["requested_model"],
                      "verdict": str(per_row.get(actor["slot_id"]) or actor["semantic_verdict"]),
                      "critical": sum(answer["critical"] for answer in actor["answers"].values()),
-                     **({"additional": True} if seat.get("additional") else {}), **service_gap_fact(seat)})
+                     **({"additional": True} if seat.get("additional") else {}), **seat_marks(seat), **service_gap_fact(seat)})
     return rows
 
 
@@ -597,17 +597,17 @@ def ledger_record_panel(record: Dict[str, Any]) -> Dict[str, Any]:
 def task_ledger_records(task: Dict[str, Any], drive_root: Any) -> tuple:
     """This task's own newest review-ledger records, oldest first, each read whole (an
     index row lacks the panel and the answers a card prints), and whether older ones
-    exist: ``0``, ``"1+"`` or ``"unknown"`` (an archived segment may hold some), as
-    ``## Review records`` says it. The ledger lives on the canonical data root."""
+    exist: ``0``, ``"1+"`` or ``"unknown"`` (a part of the index did not read). The archive
+    is read too: the index rotates while a work goes on. The ledger lives on the canonical data root."""
     task_id, root = str(task.get("id") or ""), task.get("budget_drive_root") or drive_root
     if not task_id or not root:
         return [], 0
     try:
-        from ouroboros import review_ledger as ledger
-
-        rows, next_offset = ledger.task_record_page(root, task_id, limit=LEDGER_RECORD_PANELS, hot_only=True)
-        records = _read_record_rows(root, rows)
-        more = "1+" if next_offset is not None else ("unknown" if ledger.archived_segments_exist(root) else 0)
+        rows, unread = _task_index(root, task_id)
+        if unread and not rows:
+            return [review_record_gap("", "index_unavailable")], "unknown"
+        records = _read_record_rows(root, rows[:LEDGER_RECORD_PANELS])
+        more = "1+" if len(rows) > LEDGER_RECORD_PANELS else "unknown" if unread else 0
     except Exception:
         logging.getLogger(__name__).debug("Review ledger records unavailable for task %s", task_id, exc_info=True)
         return [review_record_gap("", "index_unavailable")], "unknown"
@@ -683,6 +683,15 @@ def current_ledger_panels(projection: Any, drive_root: Any, task_id: str) -> Any
     return {**projection, "panels": panels}
 
 
+def _task_index(root: Any, task_id: str) -> tuple:
+    """``(rows, unread)`` of this exact task in the whole review index, newest first (the delivery's own reader), and
+    which part of the index did not read. A damaged line names nobody and makes no part unread."""
+    from ouroboros.review_history import DAMAGED_ROWS, task_rows
+
+    rows, gaps = task_rows(root, task_id)
+    return rows, gaps - DAMAGED_ROWS
+
+
 def _read_record_rows(root: Any, rows: list) -> list:
     from ouroboros import review_ledger as ledger
 
@@ -698,11 +707,14 @@ def _read_record_rows(root: Any, rows: list) -> list:
 
 
 def task_review_history(root: Any, task_id: str, *, offset: int, limit: int) -> dict:
-    """Explicit archived history read; local gaps never hide the neighboring records."""
-    from ouroboros import review_ledger as ledger
-
-    rows, next_offset = ledger.task_record_page(root, task_id, offset=offset, limit=limit)
-    projection = compact_review_projection([], records=list(reversed(_read_record_rows(root, rows))))
+    """Explicit archived history read. A record that does not read hides none of its neighbors; an index that did not
+    read whole is refused."""
+    rows, unread = _task_index(root, task_id)
+    if unread:  # what it hides would pass for the end of the history
+        raise OSError(f"the review index was read in part: {', '.join(sorted(unread))}")
+    end = offset + limit
+    next_offset = end if len(rows) > end else None
+    projection = compact_review_projection([], records=list(reversed(_read_record_rows(root, rows[offset:end]))))
     projection["review_records_omitted"] = "1+" if next_offset is not None else 0
     return {"task_id": task_id, "review_projection": projection, "next_offset": next_offset}
 

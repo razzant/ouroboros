@@ -3,8 +3,6 @@
 A1: the ctx calling-convention is decided on the RAW handler (the runtime wrapper
 is (*args, **kwargs), so inspecting it always forces a ctx-first call → TypeError
 for keyword-only / zero-arg handlers like unix_computer_use wait/capabilities).
-(A2's proposed _execution_lock skip-for-no-deps was withdrawn: it reopened the
-cross-skill dependency-leak the lock guards — see test_extension_isolated_deps.)
 """
 
 from __future__ import annotations

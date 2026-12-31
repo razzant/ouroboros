@@ -282,7 +282,7 @@ class GeminiSession(JsonSession):
         now = time.monotonic()
         for key, (expiry, _) in tuple(RESUMPTIONS.items()):
             if expiry <= now:
-                del RESUMPTIONS[key]
+                RESUMPTIONS.pop(key, None)  # another call may have dropped it since this look
         self.resume_requested = bool(self.resume_handle)
         if self.resume_requested and (saved := RESUMPTIONS.pop((self.selected.model, self.resume_handle), None)):
             for name, value in saved[1].items():
@@ -836,7 +836,7 @@ def register(api):
         if not isinstance(key, str) or not key.strip():
             raise RealtimeSetupError('credential', 'Gemini Live requires a granted GEMINI_API_KEY')
         from ouroboros.realtime_session import connect_provider
-        async with connect_provider(ENDPOINT, headers={'x-goog-api-key': key}) as ws:
+        async with connect_provider(ENDPOINT, headers={'x-goog-api-key': key.strip()}) as ws:
             yield ws
 
     def session(selected, options, *, observe, connect=None):

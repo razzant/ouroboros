@@ -129,17 +129,22 @@ def test_cold_editor_can_panic_or_exit_during_a_blocked_health_exchange(tmp_path
     other.assert_not_called()
 
 
-def test_terminal_near_misses_are_not_panic_commands():
+def test_the_terminal_reads_panic_as_a_whole_word_and_sends_no_lookalike():
     async def check():
-        gateway = SimpleNamespace(panic=AsyncMock())
+        gateway = SimpleNamespace(panic=AsyncMock(return_value=True))
         with create_pipe_input() as keys, create_app_session(input=keys, output=DummyOutput()):
             session = Session(gateway, "")
-            # Block lookalikes locally: forwarding them as chat could hit the server's prefix match.
-            for text in ("/panicnow", "/panic later", "/panic now please", "/panic\nnow"):
+            # An older core behind --url takes any word that begins with /panic as Panic: such words stay here.
+            for text in ("/panicnow", "/panic-report.txt", "/panic/reports"):
                 assert session.special(text)
                 assert session.panic_task is None
             assert not session.special("Explain /panic now")
             gateway.panic.assert_not_called()
+            for text in ("/panic later", "/panic now please", "/panic\nnow", "/panic!"):
+                session = Session(gateway, "")
+                assert session.special(text)
+                await session.panic_task
+            assert gateway.panic.await_count == 4
 
     asyncio.run(check())
 

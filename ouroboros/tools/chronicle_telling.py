@@ -9,10 +9,12 @@ into an exact set before the publication lock, in this order:
 2. *The read floor, for every author* (``memory_coverage.sort_rows``, ``knows``, over ``memory_reading``'s record):
    a row or record is taken when its author was shown it whole or read it; the author's own work's rows and the
    opening that work was delivered are its own; a finished work's task rows and established replies are taken
-   through that work's gist when the gist was carried whole, and are recorded as such (``over.through_gist``),
-   never as rows read. A delegated author takes no row of running work. What is not taken is left where it stood
-   and named with its exact reader (``over.left``); only when nothing at all is taken is the write refused.
-3. *Publication* (``ChronicleStore.publish_telling``): quotes verified as a page's are, each covered task stamped
+   through that work's gist when the gist was carried whole, and the host's facts of a finished work, nobody's words, with its end;
+   both are recorded as such (``over.through_gist``), never as rows read. A delegated author takes no row of running
+   work. What is not taken is left where it stood and named with its exact reader (``over.left``); only when nothing at all is taken is the write refused.
+3. *My human's words* (``memory_coverage.owner_words``): a telling over them alone stands beside them. ``told`` without
+   ``over`` is the later act: it closes what it names in every room where that stands, and its scope is its home's.
+4. *Publication* (``ChronicleStore.publish_telling``): quotes verified as a page's are, each covered task stamped
    with the host's recorded outcome, the revision of each record frozen as the author read it, and where the
    telling stands recorded while its rows are in hand (``over.scope``, ``_scope``): the conversations of what it
    stands over, so the view reads its scope and never guesses it. A holder that appeared meanwhile refuses the
@@ -34,14 +36,14 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple, TypeVar
 
 from ouroboros import chat_chain, memory_coverage as coverage, memory_fold_receipt as receipts
-from ouroboros.chronicle_import import LEGACY_ROOM_ID, row_lineage
+from ouroboros.chronicle_import import LEGACY_ROOM_ID
 from ouroboros.memory_view_telling import UNKNOWN_KEY
 from ouroboros.chronicle_store import ChronicleStore, PublishResult
 from ouroboros.dialogue_provenance import owner_speech, row_class
-from ouroboros.memory_reading import read_revision, record_of
+from ouroboros.memory_reading import record_of
 from ouroboros.tool_call_log import chronicle_lead_metadata
-from ouroboros.tools.chronicle_coverage import (_arg_error, _expand, _published, _quote_resolver, _refused, _room,
-                                                host_stamp, opening_refs, page_room_label)
+from ouroboros.tools.chronicle_coverage import (HIDES_UNTOLD, _arg_error, _expand, _published, _quote_resolver, _refused, _room, marks_on,
+                                                host_stamp, opening_refs, page_room_label, record_source, told_out)
 
 Entry = Tuple[Dict[str, Any], Dict[str, Any], int]
 _RoomKey = TypeVar("_RoomKey", str, Tuple[str, str])
@@ -55,7 +57,7 @@ OVER_HINT = ("over is a list; each item is a record id or {id, revision} (an ear
              "conversation: true}, {room_id, task_ids} or {room_id, note_ids} (room_id defaults to this task's room)")
 
 
-def _parse(over: Any, cite: Any) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[Any], List[Dict[str, Any]]]:
+def _parse(over: Any, cite: Any, told: Any) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[Any], List[Dict[str, Any]]]:
     """``(row selectors, records named, rooms whose unheld records are asked for, records cited)``."""
     def named(item: Any) -> Optional[Dict[str, Any]]:
         if isinstance(item, str) and item.strip():
@@ -64,7 +66,7 @@ def _parse(over: Any, cite: Any) -> Tuple[List[Dict[str, Any]], List[Dict[str, A
             return {key: str(value) for key, value in item.items() if value}
         return None
 
-    if not isinstance(over, list) or not isinstance(cite, list) or not (over or cite):
+    if not all(isinstance(each, list) for each in (over, cite, told)) or not (over or cite or told):
         raise ValueError("No telling was written: " + OVER_HINT + "; cite is a list of record ids or {id, revision}")
     selectors, records, rooms = [], [], []
     for item in over:
@@ -104,36 +106,26 @@ def _by_room(pairs: Iterable[Tuple[_RoomKey, Entry]], *, stream_order: bool = Tr
 
 
 def _facts(root: Path, store: ChronicleStore, lineage: Mapping[str, Any], taken: List[Tuple[str, Entry]],
-           held: List[Mapping[str, Any]], quotes: List[Any]) -> Dict[str, Any]:
-    """Facts of what was taken, read from the rows and records the write read; no verdict. ``by_author`` counts
-    every speaker class; the facts named my human's count the rows the owner-speech rule names
-    (``dialogue_provenance.owner_speech``): in a place another participant's row is a person's, never my human's."""
+           held: List[Mapping[str, Any]], notes: Iterable[str], ends: Mapping[str, int]) -> Dict[str, Any]:
+    """Facts of what was taken, read from the rows and records the write read; no verdict. ``mark_ids``: the marks it
+    meets (``marks_on``), an offer's taken with it included. ``by_author`` counts
+    every speaker class; ``last_human`` the rooms whose last row taken is my human's, their words or a forward to me."""
     classes = [(room, entry, (author := row_class(entry[1], pos=entry[2], **lineage)["author"]).get("kind"),
-                owner_speech(entry[1], author)) for room, entry in taken]
-    mine = {(str(q.get("address")), str(q.get("text"))) for q in quotes if isinstance(q, Mapping)}
-    quoted = {address for address, _text in mine}
-    kept = [(str(q.get("address")), str(q.get("text"))) for found in held for q in found.get("quotes") or ()
-            if isinstance(q, Mapping) and q.get("speaker") == "human"]
+                owner_speech(entry[1], author, forwards=True)) for room, entry in taken]
     shas, ids = {entry[0]["row_sha256"] for _room, entry in taken}, {str(found["id"]) for found in held}
-    marks = [mark.get("target_ref") if isinstance(mark.get("target_ref"), Mapping) else {} for mark in store.active_marks(None)]
-    last: Dict[str, Tuple[Entry, Any]] = {}
-    for room, entry, _kind, owner in classes:
-        if room not in last or entry[2] > last[room][0][2]:
-            last[room] = (entry, owner)
-    waiting = [room for room, (entry, owner) in sorted(last.items()) if owner and not any(
-        pos > entry[2] and row_class(row, pos=pos, **lineage)["author"].get("kind") == "ouroboros"
-        for _address, row, pos in chat_chain.iter_room_rows(root, room, from_addr=chat_chain.format_address(entry[0])))]
+    last = {room: (entry[2], owner) for room, entry, _kind, owner in sorted(classes, key=lambda each: each[1][2])}
+    waiting = [room for room, (pos, owner) in sorted(last.items())
+               if owner and chat_chain.last_reply_position(root, room, lineage) < pos]
     return {"by_author": dict(sorted(Counter(str(kind) for _room, _entry, kind, _owner in classes).items())),
-            "human_rows": sum(owner for _room, _entry, _kind, owner in classes),
-            "human_rows_quoted": sum(owner and chat_chain.format_address(entry[0]) in quoted
-                                     for _room, entry, _kind, owner in classes),
-            "record_human_quotes": len(kept), "record_human_quotes_carried": sum(quote in mine for quote in kept),
-            "marks": sum(ref.get("kind") == "chronicle" and str(ref.get("id")) in ids or ref.get("row_sha256") in shas
-                         for ref in marks),
+            "mark_ids": list(dict.fromkeys([
+                *marks_on(store, shas, {*ids, *notes}, {str(entry[1]["task_id"]) for _room, entry in taken if entry[1].get("task_id")},
+                          told_out(root, {str(room): pos for room, (pos, _owner) in last.items()}, ends)),
+                *(mark for found in held for mark in ((found.get("metadata") or {}).get("coverage_facts") or {}).get("mark_ids") or ()
+                  if (found.get("metadata") or {}).get("candidate"))])),
             "last_human": waiting}
 
 
-def _scope(root: Path, rooms: Mapping[str, Any], taken: List[Tuple[str, Entry]],
+def _scope(store: ChronicleStore, rooms: Mapping[str, Any], taken: List[Tuple[str, Entry]],
            held: List[Mapping[str, Any]]) -> Dict[str, Any]:
     """Where the telling stands, as facts its readers cannot recompute once its rows are sealed; no verdict.
 
@@ -148,7 +140,7 @@ def _scope(root: Path, rooms: Mapping[str, Any], taken: List[Tuple[str, Entry]],
     from ouroboros.chronicle_store import source_time_span
     from ouroboros.memory_view_conversations import conversation_of
 
-    projects = memory_inventory.membership_facts(root).project_chat_ids
+    projects = memory_inventory.membership_facts(store.data_root).project_chat_ids
     rows: Dict[str, Dict[str, List[Entry]]] = {}
 
     def key_of(room: str) -> str:
@@ -156,7 +148,7 @@ def _scope(root: Path, rooms: Mapping[str, Any], taken: List[Tuple[str, Entry]],
         if key == f"room:{room}" and room.lstrip("-").isdigit():  # a place names itself in its rows' own facts
             if not rows:
                 rows["sealed"] = {}
-                rows["open"] = memory_inventory.open_rows_by_room(root, sealed=rows["sealed"])
+                rows["open"] = memory_inventory.open_rows_by_room(store.data_root, sealed=rows["sealed"], store=store)
             key = conversation_of(room, rows["open"].get(room) or rows["sealed"].get(room, []), [], projects)[0]
         return key
 
@@ -185,40 +177,53 @@ def _scope(root: Path, rooms: Mapping[str, Any], taken: List[Tuple[str, Entry]],
                           for room, held in _by_room(taken).items()}} if entries else {})}
 
 
-def _answer(ctx: Any, result: PublishResult, store: ChronicleStore) -> str:
-    """The reply of a saved (or repeated) telling, from its committed record alone."""
+def _answer(ctx: Any, result: PublishResult, store: ChronicleStore, standing: Iterable[Any] = ()) -> str:
+    """The reply of a saved (or repeated) telling, from its committed record and what it left ``standing``: every fact once,
+    in the receipt's words (``receipts.telling_lines``); a refusal, which saves nothing to read back, returns its lists."""
     record = result.record or {}
     over, offer = record["over"], bool((record.get("metadata") or {}).get("candidate"))
     repeated = None
-    if result.current_revision is None:  # the same call again: the record as it stands now
-        result = result._replace(current_revision=store.interpret([record], sources=False)[0].get("revision"))
+    if result.reason == "unchanged":
         # Said in words: what the first receipt left may have been read since, and this call still takes none of it.
         repeated = (f"this same call already wrote telling {record['id']}: nothing was written or taken now. To take "
                     f"more, write a new telling that stands over {record['id']} and what is still open")
+    def lines():
+        nonlocal result
+        reader = ChronicleStore(store.data_root)
+        if result.current_revision is None:  # another publisher may have saved this same telling during our wait
+            result = result._replace(current_revision=reader.interpret([record], sources=False)[0].get("revision"))
+        marks = [] if offer else receipts.standing_marks(reader, record, record["author"])
+        return receipts.telling_lines(record) + marks + receipts.owner_lines(standing, record)
+
+    effect = receipts.fold_receipt(record, lines, lambda: receipts.OFFERED if offer else receipts.CLOSE)
     return _published(ctx, result, offer=offer or None, repeated=repeated, records=len(over["tellings"]), cites=len(record.get("cite") or ()),
                       rows=sum(not str(ref).startswith("note:") for refs in over["rooms"].values() for ref in refs),
-                      rooms=sorted(over["rooms"]), left=over.get("left"), through_gist=over.get("through_gist"),
-                      effect=receipts.fold_receipt(record, lambda: receipts.telling_lines(record),
-                                                   (lambda: receipts.OFFERED) if offer else (lambda: receipts.CLOSE)))
+                      rooms=sorted(over["rooms"]), effect=effect)
 
 
 def write_telling(ctx: Any, root: Path, store: ChronicleStore, author: Dict[str, Any], a: Dict[str, Any],
                   retried: bool = False) -> str:
-    over, cite, quotes = a.get("over") or [], a.get("cite") or [], a.get("quotes") or []
-    selectors, named, open_rooms, cited = _parse(over, cite)
+    over, cite, quotes, told = (a.get(name) or [] for name in ("over", "cite", "quotes", "told"))
+    selectors, named, open_rooms, cited = _parse(over, cite, told)
     home, accept = _room(ctx, root, a["room_id"]), [str(offer) for offer in a.get("accept") or ()]
     if accept and not str(a.get("reason") or "").strip():
         return _arg_error(ctx, "No telling was written: accept takes helpers' offers with it, and that needs reason")
-    named += [{"id": offer} for offer in accept if offer not in {ref["id"] for ref in named}]
-    ident = hashlib.sha256(json.dumps([author.get("task_id"), home, a["text"], over, cite, accept, quotes], sort_keys=True,
-                                      ensure_ascii=False, default=str).encode("utf-8")).hexdigest()[:32]
+    named_ids, accepted = {ref["id"] for ref in named}, set(accept)
+    named += [{"id": offer} for offer in accept if offer not in named_ids]
+    ident = hashlib.sha256(json.dumps([author.get("task_id"), home, a["text"], over, cite, accept, quotes, *([told] if told else [])],
+                                      sort_keys=True, ensure_ascii=False, default=str).encode("utf-8")).hexdigest()[:32]
     while (first := store.get(ident)) is not None:  # the same call again returns its first receipt and writes nothing
-        if first.get("kind") == "telling" and store.interpret([first], sources=False)[0].get("status") != "rejected":
-            return _answer(ctx, PublishResult(True, "unchanged", first), store)
+        if first.get("kind") == "telling":
+            shown = store.interpret([first], sources=False)[0]
+            if shown.get("status") != "rejected":
+                return _answer(ctx, PublishResult(True, "unchanged", first, current_revision=shown.get("revision")), store)
         ident = hashlib.sha256(ident.encode("ascii")).hexdigest()[:32]  # withdrawn since: this call writes anew
-    reading, lineage = record_of(ctx), row_lineage(root)
+    reading, lineage = record_of(ctx), coverage.WriteLineage(store)
     left: Dict[str, List[Dict[str, Any]]] = {}  # what stays where it stood, by reason, with its exact reader
     picked: Dict[Tuple[str, str], Entry] = {}
+    if told and not over:  # the later act: each message its whole address names, in every room where it stands open
+        rows = [(None, entry) for name in told for entry in [coverage.judged(root, {"address": name, "text": ""})[1]] if entry]
+        picked = {(room, entry[0]["row_sha256"]): entry for room, entry in coverage.open_words(root, rows, lineage, store=store)}
     notes: Dict[Tuple[str, str], None] = {}
     selected: Dict[str, List[str]] = {}  # row digest -> the tasks a task_ids selector that found it named
     for selector in selectors:
@@ -226,7 +231,7 @@ def write_telling(ctx: Any, root: Path, store: ChronicleStore, author: Dict[str,
         try:
             covers, _facts_of, rows = _expand(root, room, lineage, from_addr=selector.get("from"), to_addr=selector.get("to"),
                                               task_ids=selector.get("task_ids"), note_ids=selector.get("note_ids"),
-                                              conversation=selector.get("conversation") is True)
+                                              conversation=selector.get("conversation") is True, store=store)
         except chat_chain.RowAddressError as exc:
             return _refused(ctx, "target_missing", "No telling was written: a row address in over does not resolve: "
                             f"{exc.resolution.get('status')}", selector=selector)
@@ -251,42 +256,30 @@ def write_telling(ctx: Any, root: Path, store: ChronicleStore, author: Dict[str,
                          stream_order=False)
     # --- the read floor ------------------------------------------------------------------------------------------
     sorted_rows = coverage.sort_rows(root, reading, author, [(key[0], entry) for key, entry in picked.items()
-                                                             if key not in sealed], lineage, opening_refs(ctx), selected)
-    left_rows = {name: _by_room(sorted_rows[name], stream_order=False) for name in (coverage.UNREAD, coverage.RUNNING)}
-    coverage.order_reader_groups(root, (*held_rows.values(), *(entries for rooms in left_rows.values()
-                                                              for entries in rooms.values())),
-                                 position=lambda entry: entry[2])
+                                                             if key not in sealed], lineage, opening_refs(ctx), selected, store=store)
+    coverage.order_reader_groups(root, held_rows.values(), position=lambda entry: entry[2])
     for (holder, room), entries in held_rows.items():
         left.setdefault("held", []).append(_span(room, entries, holder=holder))
     for room, note in notes:
         if (room, "note:" + note) in sealed:
             left.setdefault("held", []).append({"id": note, "kind": "note", "holder": sealed[room, "note:" + note]})
-    for name, rooms in left_rows.items():
-        left.setdefault(name, []).extend(_span(room, entries) for room, entries in rooms.items())
-    taken = sorted_rows[coverage.READ] + sorted_rows[coverage.GIST]
-    rooms_out: Dict[str, List[str]] = {room: [entry[0]["row_sha256"] for entry in entries]
-                                       for room, entries in _by_room(taken).items()}
-    busy = set()
-    if notes and coverage.delegated(author):  # a delegated author seals no note of running work either
-        from ouroboros.task_store import task_facts
-
-        busy = set(task_facts(root, where="status=?", params=("running",)))
-    for room, note in notes:
-        found = store.get(note) or {}
-        if (room, "note:" + note) in sealed:
-            continue
-        if str(found.get("task_id")) in busy:
+    rooms_out: Dict[str, List[str]] = {}
+    available = [(room, note) for room, note in notes if (room, "note:" + note) not in sealed]
+    held, running = coverage.select_notes(store, reading, author, [note for room, note in available], lineage)
+    for room, note in available:
+        if note in running:
             left.setdefault("running", []).append({"id": note, "kind": "note"})
-        elif coverage.knows(reading, author, found):
+        elif note in held:
             rooms_out.setdefault(room, []).append("note:" + note)
         else:
             left.setdefault("unread", []).append({"id": note, "kind": "note", "reader": f"memory_read(node_id='{note}')"})
     # --- records: named by id, a room's unheld ones, and the cited -----------------------------------------------
     members: List[Dict[str, Any]] = []
+    member_ids = set()
     held_records: List[Dict[str, Any]] = []
-    revisions = reading.get("revisions") or {}
+    cites: List[Dict[str, Any]] = []
 
-    def consider(ref: Mapping[str, Any], cited_only: bool = False) -> Optional[Dict[str, Any]]:
+    def consider(ref: Mapping[str, Any], cited_only: bool = False) -> None:
         found = store.get(ref["id"])
         if found is None:
             raise LookupError(ref["id"])
@@ -295,29 +288,26 @@ def write_telling(ctx: Any, root: Path, store: ChronicleStore, author: Dict[str,
                              "pages, parts, legacy sections, accounts and tellings by id, and a note by {note_ids}")
         shown = store.interpret([found], sources=False)[0]
         status, holder = shown.get("status"), None if cited_only else store.holder_of(found["id"])
-        versions = [found["id"], *(fix["id"] for fix in shown.get("corrections") or ())]
-        read_at, wanted = revisions.get(found["id"]), ref.get("revision")
         item = {"id": found["id"], "kind": found["kind"]}
         if holder is not None:
             left.setdefault("held", []).append({**item, "holder": holder})
-        elif not cited_only and (status == "rejected" or status == "candidate" and found["id"] not in accept):
+        elif not cited_only and (status == "rejected" or status == "candidate" and found["id"] not in accepted):
             left.setdefault("not_acting", []).append({**item, "why": "withdrawn" if status == "rejected" else
                                                       "a pending offer: name it in accept, with reason, to take it"})
-        elif not coverage.knows(reading, author, found) or (  # named: later than every revision shown whole or read
-                wanted in versions and (top := read_revision(reading, found["id"], versions)) is not None
-                and versions.index(wanted) > versions.index(top)):
-            at = f", revision='{wanted}'" if wanted else ""
-            left.setdefault("unread", []).append({**item, "reader": f"memory_read(node_id='{found['id']}'{at})"})
-        else:  # the revision named, else the one the reading record holds, else the current one (the store's default)
-            return {"id": found["id"], **({"revision": wanted or read_at} if wanted or read_at else {})}
-        return None
+        elif "reader" in (source := record_source(reading, author, shown, ref.get("revision"))):
+            left.setdefault("unread", []).append(source)
+        elif cited_only:
+            cites.append(source)
+        elif found["id"] not in member_ids:
+            member_ids.add(found["id"])
+            members.append(source)
+            held_records.append(found)
 
     try:
         for ref in named:
-            if (taken_ref := consider(ref)) is not None and taken_ref["id"] not in {m["id"] for m in members}:
-                members.append(taken_ref)
-                held_records.append(store.get(taken_ref["id"]))
-        cites = [kept for ref in cited if (kept := consider(ref, cited_only=True)) is not None]
+            consider(ref)
+        for ref in cited:
+            consider(ref, cited_only=True)
     except LookupError as exc:
         return _refused(ctx, "target_missing", "No telling was written: over or cite names a record that is not in "
                         "this chronicle", conflict_ids=[str(exc.args[0])])
@@ -325,29 +315,42 @@ def write_telling(ctx: Any, root: Path, store: ChronicleStore, author: Dict[str,
         unread = 0
         for standing in store.room_records(room, kinds=_STANDING):
             if (standing.get("folded_into") or standing.get("held_by") or store.holder_of(standing["id"])
-                    or standing["id"] in {m["id"] for m in members}):
+                    or standing["id"] in member_ids):
                 continue
             if (standing.get("metadata") or {}).get("legacy_type") in _GAPS:
                 continue  # what is missing stays said where it stands: a gap is named by its id or not at all
-            if coverage.knows(reading, author, standing):
-                at = revisions.get(standing["id"])
-                members.append({"id": standing["id"], **({"revision": at} if at else {})})
-                held_records.append(standing)
-            else:
+            if "reader" in (source := record_source(reading, author, standing)):
                 unread += 1
+            else:
+                member_ids.add(standing["id"])
+                members.append(source)
+                held_records.append(standing)
         if unread:
             left.setdefault("unread", []).append({"room": room, "count": unread, "unit": "record",
                                                   "reader": f"memory_read(room_id='{room}', members=true)"})
+    if hidden := [each for found in held_records if found["id"] in accepted for each in coverage.untold(root, found, lineage, store=store)]:
+        return _refused(ctx, "hides_untold", HIDES_UNTOLD, untold=hidden)
+    taken, standing, quotes, fact = coverage.owner_words(
+        root, author, lineage, sorted_rows[coverage.READ] + sorted_rows[coverage.GIST], quotes=quotes, told=told,
+        held=[found["id"] for found in held_records], unread=sorted_rows[coverage.UNREAD], store=store)
+    taken = coverage.with_facts(sorted_rows, taken, beside=bool(members or rooms_out))  # ``rooms_out``: the notes it takes
+    left_rows = {name: _by_room(sorted_rows[name], stream_order=False) for name in (coverage.UNREAD, coverage.RUNNING)}
+    coverage.order_reader_groups(root, (entries for rooms in left_rows.values() for entries in rooms.values()),
+                                 position=lambda entry: entry[2])
+    for name, rooms in left_rows.items():
+        left[name] = [*(_span(room, entries) for room, entries in rooms.items()), *left.get(name, ())]
+    for room, entries in _by_room(taken).items():
+        rooms_out[room] = [entry[0]["row_sha256"] for entry in entries] + rooms_out.get(room, [])
     # To stand over a record and to cite it are opposite instructions; neither is dropped for the other, however
     # ``over`` came to name the record (by id, or among its room's unheld records) or the note (by ``note_ids``,
     # or with its task's rows): a sealed note leaves its room, which a citation promises it does not.
-    stood = {m["id"] for m in members} | {ref[5:] for refs in rooms_out.values() for ref in refs if ref.startswith("note:")}
+    stood = member_ids | {ref[5:] for refs in rooms_out.values() for ref in refs if ref.startswith("note:")}
     both = [ref["id"] for ref in cited if ref["id"] in stood]
     if both:
         return _refused(ctx, "invalid", "No telling was written: over and cite both name " + ", ".join(both)
                         + "; a record is stood over or cited, not both", conflict_ids=both)
     left = {reason: items for reason, items in left.items() if items}
-    if not (rooms_out or members) and (over or not cites):
+    if not (rooms_out or members or over and standing) and (over or told or not cites):
         if left.get("unread"):  # each thing named has its own reason in left: no sentence here speaks for them all
             return _refused(ctx, "not_read", "No telling was written: a telling stands over what its author was shown "
                             "whole or read; nothing over names can be taken, and left says why for each, with a "
@@ -358,27 +361,26 @@ def write_telling(ctx: Any, root: Path, store: ChronicleStore, author: Dict[str,
                 "everything over names stands under another acting record; to take it, stand over its holder"
                 if set(left) == {"held"} else "nothing over names can be taken, and left says why for each; what "
                 "stands under another acting record is taken by standing over its holder"), conflict_ids=holders, left=left)
-        return _refused(ctx, "invalid", "No telling was written: over named nothing that can be taken", left=left)
+        return _refused(ctx, "invalid", "No telling was written: over or told named nothing that can be taken", left=left,
+                        ignored=fact.get("ignored"))
     # --- publication -------------------------------------------------------------------------------------------
     entries = [entry for _room, entry in taken]
     tasks = list(dict.fromkeys(str(entry[1]["task_id"]) for entry in entries if entry[1].get("task_id")))
-    gists = reading.get("gists") or {}
-    through = sorted({task for _room, entry in sorted_rows[coverage.GIST]
-                      for task in (str(entry[1].get(key) or "") for key in ("task_id", "root_task_id", "parent_task_id"))
-                      if task in gists})
-    facts = {**_facts(root, store, lineage, taken, held_records, quotes),
-             **receipts.telling_sizes(store, entries, [(m["id"], m.get("revision")) for m in members], root=root)}
     # Where its writer's later terminal rows begin, in its home room and each room it took rows in (``memory_sealing``).
     ends = {room: chat_chain.last_room_position(root, room) for room in sorted({home, *rooms_out}) if room != LEGACY_ROOM_ID}
+    facts = {**_facts(root, store, lineage, taken, held_records, [ref[5:] for refs in rooms_out.values() for ref in refs
+                                                                  if ref.startswith("note:")], ends),
+             **receipts.telling_sizes(store, entries, [(m["id"], m.get("revision")) for m in members], root=root)}
+    stood = ([home] if told and not over else rooms_out, taken) if rooms_out or members else (fact.get("open", ()), standing)
     result = store.publish_telling(
         room_id=home, text=a["text"], author=author, rooms=rooms_out, tellings=members, cite=cites, left=left or None,
-        request=over, quotes=quotes, record_id=ident, accept=[offer for offer in accept if offer in {m["id"] for m in members}],
+        request=over, quotes=quotes, record_id=ident, accept=[offer for offer in accept if offer in member_ids],
         accept_reason=str(a.get("reason") or ""), host_stamp=host_stamp(root, tasks, rows=entries) if tasks else None,
-        through_gist={"count": len(sorted_rows[coverage.GIST]), "task_ids": through} if through else None,
-        scope=_scope(root, rooms_out, taken, held_records),
+        through_gist=coverage.told_through(reading, sorted_rows),
+        scope=_scope(store, *stood, held_records),
         quote_resolver=_quote_resolver(root, lineage, {entry[0]["row_sha256"]: entry[2] for entry in entries}),
-        metadata={"coverage_facts": facts, "room_label": page_room_label(root, home, entries),
+        metadata={"coverage_facts": facts, "room_label": page_room_label(root, home, entries), "told": fact,
                   "terminal_after_pos": ends, **chronicle_lead_metadata()})
     if not result.ok and result.reason in ("already_sealed", "already_held") and not retried:
         return write_telling(ctx, root, store, author, a, retried=True)  # another writer took something meanwhile
-    return _answer(ctx, result, store) if result.ok else _published(ctx, result)
+    return _answer(ctx, result, store, standing) if result.ok else _published(ctx, result)

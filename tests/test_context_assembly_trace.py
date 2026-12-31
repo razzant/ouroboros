@@ -12,7 +12,9 @@ from ouroboros.section_floor import HostSection, _system_blocks, capture_system_
 from tests._context_reports import _dispatch
 
 
-def test_assembled_sources_survive_split_and_unverified_placement_is_named(tmp_path, monkeypatch):
+@pytest.mark.parametrize('whole', [False, True])
+@pytest.mark.parametrize('placement, role', [('before_task', 'user'), ('in_system', 'system')])
+def test_assembled_sources_survive_split_and_unverified_placement_is_named(tmp_path, monkeypatch, placement, role, whole):
     root = tmp_path / 'layout'
     monkeypatch.setenv('OUROBOROS_DATA_DIR', str(root))
     monkeypatch.setenv('OUROBOROS_SETTINGS_PATH', str(root / 'settings.json'))
@@ -37,15 +39,19 @@ def test_assembled_sources_survive_split_and_unverified_placement_is_named(tmp_p
     messages, moved = split_leading_system_prefix([
         {'role': 'system', 'content': blocks, STABLE_PREFIX_BLOCKS_KEY: len(blocks) - 1},
         {'role': 'user', 'content': 'My input'},
-    ])
+    ], placement=placement, keep_marked=whole)
     assert moved == 1
     fit = PhysicalAttemptContext(profile='owner_max', rendered_mode='max', measurement_basis='cold_estimate',
         route_fp='', round_id='1', target_total_tokens=None, capacity_total_tokens=None, context_target_miss=False,
         automatic_pass_used=False, assembly_witnesses=tuple(layout))
-    for edited in (False, True):
+    for edited in ('', 'text', 'role', 'place'):
         current = [dict(message) for message in messages]
-        if edited:
+        if edited == 'text':
             current[-2]['content'] = current[-2]['content'].replace('Tools ran', 'Tools ran again')
+        elif edited == 'role':  # its own header and bytes under the other placement's role
+            current[-2]['role'] = 'user' if role == 'system' else 'system'
+        elif edited == 'place':  # its exact row, later in the conversation
+            current[-2:] = current[:-3:-1]
         with usage_accounting.bind_physical_attempt_context(fit):
             attempt = _dispatch(root, 'layout-test', payload={'model': 'gpt-x', 'messages': current, 'tools': []})['attempt_id']
         facts, request = context_attempt_reader.read_attempt(root, 'layout-test', attempt, report_facts=True)
@@ -61,12 +67,13 @@ def test_assembled_sources_survive_split_and_unverified_placement_is_named(tmp_p
         if not edited:
             # Resident memory goes as two leading items there, its shared head and my story (``_item_blocks``): its
             # witness is located by both ranges, which hold its text between them, and C's notice one item later.
-            assert [message['role'] for message in current] == ['system'] * 4 + ['user'] * 2
+            assert [message['role'] for message in current] == ['system'] * (4 - whole) + [role, 'user']
             memory = recorded[2]
-            assert (memory['prepared_text']['path'], memory['continued_text']['path']) == (
-                '$.messages[2].content[0].text', '$.messages[3].content[0].text')
-            assert current[2]['content'][0]['text'] + current[3]['content'][0]['text'] == blocks[2]['text']
-            assert 'continued_text' not in recorded[1], 'a block sent whole has one range'
+            assert ('continued_text' in memory) is not whole and 'continued_text' not in recorded[1], 'a block sent whole has one range'
+            if not whole:
+                assert (memory['prepared_text']['path'], memory['continued_text']['path']) == (
+                    '$.messages[2].content[0].text', '$.messages[3].content[0].text')
+                assert current[2]['content'][0]['text'] + current[3]['content'][0]['text'] == blocks[2]['text']
             span = recorded[-1]['prepared_text']
             text = current[-2]['content'][span['start_char']:span['end_char']]
             assert text == blocks[-1]['text']
@@ -954,7 +961,7 @@ def test_late_contributions_bind_exact_prepared_forms_without_storing_body(tmp_p
 
 
 
-def test_attachment_limit_records_decisions_without_changing_input(tmp_path, monkeypatch):
+def test_attachment_limit_records_its_decisions_and_the_trace_changes_no_input(tmp_path, monkeypatch):
     from ouroboros.context import build_user_content
     from ouroboros.artifacts import task_artifact_dir_path
 
@@ -963,6 +970,7 @@ def test_attachment_limit_records_decisions_without_changing_input(tmp_path, mon
     png = __import__('base64').b64decode(
         'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a1V8AAAAASUVORK5CYII=')
     (location / 'valid.png').write_bytes(png)
+    (location / 'untouched.png').write_bytes(png)
     task = {'text': 'Test attachment', 'drive_root': tmp_path, 'id': 'report-task', 'attachment_images': [
         {'is_image': False, 'relpath': 'note.txt'},
         {'is_image': True, 'relpath': 'absent.png'},
@@ -970,7 +978,8 @@ def test_attachment_limit_records_decisions_without_changing_input(tmp_path, mon
         {'is_image': True, 'relpath': 'untouched.png'},
     ]}
     facts = {}
-    assert build_user_content(task, attachment_facts=facts) == build_user_content(task)
+    shown = build_user_content(task, attachment_facts=facts)
+    assert shown == build_user_content(task) and '[image not in view, a message shows at most 1 attached pictures: untouched.png' in shown[-1]['text']
     assert [entry['decision'] for entry in facts['attachment_items']] == [
         'not_selected_as_image', 'unreadable_source', 'prepared_pixels', 'image_count_limit']
     assert facts['manifest_pixels'] == 1

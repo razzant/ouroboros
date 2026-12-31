@@ -277,6 +277,40 @@ class TestBuildSh:
         assert all(match.start() < symlink_pos < _find_pyinstaller_cmd_pos(src) for match in installs)
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="build.sh is a macOS script; its retry needs only a POSIX shell")
+@pytest.mark.parametrize("already_open", [True, False])
+def test_a_failed_disk_image_is_retried_without_touching_anybody_elses(tmp_path, already_open):
+    """The retry used to detach any volume called Ouroboros by force and to end every disk image helper of the account.
+    Stand-ins for the tools: the first two creations fail and leave a volume of their own, beside one already open or none."""
+    src = _read("build.sh")
+    start = src.rindex("for attempt in 1 2 3; do\n", 0, src.index("hdiutil create"))
+    volumes, tools, said = tmp_path / "Volumes", tmp_path / "bin", tmp_path / "said"
+    block = src[start:src.index("\ndone\n", start) + 6].replace("/Volumes", str(volumes))
+    volumes.mkdir()
+    if already_open:
+        (volumes / "Ouroboros").mkdir()  # a person's open installer
+    tools.mkdir()
+    (tools / "hdiutil").write_text(f"""#!/bin/bash
+echo "$@" >> '{said}'
+case "$1" in
+  create) n=$(grep -c ^create '{said}'); [ "$n" -ge 3 ] && exit 0; mkdir '{volumes}/Ouroboros '"$n"; exit 1;;
+  detach) rmdir "$2";;
+esac
+""", encoding="utf-8")
+    (tools / "sleep").write_text("#!/bin/bash\n", encoding="utf-8")
+    for name in ("pkill", "killall", "kill"):
+        (tools / name).write_text(f"#!/bin/bash\necho {name} >> '{said}'\n", encoding="utf-8")
+    for tool in tools.iterdir():
+        tool.chmod(0o755)
+    done = subprocess.run(["bash", "-e", "-c", block], capture_output=True, text=True, timeout=60, env={
+        **os.environ, "PATH": f"{tools}{os.pathsep}{os.environ['PATH']}", "DMG_STAGE_DIR": "stage", "DMG_PATH": str(tmp_path / "o.dmg")})
+    assert done.returncode == 0, done.stderr
+    calls = said.read_text(encoding="utf-8").splitlines()
+    assert [call for call in calls if not call.startswith("create ")] == [
+        f"detach {volumes}/Ouroboros 1 -force", f"detach {volumes}/Ouroboros 2 -force"], calls
+    assert [path.name for path in volumes.iterdir()] == ["Ouroboros"] * already_open
+
+
 def test_compileall_env_neutralization_actually_seals_bytecode(tmp_path):
     """BEHAVIORAL guard for WA6 / CRITICAL-1 (the string checks above can't catch
     an env re-inheritance regression). Every build script exports
@@ -1071,6 +1105,88 @@ class TestMacOSSigning:
             "it does not try to delete a keychain that was never created"
         )
 
+    def _build_steps(self) -> dict:
+        import yaml
+
+        steps = yaml.safe_load(_read(self._CI_PATH))["jobs"]["build"]["steps"]
+        return {step.get("name", step.get("uses")): step for step in steps}
+
+    @pytest.mark.skipif(os.name == "nt", reason="the step runs on the macOS build alone")
+    def test_ci_cleanup_removes_the_signing_material_or_stops_the_release(self, tmp_path):
+        """The app runs in the same job afterwards: the real step answers for both files, whatever `security` says."""
+        cleanup = self._build_steps()["Cleanup keychain"]
+        assert "continue-on-error" not in cleanup
+        for case, (keychain, security, clean) in enumerate((
+                (True, 'rm "$2"', True),
+                (False, "exit 2", True),  # An import that stopped early created no keychain: nothing to delete.
+                (True, "exit 1", False),
+                (True, "exit 0", False))):  # Success claimed over a keychain still there.
+            temp = tmp_path / f"case-{case}"
+            (temp / "bin").mkdir(parents=True)
+            fake = temp / "bin" / "security"
+            fake.write_text(f'#!/bin/sh\n[ "$1" = delete-keychain ] || exit 3\n{security}\n', encoding="utf-8")
+            fake.chmod(0o755)
+            material = [temp / "build_certificate.p12", temp / "app-signing.keychain-db"]
+            for path in material if keychain else material[:1]:
+                path.write_text("private", encoding="utf-8")
+            result = subprocess.run(
+                ["bash", "-e", "-c", cleanup["run"]], capture_output=True, text=True, timeout=30,
+                env={**os.environ, "RUNNER_TEMP": str(temp), "PATH": f"{temp / 'bin'}{os.pathsep}{os.environ['PATH']}"})
+            assert (result.returncode == 0) is clean, (case, result.stderr)
+            assert not material[0].exists() and material[1].exists() is not clean, case
+
+    @pytest.mark.skipif(os.name == "nt", reason="the step runs on the macOS build alone")
+    def test_ci_runs_the_built_app_and_its_tests_without_the_jobs_credentials(self, tmp_path):
+        """The one Mac a release waits for signs the app and may attest it: the app starts after the signing material is
+        gone, and the real step hands it neither the checkout's token nor the runner's identity-token request."""
+        steps = self._build_steps()
+        order = [list(steps).index(name) for name in (
+            "Ensure annotated tag object is fetched", "Cleanup keychain", "Smoke final macOS DMG",
+            "Check the installed macOS app", "Record packaged artifact smoke", "Attest build provenance")]
+        assert order == sorted(order)
+        # The token is removed for good: no later step of the job asks the remote for anything.
+        assert not [name for name in list(steps)[order[3]:] if re.search(
+            r"\bgit (?:fetch|pull|push|ls-remote|clone)\b", steps[name].get("run", ""))]
+        check = steps["Check the installed macOS app"]
+        assert check["if"] == "matrix.os == 'macos-latest'" and check["timeout-minutes"] == 45
+        assert not {"env", "continue-on-error"} & set(check)
+        assert "secrets." not in check["run"] and "github.token" not in check["run"]
+
+        dmg, commit = "dist/Ouroboros-7.15.0.dmg", "a" * 40
+        script = check["run"].replace("${{ steps.release_asset.outputs.path }}", dmg)
+        assert "${{" not in script
+        token = "AUTHORIZATION: basic c3ludGhldGlj"
+        for case, (server, runs) in enumerate((("https://github.com", True), ("https://github.example", False))):
+            temp = tmp_path / f"case-{case}"
+            (temp / "bin").mkdir(parents=True)
+            python = temp / "bin" / "python"
+            python.write_text(
+                '#!/bin/sh\nprintf "%s\\n" "$@" > "$RUNNER_TEMP/argv"\n'
+                'test "${ACTIONS_ID_TOKEN_REQUEST_URL+x}${ACTIONS_ID_TOKEN_REQUEST_TOKEN+x}" = ""\n',
+                encoding="utf-8",
+            )
+            python.chmod(0o755)
+            git = shutil.which("git")
+            assert git
+            env = {"HOME": str(temp), "RUNNER_TEMP": str(temp),
+                   "PATH": os.pathsep.join((str(temp / 'bin'), os.path.dirname(git), os.defpath)),
+                   "GITHUB_SERVER_URL": "https://github.com", "GITHUB_SHA": commit, "GITHUB_REF_NAME": "v7.15.0",
+                   "ACTIONS_ID_TOKEN_REQUEST_URL": "https://identity.example", "ACTIONS_ID_TOKEN_REQUEST_TOKEN": token,
+                   "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+            for command in (["init", "-q", "repo"], ["-C", "repo", "config", f"http.{server}/.extraheader", token]):
+                subprocess.run(["git", *command], cwd=temp, env=env, check=True, timeout=30)
+            result = subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", script],
+                                    cwd=temp / "repo", env=env, capture_output=True, text=True, timeout=30)
+            assert (result.returncode == 0) is runs and (temp / "argv").exists() is runs, result.stderr
+            if not runs:  # A token kept under another address stops the step before anything starts.
+                assert "::error::Git may still hold the checkout's token" in result.stdout
+                continue
+            assert (temp / "argv").read_text(encoding="utf-8").splitlines() == [
+                "scripts/macos_release_smoke.py", "--app", f"{temp}/ouroboros-sbom-payload/Ouroboros.app",
+                "--dmg", dmg, "--commit", commit, "--tag", "v7.15.0", "--output", f"{temp}/mac-app-checks.json"]
+            assert (REPO_ROOT / "scripts/macos_release_smoke.py").is_file()
+            assert token not in (temp / "repo/.git/config").read_text(encoding="utf-8")
+
     def test_build_sh_signing_identity_env_override(self):
         """build.sh must allow the signing identity to be overridden via env
         AND auto-detect from the keychain when env is unset/empty.
@@ -1397,9 +1513,7 @@ def test_launcher_retains_cross_platform_runtime_hooks():
     assert "git_install_hint()" in _pkg_read("ouroboros/launcher_startup_failure.py")
     assert "create_kill_on_close_job" in launcher_source
     assert "kill_runtime_orphans(_data_root()" in launcher_source  # the folder pinned at admission (#5015)
-    reaper = _pkg_read("ouroboros/launcher_server_reaper.py")
-    assert "kill_process_on_port(int(companion_port))" in reaper
-    assert "force_kill_pid(child.pid)" in reaper
+    assert "stop_recorded_companions(data_dir" in _pkg_read("ouroboros/launcher_server_reaper.py")
 
 
 def test_cross_platform_build_scripts_are_present():
@@ -1754,7 +1868,7 @@ def test_ci_build_job_exports_release_tag_and_fetches_full_history():
 
 def test_ci_job_level_env_avoids_step_only_runner_context():
     workflow = _ci_workflow()
-    job_env_blocks = re.findall(r"(?m)^    env:\n((?:      .*\n)*)", workflow)
+    job_env_blocks = re.findall(r"(?m)^    env:(?: &\w+)?\n((?:      .*\n)*)", workflow)
     assert job_env_blocks
     assert not [block for block in job_env_blocks if re.search(r"\brunner(?:\.|\[)", block)]
 

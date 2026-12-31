@@ -13,7 +13,7 @@ import pytest
 from ouroboros import config, model_wait, subagent_runtime
 from ouroboros.settings_integrity import task_settings_snapshot
 from tests._safety_fixtures import supervisor as supervisor
-from tests._task_settings_helpers import isolated_runtime, save_owner  # noqa: F401 -- fixture
+from tests._task_settings_helpers import isolated_runtime, save_owner, save_role_choices  # noqa: F401 -- fixture
 
 
 
@@ -215,6 +215,7 @@ def test_copy_context_and_review_context_keep_settings_but_not_main_capture():
 
 
 def test_snapshot_preserves_document_empty_absence_and_live_effects(monkeypatch):
+    from ouroboros.route_choice import ROUTE_SETTING_KEYS
     from ouroboros.settings_scales import IMMEDIATE_SETTINGS, RESTART_REQUIRED_SETTINGS
 
     saved = {"OPENAI_API_KEY": "old", "CUSTOM": {"rows": [1]}, "EMPTY": ""}
@@ -238,7 +239,7 @@ def test_snapshot_preserves_document_empty_absence_and_live_effects(monkeypatch)
         assert "NEW_CUSTOM" not in current
         current["CUSTOM"]["rows"].append(3)
         assert config.runtime_settings()["CUSTOM"] == {"rows": [1]}
-        for key in IMMEDIATE_SETTINGS | RESTART_REQUIRED_SETTINGS:
+        for key in (IMMEDIATE_SETTINGS | RESTART_REQUIRED_SETTINGS) - ROUTE_SETTING_KEYS:  # those read the document
             monkeypatch.setenv(key, "live")
             assert config.runtime_setting(key) == "live"
             assert config.runtime_environ()[key] == "live"
@@ -357,6 +358,79 @@ def test_a_task_keeps_the_coverage_it_started_with_whatever_the_file_does_meanwh
     assert get_safety_mode() == "light"
 
 
+RECHECK_TIER = "OUROBOROS_MODEL_SAFETY_RECHECK_PROCESSING"
+CONFIRMED = {"safety_recheck": ("openai::second", False)}
+
+
+def work_with_a_fast_second_check(confirmed):
+    config.SETTINGS_PATH.write_text(json.dumps({"OPENAI_API_KEY": "first", RECHECK_TIER: "fast",
+                                                "OUROBOROS_MODEL_SAFETY_RECHECK": "openai::second"}), encoding="utf-8")
+    save_role_choices(confirmed)
+    return subagent_runtime.apply_task_start_settings()
+
+
+def second_check_tier(work):
+    from ouroboros.safety_evidence import resolve_safety_second_check
+
+    with config.task_settings_scope(work):
+        check = resolve_safety_second_check()
+    assert check["active"] and ("processing_connection" in check) is (check["processing"] == "fast")
+    return check["processing"]
+
+
+@pytest.mark.parametrize(("started", "saved", "confirmed", "running", "following"), [
+    ({}, {}, CONFIRMED, "", "fast"),
+    ({}, {"OPENAI_API_KEY": "another"}, CONFIRMED, "", "fast"),
+    (CONFIRMED, {"OPENAI_API_KEY": "another"}, CONFIRMED, "", "fast"),
+    (CONFIRMED, {"TOTAL_BUDGET": 5}, CONFIRMED, "fast", "fast"),
+    (CONFIRMED, {RECHECK_TIER: "standard"}, {}, "fast", "standard"),
+], ids=["confirmed_since", "confirmed_since_on_another_key", "key_replaced_and_confirmed", "confirmed_again", "another_tier"])
+def test_a_work_keeps_the_second_checks_fast_it_started_with_and_takes_none_confirmed_since(
+        started, saved, confirmed, running, following):
+    """The second checker waits for the next task whole: its tier together with the payer my human confirmed for it."""
+    work = work_with_a_fast_second_check(started)
+    save_role_choices(confirmed, **saved)
+    assert second_check_tier(work) == running
+    assert second_check_tier(subagent_runtime.apply_task_start_settings()) == following
+
+
+def test_a_start_that_could_not_read_the_document_has_no_payer_for_the_second_checks_fast():
+    work_with_a_fast_second_check(CONFIRMED)  # leaves its word in this process's environment
+    document_bytes = config.SETTINGS_PATH.read_bytes()
+    config.SETTINGS_PATH.write_text("{broken", encoding="utf-8")
+    work = subagent_runtime.apply_task_start_settings_or_disclose("broken", lambda *a, **kw: None)
+    config.SETTINGS_PATH.write_bytes(document_bytes)
+    save_role_choices(CONFIRMED)
+    assert work.settings[RECHECK_TIER] == "fast" and second_check_tier(work) == ""
+
+
+@pytest.mark.parametrize("behind_the_read", [False, True], ids=["same_document", "confirmed_behind_the_read"])
+def test_a_start_without_the_lock_takes_only_a_payer_of_the_document_it_read(monkeypatch, behind_the_read):
+    """The strict read succeeds without the lock too, so a writer can confirm another key before the start keeps its payer."""
+    from ouroboros import settings_integrity
+
+    work_with_a_fast_second_check({} if behind_the_read else CONFIRMED)
+    read = settings_integrity.read_settings_json_strict
+
+    def read_then_confirmed(*args, **options):
+        settings = read(*args, **options)
+        if behind_the_read and options.get("snapshot_out") is not None:
+            # Interleave once at the task's stamped read. The writer and the environment projection also read here.
+            start.setattr(settings_integrity, "read_settings_json_strict", read)
+            contextvars.Context().run(save_role_choices, CONFIRMED, OPENAI_API_KEY="another")
+        return settings
+
+    with monkeypatch.context() as start:
+        start.setattr(config, "_acquire_settings_lock", lambda timeout=2.0: None)
+        start.setattr(settings_integrity, "read_settings_json_strict", read_then_confirmed)
+        work = subagent_runtime.apply_task_start_settings()
+    assert (work.settings["OPENAI_API_KEY"], work.settings[RECHECK_TIER]) == ("first", "fast")
+    assert second_check_tier(work) == ("" if behind_the_read else "fast")
+    following = subagent_runtime.apply_task_start_settings()
+    assert following.settings["OPENAI_API_KEY"] == ("another" if behind_the_read else "first")
+    assert second_check_tier(following) == "fast"
+
+
 def test_carried_presence_turn_decides_on_saved_settings_not_its_birth_environment(monkeypatch):
     # A Presence turn's gate and allowance decide in its carrier before its agent's own task start; a fresh carrier's
     # environment is its birth's (a forkserver child keeps the server's from the forkserver's start).
@@ -466,6 +540,21 @@ def test_real_immediate_consumers_remain_live():
         assert config.runtime_setting("OUROBOROS_EFFORT_TASK") == "high"  # the snapshot's own keys are not
 
 
+@pytest.mark.parametrize("saved", ["test-github-new", ""])
+def test_a_token_replaced_or_removed_while_a_task_runs_is_gone_from_its_next_act_on_github(saved):
+    """Settings said "Saved", and the task went on with the token its own process had started with."""
+    from ouroboros.tools.github import _acting_credential, _gh_env, github_token_from_env_or_settings
+
+    save_owner(dict(document("old"), GITHUB_TOKEN="test-github-old"))
+    with config.task_settings_scope(subagent_runtime.apply_task_start_settings()):
+        save_owner(dict(document("old"), GITHUB_TOKEN=saved))  # the server's save: this process keeps its environment
+        assert os.environ["GITHUB_TOKEN"] == "test-github-old"
+        assert github_token_from_env_or_settings() == saved
+        assert _acting_credential("github.com") == (saved, "settings GITHUB_TOKEN" if saved else "gh CLI host configuration")
+        for child in (_gh_env(None), config.runtime_environ()):  # gh, and the shell's own gh or git
+            assert child.get("GITHUB_TOKEN", "") == saved
+
+
 def test_private_projection_uses_incoming_roster_and_keeps_empty_env(monkeypatch):
     """A task's frozen settings carry its catalog, so the review pool a task sees is
     the pool of ITS document even after the owner saves another; an empty string
@@ -553,25 +642,99 @@ def test_script_and_companion_env_read_current_permitted_values(tmp_path):
         assert config.runtime_settings()["CUSTOM_SERVICE_KEY"] == "test-custom-old"
 
 
+def test_a_skill_its_script_and_its_companion_are_handed_provider_keys_clean(tmp_path, monkeypatch):
+    """The document keeps a provider key as it was saved; whoever is given it, alone or in the added connections, gets
+    it without outer whitespace. Every other secret goes as it is, for its spaces may be its own."""
+    from ouroboros import extension_companion, extension_loader
+    from ouroboros.tools import skill_exec
+
+    padded, clean = "\t test-padded-key \r\n", "test-padded-key"
+    row = {"kind": "gigachat", "name": "corp", "user": "u", "credentials": padded, "password": padded}
+    kept = {"OPENAI_API_KEY": padded, "GIGACHAT_PASSWORD": padded, "CUSTOM_SERVICE_KEY": padded, "OUROBOROS_CONNECTIONS": [row]}
+    handed = {**kept, "OPENAI_API_KEY": clean, "OUROBOROS_CONNECTIONS": [{**row, "credentials": clean}]}
+    save_owner({**document("old"), **kept})
+    assert {key: json.loads(config.SETTINGS_PATH.read_text(encoding="utf-8"))[key] for key in kept} == kept
+    api = extension_loader.PluginAPIImpl(extension_loader._PluginAPIConfig(
+        skill_name="reader", permissions=["read_settings"], env_allowlist=list(kept), granted_keys=list(kept),
+        state_dir=tmp_path, settings_reader=config.load_settings, plugin_api_generation="2.4"))
+    assert api.get_settings(list(kept)) == api.get_settings_state(list(kept))["values"] == handed
+
+    def environments():
+        yield skill_exec._scrub_env(list(kept), tmp_path, "reader", granted_keys=list(kept))
+        yield extension_companion.companion_spawn_env({"env": {}}, "token", env_allow=list(kept), granted_upper=set(kept),
+                                                      skill="reader", skill_dir=None, state_dir=tmp_path)
+
+    before = [{key: env[key] for key in kept} for env in environments()]
+    assert before == [{key: str(value) for key, value in handed.items()}] * 2
+    # A companion holds what its skill read, so neither that read nor the same key saved clean is a change to it.
+    assert extension_companion._carries(before[1], {key: handed[key] for key in ("OPENAI_API_KEY", "CUSTOM_SERVICE_KEY")})
+    save_owner({**document("old"), **handed})
+    assert [{key: env[key] for key in kept} for env in environments()] == before
+    # The launch gives them as text, the added connections as one JSON list, and this process exports them again as given.
+    launched = {"OPENAI_API_KEY": padded, "GIGACHAT_PASSWORD": padded, "OUROBOROS_CONNECTIONS": json.dumps([row])}
+    save_owner({key: value for key, value in document("old").items() if key not in kept})
+    for key, value in launched.items():
+        monkeypatch.setenv(key, value)
+    config.apply_settings_to_env(config.load_settings())
+    assert api.get_settings(list(launched)) == {key: handed[key] for key in launched}
+    assert [{key: env[key] for key in launched} for env in environments()] == [{key: before[0][key] for key in launched}] * 2
+
+
 def test_vision_child_gets_the_current_key_without_snapshot_in_ipc(monkeypatch):
     import pathlib
+    from ouroboros.provider_connections import live_connection_account
+    from ouroboros.settings_integrity import PROJECTED_SETTINGS_ENV, skill_environ
     from ouroboros.tools import shell, vision_process
 
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key-operator")
     save_owner(document("old"))
     snapshot = subagent_runtime.apply_task_start_settings()
     save_owner(document("new"))
     subagent_runtime.apply_task_start_settings()
+    revision = live_connection_account("openai::old")
+    assert revision.startswith("api:openai#")
+
     class ReachedSpawn(Exception):
         pass
+
     def spawn(argv, **kwargs):
-        assert kwargs["env"]["OPENAI_API_KEY"] == "test-key-new"  # a model call in a child uses the current key
-        assert kwargs["env"]["OUROBOROS_EFFORT_TASK"] == "high"  # and the task's own snapshot otherwise
+        env = kwargs["env"]
+        assert env["OPENAI_API_KEY"] == "test-key-new"  # a model call in a child uses the current key
+        assert env["OUROBOROS_EFFORT_TASK"] == "high"  # and the task's own snapshot otherwise
+        assert "test-key" not in env[PROJECTED_SETTINGS_ENV]
+        with config.task_settings_scope(task_settings_snapshot({}, env)):
+            assert live_connection_account("openai::old") == revision
+            launch = skill_environ()
+            assert launch["ANTHROPIC_API_KEY"] == "test-key-operator" and "OPENAI_API_KEY" not in launch
         payload = pathlib.Path(argv[-1]).read_text()
         assert "test-key" not in payload and "test-custom" not in payload
         raise ReachedSpawn
     monkeypatch.setattr(shell, "_tracked_subprocess_run", spawn)
     with config.task_settings_scope(snapshot), pytest.raises(ReachedSpawn):
         vision_process.run_vision_child(child_timeout=2, subscription=False, prompt="test", model="openai::old")
+
+
+def test_a_child_cannot_reuse_fast_or_revive_a_cleared_key_after_rotation():
+    from ouroboros.model_slots import resolve_processing_preference
+    from ouroboros.provider_connections import live_processing_revision
+
+    model = "openai::vision"
+    config.SETTINGS_PATH.write_text(json.dumps({
+        "OPENAI_API_KEY": "old", "OUROBOROS_MODEL_VISION": model,
+        "OUROBOROS_MODEL_PROCESSING_PREFERENCES": {"vision": "fast"}}))
+    old = save_role_choices({"vision": (model, False)})["vision"][-1]
+    task = subagent_runtime.apply_task_start_settings()
+    save_role_choices({}, OPENAI_API_KEY="new", OPENAI_API_SURFACE="chat_completions")
+    with config.task_settings_scope(task):
+        current = live_processing_revision(model)
+        assert current.startswith("api:openai#") and current != old
+        child = config.runtime_environ()
+    with config.task_settings_scope(task_settings_snapshot({}, child)):
+        assert live_processing_revision(model) == current
+        assert json.loads(config.runtime_setting("OUROBOROS_MODEL_PROCESSING_PREFERENCES"))["vision"] == "fast"
+        assert not resolve_processing_preference("vision", model=model, use_local=False, options={})
+        save_role_choices({}, OPENAI_API_KEY="")
+        assert config.runtime_setting("OPENAI_API_KEY") is None
 
 
 def test_bundled_node_child_reads_projected_task_env():
@@ -792,14 +955,33 @@ def test_safetys_second_check_finds_its_row_in_the_task_or_the_document_and_an_u
     monkeypatch.setattr(safety, "runtime_catalog_settings", runtime_catalog_settings)  # the real reader, not the stub
     save_catalog(catalog_rows(_TEXTS["cyrillic"]))
     snapshot = subagent_runtime.apply_task_start_settings()
-    supervisor.replies.extend([{"status": "DANGEROUS", "reason": "first"}, {"status": "SAFE", "reason": "overturned"}])
     with config.task_settings_scope(snapshot):
+        # The task kept its roster, but each check still needs a current mask.
+        config.SETTINGS_PATH.write_text("{broken", encoding="utf-8")
+        ok, message = safety.check_safety("write_remote", {"n": 1}, ctx=supervisor.ctx)
+        assert not ok and "SAFETY_UNAVAILABLE" in message and "configured mask is unavailable" in message
+        assert not supervisor.calls and not any(e["type"] == "safety_verdict" for e in supervisor.events)
+
+        # Repair the document with a different roster. Only the snapshot has row-00.
+        config.SETTINGS_PATH.write_text(json.dumps(document("new")), encoding="utf-8")
+        supervisor.later()
+        supervisor.replies.extend([{"status": "DANGEROUS", "reason": "first"}, {"status": "SAFE", "reason": "overturned"}])
         assert safety.check_safety("write_remote", {"n": 1}, ctx=supervisor.ctx)[0]
+    assert len(supervisor.calls) == 2
     assert supervisor.calls[1]["model_role"] == "safety_recheck"
     assert supervisor.calls[1]["light_model"] == "openai::row-0"
     verdict = next(event for event in supervisor.events if event["type"] == "safety_verdict")
     assert verdict["verdicts"][1]["row_id"] == "row-00"  # the marked row, read with no environment copy
-    config.SETTINGS_PATH.write_text("{broken", encoding="utf-8")
+
+    # Without a snapshot, the roster read can fail while the first checker answers.
+    model_call = safety._safety_model_call
+
+    def corrupt_after_first(**kwargs):
+        reply = model_call(**kwargs)
+        config.SETTINGS_PATH.write_text("{broken", encoding="utf-8")
+        return reply
+
+    monkeypatch.setattr(safety, "_safety_model_call", corrupt_after_first)
     supervisor.replies.append({"status": "DANGEROUS", "reason": "first flag"})
     ok, message = safety.check_safety("write_remote", {"n": 2}, ctx=supervisor.ctx)
     assert not ok and "first: DANGEROUS — first flag" in message and len(supervisor.calls) == 3

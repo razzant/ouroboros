@@ -121,33 +121,39 @@ def test_a_stale_unrelated_snapshot_never_revives_an_older_image_no(tmp_path):
     assert "observed-route" in ce._read(root)["main_windows"]
 
 
-@pytest.fixture
-def held(tmp_path, monkeypatch):
-    """Another process holds the store's sidecar; the bounded wait is shortened for the test."""
+@pytest.fixture(params=["busy", "not read"])
+def held(request, tmp_path, monkeypatch):
+    """A store nobody may save to now: another process holds its sidecar (the bounded wait is shortened for the test),
+    or a writer's own read of it fails."""
     root = tmp_path / "store"
     monkeypatch.setattr(ce, "_STORE_LOCK_WAIT_SEC", 0.2)
     monkeypatch.setattr(ce, "canonical_evidence_root", lambda: root)
     ack = ce.record_owner_ack(root, provider="openrouter", model="vendor/acked", window_tokens=100000)
-    before = ce._store_path(root).read_bytes()
-    sidecar = ce._store_path(root).with_name("capability_evidence.json.lock")
-    fd = acquire_exclusive_file_lock(sidecar, timeout_sec=1)
-    assert fd is not None
-    yield SimpleNamespace(root=root, before=before, ack=ack, sidecar=sidecar)
-    release_exclusive_file_lock(sidecar, fd)
+    path, real, fd = ce._store_path(root), pathlib.Path.read_text, None
+    sidecar = path.with_name("capability_evidence.json.lock")
+    if request.param == "busy":
+        fd = acquire_exclusive_file_lock(sidecar, timeout_sec=1)
+        assert fd is not None
+    else:
+        monkeypatch.setattr(pathlib.Path, "read_text", lambda self, *a, **k: (_ for _ in ()).throw(
+            PermissionError(13, "injected", str(self))) if self == path else real(self, *a, **k))
+    yield SimpleNamespace(root=root, before=path.read_bytes(), ack=ack)
+    if fd is not None:
+        release_exclusive_file_lock(sidecar, fd)
 
 
-def test_owner_actions_report_a_busy_store_instead_of_a_save(held):
+def test_owner_actions_report_a_store_they_cannot_save_to_instead_of_a_save(held):
     with pytest.raises(OSError):
         ce.record_owner_ack(held.root, provider="openrouter", model="vendor/other", window_tokens=50000)
-    with pytest.raises(TimeoutError):
+    with pytest.raises(OSError):
         ce.revoke_owner_ack(held.root, held.ack["route_fp"])
-    with pytest.raises(TimeoutError):
+    with pytest.raises(OSError):
         response_limits.record_response_ack(held.root, provider="openrouter", model="vendor/acked",
                                             max_output_tokens=2048)
     assert ce._store_path(held.root).read_bytes() == held.before
 
 
-def test_best_effort_observations_skip_a_busy_store_without_failing(held):
+def test_best_effort_observations_skip_a_store_they_cannot_save_to_without_failing(held):
     ce._DENSITY_MEMO.clear()
     assert ce._store_evidence(held.root, "probes", "fp", {"status": "confirmed"}) is False
     vision.record_catalog_image_input("openai-compatible", IMAGE_TARGET["base_url"], [{"id": "m"}],
@@ -161,7 +167,20 @@ def test_best_effort_observations_skip_a_busy_store_without_failing(held):
     assert _thread_lock_free()  # each refused acquire gave the process lock back
 
 
-def test_catalog_reads_survive_a_busy_store(held, monkeypatch):
+@pytest.mark.parametrize("damaged", [b"\0" * 64, b'{"probes": {"fp": {"sta'])
+def test_a_damaged_store_starts_anew(tmp_path, damaged):
+    """What was measured in it is gone and is measured again; held for its sake, a local model would never be asked again."""
+    from ouroboros.llm_ollama_guard import store_checked
+
+    path = ce._store_path(tmp_path)
+    path.parent.mkdir(parents=True)
+    path.write_bytes(damaged)
+    assert store_checked(tmp_path) == {}
+    assert ce._store_evidence(tmp_path, "probes", "fp", {"status": "confirmed"}) is True
+    assert store_checked(tmp_path)["probes"]["fp"]["status"] == "confirmed"
+
+
+def test_catalog_reads_survive_a_store_they_cannot_save_to(held, monkeypatch):
     import requests
 
     from ouroboros.gateway import models
@@ -281,9 +300,9 @@ def _unsaved(response):
     return response.json()["error"]
 
 
-def test_a_busy_store_answers_a_response_maximum_save_as_json(held, monkeypatch):
+def test_a_store_it_cannot_save_to_answers_a_response_maximum_save_as_json(held, monkeypatch):
     response, audit = _save_response_maximum(held.root, monkeypatch)
-    assert "capability_evidence.json.lock" in _unsaved(response)
+    assert "capability_evidence.json" in _unsaved(response)
     assert not audit and ce._store_path(held.root).read_bytes() == held.before
 
 

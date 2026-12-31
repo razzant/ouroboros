@@ -36,12 +36,13 @@ export function foldHides(words, row) {
     return [...words.getClientRects()].some(rect => rect.height && rect.bottom > edge);
 }
 
-// Host-stamped Project lifecycle rows (§3 Main rows), live and replayed alike:
+// Host-stamped Project lifecycle rows (§3.1 Main rows), live and replayed alike:
 // a mirrored final answer is an ordinary assistant message, the rest System text.
 export function appendProjectRow(addMessage, msg, text, opts) {
     const a = msg.completion_answer;
     return addMessage(a || text, a ? 'assistant' : 'system', !!(a || msg.markdown), msg.ts || null, false, {
-        ...opts, systemType: msg.system_type, narration: msg.narration, projectId: msg.project_id || '',
+        ...opts, ...(a && msg.attachment_access ? { reply: { ...opts?.reply, attachment_access: msg.attachment_access } } : {}),
+        systemType: msg.system_type, narration: msg.narration, projectId: msg.project_id || '',
         projectName: msg.project_name || '', taskName: msg.task_name || '', handoffId: msg.handoff_id || '', terminalTime: msg.terminal_time || null,
         taskId: msg.task_id || opts?.taskId || '', completionLimitation: msg.completion_reason || '', deliveryId: msg.delivery_id || '',
         completionNotice: msg.completion_notice || null, projectRowAddress: msg.project_row_address || '',
@@ -189,9 +190,9 @@ function endingCauseWords(notice) {
 // The status sentence's tones (ui.css `.ui-status`) for the chips' outcome hues (status_mark.js).
 const ENDING_TONES = { ok: 'ok', failed: 'error' };
 
-// An ending with no authored answer (docs/DESIGN.md "Project completion mirror"): the work's name and true outcome,
-// its cause, the recorded details and the labelled preserved output, in the System voice; the Project is named once,
-// by the reference under the row. Display only: Copy, the row's keys and history keep its canonical text.
+// An ending with no authored answer (docs/DESIGN.md "Project completion mirror"): the work's name, its true outcome and
+// its cause on one line, the recorded details and the labelled preserved output, in the System voice; the Project is
+// named once, by the reference under the row. Display only: Copy, the row's keys and history keep its canonical text.
 function paintEnding(message, notice, title) {
     const doc = message.ownerDocument;
     const node = (tag, className, text) => {
@@ -206,9 +207,12 @@ function paintEnding(message, notice, title) {
     bindProjectChrome(outcome, () => taskPresentation(notice.phase).headline);
     outcome.dataset.tone = ENDING_TONES[outcomeTone(notice.phase)] || 'neutral';
     head.append(outcome);
-    const cause = notice.cause && node('p', 'project-ending-cause', notice.cause);
-    if (cause && notice.incident) bindProjectChrome(cause, () => endingCauseWords(notice));
-    const parts = [head, cause, recordedDetails(doc, notice.codes),
+    if (notice.cause) {
+        const cause = node('span', 'project-ending-cause', notice.cause);
+        if (notice.incident) bindProjectChrome(cause, () => endingCauseWords(notice));
+        head.append(doc.createTextNode(' · '), cause);
+    }
+    const parts = [head, recordedDetails(doc, notice.codes),
         notice.salvage && node('p', 'project-ending-salvage', notice.salvage)].filter(Boolean);
     message.classList.add('project-ending');
     // Line breaks between the parts keep the row's words readable where only its text is read (a Reply's snippet).

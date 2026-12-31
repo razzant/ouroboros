@@ -10,7 +10,8 @@ import pytest
 
 from ouroboros.test_evidence import diagnostic_directory
 
-from tests._task_map_shared import pick_on_map
+from tests._shell_navigation import rest
+from tests._task_map_shared import pick_on_map, read_root
 from tests.ui_failure_evidence import FailureEvidence
 
 
@@ -795,8 +796,8 @@ def run_chat_viewport_smoke(
                 page.fill("#chat-input", "")
                 page.evaluate(_SETTLE_TWO_FRAMES)
 
-                # The reader is inside a child, picked on its parent's map. Naming the parent and growing its
-                # visible timeline above that child must keep the child stationary.
+                # The reader is inside a child, picked on its parent's map and read in place of the parent's words.
+                # Naming the parent and growing its timeline meanwhile must keep the child stationary.
                 parent = page.locator('.chat-live-card[data-task-id="vp-parent"]')
                 parent.locator(':scope > [data-live-summary-button] [data-live-disclosure]').click()
                 pick_on_map(page, "vp-child-2")
@@ -805,15 +806,12 @@ def run_chat_viewport_smoke(
                 page.evaluate(_SETTLE_TWO_FRAMES)
                 assert mid["remaining"] > 160, mid
                 child_before = page.locator(child_selector).evaluate("el => el.getBoundingClientRect().top")
-                parent_height_before = parent.evaluate("card => card.getBoundingClientRect().height")
                 parent_name = {
                     "type": "task_named", "task_id": "vp-parent",
                     "suggested_name": "A deliberately long generated project name " * 12,
                 }
                 emit_frame(page, parent_name)
                 child_after_name = page.locator(child_selector).evaluate("el => el.getBoundingClientRect().top")
-                parent_height_named = parent.evaluate("card => card.getBoundingClientRect().height")
-                assert parent_height_named > parent_height_before + 20
                 assert abs(child_after_name - child_before) <= 6
 
                 for idx in range(8):
@@ -824,9 +822,13 @@ def run_chat_viewport_smoke(
                         "ts": f"2026-08-03T10:03:{idx:02d}+00:00",
                     })
                 child_after_growth = page.locator(child_selector).evaluate("el => el.getBoundingClientRect().top")
-                parent_height_grown = parent.evaluate("card => card.getBoundingClientRect().height")
-                assert parent_height_grown > parent_height_named + 100
                 assert abs(child_after_growth - child_before) <= 6
+                # What the parent was told meanwhile stands in its own words, which the fork's centre brings back.
+                read_root(parent)
+                assert parent.locator(':scope > [data-live-summary-button] .chat-live-title').inner_text().startswith(
+                    "A deliberately long generated project name")
+                assert "Visible parent timeline update 7" in parent.locator(":scope > [data-live-timeline]").inner_text()
+                pick_on_map(page, "vp-child-2")
 
                 # A child mounted in an earlier card must not move the next
                 # top-level card the reader is looking at. The reader has picked
@@ -1207,9 +1209,10 @@ def run_chat_viewport_smoke(
                 assert review_child.get_attribute("data-expanded") == "0"
                 # The reader picks the finished child on the map (it landed in the
                 # background, listed in its Team list) and reads its collapsed card
-                # under it.
+                # there. The pick lands once its motion has: the card comes into view.
                 pick_on_map(page, "vp-late-child")
-                page.evaluate(_SETTLE_TWO_FRAMES)
+                rest(page)
+                page.evaluate(_SETTLE_RESTORE_FRAMES)
                 review_before = review_child.evaluate("card => card.getBoundingClientRect().height")
                 assert review_before > 0
                 set_remaining(page, 0)
@@ -1237,7 +1240,14 @@ def run_chat_viewport_smoke(
                 held_full_line[0].fulfill(
                     status=200, content_type="application/json", body="{}",
                 )
-                page.wait_for_timeout(50)
+                # The open line says in place that there is no full text and offers
+                # Show full again. Here those words take one line, so its height must
+                # not change. A closed line draws nothing for such an answer and would
+                # prove nothing.
+                review_child.locator(
+                    ".chat-live-line-loading", has_text="The full result is unavailable."
+                ).wait_for(timeout=10_000)
+                assert review_child.locator("[data-live-line-read]:not([aria-disabled])").count() == 1
                 page.evaluate(_SETTLE_TWO_FRAMES)
                 assert_noop_read(page, noop_top)
                 page.screenshot(

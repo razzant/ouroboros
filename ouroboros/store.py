@@ -27,7 +27,7 @@ import time
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 from ouroboros.utils import append_jsonl, machine_json, utc_now_iso  # one compact JSON text: key order kept, facts round-trip
-from ouroboros import store_bindings, store_checkpoint, store_connections, store_empty, store_hot_facts, store_task_cards, store_timing
+from ouroboros import store_binding_rows, store_checkpoint, store_connections, store_empty, store_hot_facts, store_task_cards, store_timing
 from ouroboros.store_connections import (  # noqa: F401 -- store facade, including pool diagnostics
     StoreBusy, StoreError, _CONNECTION_GUARD, _CONNECTION_POOLS, _close_cached, close_connections,
     close_connections_under, drained_connections_under, thread_read_connections,
@@ -45,8 +45,14 @@ LOCK_NAME = "current.lock"  # the name-tier lock around every access
 IMPORT_LOCK_NAME = "current_import.lock"
 GENERATION = 8  # the lifecycle generation that owns the store
 GENERATION_KEY = "current_store_generation"  # in state/migrations.json
-SCHEMA_VERSION = 18  # 17: measurement producers by task; 18: closed claim cost coverage indexes
+PRESENCE_BINDING_VERSION = 19  # indexed scoped task history, including settled results
+SCHEMA_VERSION = store_hot_facts.HELD_STAMP_VERSION
 STORE_WAIT_SEC = 10.0
+# Pooled connections bound their idle page cache to 512 KiB while keeping SQLite's ~2 MiB
+# cache spill threshold (500 4 KiB pages; not a multiple of 256, which SQLite's boolean
+# PRAGMA parser truncates to 0 / OFF) so a ~1.2 MiB write does not spill early and huge ones still spill.
+SHARED_CACHE_SIZE_KIB = -512
+SHARED_CACHE_SPILL_PAGES = 500
 TIER_ENFORCED, TIER_NAME = "enforced", "name"
 PUBLISHED, EXPORTING, RETIRED = "published", "exporting", "retired"
 # The header's application id names the lock protocol before the file is opened ('OUCE'/'OUCN').
@@ -63,13 +69,15 @@ FLAG_COLUMNS = {"synthesis": "owes_synthesis", "terminal_projection": "owes_term
 # Per-operation ``task_handoffs`` (kind = field): claim/wait/retirement writes one row, not the body.
 # Present keys stay as {} at their place; load restores exact bytes. A new key appears while it has rows.
 ROW_BACKED_FIELDS: Tuple[str, ...] = ("launch_handoffs", "model_waits", "retired_model_consumers", "swarm_fanouts",
-                                     "mermaid_repairs")
+                                     "mermaid_repairs", "reply_waits")
 TERMINAL_WRITES = "terminal_writes"  # meta: terminal row writes (``obligations.task_written``, which stamps ``terminal_seq``)
 TERMINAL_SEQ_INDEX = "CREATE INDEX IF NOT EXISTS tasks_terminal_seq ON tasks(terminal_seq) WHERE terminal_seq IS NOT NULL;"
 REVIEW_COLLECTION_INDEX = ("CREATE INDEX IF NOT EXISTS tasks_review_collection ON tasks(review_collection_pending, task_id) "
                            "WHERE review_collection_pending IS NULL OR review_collection_pending=1;")
 PLAN_COLLECTION_INDEX = ("CREATE INDEX IF NOT EXISTS tasks_plan_collection ON tasks(plan_collection_pending, task_id) "
                          "WHERE plan_collection_pending IS NULL OR plan_collection_pending=1;")
+PRESENCE_BINDING_INDEX = ("CREATE INDEX IF NOT EXISTS tasks_presence_binding ON tasks(presence_binding_id) "
+                          "WHERE presence_binding_id IS NOT NULL;")
 ROOT_RESULT_WHERE = "parent_task_id IS NULL AND (delegation_role IS NULL OR delegation_role != 'subagent')"
 ROOT_WINDOWS = tuple(f"CREATE INDEX IF NOT EXISTS {name} ON tasks({key}) WHERE {ROOT_RESULT_WHERE};\n" for name, key in
                      (("tasks_root_ts", "ts, task_id"), ("tasks_project_root_ts", "project_id, ts, task_id")))
@@ -100,8 +108,9 @@ CREATE INDEX custody_project ON custody_runs(project_id) WHERE project_id<>'';
 CREATE INDEX custody_invocation ON custody_runs(invocation_id) WHERE invocation_id<>'';
 CREATE TABLE custody_outbox (event_id TEXT PRIMARY KEY, run_id TEXT, task_id TEXT, event TEXT NOT NULL, created_at TEXT);
 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-""" + REVIEW_COLLECTION_INDEX + PLAN_COLLECTION_INDEX + TERMINAL_SEQ_INDEX + "".join(f"CREATE INDEX tasks_{column} ON tasks({column}) WHERE {column}=1;\n"
-    for column in FLAG_COLUMNS.values()) + "".join(ROOT_WINDOWS) + store_task_cards.SCHEMA + store_bindings.SCHEMA + store_hot_facts.SCHEMA
+""" + REVIEW_COLLECTION_INDEX + PLAN_COLLECTION_INDEX + TERMINAL_SEQ_INDEX + PRESENCE_BINDING_INDEX + "".join(
+    f"CREATE INDEX tasks_{column} ON tasks({column}) WHERE {column}=1;\n" for column in FLAG_COLUMNS.values()
+) + "".join(ROOT_WINDOWS) + store_task_cards.SCHEMA + store_binding_rows.SCHEMA + store_hot_facts.SCHEMA
 
 
 class StoreMigrating(StoreError):
@@ -601,7 +610,8 @@ def connect(path: pathlib.Path, tier: str, *, create: bool = False, wait_sec: fl
     """A connection with the tier's lock protocol (``sqlite3.Error`` is the caller's to type);
     ``wait_sec`` bounds inode acquisition and SQLite's busy wait on the enforced tier (the name
     protocol keeps SQLite's wait zero). Pragmas are set once here. ``shared`` allows the store
-    owner to close an idle cached connection from the export/fork thread. Only ``create`` (a private
+    owner to close an idle cached connection from the export/fork thread and bounds its page cache
+    (``SHARED_CACHE_SIZE_KIB``, ``SHARED_CACHE_SPILL_PAGES``). Only ``create`` (a private
     build) or a lifecycle owner's ``journal_mode`` chooses WAL versus rollback, else ``_kept_journal``;
     an empty one leaves the journal alone for the checkpoint/handoff owner."""
     query = "mode=rwc" if create else "mode=rw"
@@ -630,6 +640,9 @@ def connect(path: pathlib.Path, tier: str, *, create: bool = False, wait_sec: fl
                     raise sqlite3.OperationalError(f"store journal mode {actual}, expected {journal_mode}")
             store_connections.set_busy_timeout(conn, sql_deadline)
             store_checkpoint.limit(conn, path)  # the kept journal size; on a store its job passes, the inline ceiling
+            if shared:
+                conn.execute(f"PRAGMA cache_size = {SHARED_CACHE_SIZE_KIB}")
+                conn.execute(f"PRAGMA cache_spill = {SHARED_CACHE_SPILL_PAGES}")
             store_connections.set_busy_timeout(conn, sql_deadline)
         except BaseException as exc:
             exc.rollback_confirmed = not conn.in_transaction
@@ -1326,7 +1339,9 @@ class Txn:
             held = int(self.meta(key) or 1)
             store_hot_facts.upgrade(self, held, int(value))
             store_task_cards.upgrade(self, held, int(value))
-            store_bindings.upgrade(self, held, int(value))
+            store_binding_rows.upgrade(self, held, int(value))
+            if held < PRESENCE_BINDING_VERSION <= int(value):
+                self.conn.execute(PRESENCE_BINDING_INDEX)
         self.conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", (key, machine_json(value)))
         if (key == "phase" and value in (EXPORTING, RETIRED)) or key == "export_manifest":
             self._handoff = self._seam = True

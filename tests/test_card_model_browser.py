@@ -225,7 +225,7 @@ def _walk(page, url: str, shots: pathlib.Path, tag: str, transcript: int | None)
     page.wait_for_selector(".ui-popup.model-sheet .card-model-act", timeout=10_000)
     page.wait_for_timeout(350)
     pop = page.evaluate(_POPOVER)
-    assert pop["title"].startswith("Left Main at 02:14") and pop["title"].endswith("· Waiting for quota"), \
+    assert pop["title"] == "Waiting for quota · Left Main at 02:14", \
         ("the cause is the server's code, said in the wait card's words", pop)
     assert [act[:2] for act in pop["acts"]] == [["return", "Return to Main"], ["wait", "Wait for Main"], ["keep", "Keep on claude-opus-5.5"]], pop
     assert pop["inside"], pop
@@ -324,6 +324,11 @@ def test_the_route_a_work_is_on_on_a_server_engine_asks_its_own_confirmation_on_
             def task(route):  # registered last, so it answers this test's acts (Playwright's newest route wins)
                 body = json.loads(route.request.post_data or "{}")
                 act = {key: value for key, value in body.items() if key != "request_id"}
+                if act.get("recipient_confirmation", {}).get("preview"):
+                    # Reading media status opens no dialogue, makes no work grant and isn't the model act below.
+                    return route.fulfill(status=409, json={"reason_code": "remote_recipient_preview", "recipients": {
+                        **preview, "recipients": [{**preview["recipients"][0],
+                                                    "sends": [{**preview["recipients"][0]["sends"][0], "media": True}]}]}})
                 stand.writes.append(("task", route.request.url.rstrip("/").split("/")[-2], act))
                 if "recipient_confirmation" not in act:
                     return route.fulfill(status=409, json={"ok": False, "reason_code": "remote_recipient_unconfirmed",
@@ -429,11 +434,17 @@ def _citation_walk(page, url: str, shots: pathlib.Path, tag: str, transcript: in
     """Owner, 11.11.2026: the model and the exact cited words are visible on the card, also away from its primary."""
     from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 
-    words = 'Use gpt-6-astra for THIS work.\n  Keep my case & <tags> 🙂'
+    by_words = 'Ouroboros chose it, citing your words'
+    by_option = 'Ouroboros chose it, citing the option you selected'
+    words = 'Compare BOTH drafts.\n  Keep my case & <tags> 🙂'
     excerpt = ('Use gpt-6-astra for THIS work; keep these exact words and their spacing 🙂.\n  ' * 30)[:1024]
+    # This walk pins the browser to UTC; keep both the fixture instant and the clock in that zone.
+    page.clock.set_fixed_time('2026-01-08T12:00:00Z')
     stand = Stand()
     stand.leads['t-own'] = _lead(ASTRA, 'owner_words', cited={'text': words, 'clipped': False})
     stand.leads['t-fallback']['primary'] = stand.leads['t-own']
+    stand.leads['t-fallback']['since'] = '2026-01-08T02:14:00Z'
+    stand.leads['t-fallback']['retry_target'] = _route(GLM)
     stand.leads['t-queued'] = _lead(ASTRA, 'owner_words', cited={'text': excerpt, 'clipped': True})
     stand.leads['t-follow'] = _lead(OPUS, 'owner', primary=_lead(ASTRA, 'main'),
                                    cause='wait_card', since=stand.leads['t-fallback']['since'])
@@ -468,23 +479,26 @@ def _citation_walk(page, url: str, shots: pathlib.Path, tag: str, transcript: in
             assert page.evaluate('() => document.documentElement.scrollWidth <= innerWidth'), (tag, theme)
             page.screenshot(path=str(shots / f'{number}-{name}-{tag}-{theme}.png'), animations='disabled')
 
-    def quoted(expected: str, clipped: bool) -> dict:
+    def quoted(expected: str, clipped: bool, basis: str = by_words) -> dict:
         seen = page.evaluate(_CITATION)
         assert seen['text'] == expected and seen['authored'], (tag, seen)
         assert (seen['before'], seen['after']) == (' “', '”'), (tag, seen)
-        assert seen['words'].endswith('you asked for it'), (tag, seen)
+        assert seen['words'].endswith(basis), (tag, seen)
         assert seen['note'] == ('Excerpt; the original quotation is longer.' if clipped else ''), (tag, seen)
         assert seen['lineInside'], (tag, seen)
         return seen
 
+    card = page.evaluate(_CARDS)['cards']['t-own']
+    assert card['why'] == 'Ouroboros chose it' and by_words in card['label'] and not card['over'], (tag, card)
     open_fact('t-own')
     quoted(words, False)
     shoot('14', 'card-cited-primary')
     page.keyboard.press('Escape')
     open_fact('t-fallback')
     seen = quoted(words, False)
-    assert seen['words'].startswith('Left gpt-6-astra at '), (tag, seen)
-    assert [act[0] for act in page.evaluate(_POPOVER)['acts']] == ['return', 'wait', 'keep']
+    assert seen['words'] == f'Waiting for quota · Left gpt-6-astra at 02:14 · {by_words}', (tag, seen)
+    assert [act[:2] for act in page.evaluate(_POPOVER)['acts']] == [
+        ['return', 'Return to glm-5.3'], ['wait', 'Wait for glm-5.3'], ['keep', 'Keep on claude-opus-5.5']]
     shoot('15', 'card-cited-fallback')
     page.keyboard.press('Escape')
     open_fact('t-queued')
@@ -514,22 +528,62 @@ def _citation_walk(page, url: str, shots: pathlib.Path, tag: str, transcript: in
     page.wait_for_timeout(180)
     moved = page.evaluate(_CARDS)['cards']['t-follow']
     assert not moved['amber'] and moved['basis'] == 'own', (tag, moved)
-    assert moved['why'] == 'you chose it · left Main (gpt-6-astra)' and moved['pending'] == '', (tag, moved)
+    assert moved['why'] == 'your temporary choice · left Main (gpt-6-astra)' and moved['pending'] == '', (tag, moved)
     popover = page.evaluate(_POPOVER)
     assert popover['acts'] == [] and popover['rows'][0][0] == 'main', (tag, popover)
     shoot('18', 'card-wait-owner')
     page.keyboard.press('Escape')
+    # The same route chosen for the work: the wait card's move was temporary, so the scope changes (the page rereads).
+    stand.leads['t-follow'] = {**stand.leads['t-follow'], 'pending': _lead(OPUS, 'owner')}
+    _open(page, url, tag, transcript)
+    _show(page, 't-follow')
+    kept = page.evaluate(_CARDS)['cards']['t-follow']
+    assert kept['pending'] == 'Next step: your choice for this work' and not kept['over'], (tag, kept)
+    open_fact('t-follow')
+    assert page.evaluate(_POPOVER)['title'] == (
+        'Model for this work · your temporary choice · left Main (gpt-6-astra) · Next step: your choice for this work'), tag
+    shoot('18b', 'card-wait-owner-kept')
+    page.keyboard.press('Escape')
     # The cite may already name an accepted primary before the current call has ever used it (CLIENT_CONTRACT §5).
     next_words = 'Use glm-5.3 next; keep THIS wording 🙂'
-    stand.leads['t-own'] = _lead(ASTRA, 'main', pending=_route(GLM),
-                                primary=_lead(GLM, 'owner_words', cited={'text': next_words, 'clipped': False}))
+    next_cited = {'text': next_words, 'clipped': False}
+    stand.leads['t-own'] = _lead(ASTRA, 'main', pending=_lead(GLM, 'owner_words', cited=next_cited),
+                                 primary=_lead(GLM, 'owner_words', cited=next_cited))
+    option = 'Group by topic'
+    stand.leads['t-queued'] = _lead(ASTRA, 'owner_press', cited={'text': option, 'clipped': False})
+    stand.leads['t-follow'] = _lead(ASTRA, 'main', primary=stand.leads['t-queued'],
+                                    pending=_lead(ASTRA, 'owner_press', cited={'text': option, 'clipped': False}))
     _open(page, url, tag, transcript)
     open_fact('t-own')
     seen = quoted(next_words, False)
-    assert seen['words'] == 'Model for this work · follows Main · → glm-5.3 at the next step · you asked for it', (tag, seen)
+    assert seen['words'] == f'Model for this work · follows Main · → glm-5.3 at the next step · {by_words}', (tag, seen)
     moving = page.evaluate(_CARDS)['cards']['t-own']
     assert moving['why'] == '' and moving['pending'] == '→ glm-5.3 at the next step', (tag, moving)
     shoot('19', 'card-cited-pending')
+    page.keyboard.press('Escape')
+    card = page.evaluate(_CARDS)['cards']['t-queued']
+    assert card['why'] == 'Ouroboros chose it' and by_option in card['label'] and not card['over'], (tag, card)
+    open_fact('t-queued')
+    quoted(option, False, by_option)
+    shoot('20', 'card-cited-option')
+    page.keyboard.press('Escape')
+    _show(page, 't-follow')
+    moving = page.evaluate(_CARDS)['cards']['t-follow']
+    assert moving['fact'] == 'gpt-6-astra' and not moving['over'], (tag, moving)
+    assert moving['pending'] == "Next step: Ouroboros's choice" and not moving['why'], (tag, moving)
+    page.screenshot(path=str(shots / f'21-card-same-model-face-{tag}.png'), animations='disabled')
+    open_fact('t-follow')
+    assert quoted(option, False, by_option)['words'] == f"Model for this work · follows Main · Next step: {by_option}"
+    shoot('21', 'card-same-model-new-choice')
+    page.keyboard.press('Escape')
+    # A departed model chosen again: the old and the new quotation each stand after their own choice.
+    again = 'Use gpt-6-astra again; THIS newer wording 🙂'
+    stand.leads['t-fallback'] = {**stand.leads['t-fallback'],
+                                 'pending': _lead(ASTRA, 'owner_words', cited={'text': again, 'clipped': False})}
+    _open(page, url, tag, transcript)
+    open_fact('t-fallback')
+    assert page.locator('.ui-popup.model-sheet .card-model-cited').all_text_contents() == [words, again], tag
+    shoot('22', 'card-two-quotes')
     page.keyboard.press('Escape')
     assert stand.writes == [], 'reading, expanding and closing a quotation never changes a model'
 
@@ -545,7 +599,7 @@ def test_exact_model_citations_on_panes_phone_and_telegram_host(direct_server_wi
         for tag, transcript, phone in [*LAYOUTS, ('telegram390', None, True)]:
             context = ({'viewport': {'width': 390, 'height': 844}, 'is_mobile': True, 'has_touch': True} if phone
                        else {'viewport': {'width': 1000 if transcript > 400 else 360, 'height': 900}})
-            browser, page = _launch(pw, engine, **context)
+            browser, page = _launch(pw, engine, timezone_id='UTC', **context)
             try:
                 _citation_walk(page, direct_server_with_data['url'], shots, f'{engine}-{tag}', transcript, phone, tag == 'telegram390')
             finally:

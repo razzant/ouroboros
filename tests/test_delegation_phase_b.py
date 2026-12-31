@@ -350,12 +350,11 @@ def test_schedule_subagent_descriptions_carry_the_delegation_guidance():
 
     props = schedule_subagent_properties()
     objective = props["objective"]["description"]
-    assert "OUTCOME" in objective and "script" in objective
+    assert "The outcome and its bounds, not the steps" in objective and "would take steps for orders to itself" in objective
     context = props["context"]["description"]
     assert "not instructions" in context
-    # The same meaning in the product's lowercase spelling (C03): a
-    # harness-dispatched child's context goes into the work order, not the instructions.
-    assert "goes in the work order" in context
+    # A harness-dispatched child's context goes into the work order, not the instructions.
+    assert "a session reads it in its order" in context
     selector = props["subagent_id"]["description"]
     assert "Available subagent" in selector and "exact" in selector.lower()
     assert "model_lane" not in props

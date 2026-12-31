@@ -31,7 +31,6 @@ import re
 
 import pytest
 
-from tests import fixtures_mock_llm
 from tests._model_choice_browser import (
     _CAPSULE,
     _CARD,
@@ -40,8 +39,6 @@ from tests._model_choice_browser import (
     OTHER,
     PICKED,
     QUEUED,
-    SOURCE,
-    Provider,
     _answered,
     _capsule_ready,
     _close_project,
@@ -148,18 +145,8 @@ def test_a_room_keeps_its_first_model_until_it_follows_main(direct_server_with_d
     from playwright.sync_api import sync_playwright
 
     server = direct_server_with_data
-    server["stop_server"]()
+    provider = _serve(server, monkeypatch)
     settings_path = server["data_dir"] / "settings.json"
-    settings = json.loads(settings_path.read_text(encoding="utf-8"))
-    settings.update(OUROBOROS_MODEL=MAIN, OUROBOROS_MODEL_LIGHT=f"{SOURCE}::mock-light",
-                    OUROBOROS_MODEL_FALLBACKS=f"{SOURCE}::mock-fallback",
-                    OUROBOROS_TASK_REVIEW_MODE="off", OUROBOROS_SAFETY_MODE="off",
-                    OUROBOROS_SUBAGENTS=json.dumps({"enabled": False, "items": []}))
-    settings_path.write_text(json.dumps(settings), encoding="utf-8")
-    provider = Provider()
-    monkeypatch.setattr(fixtures_mock_llm._Handler, "do_POST", lambda handler: provider.post(handler))
-    monkeypatch.setattr(fixtures_mock_llm._Handler, "do_GET", lambda handler: provider.get(handler), raising=False)
-    server["start_server"]()
     evidence = pathlib.Path(os.environ.get("OUROBOROS_UI_EVIDENCE_DIR", str(tmp_path))) / engine
     evidence.mkdir(parents=True, exist_ok=True)
     seen: dict = {"engine": engine, "desktop": DESK, "phone": PHONE["viewport"]}
@@ -213,7 +200,8 @@ def test_a_room_keeps_its_first_model_until_it_follows_main(direct_server_with_d
                 window.goto(server["url"], wait_until="domcontentloaded")
                 _capsule_ready(window, "#chat-model-mode")
             main_chat = _state(page)["main_chat"]
-            assert main_chat == {"model_choice": {"kind": "main"}, "processing_choice": ""}
+            assert main_chat["processing_target"] and main_chat == {
+                "model_choice": {"kind": "main"}, "processing_choice": "", "processing_target": main_chat["processing_target"]}
 
             # --- 1. Two rooms made while Main is X. Main moves to Y: both keep X, and so does the next work.
             alpha = _post(page, "/api/projects", {"name": "First model"})["project"]
@@ -497,18 +485,8 @@ def test_a_remembered_model_starts_new_work_and_two_windows_never_send_on_a_stal
     from playwright.sync_api import sync_playwright
 
     server = direct_server_with_data
-    server["stop_server"]()
+    provider = _serve(server, monkeypatch)
     settings_path = server["data_dir"] / "settings.json"
-    settings = json.loads(settings_path.read_text(encoding="utf-8"))
-    settings.update(OUROBOROS_MODEL=MAIN, OUROBOROS_MODEL_LIGHT=f"{SOURCE}::mock-light",
-                    OUROBOROS_MODEL_FALLBACKS=f"{SOURCE}::mock-fallback",
-                    OUROBOROS_TASK_REVIEW_MODE="off", OUROBOROS_SAFETY_MODE="off",
-                    OUROBOROS_SUBAGENTS=json.dumps({"enabled": False, "items": []}))
-    settings_path.write_text(json.dumps(settings), encoding="utf-8")
-    provider = Provider()
-    monkeypatch.setattr(fixtures_mock_llm._Handler, "do_POST", lambda handler: provider.post(handler))
-    monkeypatch.setattr(fixtures_mock_llm._Handler, "do_GET", lambda handler: provider.get(handler), raising=False)
-    server["start_server"]()
     evidence = pathlib.Path(os.environ.get("OUROBOROS_UI_EVIDENCE_DIR", str(tmp_path)))
     evidence.mkdir(parents=True, exist_ok=True)
     seen: dict = {}
@@ -534,7 +512,8 @@ def test_a_remembered_model_starts_new_work_and_two_windows_never_send_on_a_stal
             _capsule_ready(page, "#chat-model-mode")
             state = _state(page)
             assert state["main_route"] == {"model": MAIN, "use_local": False}
-            assert state["main_chat"] == {"model_choice": {"kind": "main"}, "processing_choice": ""}
+            target = state["main_chat"]["processing_target"]
+            assert target and state["main_chat"] == {"model_choice": {"kind": "main"}, "processing_choice": "", "processing_target": target}
             assert page.evaluate(_SEND, "chat")["word"] == "Send"
 
             # --- 1. The Main chat's capsule: its own model, saved without a question; Main the role stays.

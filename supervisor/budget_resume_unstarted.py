@@ -1,4 +1,4 @@
-"""Resume a queued root through its existing owner-Pause fence and queue latch."""
+"""Resume a queued root through its existing owner-Pause fence and queue latch, and end a queued work's money stop."""
 
 from __future__ import annotations
 
@@ -13,6 +13,19 @@ from ouroboros.control_actor import control_actor, resume_author
 from ouroboros.utils import utc_now_iso
 
 
+def end_queue_pause(task: dict, now: float | None = None) -> None:
+    """Take a money stop off a queue row that a Resume releases. The time it stood stopped is closed as paused on the clock
+    saved work kept from its first start (counted as execution, it could end the work at once); without one there is none."""
+    from ouroboros.deadline_utils import parse_deadline_ts
+    from ouroboros.model_wait import budget_paused_seconds
+
+    pause, handoff = task.pop("_budget_pause", None), task.get("_working_recovery")
+    stopped = parse_deadline_ts(pause.get("paused_at")) if isinstance(pause, dict) else None
+    if stopped is not None and isinstance(handoff, dict) and handoff.get("started_at"):
+        waited = max(0.0, (time.time() if now is None else now) - stopped.timestamp())
+        task["_working_recovery"] = {**handoff, "budget_paused_sec": budget_paused_seconds(handoff) + waited}
+
+
 def _has_resume_choices(blockers, *, allow_starts):
     from ouroboros.work_stop import acceptable_unknown
 
@@ -25,7 +38,7 @@ def _choice_refusal(q, task, root, tree):
     from supervisor.budget_resume import _global_money_refusal, _restart_or_update_refusal, _root_money_refusal
     from supervisor.state import budget_remaining
 
-    return (_restart_or_update_refusal(q, task, root, task["id"])
+    return (_restart_or_update_refusal(q, task)
             or _global_money_refusal(q, budget_remaining, [task], root) or _root_money_refusal(root, task, tree))
 
 
@@ -157,7 +170,8 @@ def _resume_unstarted_owner_paused_root(q: Any, task: Dict[str, Any], fence: Dic
     unknown can release that fence, but only a usable source can take a named
     delegated-start risk. Queue lock held.
     """
-    from ouroboros.owner_pause import FENCE_RELEASED, launch_lock, read_fence, set_fence_state
+    from ouroboros.owner_pause import FENCE_RELEASED, launch_lock, read_fence, same_pause, set_fence_state
+    from ouroboros.store import StoreBusy
     import copy
     from supervisor.events_budget import (
         BUDGET_HOLD_KEY, hold_continuation_writers, hold_root_resume_descendants, project_writer_wait,
@@ -224,7 +238,11 @@ def _resume_unstarted_owner_paused_root(q: Any, task: Dict[str, Any], fence: Dic
 
     with launch_lock(root, root_id):
         authority = observation["authority"]
-        if read_fence(root, root_id) != authority["owner_fence"]:
+        try:
+            now = read_fence(root, root_id)
+        except StoreBusy:
+            return {"ok": False, "error": "owner_pause_custody_unreadable"}
+        if not same_pause(authority["owner_fence"], now):
             return {"ok": False, "error": "selection_authority_changed"}
         # Minted before any queue change, from the revalidated observation; held members bind
         # to it below and the fence release records the same grant, or rollback drops both.

@@ -3,6 +3,7 @@ import re
 
 import pytest
 from tests._governance_docs_shared import architecture_text
+from tests._wheel_layout import wheel_payload
 
 from ouroboros.tools.release_sync import (
     WINDOWS_SETUP_PROOF_ID,
@@ -202,8 +203,8 @@ def test_readme_prioritizes_macos_dmg_install_and_model_access():
     assert "Ouroboros-<version>.dmg" in readme
     assert "drag `Ouroboros.app` onto the **Applications** shortcut" in readme
     assert 'src="assets/install-macos.png"' in readme
-    assert "Codex account as the Main model source" in readme
-    assert "supported remote provider API key, or use a local GGUF model" in readme
+    assert "sign in with a ChatGPT plan (Codex)" in readme
+    assert "add an API key of a supported provider, or run a local model" in readme
     assert "https://ouroboros-agent.ai/install/#linux" in readme
     assert (
         "badges%2Fdownloads.json)](https://ouroboros-agent.ai/install/)"
@@ -248,8 +249,8 @@ def test_install_page_matches_macos_quick_start_and_model_prerequisite():
     assert macos_section.count("<li>") == 3
     assert "Applications</strong> shortcut" in install_page
     assert 'src="/assets/install-macos.png?v=' in install_page
-    assert "Codex account as the Main model source" in install_page
-    assert "supported remote provider API key, or use a local GGUF model" in install_page
+    assert "sign in with a ChatGPT plan (Codex)" in install_page
+    assert "add an API key of a supported provider, or run a local model" in install_page
     assert "Normal installation does not require cloning the repository, Python, or uv" in install_page
     assert "verification evidence, not additional installers" in install_page
     assert install_page.index("platform-downloads") < install_page.index(
@@ -330,6 +331,14 @@ def test_safety_prompt_protected_path_list_mirrors_runtime_policy():
     assert listed == expected, listed ^ expected
 
 
+def test_safety_prompt_names_the_key_of_the_owners_passive_words():
+    """A wake's observation (``ouroboros/safety_wake.py``) gives the Supervisor the owner's words from other
+    conversations under one key, and only the rule that names it keeps them from reading as consent. Renamed on one
+    side alone, an answer on another work's card would pass as an answer to this call."""
+    safety_md = (REPO / "prompts" / "SAFETY.md").read_text(encoding="utf-8")
+    assert "`occasion.wake_observation.passive_owner`" in safety_md
+
+
 # Siblings of a protected module family that stay editable in Advanced, each with its reason. Every other
 # sibling on disk must be protected: a split of a protected module then records whether its new leaf keeps
 # the label, instead of dropping it from the list unnoticed, as earlier gaps were (the label-parity blocks
@@ -400,7 +409,7 @@ def test_architecture_module_tree_lists_all_live_extension_http_endpoints():
     architecture = architecture_text(REPO)
 
     # Module map entry for ``gateway/extensions.py``.
-    assert re.search(r"^\s*extensions\.py — ", architecture, re.MULTILINE)
+    assert re.search(r"^gateway/extensions\.py\b[^\n]* — skills: ", architecture, re.MULTILINE)
     for route in ("toggle", "delete", "review"):
         assert f"| POST | `/api/skills/{{skill}}/{route}` |" in architecture
 
@@ -413,25 +422,23 @@ def test_architecture_doc_lists_valid_extension_route_methods_in_frozen_contract
     plugin_api exports so the doc/code mirror is accurate."""
     architecture = architecture_text(REPO)
 
-    assert "VALID_EXTENSION_ROUTE_METHODS" in architecture
-    assert "test_extension_route_methods_contract_matches_server_dispatch" in architecture
+    assert "`VALID_EXTENSION_ROUTE_METHODS` (`tests/test_extensions_api.py`)" in architecture
+    assert "set(dispatch.methods) == VALID_EXTENSION_ROUTE_METHODS" in (REPO / "tests/test_extensions_api.py").read_text(encoding="utf-8")
 
 
 def test_architecture_doc_describes_extension_staging_surface():
-    """Phase 4's ``_stage_extension_import_tree`` creates a new durable
-    runtime subdirectory under ``data/state/skills/<name>/``. The
-    architecture doc's skills data-layout section must describe it so the
-    doc/code mirror is accurate."""
+    """``_stage_extension_import_tree`` copies a skill's code to a durable
+    subdirectory under ``data/state/skills/<name>/``. The architecture book
+    names that place where it tells how code is imported (§13)."""
     architecture = architecture_text(REPO)
 
     assert "__extension_imports/" in architecture
-    assert "_stage_extension_import_tree" in architecture
 
 
 def test_pyproject_includes_provider_svgs():
-    pyproject = (REPO / "pyproject.toml").read_text(encoding="utf-8")
+    marks = {f"web/providers/{path.name}" for path in (REPO / "web" / "providers").iterdir()}
 
-    assert '"providers/*.svg"' in pyproject
+    assert any(name.endswith(".svg") for name in marks) and marks <= wheel_payload()
 
 
 @pytest.mark.skipif(not (REPO / "Dockerfile").exists(), reason="Dockerfile not present in repo (bundle-only)")

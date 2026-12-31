@@ -11,6 +11,7 @@ from __future__ import annotations
 import datetime as _dt
 import json
 import time
+from collections import Counter
 from types import SimpleNamespace
 
 import pytest
@@ -784,12 +785,12 @@ def _worker(tree, wid):
 
 
 def _app_stop_tree(tmp_path, monkeypatch, *, already_asleep=False, with_queued=False, warm_child=False, nested=False,
-                   split=False):
+                   split=False, keep_root_held=False):
     """The root and two helpers were really dispatched (the launch claim stamps each ``admitted_dispatch``) and
     saved work when the application stopped: the next boot holds each under its own saved-work hold (real kill,
     snapshot and restore). The owner resumes the root alone, it waits for both helpers and sleeps cold.
     ``already_asleep``: the root slept on both before the stop and keeps that sleep instead; ``with_queued`` also
-    restores a helper accepted but never dispatched."""
+    restores a helper accepted but never dispatched. ``keep_root_held`` leaves the root for the test's own press."""
     from ouroboros import working_checkpoint
     from ouroboros.task_results import STATUS_SCHEDULED, write_task_result
     from supervisor.events_budget import HOLD_SAVED_WORK, budget_hold_fact
@@ -847,7 +848,7 @@ def _app_stop_tree(tmp_path, monkeypatch, *, already_asleep=False, with_queued=F
         else:
             assert (hold["reason"], hold["door"], row["admitted_dispatch"]) == (
                 HOLD_SAVED_WORK, "app_stop", "none" if task_id == "helper-queued" else "possible")
-    if already_asleep:
+    if already_asleep or keep_root_held:
         _worker(tree, 0)
         return tree
     assert queue.resume_budget_paused_task("root-1")["ok"]
@@ -902,6 +903,137 @@ def _wake_app_stop_root(tree, tmp_path, monkeypatch, *, explicit=False):
     ctx, limit = _loop_ctx(tmp_path, "root-1", attempt=dispatched["_attempt"])
     _consume(monkeypatch, ctx, limit, handoff)
     return dispatched
+
+
+def _press_resume(queue, task_id):
+    from ouroboros.control_actor import owner_door
+
+    with owner_door("api_task_resume"):
+        return queue.resume_budget_paused_task(task_id)
+
+
+def _resume_selections(root):
+    rows = (root / "logs" / "events.jsonl").read_text().splitlines()
+    return Counter(event["task_id"] for line in rows if (event := json.loads(line)).get("type") in (
+        "budget_hold_selected", "budget_task_explicitly_resumed"))
+
+
+@pytest.mark.parametrize(("order", "crossing"), [
+    pytest.param(HELPERS, "press", id="helper-before-parent"),
+    pytest.param(HELPERS[::-1], "dispatch", id="parent-before-helper-with-dispatch"),
+    pytest.param(("root-1", "helper-b"), "press", id="root-before-helper"),
+    pytest.param(("helper-b", "root-1"), "press", id="helper-before-root"),
+    pytest.param(("root-1", "helper-b", "helper-a"), "press", id="three-overlapping-presses"),
+    pytest.param(("helper-b", "root-1"), "rebind", id="helper-waits-under-old-root-grant"),
+    pytest.param(("helper-b",), "sleep", id="running-root-sleeps"),
+    pytest.param(("helper-b", "root-1"), "resume_sleep", id="sleeping-root-resumes"),
+    pytest.param(("helper-b", "root-1"), "mind", id="two-direct-resume-task-requests"),
+    pytest.param(("root-1", "helper-b"), "money-latch", id="root-before-helper-under-one-money-latch"),
+    pytest.param(("helper-b", "root-1"), "money-latch", id="helper-before-root-under-one-money-latch"),
+])
+def test_direct_app_stop_resumes_compose(tmp_path, monkeypatch, order, crossing):
+    from supervisor import events_budget as eb, queue_transitions
+    from supervisor.events_mind_controls import handle_mind_task_control
+
+    root_held = "root-1" in order and crossing != "resume_sleep"
+    tree = _app_stop_tree(tmp_path, monkeypatch, already_asleep=not root_held, keep_root_held=root_held, nested=True)
+    if not root_held and crossing != "resume_sleep":
+        _wake_app_stop_root(tree, tmp_path, monkeypatch)
+    if crossing == "rebind":
+        [helper] = [row for row in tree.workers.PENDING if row["id"] == order[0]]
+        # The app stop can preserve an earlier root grant's member hold instead of supplying its own.
+        helper.pop(eb.BUDGET_HOLD_KEY)
+        eb.hold_budget_row(helper, reason=eb.HOLD_ROOT_FENCE_LIFTED,
+                           extra={"root_task_id": "root-1", "root_grant_id": "previous-grant",
+                                  "root_resume_generation": 1})
+        assert eb.budget_hold_fact(helper)["root_grant_id"] == "previous-grant"
+    elif crossing == "money-latch":  # neither held row's Resume lifts it: both are chosen on it
+        with tree.queue._queue_lock:
+            eb._set_root_budget_pause_locked("root-1", {})
+
+    latches, start = dict(tree.queue.BUDGET_ROOT_FENCES), len(tree.sent)
+    for wid in (1, 2):
+        _worker(tree, wid)
+    original = queue_transitions.pending_member_replay_safe
+    entered, answers = [], {}
+
+    def press(tid):
+        if crossing != "mind":
+            return _press_resume(tree.queue, tid)
+        replies = []
+        handle_mind_task_control({"action": "resume_task", "task_id": tid, "actor_task_id": "coordinator",
+                                  "action_nonce": f"resume-{tid}"}, _bridge(tree, replies))
+        [reply] = replies
+        return reply["outcome"]
+
+    def observe(q, candidate, *args, **kwargs):
+        result = original(q, candidate, *args, **kwargs)
+        tid = candidate["id"]
+        if tid in entered or tid not in order:
+            return result
+        entered.append(tid)
+        assert result[0] and not q._queue_lock._is_owned(), (tid, result)
+        position = order.index(tid) + 1
+        if position < len(order):
+            other = order[position]
+            answers[other] = press(other)
+        if tid == order[0]:
+            if crossing == "dispatch":
+                tree.workers.assign_tasks()
+                assert [row["id"] for row in tree.sent[start:]] == [order[1]]
+            elif crossing == "sleep":
+                _sleep_app_stop_root(tree, tmp_path, monkeypatch, tasks=list(HELPERS), held=True)
+            elif crossing == "rebind":
+                bound = eb.budget_hold_fact(helper)["root_grant_id"]
+                root = next(row for row in tree.workers.PENDING if row["id"] == "root-1")
+                assert bound == root[eb.SELECTION_KEY]["root_grant_id"] != "previous-grant"
+        return result
+
+    monkeypatch.setattr(queue_transitions, "pending_member_replay_safe", observe)
+    answers[order[0]] = press(order[0])
+    assert entered == list(order if crossing != "resume_sleep" else order[:1]), entered
+    assert all(answer["ok"] for answer in answers.values()), answers
+    tree.workers.assign_tasks()
+    tree.workers.assign_tasks()  # another tick must not repeat an accepted launch
+    assert Counter(row["id"] for row in tree.sent[start:]) == Counter(order)
+    assert all(row.get("_working_recovery") or row.get("_budget_pause_resume") for row in tree.sent[start:])
+    assert _resume_selections(tmp_path) == Counter(order)
+    assert tree.queue.BUDGET_ROOT_FENCES == latches
+    for sibling in set(HELPERS) - set(order):
+        [held] = [row for row in tree.workers.PENDING if row["id"] == sibling]
+        assert eb.budget_hold_fact(held) and eb.SELECTION_KEY not in held
+
+
+def test_a_chosen_helper_stopped_for_money_before_its_start_resumes_beside_its_root(tmp_path, monkeypatch):
+    """The money stop leaves the helper its earlier choice. The root's Resume, landing while the helper's next one is
+    read, binds that choice to its own grant: no change of the stop the helper's press answers for."""
+    from ouroboros import usage_admission
+    from supervisor import queue_transitions, state
+    from supervisor.events_budget import SELECTION_KEY
+    from tests._work_stop_helpers import act_at
+
+    tree = _app_stop_tree(tmp_path, monkeypatch, keep_root_held=True)
+    [helper] = [row for row in tree.workers.PENDING if row["id"] == "helper-b"]
+    assert _press_resume(tree.queue, "helper-b")["ok"]
+    start = len(tree.sent)
+    for wid in (1, 2):
+        _worker(tree, wid)
+    with monkeypatch.context() as spent:
+        spent.setattr(state, "budget_remaining", lambda *_a, **_k: 0.0)
+        spent.setattr(usage_admission, "global_limit_refusals", lambda rows, **_k: dict.fromkeys(rows, True))
+        tree.workers.assign_tasks()
+    chosen, answers = dict(helper[SELECTION_KEY]), []
+    assert helper["_budget_pause"]["scope"] == "global" and tree.sent[start:] == []
+
+    def resume_root():
+        answers.append(_press_resume(tree.queue, "root-1"))
+        assert helper[SELECTION_KEY]["root_grant_id"] and not chosen.get("root_grant_id"), helper[SELECTION_KEY]
+
+    act_at(monkeypatch, queue_transitions, "pending_member_replay_safe", resume_root, after=True)
+    answers.append(_press_resume(tree.queue, "helper-b"))
+    assert all(answer["ok"] for answer in answers) and len(answers) == 2, answers
+    tree.workers.assign_tasks()
+    assert sorted(row["id"] for row in tree.sent[start:]) == ["helper-b", "root-1"]
 
 
 @pytest.mark.parametrize(("already_asleep", "target", "edge", "warm_child"), [
@@ -1077,49 +1209,70 @@ def test_app_stop_child_keeps_its_hold_until_its_clock_and_payer_allow_resume(
                      "split_zero": ["global", "tariff", "cap"], "group": ["global", "cap"]}[limit]
 
 
-@pytest.mark.parametrize("during_read", ["mail_settles", "mail_still_owed", "sibling_hold_changes", "target_replaced"])
-def test_app_stop_selection_distinguishes_sibling_mail_from_control(tmp_path, monkeypatch, during_read):
-    from ouroboros import owner_mailbox
+@pytest.mark.parametrize(("during_read", "direct"), [
+    ("mail_settles", False), ("mail_still_owed", False), ("sibling_hold_changes", False), ("target_replaced", False),
+    ("mail_settles", True), ("sibling_hold_changes", True), ("target_replaced", True),
+    ("target_hold_changes", False), ("target_hold_changes", True), ("root_grant_changes", False),
+])
+def test_app_stop_selection_answers_for_its_own_row_not_a_siblings(tmp_path, monkeypatch, during_read, direct):
+    from ouroboros import budget_pause, owner_mailbox
     from ouroboros.tools import join_ledger
     from supervisor import events_budget as eb, queue_transitions, worker_assignment
     from supervisor.queue_snapshot import APP_STOP_RESUME_NOTICE
 
     tree = _app_stop_tree(tmp_path, monkeypatch, already_asleep=True)
     actor = _root_ctx(tmp_path)
-    dispatched = actor.model_wait_context.task = _wake_app_stop_root(tree, tmp_path, monkeypatch)
+    dispatched = actor.model_wait_context.task = _wake_app_stop_root(
+        tree, tmp_path, monkeypatch, explicit=during_read == "root_grant_changes")
     sibling, target = (next(row for row in tree.workers.PENDING if row["id"] == tid) for tid in HELPERS)
     # Seed only A's already-owed letter. Use the real append and debt retirement for the interleaving.
     notice = sibling[APP_STOP_RESUME_NOTICE] = {"recipient": "root-1", "episode": "a" * 64}
     original = queue_transitions.pending_member_replay_safe
+    prior_grant = eb.live_root_resume_grant(tree.queue, "root-1", tmp_path) if during_read == "root_grant_changes" else {}
 
-    def observe(q, candidate):
-        result = original(q, candidate)
+    def observe(q, candidate, *args, **kwargs):
+        result = original(q, candidate, *args, **kwargs)
         assert candidate["id"] == "helper-b" and result[0] and not q._queue_lock._is_owned()
         assert sibling.get(APP_STOP_RESUME_NOTICE) is notice, "the snapshot must not take live mail custody"
         if during_read == "mail_settles":
             worker_assignment._tell_app_stop_lifetime_refused(q, sibling, notice)
             assert APP_STOP_RESUME_NOTICE not in sibling
+        elif during_read == "root_grant_changes":
+            # Leave the requester's dispatch and the child untouched; only the durable money basis changes.
+            pause = budget_pause.budget_pause_row(tmp_path, "root-1")
+            grant = {**pause["grant"], "grant_id": "another-grant"}
+            budget_pause.set_budget_pause(tmp_path, "root-1", {**pause, "grant": grant})
         else:
             with q._queue_lock:
-                if during_read == "sibling_hold_changes":
-                    sibling[eb.BUDGET_HOLD_KEY]["held_at"] = "2026-12-14T05:00:00Z"
+                if during_read in {"sibling_hold_changes", "target_hold_changes"}:
+                    changed = sibling if during_read.startswith("sibling") else target
+                    hold = changed[eb.BUDGET_HOLD_KEY]
+                    later = _dt.datetime.fromisoformat(hold["held_at"].replace("Z", "+00:00")) + _dt.timedelta(seconds=1)
+                    hold["held_at"] = later.isoformat()
                 elif during_read == "target_replaced":
                     q.PENDING[q.PENDING.index(target)] = dict(target)
         return result
 
     monkeypatch.setattr(queue_transitions, "pending_member_replay_safe", observe)
-    monkeypatch.setattr(join_ledger, "_record_child_decision_beacon", lambda *_a, **_k: None)
-    events, outcomes = [], []
-    actor.event_queue = SimpleNamespace(put_nowait=events.append)
-    assert "Resume requested" in join_ledger._resume_child_task(actor, "helper-b")
-    eb._handle_budget_resume_child(events.pop(), _bridge(tree, outcomes))
-    [answer] = outcomes
-    if during_read in {"sibling_hold_changes", "target_replaced"}:
+    if direct:
+        answer = _press_resume(tree.queue, "helper-b")
+    else:
+        monkeypatch.setattr(join_ledger, "_record_child_decision_beacon", lambda *_a, **_k: None)
+        events, outcomes = [], []
+        actor.event_queue = SimpleNamespace(put_nowait=events.append)
+        assert "Resume requested" in join_ledger._resume_child_task(actor, "helper-b")
+        eb._handle_budget_resume_child(events.pop(), _bridge(tree, outcomes))
+        [answer] = outcomes
+    if during_read == "root_grant_changes":
+        assert prior_grant and eb.live_root_resume_grant(tree.queue, "root-1", tmp_path) != prior_grant
+    refused = during_read in {"target_replaced", "target_hold_changes", "root_grant_changes"}
+    if refused:
         assert not answer["ok"] and answer["error"] == "selection_authority_changed", answer
         [queued] = [row for row in tree.workers.PENDING if row["id"] == "helper-b"]
         assert eb.budget_hold_fact(queued) and eb.SELECTION_KEY not in queued
     else:
-        assert answer["ok"] and target[eb.SELECTION_KEY]["selected_by"] == "root-1", answer
+        assert answer["ok"], (answer.get("error"), answer)
+        assert target[eb.SELECTION_KEY]["selected_by"] == ("owner" if direct else "root-1")
     assert eb.budget_hold_fact(sibling)["door"] == "app_stop" and eb.SELECTION_KEY not in sibling
     if during_read != "mail_settles":
         assert sibling.get(APP_STOP_RESUME_NOTICE) is notice
@@ -1128,6 +1281,12 @@ def test_app_stop_selection_distinguishes_sibling_mail_from_control(tmp_path, mo
     [delivered] = [row for row in owner_mailbox.drain_owner_entries(tmp_path, "root-1", set(), dispatched["_attempt"])
                    if row.get("work_attention")]
     assert delivered["msg_id"] == notice["episode"] and delivered["source_task_id"] == "helper-a"
+    sent = len(tree.sent)
+    _worker(tree, 1)
+    tree.workers.assign_tasks()
+    tree.workers.assign_tasks()
+    assert [row["id"] for row in tree.sent[sent:]] == ([] if refused else ["helper-b"])
+    assert _resume_selections(tmp_path)["helper-b"] == (0 if refused else 1)
 
 
 @pytest.mark.parametrize("explicit_grant", [False, True], ids=["live-root", "root-grant"])
@@ -1370,7 +1529,7 @@ def test_saved_app_stop_helper_checks_its_clock_after_payer_and_at_put(tmp_path,
         assert "_lifetime_before_put_mark" not in shown["current_stop"]
         assert f"Task {tid} [scheduled]" in join_ledger._peek_task(actor, tid)
         with monkeypatch.context() as stale:
-            stale.setattr("ouroboros.task_status._SNAPSHOT_OWNERSHIP_FRESH_SEC", -1)
+            stale.setattr("ouroboros.task_status._SNAPSHOT_OWNERSHIP_FRESH_SEC", float("-inf"))  # at any stamp
             assert _read(tmp_path, tid)["status"] == "running"  # a stale queue cannot refute the result
         write_task_result(tmp_path, tid, "running", task_attempt=helper["_attempt"])
         assert _read(tmp_path, tid)["status"] == "running"  # the started successor beats the older PENDING snapshot

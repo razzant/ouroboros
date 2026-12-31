@@ -1,4 +1,4 @@
-"""Shared multi-review substrate.
+"""Runs the reviewers of one request side by side: sends, retries, reads the answers and counts the quorum.
 
 This module is the common cognitive primitive for migrated review surfaces and
 the contract target for remaining legacy immune-system reviews. Slot identity is
@@ -41,9 +41,6 @@ from ouroboros.review_execution import (  # noqa: F401  (compat re-exports)
     delivery_retrieves,
     _execute_slot_attempt,
     _messages_char_count,
-    _render_prompt,
-    _render_prompt_parts,
-    _request_messages,
     _review_route_executor,
     assert_cache_breakpoint_cap,
 )
@@ -322,20 +319,31 @@ class ReviewCoordinator:
         self.usage_ctx = usage_ctx
         # This call's own ledger (``review_price.note_send``), held now with its stamp: a worker admitted later, after
         # mail released its author or an identical reissue installed another, still notes into this call's.
-        self._continuation_sends = getattr(usage_ctx, "_review_continuation_sends", None)
-        paid_stamp = getattr(usage_ctx, "_review_paid_stamp", None)
-        self._review_paid_stamp = (
-            paid_stamp
-            if isinstance(paid_stamp, ReviewPaidStamp) or not callable(paid_stamp)
-            else ReviewPaidStamp(
-                paid_stamp,
-                fail_closed=bool(getattr(paid_stamp, "fail_closed", False)),
-            )
-        )
+        self._continuation_sends = getattr(self.usage_ctx, "_review_continuation_sends", None)
+        stamp = getattr(usage_ctx, "_review_paid_stamp", None)
+        self._review_paid_stamp = (stamp if isinstance(stamp, ReviewPaidStamp) or not callable(stamp)
+                                   else ReviewPaidStamp(stamp, fail_closed=bool(getattr(stamp, "fail_closed", False))))
 
     def run(self, request: ReviewRequest, slots: List[ReviewSlot], *,
             bind_pending_invocation: Callable[[str, str, str, bool], None] | None = None,
             reserved_operations: Dict[str, str] | None = None) -> ReviewRunResult:
+        from ouroboros.review_wave import return_review_call, review_call
+
+        # A panel is prepared once for all its seats. A direct caller has no outer panel.
+        inputs = dict(bind_pending_invocation=bind_pending_invocation, reserved_operations=reserved_operations)
+        if self.usage_ctx is None or hasattr(self.usage_ctx, "_review_author"):
+            return self._run_impl(request, slots, **inputs)
+        producer = copy.copy(self)
+        producer.usage_ctx = review_call(self.usage_ctx)
+        result = None
+        try:
+            result = producer._run_impl(request, slots, **inputs)
+            return result
+        finally:
+            return_review_call(self.usage_ctx, producer.usage_ctx, result.actors if result else ())
+
+    def _run_impl(self, request: ReviewRequest, slots: List[ReviewSlot], *,
+                  bind_pending_invocation=None, reserved_operations=None) -> ReviewRunResult:
         from ouroboros.review_records import apply_review_model_override
         from ouroboros.model_wait import current_model_wait
 
@@ -388,9 +396,11 @@ class ReviewCoordinator:
         )
         root_task_id = review_usage_scope.root_task_id
 
+        from ouroboros.delegate_registration_policy import current_operator_review_root, operator_review_scope
         from ouroboros.review_custody import run_custodied_review_slots
         from ouroboros.review_dispatch import review_reconciliation_identity
 
+        operator_root = current_operator_review_root()
         request.reconciliation_identity = review_reconciliation_identity(
             request, slots, root_task_id=root_task_id,
             contract=getattr(self.usage_ctx, "_current_review_contract_fingerprint", ""))
@@ -411,7 +421,7 @@ class ReviewCoordinator:
                     # The physical worker holds the exact prepared start. Carry the page with the
                     # token into the same checkpoint, without a second, fallible custody read.
                     bind_pending_invocation(slot.slot_id, operation_id, token, retry_state.pop("paged_invocation", None) == token)
-            with usage_scope(replace(review_usage_scope, review_slot_id=slot.slot_id)):
+            with usage_scope(replace(review_usage_scope, review_slot_id=slot.slot_id)), operator_review_scope(operator_root):
                 return self._run_slot(
                     request,
                     slot,
@@ -445,8 +455,11 @@ class ReviewCoordinator:
             )
             else self.usage_ctx
         )
-        # A known attempt's ID travels with its producers, even after the caller's next invocation.
+        # Only a rejoin has a prior START. Plan carries its own record on the request.
         record_id = self._rejoined_record_id(request)
+        if (not request.reconcile_only and request.retry_key
+                and request.retry_key == getattr(self.usage_ctx, "_current_review_retry_key", "")):
+            record_id = getattr(self.usage_ctx, "_current_review_record_id", "")
         actors = run_custodied_review_slots(
             request=request, slots=slots,
             usage_ctx=custody_usage_ctx, reserved_operations=reserved_operations,
@@ -588,6 +601,7 @@ class ReviewCoordinator:
         from ouroboros.review_seat_outcome import answer_received
 
         executor.answer_observer = lambda: answer_received(self.usage_ctx, request, slot)
+        executor.progress_observer = getattr(self.usage_ctx, "emit_progress_fn", None)
         executor.usage_observer = lambda usage: self._emit_usage(request, slot, usage, prompt_chars=executor.prompt_chars())
         executor._logical_deadline_monotonic = logical_deadline_monotonic
         executor._first_send_only = bool(getattr(self.usage_ctx, "_review_continuation_first_send_only", False))
@@ -746,6 +760,7 @@ class ReviewCoordinator:
             self._save_held_prompt(request, slot, actor, prompt_write)
             actor.response_ref = self._persist_producer_outcome(
                 request, actor, call_id, base_call_type, {"message": msg, "usage": usage})
+            self._try_release_session(actor)
             return self._unvoted(actor, msg)
         except Exception as exc:
             from ouroboros.review_session_usage import claim_failure_details
@@ -800,16 +815,25 @@ class ReviewCoordinator:
             )
             finalize_review_actor(actor, operation_id=call_id)
             self._finalize_outcome(request, slot, actor)
-            # A stopped session's whole output is retained evidence (``session_transcript``), never a verdict.
+            # A stopped session's whole output is retained evidence (``session_transcript``), never a verdict; so is
+            # a final read whole before its verdict failed (``unjudged_answer``: no other place keeps those words).
             # A gap a later read may still fill keeps that read owed (``retry``); the seat stays failed, voting nothing.
             partial = {key: value for key, value in (("session_transcript", getattr(exc, "review_partial_output", "")),
                        ("session_transcript_gap", getattr(exc, "review_partial_output_gap", "")),
-                       ("session_transcript_retry", getattr(exc, "review_partial_output_retry", ""))) if value}
+                       ("session_transcript_retry", getattr(exc, "review_partial_output_retry", "")),
+                       ("unjudged_answer", getattr(executor, "_raw_transcript", ""))) if value}
             self._save_held_prompt(request, slot, actor, prompt_write)
             actor.response_ref = self._persist_producer_outcome(
                 request, actor, call_id, base_call_type,
                 {"error_type": type(exc).__name__, "error": actor.error, **({"message": {"content": "", **partial}} if partial else {})})
+            self._try_release_session(actor)
             return self._unvoted(actor, {"content": "", **partial})
+
+    def _try_release_session(self, actor):
+        if actor.response_ref and (run_id := actor.usage.get("delegated_run_id")):
+            from ouroboros.delegate_registration_policy import retire_after_review_producer
+
+            retire_after_review_producer(self._custody_drive_root(), run_id, actor.usage.get("settlement"))
 
     @staticmethod
     def _unvoted(actor, message):
@@ -820,6 +844,7 @@ class ReviewCoordinator:
             return actor
         from ouroboros.review_seat_outcome import unvoted_output
 
+        message = getattr(actor, "_producer_payload", {}).get("message", message)
         return unvoted_output(actor, message if isinstance(message, dict) else {})
 
     def _finalize_outcome(self, request, slot, actor):
@@ -847,12 +872,16 @@ class ReviewCoordinator:
                 getattr(actor, "_producer_payload", {"message": {"content": actor.raw_text}, "error": actor.error}))
             if not actor.response_ref:
                 raise OSError(f"Review producer outcome is not durable: {actor.operation_id}")
+            self._try_release_session(actor)
+            self._unvoted(actor, actor._producer_payload.get("message"))
         if producer or not actor.late_result_pending:
             publish_seat_execution(request, slot, actor, self.usage_ctx,
                                    fallback_root=self._custody_drive_root(), record_id=record_id)
         else:
+            from ouroboros.review_wave import observe_review_execution
             from ouroboros.subagent_metric_events import review_execution
             try:  # a measurement never decides a pending drain
+                observe_review_execution(self.usage_ctx, request.surface, slot, actor, record_id)
                 review_execution(request, slot, actor, self.usage_ctx, fallback_root=self._custody_drive_root())
             except Exception:
                 log.debug("review measurement unavailable", exc_info=True)
@@ -873,17 +902,12 @@ class ReviewCoordinator:
 
     def _persist_producer_outcome(self, request, actor, call_id, call_type, payload):
         """Stamp the completed producer beside its existing full response body."""
-        from ouroboros.plan_intention_ledger import persist_plan_producer
-        from ouroboros.review_seat_outcome import producer_outcome_fields
+        from ouroboros.review_seat_outcome import publish_review_producer
 
-        actor._producer_payload = payload
-        facts = producer_outcome_fields(actor)
+        suffix = "error" if actor.status == "error" else "response"
         try:
-            return persist_plan_producer(
-                persist_call, self._custody_drive_root(), request, actor, task_id=request.task_id or "review",
-                call_id=f"{call_id}_{'error' if actor.status == 'error' else 'response'}",
-                call_type=f"{call_type}_{'error' if actor.status == 'error' else 'response'}",
-                payload={**payload, "usage": actor.usage, **facts},
+            return publish_review_producer(
+                persist_call, self._custody_drive_root(), request, actor, call_id, call_type=f"{call_type}_{suffix}", payload=payload,
                 manifest={"surface": request.surface, "slot_id": actor.slot_id,
                           "model": actor.model, "producer_complete": True,
                           **({"status": "error"} if actor.status == "error" else {}),

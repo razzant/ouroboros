@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createTelegramHost, hostCall, isTelegramHost, KEYBOARD_COLLAPSE_PX } from '../modules/host_telegram.js';
+import { bindDialogLayer, createLayerStack } from '../modules/layers.js';
 
 // The Telegram adapter (P3) against a fake SDK: present at boot, arriving late through the async tag, and an old
 // client without the newer methods. Every host call goes through one gate; binding is idempotent; dispose releases.
@@ -101,6 +102,7 @@ test('the SDK present at boot: ready, expand, swipes off, chrome painted, insets
     // Back is hidden with an empty stack, shown while a layer is open, and its click is the stack's Back.
     assert.equal(sdk.app.BackButton.isVisible, false);
     assert.equal(w.doc.documentElement.dataset.telegramBack, 'close');
+    assert.equal(w.doc.documentElement.dataset.hostBack, '', 'it answers: what it closes draws no × of its own');
     w.stack.count = 2; w.stack.emit();
     assert.equal(sdk.app.BackButton.isVisible, true);
     assert.equal(w.doc.documentElement.dataset.telegramBack, 'back', 'a return is a layer: Telegram owns its visible Back');
@@ -123,12 +125,55 @@ test('the SDK present at boot: ready, expand, swipes off, chrome painted, insets
     assert.ok(sdk.calls.length > before + 2);
     adapter.dispose();
     assert.equal(w.doc.documentElement.dataset.telegramBack, undefined);
+    assert.equal(w.doc.documentElement.dataset.hostBack, undefined);
     assert.equal(w.theme.source, null, 'dispose releases the System source');
     assert.equal(sdk.app.BackButton.handler, null);
     assert.equal(sdk.app.BackButton.isVisible, false);
     assert.equal(sdk.events.size, 0, 'every SDK event is released');
     assert.equal(w.listeners.size, 0);
     assert.equal(w.win.visualViewport.listeners.size, 0);
+    adapter.dispose();
+});
+
+test('a window opened straight from the chat brings Telegram\'s Back: one press closes one window, then Close returns', () => {
+    const sdk = fakeSdk();
+    const w = fakeWorld({ sdk });
+    const layers = createLayerStack({ win: null, doc: null });  // the shell's own stack, not the fake one
+    const adapter = createTelegramHost({ win: w.win, doc: w.doc, layers, theme: w.theme });
+    adapter.bind();
+    const open = [];
+    let saving = false;
+    const openWindow = (name) => {
+        const release = bindDialogLayer({}, () => { if (saving) return; release(); open.pop(); }, layers);
+        open.push(name);
+    };
+    const seen = () => [open.join(' + '), sdk.app.BackButton.isVisible, w.doc.documentElement.dataset.telegramBack];
+    assert.deepEqual(seen(), ['', false, 'close']);
+    openWindow('sheet');
+    openWindow('question');
+    assert.deepEqual(seen(), ['sheet + question', true, 'back']);
+    sdk.app.BackButton.handler();
+    assert.deepEqual(seen(), ['sheet', true, 'back'], 'the question alone');
+    saving = true;
+    sdk.app.BackButton.handler();
+    assert.deepEqual(seen(), ['sheet', true, 'back'], 'a window that is saving stays, and Telegram\'s Back with it');
+    saving = false;
+    sdk.app.BackButton.handler();
+    assert.deepEqual(seen(), ['', false, 'close'], 'back in the chat, where Close leaves the app');
+    openWindow('document');
+    assert.deepEqual(seen(), ['document', true, 'back'], 'and again at the next opening');
+    adapter.dispose();
+    layers.destroy();
+});
+
+test('a client whose Back does not answer the shell draws none, and what it would close keeps its own ×', () => {
+    const sdk = fakeSdk({ version: '6.0' });  // BackButton is 6.1
+    const w = fakeWorld({ sdk });
+    const adapter = createTelegramHost({ win: w.win, doc: w.doc, layers: w.stack, theme: w.theme });
+    adapter.bind();
+    w.stack.count = 1; w.stack.emit();
+    assert.equal(sdk.app.BackButton.isVisible, false);
+    assert.deepEqual([w.doc.documentElement.dataset.telegramBack, w.doc.documentElement.dataset.hostBack], ['close', undefined]);
     adapter.dispose();
 });
 

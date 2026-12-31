@@ -18,6 +18,8 @@ import shlex
 import subprocess
 import sys
 from dataclasses import dataclass
+from errno import ENAMETOOLONG
+from hashlib import sha256
 from typing import Any, Mapping
 
 if __package__ in {None, ""}:
@@ -34,15 +36,18 @@ from devtools.benchmarks.common.manifests import (
 from devtools.benchmarks.common.model_slots import (
     container_subagents_setting,
     fixed_model_actor_snapshot,
+    read_benchmark_settings,
+    review_pool_projection,
 )
 from devtools.benchmarks.common.run_roots import (
-    default_settings_path,
+    caller_settings_path,
     assert_outside_repo,
     ensure_outside_repo,
     repo_root_from_devtools,
     safe_benchmark_id,
     safe_join_under,
 )
+from devtools.benchmarks.terminal_bench.container_profile import launch_models, lent_settings, require_container_routes
 from devtools.benchmarks.terminal_bench.harbor_installed_agent import review_cycles_provenance
 from devtools.benchmarks.terminal_bench.run_harbor_smoke import (
     AGENT_IMPORT,
@@ -72,7 +77,7 @@ FRONTIER_HARNESS_DATASET = "frontier-harness-eval/frontier-harness-v1.1"
 FRONTIER_BENCH_DATASET = "frontier-bench/frontier-bench"
 
 # Every model slot the in-container adapter forwards (plus the review pool, which rides the
-# roster: ``review_slots`` identical packet seats on the measured model, written as catalog rows).
+# roster: ``review_slots`` identical seats on the measured model, written as catalog rows).
 # Used by --all-model for a single-model run: review STAYS ON but lightened to ONE reviewer at the
 # task's effort by default (configurable). Exported to os.environ so the harbor subprocess and the adapter's forwarded-slot reads
 # (harbor_installed_agent._container_env) pick them up. This does NOT change repo config defaults.
@@ -93,7 +98,7 @@ REVIEW_EFFORT_AUTO = "auto"
 
 
 def apply_all_model(model: str, review_slots: int = 1,
-                    review_effort: str = "") -> dict[str, Any]:
+                    review_effort: str = "", *, settings: Mapping[str, Any] | None = None) -> dict[str, Any]:
     """Force every FORWARDED model slot to ``model`` for a single-model run. Mutates only this
     process's env, which propagates to the harbor subprocess and the in-container adapter; it does
     NOT edit repo config defaults. The container's internal Consciousness role defaults to Main,
@@ -119,6 +124,7 @@ def apply_all_model(model: str, review_slots: int = 1,
         review_effort=review_effort,
         target=os.environ,
         target_is_env=True,
+        roster_default=(settings or {}).get("OUROBOROS_SUBAGENTS"),
     )
 
 
@@ -153,6 +159,26 @@ class HarborCommandConfig:
     job_config_path: pathlib.Path | None = None
     job_name: str = ""
     reasoning_effort: str = ""
+    container_roster: str = ""
+    pin_all_models: bool = False
+    # Whether the operator NAMED this file; the installation's own lends only `lent_settings`.
+    settings_named: bool = True
+    # The model as asked for, where ``model`` is the name the container's server uses for it.
+    typed_model: str = ""
+
+    def host_settings(self) -> dict[str, Any]:
+        return _host_settings(self.settings_path, named=self.settings_named)
+
+    def roster(self, settings: Mapping[str, Any] | None = None) -> str:
+        if self.container_roster:
+            return self.container_roster
+        host = self.host_settings() if settings is None else settings
+        return container_subagents_setting(self.model, _host_roster_raw(host))
+
+
+def _host_settings(path: pathlib.Path | None, *, named: bool = True) -> dict[str, Any]:
+    """The host settings the container adapter will read, filtered exactly as it filters them."""
+    return lent_settings(read_benchmark_settings(path), named=named)
 
 
 def _host_roster_raw(settings: Mapping[str, Any] | None) -> Any:
@@ -190,7 +216,7 @@ def triad_rows_not_executable_in_container(
 
 def _effective_helper_models(
     measured_model: str, light_model: str, *, disable_agent_web: bool = False,
-    settings: Mapping[str, Any] | None = None, websearch_backend: str = "",
+    settings: Mapping[str, Any] | None = None, websearch_backend: str = "", fixed_actor: str = "",
 ) -> list[tuple[str, str]]:
     """Resolve EVERY model that materially assists a measured run, with its role.
 
@@ -231,6 +257,10 @@ def _effective_helper_models(
         ordered.extend((model_id, "web_search") for model_id in ([websearch] if websearch else _planned_blank_search_models()))
     deduped: dict[str, str] = {}
     for model_id, role in ordered:
+        # Under --all-model the container respells the whole actor. Give the leaderboard
+        # one row in the requested spelling, with every role folded into that row.
+        if fixed_actor and model_id == fixed_actor:
+            model_id = measured_model
         if model_id in deduped:
             if role not in deduped[model_id].split("+"):
                 deduped[model_id] = deduped[model_id] + "+" + role
@@ -252,19 +282,10 @@ def _planned_blank_search_models() -> list[str]:
                               for leg in legs if leg["model"]))
 
 
-def _host_settings(settings_path: pathlib.Path) -> dict[str, Any]:
-    """The host settings file the container adapter falls back to (empty when absent)."""
-    try:
-        loaded = json.loads(pathlib.Path(settings_path).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
-    return loaded if isinstance(loaded, dict) else {}
-
-
 def leaderboard_metadata(
     *, agent_name: str, org_name: str, model: str, light_model: str = "",
     disable_agent_web: bool = False, settings: Mapping[str, Any] | None = None,
-    websearch_backend: str = "",
+    websearch_backend: str = "", fixed_actor: str = "",
 ) -> str:
     lines = [
         "agent_url: https://github.com/razzant/ouroboros",
@@ -274,9 +295,11 @@ def leaderboard_metadata(
     ]
     for model_id, role in _effective_helper_models(
         model, light_model, disable_agent_web=disable_agent_web, settings=settings,
-        websearch_backend=websearch_backend,
+        websearch_backend=websearch_backend, fixed_actor=fixed_actor,
     ):
-        if "/" in model_id:
+        if "::" in model_id:
+            provider, display = model_id.split("::", 1)
+        elif "/" in model_id:
             provider, display = model_id.split("/", 1)
         else:
             provider, display = "openrouter", model_id
@@ -399,6 +422,13 @@ def env_assignment(token: str) -> str:
             "a token without '=' is usually an expanded credential."
         )
     return str(token)
+
+
+def agent_env_assignment(token: str) -> str:
+    # Harbor saves --ae values in its job files before our installed agent can drop them.
+    if env_assignment(token).partition("=")[0] == "OUROBOROS_CONNECTIONS":
+        raise argparse.ArgumentTypeError("Harbor cannot use named connections. Omit OUROBOROS_CONNECTIONS.")
+    return token
 
 
 def redacted_command(cmd: list[str]) -> list[str]:
@@ -550,6 +580,16 @@ def confined_submission_subtree(raw_subtree: str, *, dataset: str) -> list[str]:
     return [safe_benchmark_id(part, field=field) for part in parts]
 
 
+def submission_model_component(model: str) -> str:
+    """Keep the old provider-model directory when the spelling is reversible."""
+    stem = re.sub(r"[^a-z0-9_.-]+", "-", model.lower())[:64].strip("-._")
+    # The first dash stands for the slash in provider/model. Reserve a double
+    # dash for a digest so a literal label cannot alias a shortened one.
+    if "--" in stem or stem.replace("-", "/", 1) != model:
+        stem = f"{stem or 'model'}--{sha256(model.encode('utf-8')).hexdigest()[:16]}"
+    return safe_benchmark_id(f"ouroboros__{stem}", field="--model")
+
+
 def _write_agent_job_config(config: HarborCommandConfig) -> tuple[pathlib.Path, dict]:
     """Write the agents[] section of the Harbor JobConfig for `harbor run -c` to
     `config.job_config_path`; return its path and the merged mapping (the one read of a base job
@@ -574,6 +614,17 @@ def _write_agent_job_config(config: HarborCommandConfig) -> tuple[pathlib.Path, 
         "disable_agent_web": bool(config.disable_agent_web),
         "dataset": config.dataset,
     }
+    if not config.settings_named:
+        kwargs["host_settings_named"] = False
+    # Harbor resumes from these kwargs without the launcher's process environment.
+    # Store the fixed recipe, never an operator's free-text catalog in a portable job.
+    roster = config.roster()
+    if config.pin_all_models:
+        pool = review_pool_projection(roster)
+        kwargs.update(fixed_review_delivery=pool[0]["delivery"], fixed_review_slots=len(pool),
+                      fixed_review_effort=pool[0]["effort"])
+    else:
+        kwargs["container_roster_sha256"] = sha256(roster.encode("utf-8")).hexdigest()
     if config.allow_subagents:
         kwargs["allow_subagents"] = True
     if config.context_mode:
@@ -588,7 +639,7 @@ def _write_agent_job_config(config: HarborCommandConfig) -> tuple[pathlib.Path, 
             {
                 "name": "Ouroboros Installed",
                 "import_path": AGENT_IMPORT,
-                "model_name": f"ouroboros-{config.model.replace('/', '-')}",
+                "model_name": f"ouroboros-{(config.typed_model or config.model).replace('/', '-')}",
                 "kwargs": kwargs,
             }
         ]
@@ -648,7 +699,7 @@ def resolved_model_slots(config: HarborCommandConfig) -> dict[str, str]:
     """
     slots = {
         key: value
-        for key, value in model_slot_snapshot(config.settings_path).items()
+        for key, value in model_slot_snapshot(config.settings_path if config.settings_named else None).items()
         if key not in _UNFORWARDED_MODEL_SLOT_KEYS
     }
     if config.model:
@@ -662,9 +713,8 @@ def resolved_model_slots(config: HarborCommandConfig) -> dict[str, str]:
 def augment_manifest(manifest: dict, config: HarborCommandConfig, *, merged_job_config: Mapping[str, Any] | None = None) -> None:
     """Mirror the run's resolved models, container subagents, and review-cycle provenance into the manifest."""
     manifest["model_slots"] = resolved_model_slots(config)
-    settings = _host_settings(config.settings_path)
-    host_raw = _host_roster_raw(settings)
-    raw = container_subagents_setting(config.model, host_raw) if config.model else host_raw
+    settings = config.host_settings()
+    raw = config.roster(settings) if config.model else _host_roster_raw(settings)
     manifest["available_subagents"] = roster = configured_subagents_dict(parse_configured_subagents(raw)) if raw else {}
     selectable = config.allow_subagents and roster.get("enabled")
     manifest["available_subagents_selectable"] = [r["subagent_id"] for r in roster.get("items", []) if selectable
@@ -830,6 +880,43 @@ def _existing_job_state(
     return has_config, has_prior_trials, fingerprints
 
 
+def _check_legacy_named_job(
+    submission_root: pathlib.Path, subtree: list[str], legacy_component: str,
+    jobs_dir: pathlib.Path, job_config: Mapping[str, Any],
+) -> None:
+    """Do not dispatch an existing explicitly named job as new after a path change."""
+    # An absolute name has already been validated against the new jobs directory.
+    # The previous directory cannot reinterpret it as a different job.
+    if pathlib.Path(job_config["job_name"]).is_absolute():
+        return
+    # A POSIX name with a colon can have old results; Windows cannot have used such a path.
+    if "\0" in legacy_component or (os.name == "nt" and re.search(r'[<>:"|?*\x00-\x1f]', legacy_component)):
+        return
+    try:
+        legacy_jobs_dir = safe_join_under(submission_root, "submissions", *subtree, legacy_component, "job")
+        if legacy_jobs_dir == jobs_dir:
+            return
+        legacy_job = harbor_job_dir(legacy_jobs_dir, job_config)
+        if legacy_job is None:
+            raise ValueError(f"cannot verify named Harbor job under previous jobs directory {legacy_jobs_dir}")
+        # is_dir/exists can hide permission errors. Only absence permits starting over.
+        try:
+            (legacy_job / "config.json").lstat()
+        except FileNotFoundError:
+            if next(direct_trial_results(legacy_job), None) is None:
+                return
+    except FileNotFoundError:
+        return  # No old job directory.
+    except (OSError, RuntimeError) as exc:
+        if isinstance(exc, OSError) and exc.errno == ENAMETOOLONG:
+            return  # A path the filesystem could not have accepted for the old job.
+        raise ValueError(f"cannot verify the previous Harbor job directory: {exc}") from exc
+    raise ValueError(
+        f"Harbor job name already in use at {legacy_job}. Old directory names can match several models; "
+        "check the stored model before resuming, or choose another job_name or submission root for a fresh run"
+    )
+
+
 def _harbor_job_record(
     job_dir: pathlib.Path | None, *, generated: bool, reused: bool, present: bool = True,
 ) -> dict[str, Any]:
@@ -881,7 +968,7 @@ def attributed_harbor_job(
 
 def write_disclosure_ledger(
     *, job_dir: pathlib.Path, out_path: pathlib.Path, run_meta: dict,
-    results: list[tuple[str, bytes]] | None = None,
+    results: list[tuple[str, bytes | None]] | None = None,
 ) -> dict | None:
     """Delegate to ``tb_trial_audit.write_disclosure_ledger`` (poll-stall + anti-cheat lookup screening)."""
     from devtools.benchmarks.terminal_bench.tb_trial_audit import write_disclosure_ledger as _write_ledger
@@ -1021,7 +1108,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         "--agent-env",
         action="append",
         default=[],
-        type=env_assignment,
+        type=agent_env_assignment,
         help="KEY=VALUE forwarded to harbor --ae (agent phase); repeatable. THE VALUE IS "
              "PERSISTED: this launcher redacts only the command artifacts it owns, while harbor "
              "writes the pair into its own job config/lock/result files. Before publishing a "
@@ -1080,13 +1167,7 @@ def main(argv: list[str] | None = None) -> int:
         if not args.websearch_backend:
             args.websearch_backend = "ddgs"
 
-    fixed_actor: dict[str, Any] = {}
     if args.all_model:
-        fixed_actor = apply_all_model(
-            args.all_model,
-            review_slots=args.review_slots,
-            review_effort="" if args.review_effort == REVIEW_EFFORT_AUTO else args.review_effort,
-        )
         args.model = args.all_model
         args.light_model = args.all_model
     if not args.model:
@@ -1118,20 +1199,19 @@ def main(argv: list[str] | None = None) -> int:
         pathlib.Path(args.run_root).expanduser() if args.run_root else pathlib.Path.cwd() / "tb21_ouroboros_run",
         repo,
     )
-    settings_path = pathlib.Path(args.settings_path).expanduser() if args.settings_path else default_settings_path()
+    settings_path = caller_settings_path(args.settings_path)
+    settings_named = bool(args.settings_path) or fh  # the preset is defined over the host's whole profile
     submission_root = assert_outside_repo(
         pathlib.Path(args.submission_root).expanduser()
         if args.submission_root
         else run_root / "submission",
         repo,
     )
-    # Second belt on the SAME object: the components are already validated, and the assembled path
-    # is re-confined under the validated root. `--model` is only slash-flattened, not id-checked
-    # (real slots carry `.` and provider suffixes like `:free`, which a strict id rule would reject),
-    # so this join is what keeps a hostile model string inside the tree on every OS.
-    job_dir = safe_join_under(
-        submission_root, "submissions", *subtree, f"ouroboros__{args.model.replace('/', '-')}", "job",
-    )
+    # The FrontierHarness preset and dataset can be selected independently.
+    keep_layout = fh or args.dataset.partition("@")[0] == FRONTIER_HARNESS_DATASET
+    legacy_component = f"ouroboros__{args.model.replace('/', '-')}"
+    model_dir = legacy_component if keep_layout else submission_model_component(args.model)
+    job_dir = safe_join_under(submission_root, "submissions", *subtree, model_dir, "job")
     metadata_path = job_dir.parent / "metadata.yaml"
     # Backend + harness provenance, finalized from the merged job config once admitted (CLI > base
     # job config > Harbor's default) and shared by the manifest and the ledger.
@@ -1217,27 +1297,39 @@ def main(argv: list[str] | None = None) -> int:
             ),
         },
     )
-    if fixed_actor:
-        manifest["model_slots"] = {
-            key: value for key, value in fixed_actor["model_slots"].items()
-            if key not in _UNFORWARDED_MODEL_SLOT_KEYS
-        }
-        manifest["available_subagents"] = fixed_actor["available_subagents"]
-        manifest["harness"]["fixed_model_actor"] = fixed_actor
-        # Durable before job-config discovery/version probes and the Harbor subprocess.
-        write_json(manifest_path, manifest)
     with finalize_run_manifest(manifest_path, manifest) as final:
         # Rendered FIRST inside the seam (after admission, before the submission
         # skeleton exists): a malformed reviewer panel, or a row the container
         # roster cannot resolve, is a typed refusal recorded on the durable
         # manifest — never a traceback, never a half-built submission tree.
         try:
-            host_settings = _host_settings(settings_path)
+            host_settings = _host_settings(settings_path, named=settings_named)
+            # With a single provider's own key the container's server respells Main, Light and Fallbacks and
+            # leaves the other fixed roles and the roster as typed, so one model gets one name in every role:
+            # the name that server uses. Harbor's record and the leaderboard keep the one asked for.
+            agent_env = dict(item.split("=", 1) for item in args.agent_env or [])
+            served_model, served_light = launch_models(args.model, args.light_model, host_settings, os.environ, agent_env)
+            if args.all_model:
+                fixed_actor = apply_all_model(
+                    served_model, review_slots=args.review_slots,
+                    review_effort="" if args.review_effort == REVIEW_EFFORT_AUTO else args.review_effort,
+                    settings=host_settings,
+                )
+                manifest["model_slots"] = {
+                    key: value for key, value in fixed_actor["model_slots"].items()
+                    if key not in _UNFORWARDED_MODEL_SLOT_KEYS
+                }
+                manifest["available_subagents"] = fixed_actor["available_subagents"]
+                manifest["harness"]["fixed_model_actor"] = fixed_actor
+                final.checkpoint("fixed_model_actor")
             metadata_text = leaderboard_metadata(
                 agent_name=args.agent_name, org_name=args.org_name, model=args.model,
                 light_model=args.light_model, disable_agent_web=bool(args.disable_agent_web),
                 settings=host_settings, websearch_backend=args.websearch_backend,
+                fixed_actor=served_model if args.all_model else "",
             )
+            roster = container_subagents_setting(served_model, _host_roster_raw(host_settings))
+            require_container_routes({"OUROBOROS_SUBAGENTS": roster})
             # Typed provenance: the configured triad rows this container cannot run —
             # on the manifest, as a metadata comment, and (owner R40) said ONCE, loudly,
             # at admission: the run continues, but the operator must not learn this
@@ -1253,7 +1345,7 @@ def main(argv: list[str] | None = None) -> int:
                     "pool's API seats only. Configure api seats for a submittable run.",
                     file=sys.stderr,
                 )
-        except ValueError as exc:
+        except (ValueError, OSError, RuntimeError) as exc:
             final.update({
                 "outcome": "refused", "exit_code": 1,
                 "refusal": {"stage": "leaderboard_metadata", "reason": str(exc), "exit_code": 1},
@@ -1266,15 +1358,19 @@ def main(argv: list[str] | None = None) -> int:
         invocation = generated_job_name()
         harbor_config = HarborCommandConfig(
             dataset=args.dataset,
-            model=args.model,
+            model=served_model,
+            typed_model=args.model,
             k=args.k,
             jobs_dir=job_dir,
             harbor_bin=args.harbor_bin,
             n_concurrent=args.n_concurrent,
             task_filters=list(args.task or []),
             settings_path=settings_path,
+            settings_named=settings_named,
             execute=bool(args.execute),
-            light_model=args.light_model,
+            container_roster=roster,
+            pin_all_models=bool(args.all_model),
+            light_model=served_light,
             safety_mode=args.safety_mode,
             task_review_mode=args.task_review_mode,
             context_mode=args.context_mode,
@@ -1300,6 +1396,9 @@ def main(argv: list[str] | None = None) -> int:
         augment_manifest(manifest, harbor_config)
         try:
             cmd, job_config = harbor_invocation(harbor_config)
+            generated_job = job_config.get("job_name") == invocation
+            if not generated_job and model_dir != legacy_component:
+                _check_legacy_named_job(submission_root, subtree, legacy_component, job_dir, job_config)
         except ValueError as exc:
             final.update({
                 "outcome": "refused", "exit_code": 1,
@@ -1312,7 +1411,6 @@ def main(argv: list[str] | None = None) -> int:
         metadata_path.write_text(metadata_text, encoding="utf-8")
         own_job = harbor_job_dir(job_dir, job_config)
         assert own_job is not None
-        generated_job = job_config.get("job_name") == invocation
         has_config, has_prior_trials, before = (
             _existing_job_state(own_job, need_fingerprints=bool(args.execute))
             if not generated_job else (False, False, {})
@@ -1401,6 +1499,8 @@ def main(argv: list[str] | None = None) -> int:
                     "invocation": invocation,
                     "dataset": args.dataset,
                     "k": int(args.k),
+                    "assigned_tasks": list(args.task or []) if all(not any(c in task for c in "*?[]")
+                                                                    for task in args.task or []) else [],
                     "n_concurrent": int(args.n_concurrent),
                     "disable_agent_web": bool(args.disable_agent_web),
                     "setup_timeout_multiplier": float(args.setup_timeout_multiplier),
@@ -1421,6 +1521,7 @@ def main(argv: list[str] | None = None) -> int:
             )
             if ledger is not None:
                 final["disclosure_ledger"] = str(ledger_path)
+                final["server_evidence"] = ledger["server_evidence"]
                 try:
                     write_json(run_root / "disclosure_ledger.json", ledger)
                 except OSError as exc:

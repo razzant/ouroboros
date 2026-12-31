@@ -10,6 +10,7 @@ import { createChatInstance } from '../modules/chat.js';
 import { applyPayload, pendingMisses, SCOPE_SEPARATOR } from '../modules/i18n.js';
 import { createRoomRetirement, roomSocket } from '../modules/room_retire.js';
 import { ElementStub, PREVIEW_SCOPE, installDom, modelChromeOverlay, nextFrame, restoreDom, toastMessages, walkCard } from './chat_dom_fixture.js';
+import { socketListeners } from './helpers/socket_listeners.js';
 import { projection, room, SERVER_CASES, work } from './work_fixture.js';
 import { resumeAttemptWords, workLine } from '../modules/work_status.js';
 
@@ -29,7 +30,7 @@ const markOf = (chip) => {
 };
 
 function makeInstance({ details = {}, calls = [], state = { census: null }, chatId = 1, asPanel = false, hook = null,
-    latest = () => null, readState = true, windowEvents = false, initiallyConnected = true, retained = false } = {}) {
+    latest = () => null, readState = true, windowEvents = false, initiallyConnected = true, retained = false, more = {} } = {}) {
     const env = installDom(async (url) => {
         calls.push(String(url));
         // A test's own answer for one address (held, refused), else the fixture's.
@@ -56,17 +57,17 @@ function makeInstance({ details = {}, calls = [], state = { census: null }, chat
         }
         return { ok: true, json: async () => state.census || { active_direct_turns: [] } };
     }, { windowEvents });
-    const handlers = new Map();
+    const handlers = socketListeners();
     let generation = 0;
     let statusReads = 0;
     let connected = initiallyConnected;
     let inst = null;
     const socket = {
-        on(type, fn) { handlers.set(type, fn); return () => handlers.delete(type); },
+        on: handlers.on,
         isConnected: () => connected,
         // On an open socket only the header status derivation reads this input.
         serverAnswersWhileDown: () => { statusReads += 1; return state.serverAnswers === true; },
-        send: () => ({ status: 'sent', clientMessageId: state.messageId || 'cm-send' }),
+        send: () => ({ status: state.sendStatus || 'sent', clientMessageId: state.messageId || 'cm-send' }),
     };
     const instance = createChatInstance({
         ws: retained ? roomSocket(socket) : socket,
@@ -80,7 +81,7 @@ function makeInstance({ details = {}, calls = [], state = { census: null }, chat
             // The page-wide sequencer fans a fetched census into the instance.
             apply: (request, data) => { inst?.hydrateStateSnapshot(data, request.requestedAt); },
         },
-        chatId, idPrefix: 'chat', mountEl: env.mount, asPanel,
+        chatId, idPrefix: 'chat', mountEl: env.mount, asPanel, ...more,
     });
     inst = instance;
     const status = () => env.mount.querySelector('.status-badge')?.textContent;
@@ -172,6 +173,8 @@ test('status disclosure keeps polling and honors a valid scope beside a malforme
         assert.equal(badge.textContent, 'En préparation');
         assert.equal(badge.dataset.step, step.text);
         assert.equal(trigger.title, 'Préparation · Construction du contexte');
+        const name = () => trigger.getAttribute('aria-label');
+        assert.equal(name(), 'En préparation · Construction du contexte', 'the name says the badge\'s own word and its step');
 
         const writes = [];
         const set = trigger.setAttribute.bind(trigger);
@@ -180,6 +183,7 @@ test('status disclosure keeps polling and honors a valid scope beside a malforme
         assert.equal(trigger.title, 'Préparation · Construction du contexte', 'an equal census cannot promote the translated badge to source');
         assert.deepEqual(writes, [], 'an equal census does not rewrite title or aria-expanded');
         trigger.click();
+        assert.equal(name(), 'En préparation · Construction du contexte');
         assert.equal(trigger.title, 'Construction du contexte en cours', 'opening changes the scope without changing the English title');
         trigger.click();
         assert.equal(trigger.title, 'Préparation · Construction du contexte');
@@ -203,7 +207,7 @@ test('status disclosure keeps polling and honors a valid scope beside a malforme
         applyPayload({ language: 'en' });
         nextFrame();
         assert.equal(badge.textContent, 'Preparing');
-        assert.equal(trigger.title, whole);
+        assert.deepEqual([trigger.title, name()], [whole, whole]);
     } finally { applyPayload({ language: 'en' }); fx.instance.destroy(); restoreDom(fx.prior); }
 });
 
@@ -238,10 +242,17 @@ test('word-only status and wait note refresh child scopes without repaints on eq
             [`${waiting}${SCOPE_SEPARATOR}${liveScope}`]: { text: 'Question pendant le travail', provenance: 'imported' },
         } });
         nextFrame();
-        const labels = () => [badge.textContent, note.textContent, trigger.title];
+        const labels = () => {
+            // The control's name is what the badge and the note say now, once each, also where the title's scope differs.
+            assert.equal(trigger.getAttribute('aria-label'), [badge.textContent, note.hidden ? '' : note.textContent].filter(Boolean).join(' · '));
+            return [badge.textContent, note.textContent, trigger.title];
+        };
         assert.equal(note.hidden, false);
         assert.deepEqual(labels(), ['Une question', 'Question ouverte', 'En ligne']);
+        const name = () => trigger.getAttribute('aria-label');
+        assert.equal(name(), 'Une question · Question ouverte');
         trigger.click();
+        assert.equal(name(), 'Disponible · Question dans la liste', 'opening changes the badge\'s scope, so the name too');
         assert.deepEqual(labels(), ['Disponible', 'Question dans la liste', 'En ligne']);
         const nodes = [badge.firstChild, note.firstChild];
         poll();
@@ -284,7 +295,11 @@ test('a catalog status and wait note do not leak to the next dictionary, but a w
             'code:work.amber.unanswered': { text: 'Une nouvelle question' },
             [`Working${SCOPE_SEPARATOR}${scope}`]: { text: 'Travail dans la liste', provenance: 'imported' },
         } };
-        const labels = () => [badge.textContent, note.textContent, trigger.title];
+        const labels = () => {
+            // The control's name is what the badge and the note say now, once each, also where the title's scope differs.
+            assert.equal(trigger.getAttribute('aria-label'), [badge.textContent, note.hidden ? '' : note.textContent].filter(Boolean).join(' · '));
+            return [badge.textContent, note.textContent, trigger.title];
+        };
         applyPayload(fr); nextFrame();
         assert.deepEqual(labels(), ['En cours', 'Une nouvelle question', 'En cours']);
         trigger.click();
@@ -740,10 +755,10 @@ for (const chatId of [1, 7]) {
             const failed = { ...row, status: 'failed', root_phase_checkpoint: { post_task_synthesis: 'running' },
                 outcome_axes: { lifecycle: { status: 'failed' }, execution: { status: 'infra_failed' } } };
             fx.census([failed], true);
-            assert.deepEqual(observed(fx)(id), { text: 'Failed', mark: 'dot/failed', secondary: 'Finalizing…',
+            assert.deepEqual(observed(fx)(id), { text: 'Stopped', mark: 'dot/neutral', secondary: 'Finalizing…',
                 finished: '0' });
             fx.census([row], true); // Missing optional metadata cannot erase already observed evidence.
-            assert.equal(observed(fx)(id).text, 'Failed');
+            assert.equal(observed(fx)(id).text, 'Stopped');
             fx.census([{ ...failed, status: 'cancelled', outcome_axes: { lifecycle: { status: 'cancelled' } } }], true);
             assert.deepEqual(observed(fx)(id), { text: 'Stopped', mark: 'dot/neutral', secondary: '',
                 finished: '1' });
@@ -752,7 +767,7 @@ for (const chatId of [1, 7]) {
             const later = `${id}-mounted-after-census`;
             fx.census([{ ...failed, activity_id: later }], true);
             progress(fx, later);
-            assert.equal(observed(fx)(later).text, 'Failed');
+            assert.equal(observed(fx)(later).text, 'Stopped');
             assert.equal(observed(fx)(later).secondary, 'Finalizing…');
         } finally { fx.instance.destroy(); restoreDom(fx.prior); }
     });
@@ -772,7 +787,7 @@ for (const chatId of [1, 7]) {
             fx.census([failed, working], true);
             assert.equal(observed(fx)(id).secondary, 'Finalizing…');
             fx.close();
-            const offline = { text: 'Failed', mark: 'dot/failed', secondary: 'Activity unconfirmed', finished: '0' };
+            const offline = { text: 'Stopped', mark: 'dot/neutral', secondary: 'Activity unconfirmed', finished: '0' };
             assert.deepEqual(observed(fx)(id), offline);
             fx.census([failed, working], true); // A REST answer while the socket is down cannot restore motion.
             assert.deepEqual(observed(fx)(id), offline);
@@ -789,7 +804,7 @@ for (const chatId of [1, 7]) {
             assert.equal(observed(fx)(sibling).mark, 'moving/ink');
             assert.deepEqual(observed(fx)(id), offline);
             fx.census([failed], false);
-            assert.equal(observed(fx)(id).text, 'Failed');
+            assert.equal(observed(fx)(id).text, 'Stopped');
             assert.equal(observed(fx)(id).secondary, 'Finalizing…');
             assert.equal(observed(fx)(sibling).mark, 'ring/ink', 'an omitted row is retained as unknown, not reanimated');
             assert.equal(observed(fx)(settled).text, 'Done');
@@ -807,6 +822,454 @@ test('the server room alone moves the header between Thinking... and Online', ()
         fx.census([], true);
         assert.equal(fx.status(), 'Online');
         assert.equal(fx.typingHidden(), true);
+    } finally { fx.instance.destroy(); restoreDom(fx.prior); }
+});
+
+// The bubble with three dots stands under the owner's last message until its own answer or card is there; another
+// work's card, running above it in every case below, never hides it (docs/DESIGN.md "Room work status").
+const typingBubble = () => globalThis.document.byId.get('chat-messages').children
+    .find((node) => node.classList.contains('typing-bubble'));
+const dots = () => (typingBubble().style.display === 'none' ? '' : typingBubble().firstElementChild.dataset.shape);
+const OTHER = { activity_id: 'other', kind: 'managed_task', phase: 'working' };
+const MINE = { activity_id: 'mine', kind: 'direct_chat', phase: 'working', client_message_id: 'cm-send' };
+const ASKED = { role: 'user', source: 'web', text: 'Check the restart', history_id: 'chat:2', client_message_id: 'cm-send',
+    row_address: 'row:1@a#1', ts: '2026-12-16T08:19:00Z' };
+const words = (task, extra = {}) => ({ role: 'assistant', task_id: task, text: `Words of ${task}`, history_id: `chat:${task}`,
+    ts: '2026-12-16T08:19:30Z', ...extra });
+const note = (task, ts) => words(task, { is_progress: true, history_id: `progress:${task}`, ts });
+const question = (task, state = 'open') => words(task, { text: 'Which server?', msg_type: 'quiz', history_id: `chat:q-${task}`, row_address: 'row:1@a#9',
+    quiz: { quiz_id: `q-${task}`, state, answered_index: state === 'answered' ? 0 : null, options: [{ label: 'The test one' }, { label: 'Both' }] } });
+const askedFor = (kind) => ({ turn: [{ kind, task_id: 'mine', quiz_id: 'q-mine' }] });
+const receipt = (action, status, target) => ({ ...ASKED, chat_annotation: { action, status, target } });
+const atRest = (activity) => ({ activity, live: false });
+
+// ---- the first answer to his words grows out of the dots (chat_status.js); what is seen is tests/test_status_marks_room_browser.py's
+
+/** An engine that animates. The feed is 600 px of a longer one, at its end; a new row is `row(at)`. */
+function living(t, chatId = 1, more = {}) {
+    const { animate, cloneNode } = ElementStub.prototype, played = [];
+    Object.assign(ElementStub.prototype, {
+        animate(frames, timing) {
+            const track = { row: this, frames, ...timing, cancel() { track.cancelled = true; } };
+            track.finished = new Promise((end) => { track.end = end; });
+            played.push(track);
+            return track;
+        },
+        cloneNode() { return Object.assign(new ElementStub(this.tagName, this.ownerDocument), { picture: true }); },
+    });
+    t.after(() => { Object.assign(ElementStub.prototype, { animate, cloneNode }); });
+    // Idle at once, so Main has read its history (chat_preview.js) before a test lays the feed out. An engine that cannot
+    // say so is asked 50 ms on: on Windows or a loaded machine that is the middle of a test, and its row measures anew.
+    globalThis.requestIdleCallback = (look) => queueMicrotask(look);
+    t.after(() => { delete globalThis.requestIdleCallback; });
+    const fx = makeInstance({ chatId, asPanel: chatId !== 1, more }), { document, window } = globalThis;
+    t.after(() => { fx.instance.destroy(); restoreDom(fx.prior); });
+    const css = { '--motion-open': '340ms', '--motion-close': '280ms', '--motion-fade': '180ms', '--ease-sheet': 'sheet' };
+    const feed = document.byId.get('chat-messages'), box = (top, height, width = 600, left = 20) => ({ top, height, left, width, bottom: top + height, right: left + width });
+    document.defaultView = Object.assign(window, { matchMedia: () => ({ matches: feed.still === true }),
+        getComputedStyle: () => ({ direction: 'ltr', borderTopLeftRadius: '18px', getPropertyValue: (name) => css[name] || '' }) });
+    const at = (node, ...rect) => { node.getBoundingClientRect = () => box(...rect); };
+    at(feed, 0, 600);
+    feed.clientHeight = 600;
+    const typing = typingBubble();
+    Object.assign(typing, { offsetWidth: 56, offsetHeight: 47, clientLeft: 1, clientTop: 1 });
+    Object.assign(typing.firstElementChild, { offsetLeft: 18, offsetTop: 12 });
+    const rows = () => feed.children.filter((node) => node !== typing);
+    return { ...fx, feed, at, played, rows,
+        /** The rows that opened out of the dots since the last question. */
+        grew: async () => { await fx.settle(); return played.splice(0).filter(({ frames }) => frames[0].clipPath).map(({ row }) => row); },
+        say(task, extra) { fx.handlers.get('chat')({ ...words(task), content: `Words of ${task}`, chat_id: chatId, ts: '2126-12-16T08:20:00Z', ...extra }); return rows().at(-1); },
+        works: (...mine) => fx.census(mine.map((row) => ({ ...row, chat_id: chatId })), true, Infinity, room('working')),
+        async send(id) {
+            fx.state.messageId = id;
+            document.byId.get('chat-input').value = `Message ${id}`;
+            document.byId.get('chat-send').listeners.get('click')[0]();
+            await fx.settle();
+        } };
+}
+const TAKEN = (task, message) => ({ activity_id: task, kind: 'direct_chat', phase: 'working', client_message_id: message });
+
+for (const chatId of [1, 7]) {
+    test(`the first answer to his words grows out of the dots, once; another work's never does (chat ${chatId})`, async (t) => {
+        const fx = living(t, chatId);
+        fx.say('other', { is_progress: true, content: 'The first step' });  // its card speaks for it
+        await fx.send('cm-a');
+        fx.works(TAKEN('a', 'cm-a'), OTHER);
+        await fx.send('cm-b');
+        fx.works(TAKEN('a', 'cm-a'), TAKEN('b', 'cm-b'), OTHER);
+        assert.equal(dots(), 'moving');
+        fx.say('other', { system_type: 'proactive_message' });
+        assert.deepEqual(await fx.grew(), [], 'another work finished first');
+        fx.say('a');
+        assert.deepEqual(await fx.grew(), [], 'the dots stand for his last words, not for the ones before');
+        const answer = fx.say('b', { task_phase: 'finalizing', row_address: 'row:b' });
+        assert.deepEqual([await fx.grew(), dots()], [[answer], ''], 'words sent before the work says Done are the answer');
+        fx.say('b', { task_phase: 'finalizing', row_address: 'row:b' });
+        assert.deepEqual(await fx.grew(), [], 'delivered again it is the same row');
+        fx.say('b', { content: 'One more thing' });
+        assert.deepEqual(await fx.grew(), [], 'the second answer has no dots to grow out of');
+    });
+}
+
+test('the dots are lent once, and to a row that comes where they stand', async (t) => {
+    const fx = living(t);
+    await fx.send('cm-a');
+    fx.works(TAKEN('a', 'cm-a'), OTHER);
+    const later = fx.say('a', { ts: '2126-12-16T08:21:00Z' });
+    assert.deepEqual([await fx.grew(), dots()], [[later], 'moving'], 'another work keeps the dots moving');
+    fx.say('a', { content: 'Said before it', ts: '2126-12-16T08:20:30Z' });
+    assert.deepEqual([fx.rows().at(-1), await fx.grew()], [later, []], 'words of the same turn that come late, over it');
+    await fx.send('cm-b');
+    fx.works(TAKEN('b', 'cm-b'), OTHER);
+    fx.say('other', { system_type: 'proactive_message', ts: '2126-12-16T08:30:00Z' });
+    fx.say('b', { ts: '2126-12-16T08:29:00Z' });
+    assert.deepEqual(await fx.grew(), [], 'another work stands where the dots stood');
+    await fx.send('cm-c');
+    fx.works(TAKEN('c', 'cm-c'));
+    const quiz = (state) => fx.handlers.get('quiz')({ ...question('c', state), type: 'quiz', chat_id: 1, ts: '2126-12-16T08:40:00Z' });
+    quiz('open');
+    assert.deepEqual([(await fx.grew()).length, dots()], [1, ''], 'its question comes out of them');
+    quiz('answered');
+    fx.works(TAKEN('c', 'cm-c'));
+    assert.equal(dots(), 'moving', 'his answer sends it on');
+    assert.deepEqual(await fx.grew(), []);
+    const answer = fx.say('c', { ts: '2126-12-16T08:41:00Z' });
+    assert.deepEqual(await fx.grew(), [answer], 'and what it says then comes out of these');
+});
+
+test('at rest nobody looks for an answer among the rows', async (t) => {
+    const fx = living(t), rest = () => fx.census([], true, Infinity, room('idle'));
+    fx.handlers.get('chat')({ ...ASKED, type: 'chat', chat_id: 1, content: 'Written on the phone', client_message_id: 'cm-a', row_address: 'row:mine', ts: '2126-12-16T08:19:00Z' });
+    for (let n = 0; n < 5; n += 1) fx.say('other', { system_type: 'proactive_message', content: `Night report ${n}`, row_address: `row:n${n}` });
+    rest();
+    await fx.settle();
+    const { querySelector } = ElementStub.prototype;
+    let asked = 0;
+    ElementStub.prototype.querySelector = function (selector) { asked += selector.startsWith('.chat-quote') ? 1 : 0; return querySelector.call(this, selector); };
+    t.after(() => { ElementStub.prototype.querySelector = querySelector; });
+    rest();
+    assert.deepEqual([asked, dots()], [0, '']);
+    fx.works(TAKEN('a', 'cm-a'));
+    assert.deepEqual([asked > 0, dots()], [true, 'moving'], 'the case: while his words wait, it is looked for');
+});
+
+test('an answer still growing is read by nobody; as it stands the room is offered its read', async (t) => {
+    let offers = 0;
+    const fx = living(t, 7, { onReadingLatest: () => { offers += 1; } });
+    await fx.send('cm-a');
+    fx.works(TAKEN('a', 'cm-a'));
+    const answer = fx.say('a', { row_address: 'row:a', content: 'Words of a' });
+    fx.at(globalThis.document.byId.get('chat-input-area'), 560, 40);
+    fx.at(answer, 300, 220, 500);
+    answer.closest = (selector) => (selector.includes('[data-growing]') && answer.hasAttribute('data-growing') ? answer : null);
+    await fx.settle();
+    fx.state.pages = new Map([['recent', { messages: [words('a', { history_id: 'chat:a', row_address: 'row:a', ts: '2126-12-16T08:20:00Z' })],
+        window: { complete: true, latest_message: { history_id: 'chat:a', out_of_order: false } } }]]);
+    const early = await fx.instance.refreshHistory({ revision: 3 });
+    assert.deepEqual([answer.dataset.historyId, answer.hasAttribute('data-growing'), early.painted, early.read, offers], ['chat:a', true, true, false, 0]);
+    fx.played.forEach((track) => track.end());
+    await fx.settle();
+    assert.deepEqual([answer.hasAttribute('data-growing'), offers], [false, 1]);
+    assert.equal((await fx.instance.refreshHistory({ revision: 3 })).read, true);
+});
+
+test('a landing meets the rows where they stand: Find\'s match is not carried away by the answer', async (t) => {
+    const fx = living(t), { feed, at } = fx;
+    fx.say('other', { system_type: 'proactive_message', row_address: 'row:found' });
+    const found = fx.rows().at(-1);
+    await fx.send('cm-a');
+    fx.works(TAKEN('a', 'cm-a'));
+    const answer = fx.say('a');
+    // The feed has followed it to its end: 1953 px that the rows above ride.
+    at(answer, -1453, 2000, 500);
+    at(found, -1600, 40);
+    Object.assign(feed, { scrollTop: 3000, scrollHeight: 3600 });
+    await fx.settle();
+    const ride = fx.played.find(({ row, frames }) => row === answer && frames[0].clipPath);
+    assert.ok(ride, 'the case: it grows');
+    const drawn = (top) => ({ top, bottom: top + 40, left: 20, right: 620, width: 600, height: 40 });
+    found.getBoundingClientRect = () => drawn(ride.cancelled ? -1600 : -819);  // four tenths of the way to go
+    const { state } = await fx.instance.revealSource('row:found', undefined, null, { focus: false, locate: () => null });
+    assert.deepEqual([state, fx.played.every((track) => track.cancelled), answer.hasAttribute('data-growing')], ['found', true, false], 'all of it has ended');
+    assert.ok(Math.abs(feed.scrollTop - (3000 - 1600)) < 100, `it lands on the place the row has: ${feed.scrollTop}`);
+});
+
+test('the card of the work that took his words grows out of the dots', async (t) => {
+    const fx = living(t);
+    await fx.send('cm-a');
+    fx.works(TAKEN('a', 'cm-a'));
+    fx.say('a', { is_progress: true, content: 'Reading the log' });
+    assert.deepEqual(await fx.grew(), [fx.card('a')]);
+    fx.say('a', { content: 'Done: nothing breaks' });
+    assert.deepEqual(await fx.grew(), [], 'its answer comes under the card, as ever');
+});
+
+test('what no frame of the present brought stands at once: history, frames kept for a return, a relation learned later', async (t) => {
+    const fx = living(t);
+    const asked = async (id) => { await fx.send(id); fx.works(TAKEN(id, id)); assert.equal(dots(), 'moving'); };
+    await asked('cm-a');
+    fx.close();
+    fx.state.history = [{ ...ASKED, client_message_id: 'cm-a', row_address: 'row:a' }, words('cm-a', { history_id: 'chat:a', row_address: 'row:a2', ts: '2126-12-16T08:19:30Z' })];
+    fx.open();
+    await fx.instance.refreshHistory({ revision: 2 });
+    fx.works(TAKEN('cm-a', 'cm-a'));
+    assert.deepEqual([await fx.grew(), dots()], [[], ''], 'an answer a reconnect found in history');
+    await asked('cm-a2');
+    const live = fx.say('cm-a2', { row_address: 'row:a3' });
+    assert.deepEqual(await fx.grew(), [live], 'the case: in this same room one that comes live does grow');
+    fx.say('cm-a2', { row_address: 'row:a3' });
+    assert.deepEqual(await fx.grew(), [], 'and not again as it is delivered again');
+    await asked('cm-b');
+    globalThis.document.hidden = true;
+    fx.say('cm-b');
+    assert.deepEqual(await fx.grew(), [], 'nobody sees it come');
+    globalThis.document.hidden = false;
+    await fx.send('cm-c');
+    fx.say('cm-c');
+    await fx.settle();
+    fx.works(TAKEN('cm-c', 'cm-c'));
+    assert.deepEqual([await fx.grew(), dots()], [[], ''], 'a row that stood before its work was known to be his');
+    fx.feed.still = true;
+    await asked('cm-e');
+    fx.played.length = 0;
+    fx.say('cm-e');
+    await fx.settle();
+    assert.deepEqual(fx.played, [], 'with less motion nothing plays');
+    fx.feed.still = false;
+    fx.census([], true, Infinity, room('idle'));
+    fx.handlers.get('chat')({ ...ASKED, type: 'chat', chat_id: 1, content: 'Written on the phone', client_message_id: 'cm-f', row_address: 'row:f', ts: '2126-12-16T08:21:00Z' });
+    assert.equal(dots(), '', 'nobody is known to have the words');
+    fx.say('f', { is_progress: true, content: 'Reading the log', ts: '2126-12-16T08:22:00Z' });
+    fx.works(TAKEN('f', 'cm-f'));
+    assert.deepEqual([await fx.grew(), fx.card('f').isConnected], [[], true], 'where no dots stood');
+});
+
+test('the row lies in its place whole; its box opens from the dots, and what stood above rides up with it', async (t) => {
+    const fx = living(t), { feed, at } = fx;
+    await fx.send('cm-a');
+    fx.works(TAKEN('a', 'cm-a'));
+    const mine = fx.rows().at(-1), above = new ElementStub('div', globalThis.document), gone = new ElementStub('div', globalThis.document);
+    for (const node of [gone, above]) { node.className = 'chat-bubble assistant'; feed.insertBefore(node, mine); }
+    await fx.settle();
+    const answer = fx.say('a');
+    // The feed has followed it to its end: 220 px of answer stand where 47 px of dots stood.
+    at(gone, -400, 200); at(above, -190, 150); at(mine, 250, 80, 200, 420); at(answer, 344, 220, 500);
+    Object.assign(feed, { scrollTop: 1000, scrollHeight: 1600 });
+    await fx.settle();
+    const { played } = fx, opens = played.find(({ row, frames }) => row === answer && frames[0].clipPath);
+    assert.deepEqual([opens.frames[0].clipPath, opens.duration, opens.easing], ['inset(173px 444px 0px 0px round 18px)', 280, 'sheet'], 'the dots, where they stood');
+    assert.equal(played.some(({ row, frames }) => row === answer && frames[0].transform), false, 'the row itself never leaves its place, nor lengthens the feed');
+    const rides = played.filter(({ frames }) => frames[0].transform === 'translateY(173px)').map(({ row }) => row);
+    assert.deepEqual([above, mine, gone].map((node) => rides.includes(node)), [true, true, false], 'what was in sight, no more');
+    assert.ok(answer.children.filter((node) => !node.picture).every((node) => rides.includes(node)), 'its words stand in their places in it');
+    const picture = answer.children.find((node) => node.picture);
+    assert.deepEqual(played.filter(({ row, frames }) => row === picture && 'opacity' in frames[0]).map(({ duration }) => duration), [180], 'the dots melt over them');
+    assert.equal(answer.style.overflow, 'hidden');
+    played.forEach((track) => track.end());
+    await fx.settle();
+    assert.deepEqual([answer.children.includes(picture), answer.style.overflow || ''], [false, ''], 'nothing of it is left');
+
+    // A reader who has turned back: nothing above moves, and the box opens where the dots stand.
+    fx.played.length = 0;
+    await fx.send('cm-b');
+    fx.works(TAKEN('b', 'cm-b'));
+    const next = fx.say('b');
+    at(next, 500, 220, 500);
+    Object.assign(feed, { scrollTop: 700, scrollHeight: 1600 });
+    await fx.settle();
+    assert.equal(fx.played.find(({ row, frames }) => row === next && frames[0].clipPath).frames[0].clipPath, 'inset(0px 444px 173px 0px round 18px)');
+    assert.deepEqual(fx.played.filter(({ frames }) => frames[0].transform), []);
+    fx.played.length = 0;
+    // Another work goes on, so do the dots, under the answer: it comes out from where they stood, and they never leave it.
+    await fx.send('cm-b2');
+    fx.works(TAKEN('b2', 'cm-b2'), OTHER);
+    const amid = fx.say('b2');
+    at(amid, 283, 220, 500); at(typingBubble(), 517, 47, 56);
+    Object.assign(feed, { scrollTop: 1000, scrollHeight: 1600 });
+    await fx.settle();
+    assert.equal(dots(), 'moving');
+    assert.equal(fx.played.find(({ row, frames }) => row === amid && frames[0].clipPath).frames[0].clipPath, 'inset(234px 444px -61px 0px round 18px)');
+    await fx.grew();
+    fx.say('b2', { content: 'And one more thing' });
+    assert.deepEqual(await fx.grew(), [], 'these dots are no longer his');
+    fx.played.length = 0;
+    await fx.send('cm-c');
+    fx.works(TAKEN('c', 'cm-c'));
+    at(fx.say('c'), 900, 220, 500);
+    Object.assign(feed, { scrollTop: 300, scrollHeight: 1600 });
+    assert.deepEqual(await fx.grew(), [], 'out of sight nothing plays');
+});
+
+for (const [chatId, asPanel] of [[1, false], [7, true]]) {
+    for (const [name, shape, mine, last = ASKED, under = []] of [
+        ['its turn works', 'moving', {}],
+        ['its task waits in the queue', 'still', atRest('queued')],
+        ['its work is paused', 'still', atRest('paused')],
+        ['its turn has answered and still closes', '', {}, ASKED, [words('mine')]],
+        ['its answer came from a turn that has left its task queued', '', atRest('queued'), ASKED,
+            [words('gone', { reply_to: { address: ASKED.row_address, role: 'user', kind: 'message', snippet: 'Check the restart' } })]],
+        ['its work has a card under it', '', {}, ASKED, [note('mine', '2026-12-16T08:19:30Z')]],
+        ['its turn asks him', '', { ...atRest('waiting'), ...askedFor('question') }, ASKED, [question('mine')]],
+        ['its turn asked him and goes on', '', askedFor('open_question'), ASKED, [question('mine')]],
+        ['his answer sent its turn on', 'moving', {}, ASKED, [question('mine', 'answered')]],
+        ['another work asked him under it', 'moving', {}, ASKED, [question('other')]],
+        ['its work still waits for the answer to an earlier question', 'still', { ...atRest('waiting'), ...askedFor('question') }],
+        ['a program wrote under it', 'moving', {}, ASKED, [{ ...ASKED, text: 'Night report', history_id: 'chat:3', client_message_id: 'cm-note',
+            row_address: 'row:1@a#2', ts: '2026-12-16T08:19:20Z', declared_author: { kind: 'agent', label: 'Night report' } }]],
+        ['a running work took the words', 'moving', null, receipt('mailbox_delivery', 'delivered', 'other')],
+        ['the work that took them has read them', 'moving', null, receipt('mailbox_delivery', 'read', 'other')],
+        ['the work that took them has answered and works on', '', null, receipt('mailbox_delivery', 'read', 'other'),
+            [words('other', { system_type: 'proactive_message' })]],
+        ['the work that took them has only written to another work', 'moving', null, receipt('mailbox_delivery', 'read', 'other'),
+            [words('other', { system_type: 'relay_entry' })]],
+        ['their delivery is not confirmed', '', null, receipt('mailbox_delivery', 'unconfirmed', 'other')],
+        ['the work that took them ended without an answer', '', null, receipt('mailbox_delivery', 'unanswered', 'other')],
+        ['a turn passed them on', '', null, receipt('steer_task', 'delivered', 'other')],
+        ['they went to another room', '', null, receipt('route_to_project', 'scheduled', 'elsewhere')],
+        ['no work names it (an older host)', '', { client_message_id: undefined }],
+    ]) {
+        test(`the owner's last message, ${name}: ${shape || 'no'} dots under it (chat ${chatId})`, async () => {
+            const fx = makeInstance({ chatId, asPanel, state: { history: [note('other', '2026-12-16T08:16:00Z'), last, ...under] } });
+            try {
+                await fx.instance.refreshHistory({ revision: 1 });
+                const rows = [OTHER, ...(mine ? [MINE] : [])].map((row) => ({ ...row, chat_id: chatId }));
+                fx.instance.hydrateStateSnapshot({ active_chat_activities: rows, active_chat_activities_complete: true, supervisor_ready: true,
+                    ...projection(chatId, rows.map((row) => work(row, row.activity_id === 'mine' ? mine : {})), room('working')) }, Infinity);
+                assert.equal(markOf(fx.card('other').querySelector('[data-live-phase]')), 'moving/ink');
+                assert.equal(dots(), shape);
+            } finally { fx.instance.destroy(); restoreDom(fx.prior); }
+        });
+    }
+
+    test(`the dots start with Send, and only their own answer, card or a lost connection touches them (chat ${chatId})`, async () => {
+        const fx = makeInstance({ chatId, asPanel });
+        const say = (task, extra) => fx.handlers.get('chat')({ ...words(task), content: `Words of ${task}`, chat_id: chatId, ...extra });
+        const works = (...rows) => fx.census(rows.map((row) => ({ ...row, chat_id: chatId })), true, Infinity, room('working'));
+        const send = async (id) => {
+            fx.state.messageId = id;
+            globalThis.document.byId.get('chat-input').value = `Message ${id}`;
+            globalThis.document.byId.get('chat-send').listeners.get('click')[0]();
+            await fx.settle();
+        };
+        try {
+            say('other', { is_progress: true });
+            works(OTHER);
+            assert.equal(dots(), '', 'a running card speaks for its room while no message waits');
+            await send('cm-send');
+            assert.equal(dots(), 'moving');
+            const seen = [], style = typingBubble().style;
+            typingBubble().style = new Proxy(style, { set(target, key, value) { seen.push(value); return Reflect.set(target, key, value); } });
+            say('other', { is_progress: true, content: 'The next step' });
+            works(OTHER, MINE);  // the turn that took the words is listed: the send is settled
+            say('other', { is_progress: true, content: 'One more step' });
+            assert.deepEqual([dots(), seen], ['moving', []], 'another card\'s frames never blink the dots');
+            fx.close();
+            assert.equal(dots(), 'still', 'without a connection nothing is seen to move');
+            fx.open();
+            works(OTHER, MINE);
+            assert.equal(dots(), 'moving');
+            seen.length = 0;
+            say('mine', { ts: '2126-12-16T08:20:00Z' });
+            assert.deepEqual([dots(), seen], ['', ['none']], 'the answer takes the bubble\'s place in one write');
+            works(OTHER, MINE, { activity_id: 'wake', kind: 'direct_chat', phase: 'working' });
+            assert.equal(dots(), '', 'work that answers nobody still leaves the word to a running card');
+            fx.close();
+            fx.state.sendStatus = 'queued';
+            await send('cm-offline');
+            assert.equal(dots(), '', 'a message that has not left shows no dots');
+        } finally { fx.instance.destroy(); restoreDom(fx.prior); }
+    });
+
+    for (const other of [true, false]) {
+        test(`a send cut off by a lost connection has no dots until a work names it (${other ? 'a card' : 'nothing else'} runs, chat ${chatId})`, async () => {
+            const fx = makeInstance({ chatId, asPanel });
+            const works = (...rows) => fx.census([...(other ? [OTHER] : []), ...rows].map((row) => ({ ...row, chat_id: chatId })), true, Infinity,
+                room(other || rows.length ? 'working' : 'idle'));
+            try {
+                if (other) fx.handlers.get('chat')({ ...words('other'), content: 'Words of other', chat_id: chatId, is_progress: true });
+                works();
+                globalThis.document.byId.get('chat-input').value = 'Check the restart';
+                globalThis.document.byId.get('chat-send').listeners.get('click')[0]();
+                await fx.settle();
+                assert.equal(dots(), 'moving');
+                fx.close();
+                const mine = globalThis.document.byId.get('chat-messages').children.find((node) => node.dataset.clientMessageId === 'cm-send');
+                assert.ok(mine.querySelector('[data-unconfirmed-action]'), 'its row offers to send it again');
+                assert.equal(dots(), '', 'nobody is known to have the words');
+                fx.open();
+                works();
+                assert.equal(dots(), '', 'the connection alone proves nothing');
+                works(MINE);
+                assert.equal(dots(), 'moving', 'a work that names it does');
+            } finally { fx.instance.destroy(); restoreDom(fx.prior); }
+        });
+    }
+
+    for (const [choice, shape, status] of [['retry', 'moving', 'Sending'], ['discard', '', 'Online']]) {
+        test(`a send in doubt, then ${choice}: ${shape || 'no'} dots, and the bar says ${status} (chat ${chatId})`, async () => {
+            const fx = makeInstance({ chatId, asPanel });
+            try {
+                fx.census([], true, Infinity, room('idle'));
+                globalThis.document.byId.get('chat-input').value = 'Check the restart';
+                globalThis.document.byId.get('chat-send').listeners.get('click')[0]();
+                await fx.settle();
+                fx.close();
+                fx.open();
+                fx.census([], true, Infinity, room('idle'));
+                const mine = globalThis.document.byId.get('chat-messages').children.find((node) => node.dataset.clientMessageId === 'cm-send');
+                mine.querySelector(`[data-unconfirmed-action="${choice}"]`).click();
+                assert.deepEqual([dots(), fx.status()], [shape, status]);
+                fx.census([], true, Infinity, room('idle'));
+                assert.deepEqual([dots(), fx.status()], [shape, status], 'and the next read says the same');
+                // The host had it all along: it starts no turn, its saved row ends the wait.
+                fx.state.history = [{ ...ASKED, chat_id: chatId, row_address: `row:${chatId}@a#1`, ingress_accepted: true, ingress_dispatched: true }];
+                await fx.instance.refreshHistory({ revision: 2 });
+                await fx.settle();
+                assert.deepEqual([dots(), fx.status()], ['', 'Online']);
+            } finally { fx.instance.destroy(); restoreDom(fx.prior); }
+        });
+    }
+
+    test(`a receipt or a question that arrives alone repaints the dots at once, in a window that sent nothing too (chat ${chatId})`, async () => {
+        const fx = makeInstance({ chatId, asPanel });
+        const said = (row) => fx.handlers.get('chat')({ ...row, content: row.text, chat_id: chatId });
+        const receive = (row, status) => fx.handlers.get('message_annotation')({ type: 'message_annotation', annotation_type: 'routing_ack',
+            chat_id: chatId, client_message_id: row.client_message_id, source_row_address: row.row_address, action: 'mailbox_delivery', status, target: 'other' });
+        const later = { ...ASKED, text: 'And the test server', history_id: 'chat:5', client_message_id: 'cm-later', row_address: 'row:1@a#5', ts: '2026-12-16T08:20:00Z' };
+        try {
+            said(note('other', '2026-12-16T08:16:00Z'));
+            fx.census([{ ...OTHER, chat_id: chatId }], true, Infinity, room('working'));
+            said(ASKED);
+            assert.equal(dots(), '', 'nothing yet says who has the words');
+            receive(ASKED, 'delivered');
+            assert.equal(dots(), 'moving');
+            fx.handlers.get('quiz')({ ...question('other'), type: 'quiz', content: 'Which server?', chat_id: chatId });
+            assert.equal(dots(), '', 'its question takes the place of the dots');
+            fx.close();
+            assert.equal(dots(), '', 'and keeps it while nobody can say whether it still stands');
+            fx.open();
+            fx.census([{ ...OTHER, chat_id: chatId }], true, Infinity, room('working'));
+            assert.equal(dots(), '');
+            fx.handlers.get('quiz_state')({ type: 'quiz_state', task_id: 'other', quiz_id: 'q-other', state: 'answered', answered_index: 0 });
+            assert.equal(dots(), 'moving', 'answered, it gives the place back');
+            said(later);
+            receive(later, 'delivered');
+            assert.equal(dots(), 'moving', 'an earlier question answers no later message');
+            receive(later, 'unanswered');
+            assert.equal(dots(), '');
+        } finally { fx.instance.destroy(); restoreDom(fx.prior); }
+    });
+}
+
+test('with no card running, work that answers no message here still shows moving dots, an answered turn does not', () => {
+    const fx = makeInstance();
+    try {
+        fx.handlers.get('chat')({ ...ASKED, content: ASKED.text, chat_id: 1 });
+        fx.handlers.get('chat')({ ...words('mine'), content: 'It holds.', chat_id: 1 });
+        fx.census([{ ...MINE, chat_id: 1 }], true, Infinity, room('working'));
+        assert.deepEqual([fx.status(), dots()], ['Working', ''], 'the turn still closes under its own answer');
+        fx.census([{ ...MINE, chat_id: 1 }, { activity_id: 'wake', chat_id: 1, kind: 'direct_chat', phase: 'working' }], true, Infinity, room('working'));
+        assert.equal(dots(), 'moving');
     } finally { fx.instance.destroy(); restoreDom(fx.prior); }
 });
 
@@ -873,7 +1336,7 @@ for (const firstCarrier of ['narration', 'metrics', 'tool span']) {
     });
 }
 
-for (const [status, label, mark] of [['completed', 'Done', 'dot/ok'], ['failed', 'Failed', 'dot/failed']]) {
+for (const [status, label, mark] of [['completed', 'Done', 'dot/ok'], ['failed', 'Stopped', 'dot/neutral']]) {
     test(`R3 off-screen ${status} card rematerializes with its retained narrative`, async () => {
         const id = 'evicted-root', text = 'Reading the repository before completion';
         const progress = { chat_id: 1, task_id: id, role: 'assistant', is_progress: true, narration: true,

@@ -189,13 +189,15 @@ def test_ouroboros_cancel_task_speaks_its_producer_and_its_asker_through_custody
     _cancel_task(caller, "child", "the plan changed")
     _cancel_task(caller, "stranger", "not mine but stop it")
     for task_id in ("child", "stranger"):
-        assert qenv.tl.cancel_task_custody(task_id) == qenv.tl.CANCEL_CANCELLED
+        assert qenv.q.drive_cancel_intent_scope(task_id) == qenv.tl.CANCEL_CANCELLED
 
     child, stranger = (load_task_result(qenv.drive, task_id) for task_id in ("child", "stranger"))
     assert child["cancel_origin"]["requested_by"] == "parent" and child["parent_decision"] == "cancelled"
-    assert _completion_verdict(child, {}) == "Stopped by Ouroboros · the plan changed · Requested by its parent task."
+    assert _completion_verdict(child, {}) == (
+        "Stopped by Ouroboros · the plan changed · this task and its sub-tasks · Requested by its parent task.")
     assert "requested_by" not in stranger["cancel_origin"]
-    assert _completion_verdict(stranger, {}) == "Stopped by Ouroboros · not mine but stop it · Requested by a task."
+    assert _completion_verdict(stranger, {}) == (
+        "Stopped by Ouroboros · not mine but stop it · this task and its sub-tasks · Requested by a task.")
 
 
 def test_ouroboros_cancel_task_keeps_its_whole_reason_through_custody_and_receipt(qenv, monkeypatch):
@@ -258,7 +260,7 @@ def test_ouroboros_cancel_task_records_caller_label_and_explicit_missing_reason(
     caller = SimpleNamespace(task_id="wake-bc", drive_root=qenv.drive, pending_events=[], event_queue=queue.Queue(),
                              task_metadata={"root_task_id": "wake-bc", "delegation_role": "root"})
     _cancel_task(caller, "lead-1", "   ")
-    assert qenv.tl.cancel_task_custody("lead-1") == qenv.tl.CANCEL_CANCELLED
+    assert qenv.q.drive_cancel_intent_scope("lead-1") == qenv.tl.CANCEL_CANCELLED
 
     stopped = load_task_result(qenv.drive, "lead-1")
     origin = stopped["cancel_origin"]
@@ -268,5 +270,6 @@ def test_ouroboros_cancel_task_records_caller_label_and_explicit_missing_reason(
     assert origin["request_origin"]["task_id"] == "wake-bc"
     assert origin["request_origin"]["label"] == "Background Consciousness"
     verdict = _completion_verdict(stopped, {})
-    assert verdict == "Stopped by Ouroboros · no reason supplied · Requested by Background Consciousness."
+    assert verdict == ("Stopped by Ouroboros · no reason supplied · this task and its sub-tasks"
+                       " · Requested by Background Consciousness.")
     assert "wake-bc" not in verdict

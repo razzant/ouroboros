@@ -129,7 +129,7 @@ def _legacy_refusal(host, data_dir: Path, task_id: str, chat: int, objective: st
     registry.bind_task_to_project(data_dir, task_id, PROJECT, chat, origin={"absent": "system"})
     _persist_promote_rejection(host.ctx, {"task_id": task_id, "project_id": PROJECT, "objective": objective,
                                           "routing_token": f"{task_id}-token"},
-                               {"task_id": task_id, "reason": "project_routing_fence_changed"})
+                               {"task_id": task_id, "reason": "project_routing_fence_changed", "project_id": PROJECT})
     stored = load_task_result(data_dir, task_id, strict=True)
     assert stored["status"] == "failed" and "admission_outcome" not in stored
     return stored
@@ -302,8 +302,8 @@ def _assert_failures_stay_visible(main, tasks):
     for task_id in tasks:
         row = by_task.get(task_id, {})
         # Typed endings give the outcome its own status, separate from the title.
-        assert row.get("phase") == "Failed" and row.get("voice") == "pointer", (task_id, main)
-        assert "Failed" in row["text"].splitlines(), (task_id, main)
+        assert row.get("phase") == "Stopped" and row.get("voice") == "pointer", (task_id, main)
+        assert " Stopped · " in row["text"], (task_id, main)
 
 
 @pytest.mark.parametrize("engine", ["chromium", "webkit"])
@@ -375,7 +375,7 @@ def test_never_admitted_project_refusal_stays_an_origin_receipt(
                                             "refused_after_boot": load_task_result(data_dir, seed["refused"], strict=True)})
                 _assert_refusal_is_origin_receipt_only(main, panel, seed)
                 _assert_failures_stay_visible(main, published)
-                assert {card["task"]: card["phase"].strip() for card in panel["cards"]}[ADMITTED_FAILURE] == "Failed"
+                assert {card["task"]: card["phase"].strip() for card in panel["cards"]}[ADMITTED_FAILURE] == "Stopped"
                 page.screenshot(path=str(evidence / "01-after-boot-publication.png"))
 
                 # The replacement is admitted by the served API while this process
@@ -482,10 +482,10 @@ def test_never_admitted_project_refusal_stays_an_origin_receipt(
                     _assert_refusal_is_origin_receipt_only(main, panel, seed)
                     _assert_failures_stay_visible(main, published)
                     phases = {card["task"]: card["phase"].strip() for card in panel["cards"]}
-                    assert phases[ADMITTED_FAILURE] == "Failed", phases
+                    assert phases[ADMITTED_FAILURE] == "Stopped", phases
                     assert phases.get(REPLACEMENT, "Done") == "Done", phases
                     replacement_main = [row for row in main if row["task"] == REPLACEMENT]
-                    assert len(replacement_main) == 1 and "Failed" not in replacement_main[0]["text"], main
+                    assert len(replacement_main) == 1 and "Stopped" not in replacement_main[0]["text"], main
                     page.screenshot(path=str(evidence / f"04-{label}.png"))
 
                 durable = page.request.get(url + f"/api/tasks/{seed['refused']}").json()

@@ -16,8 +16,8 @@ import pytest
 REPO = Path(__file__).resolve().parents[1]
 pytestmark = pytest.mark.ui_browser
 SELECTOR = "OUROBOROS_UI_BROWSER_ENGINE"
-CONSUMERS = ("tests/test_accounts_model_browser.py::test_onboarding_accounts_step_explains_a_pre_unified_engine",
-             "tests/test_subscription_setup_browser.py::test_cursor_login_and_catalog_are_not_execution_readiness")
+CONSUMERS = ("tests/test_accounts_model_browser.py::test_setups_helpers_explain_a_pre_unified_engine",
+             "tests/test_subscription_setup_browser.py::test_a_program_that_only_runs_helpers_is_no_mind_and_a_key_goes_on")
 # Synthetic owner configuration and a credential, and the selector's nearest neighbour: only the selector crosses.
 SCRUBBED = {"OPENAI_API_KEY": "synthetic-2413", "OUROBOROS_MODEL": "synthetic-2413",
             "OUROBOROS_UI_BROWSER_EXECUTABLE": "/synthetic-2413/browser"}

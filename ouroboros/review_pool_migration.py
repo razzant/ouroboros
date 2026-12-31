@@ -6,7 +6,7 @@ lanes effectively EXECUTED becomes rows of the subagent catalog
 (``OUROBOROS_SUBAGENTS``) marked ``review_eligible`` — the review pool. The
 migration runs at the settings read seam (``config.normalize_settings_raw``) on
 every read until the owner's next save persists the migrated document; it is a
-pure function of the document, so each read repeats it with the same result.
+pure function of the document (and GigaChat's launch token), so each read repeats it with the same result.
 
 FROZEN READERS. The lane parsers below are copies of the readers
 ``reviewer_slot_config`` carried (``parse_reviewer_slots``, ``_parse_slot``,
@@ -844,8 +844,11 @@ def input_sha256(document: Mapping[str, Any]) -> str:
     fact left out would replay another document's outcome."""
     facts = {key: document.get(key) for key in _SHA_VALUE_KEYS if key in document}
     facts["_present"] = sorted(key for key in _SHA_PRESENCE_KEYS if _text(document, key))
+    from ouroboros.credential_refusal import gigachat_auth_ready
     from ouroboros.provider_connections import configured_connections, connection_rows
 
+    if gigachat_auth_ready({}):  # access the document cannot show, and what serves beside it in that environment
+        facts["_launch_token"] = configured_connections(document)
     if connection_rows(document.get(CONNECTIONS_KEY)):  # without rows the presence keys say it all (same digest)
         # Which connections serve (identity, enabled, ready; never a secret): enabling a named one is a new input.
         facts["_connections"] = configured_connections(document)

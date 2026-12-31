@@ -330,8 +330,8 @@ def test_consent_repair_keeps_an_mcp_requirement_until_the_provider_grants_it(mo
                                           functools.partial(oauth_engine.state, "mcp", cfg.id), issuer=ISSUER)
         state = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)["state"][0]
         assert mcp_oauth.server_of(state) == cfg.id
-        answer = await mcp_oauth.complete(cfg, state=state, code="test-code", iss=ISSUER)
-        assert answer["scope"] == scope
+        answer, consent = await mcp_oauth.complete(cfg, state=state, code="test-code", iss=ISSUER)
+        assert answer["scope"] == scope and consent == mcp_oauth.listing_consent(cfg)
         return mcp_oauth.status(cfg)
 
     partial = asyncio.run(run_step("docs.read"))

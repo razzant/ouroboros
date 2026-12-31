@@ -17,8 +17,8 @@
 /* ---- the status control ---------------------------------------------------------------------------
    The short word in its status ink, then one mark, as on the sidebar's rows; nothing is filled. Pressing is
    the only fill: a neutral tint on hover and while open.
-   It follows the title and takes only room the title leaves; on a short row it shows its mark alone, and the
-   control's name says the whole status either way. */
+   It follows the title and takes only room the title leaves; on a phone (the stack layout under a finger) and on a
+   short row it shows its mark alone, and the control's name says the whole status either way. */
 .rw-trigger {
     gap: var(--space-2);
     min-width: 0;
@@ -36,26 +36,30 @@
 .rw-trigger:disabled { cursor: default; opacity: 1; }
 .rw-trigger:focus-visible { outline: 2px solid var(--focus-accent-border); outline-offset: 2px; }
 /* The status follows the room's title in its bar. The place's name wins (DESIGN "Shell"): when the row is short
-   the status word yields first (its dot and caret stay, and the control's name keeps the whole status), and only
+   the status word yields first (its mark stays, and the control's name keeps the whole status), and only
    then does the title ellipsize; the control never goes under the touch minimum. Neither moves the bar's other
    controls: each bar is one row whose commands keep their width while its title block yields to them. */
 :is(.chat-page-header, .project-panel-bar) .app-page-title-row > .rw-trigger {
     flex: 0 1000 auto; min-width: var(--touch-target-min); max-width: 100%; justify-content: center;
-    margin-inline-start: 6px; padding-inline: 12px;
+    margin-inline-start: 6px; padding-inline: var(--space-3) var(--space-2);  /* the mark ends as far in as the name starts */
 }
-:is(.chat-page-header, .project-panel-bar) .app-page-title-row > .rw-trigger:not([data-word="off"]):has(> .rw-caret:not([hidden])) {
-    min-width: max(var(--touch-target-min), 60px);
-}
-/* A word that went keeps no room of its own (U117): the control closes round its mark and caret, so the name it gave
-   way to takes the freed width; the whole title capsule stays its target. */
+/* A word that went keeps no room of its own (U117): the control closes round its mark, so the name it gave way to takes
+   the freed width; the whole title capsule stays its target. */
 :is(.chat-page-header, .project-panel-bar) .app-page-title-row > .rw-trigger[data-word="off"] {
     flex-shrink: 0;
     min-width: 0;
     padding-inline: var(--space-2);
 }
+/* No mark is drawn (Starting…): the word is all the control shows, so a cut one keeps room for its start. */
+:is(.chat-page-header, .project-panel-bar) .app-page-title-row > .rw-trigger[data-word="cut"] {
+    min-width: min(100% - 6px, var(--touch-target-min) + var(--space-4));
+    padding-inline: var(--space-2);
+}
 html[data-layout="docked"] .chat-page-header .app-page-title-row > .rw-trigger {
     margin-inline-start: 0;
 }
+/* Beside the sidebar the capsule draws no title, so the word starts as far in as the mark ends. */
+html[data-layout="docked"] .chat-page-header .app-page-title-row > .rw-trigger:not([data-word]) { padding-inline: var(--space-3); }
 :is(.chat-page-header, .project-panel-bar) .app-page-title-row > .app-page-title {
     flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
@@ -80,7 +84,10 @@ html[data-layout="docked"] .chat-page-header .app-page-title-row > .rw-trigger {
 }
 .project-panel-bar[data-fit="tight"] .app-page-title-row { padding-inline: var(--space-2) var(--space-1); }
 .project-panel-bar[data-fit="tight"] .app-page-title-row > .rw-trigger[data-word="off"] {
-    margin-inline-start: 0; padding-inline: var(--space-1) var(--space-2); gap: var(--space-1);
+    margin-inline-start: 0; padding-inline: var(--space-1); gap: var(--space-1);
+}
+.project-panel-bar[data-fit="tight"] .app-page-title-row > .rw-trigger[data-word="cut"] {
+    margin-inline-start: 0; padding-inline: var(--space-1); min-width: calc(var(--touch-target-min) + var(--space-2));
 }
 :is(.chat-page-header, .project-panel-bar) .app-page-title-row {
     box-sizing: border-box;
@@ -110,9 +117,9 @@ html[data-layout="docked"] .chat-page-header .app-page-title-row {
     padding-block: 0.15em;
     margin-block: -0.15em;
 }
-/* A row too short for the name, the word and the mark keeps the name and the mark: the word goes whole instead of
-   showing a cut fragment ("Wor…"), after a preparing turn's start step beside it (setStatus's data-step);
-   room_work.js measures them (fitWord). */
+/* A phone, and a row too short for the name, the word and the mark, keep the name and the mark: the word goes whole
+   instead of showing a cut fragment ("Wor…"), after a preparing turn's start step beside it (setStatus's data-step);
+   room_work.js decides (fitWord). */
 .status-badge[data-step]:not([data-step=""])::after { content: " · " attr(data-step); }
 .rw-trigger[data-step="off"] .status-badge::after { content: none; }
 .rw-trigger[data-word="off"] .status-badge { display: none; }
@@ -138,29 +145,14 @@ html[data-layout="docked"] .chat-page-header .app-page-title-row {
 .app-page-title-row:has(> .rw-trigger[data-open="1"]) { background: var(--chip-float-hover); }
 .app-page-title-row:has(> .rw-trigger:not(:disabled):not([hidden])):active { filter: var(--press); }
 
-/* ---- carets and hidden parts, shared by the control and the rows --------------------------------------- */
-.rw-caret[hidden], .rw-question[hidden], .rw-secondary[hidden], .rw-where[hidden], .rw-chev[hidden] { display: none; }
-/* The mark keeps the moving dots' width in every shape, so a room going between Online and Working never moves
-   its caret (a state change never moves a neighbour); a narrow bar's question glyph stands in the same width, in the
+/* ---- marks and hidden parts, shared by the control and the rows ---------------------------------------- */
+.rw-question[hidden], .rw-secondary[hidden], .rw-where[hidden], .rw-chev[hidden] { display: none; }
+/* The mark keeps the moving dots' width in every shape, so a phone's capsule keeps one width between Online and
+   Working (a state change never moves a neighbour); a narrow bar's question glyph stands in the same width, in the
    owner's hue, where the owner's dot would (room_work.js paintTrigger). */
 .rw-trigger :is(.status-mark, .rw-question) { min-width: calc(3 * var(--mark-dot) + 2 * var(--mark-gap)); }
 .rw-question { flex: none; display: inline-flex; align-items: center; justify-content: center; color: var(--mark-owner); }
-.rw-caret, .rw-chev { flex: none; display: inline-flex; width: 10px; height: 10px; align-items: center; justify-content: center; }
-/* Where its bar folded its own controls into the list, the status ends in the shell's ⋯ (page_icons.js) instead, in the
-   caret's own 10px slot: the glyph's 20px box lends its blank sides (its dots span 12.5px) to the gap and the inset
-   beside it, so the switch moves nothing and the word keeps the room the caret left it (room_work.js paintTrigger). */
-.rw-caret[data-more] { width: 20px; height: 20px; margin-inline: -5px; }
-.rw-caret:not([data-more])::before {
-    content: '';
-    width: 5px;
-    height: 5px;
-    margin-top: -3px;
-    border-right: 1.5px solid currentColor;
-    border-bottom: 1.5px solid currentColor;
-    transform: rotate(45deg);
-    transition: transform 140ms ease;
-}
-.rw-trigger[data-open="1"] .rw-caret:not([data-more])::before { margin-top: 2px; transform: rotate(-135deg); }
+.rw-chev { flex: none; display: inline-flex; width: 10px; height: 10px; align-items: center; justify-content: center; }
 /* A work row's chevron is the set's (ui.css --ui-caret, the shared caret's path): down while the row is closed, up while
    its details are open below it; up and down do not mirror right to left. */
 .rw-chev::before {
@@ -509,5 +501,5 @@ html[data-layout="docked"] .chat-page-header .app-page-title-row {
 }
 @media (prefers-reduced-motion: reduce) {
     .rw-shade, .rw-row { animation: none; }
-    .rw-caret::before, .rw-chev::before { transition: none; }
+    .rw-chev::before { transition: none; }
 }

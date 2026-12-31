@@ -12,6 +12,9 @@ import pytest
 from ouroboros import conversation_lease as leases
 from ouroboros.place_intake import offer_to_author, settle_heard, decide_attention
 from ouroboros.presence_runner import capture_presence_event, presence_turn_replay
+from supervisor import conversation_lane, worker_pool_lifecycle, workers
+from tests.test_conversation_lane_presence import _hand_over, _join_refill, lane as lane  # noqa: F401 -- fixture
+from tests.test_owner_wait_pool import Process, pool as pool  # noqa: F401 -- fixture
 from tests.test_place_focus import focus as focus, task_for
 
 
@@ -277,8 +280,8 @@ def held(event, step):
 
 
 def post(h, number, text="hello", *, facts=("mention",), version=2, room="r", actor="person", order=None,
-         conversation=None, message=None, staged=None):
-    body = {"event": {
+         conversation=None, message=None, staged=None, extra=None):
+    body = {**(extra or {}), "event": {
         "source_event_id": f"chat:a:{number}", "provider": "chat", "account_id": "a", "conversation_id": room,
         "thread_id": "", "conversation_key": "ignored", "actor": {"platform_actor_id": actor, "username": actor},
         "conversation": conversation or {},
@@ -543,7 +546,7 @@ def test_a_retry_after_a_lost_settlement_stays_with_the_author_that_holds_it(v2,
     assert settled(h, ref)["text"] == "Answer with the arrival." and len(h.agents) == 1
 
 
-def test_v2_never_waits_in_the_gate_and_leaves_nothing_behind(v2, monkeypatch):
+def test_v2_never_waits_in_the_gate_and_leaves_nothing_behind(v2, monkeypatch, caplog):
     from ouroboros.conversation_lease import PresenceTurnGate
     from ouroboros.presence_bindings import conversation_key
     from ouroboros.task_results import load_task_result
@@ -556,6 +559,7 @@ def test_v2_never_waits_in_the_gate_and_leaves_nothing_behind(v2, monkeypatch):
         assert h.host.presence_turns.live() == [] and inflight(h) == 0
         assert load_task_result(h.root, turn_ref(h, number)) is None
 
+    caplog.set_level("INFO", logger="ouroboros.gateway.host_service_places")
     # A conversation held by an author that takes no mail here (preparing, closing or remote).
     holder = gate.acquire(key)
     holder.bind_author("remote-author")
@@ -565,6 +569,7 @@ def test_v2_never_waits_in_the_gate_and_leaves_nothing_behind(v2, monkeypatch):
             "ok": False, "error": "presence_capacity_full: conversation", "code": "presence_capacity_full",
             "disposition": "retry", "field": "conversation", "retry_after": 1, "attachment_manifest": []}
         leaves_nothing(1)
+        assert "Presence door" not in caplog.text  # asked again every second until that turn ends: ordinary work
     finally:
         holder.release()
     # Every active slot is held by another conversation's author.
@@ -573,6 +578,7 @@ def test_v2_never_waits_in_the_gate_and_leaves_nothing_behind(v2, monkeypatch):
         busy = post(h, 2)
         assert busy.status_code == 429 and busy.json()["field"] == "capacity" and busy.json()["retry_after"] == 5
         leaves_nothing(2)
+        assert "Presence door: presence_capacity_full (429), retry_after=5" in caplog.text
         lease, refused = gate.try_admit(key)  # the refused pass released the conversation it had taken
         assert lease is None and refused == "capacity"
         h.script = [finish_call("Legacy done.")]
@@ -586,6 +592,156 @@ def test_v2_never_waits_in_the_gate_and_leaves_nothing_behind(v2, monkeypatch):
     h.script = [finish_call("Second.")]
     assert post(h, 2).json()["status"] == "continuing"  # the same event, retried once a slot is free
     assert settled(h, turn_ref(h, 2))["text"] == "Second."
+
+
+NO_ROOM = {"ok": False, "code": "presence_capacity_full", "disposition": "retry", "field": "capacity", "retry_after": 5,
+           "attachment_manifest": []}
+
+
+@pytest.mark.parametrize("setting,door", [("1", 5), ("8", 8)])
+def test_one_connector_may_run_as_many_turns_as_the_owner_set_and_a_full_door_says_what_is_full(
+        v2, monkeypatch, setting, door):
+    """The door stopped at five whatever the owner had set. Below that it still takes five in: an older connector's
+    request waits in the gate, which alone gives the slots."""
+    monkeypatch.setenv("OUROBOROS_PRESENCE_MAX_ACTIVE", setting)
+    h = v2
+    assert all([h.host._enter_inflight("bridge:presence", door) for _ in range(door)])
+    try:
+        full = post(h, 1)
+        assert full.status_code == 429 and full.json() == {**NO_ROOM, "error": "too many in-flight presence requests"}
+        h.host._leave_inflight("bridge:presence")
+        h.script = [finish_call("Answer.")]
+        assert post(h, 1).json()["status"] == "continuing"  # the same event, once one of them has ended
+        assert settled(h, turn_ref(h, 1))["text"] == "Answer."
+    finally:
+        for _ in range(door - 1):
+            h.host._leave_inflight("bridge:presence")
+
+
+def test_a_store_held_by_another_writer_is_no_room_this_moment_and_the_same_event_starts_one_turn(v2, monkeypatch):
+    """It answered 500: a connector takes that for a failure and lets the person wait longer each time."""
+    from ouroboros.gateway import host_service_places
+    from ouroboros.store import StoreBusy
+
+    h, hearing, causes = v2, host_service_places.presence_hearing, ["contention", "uninspectable"]
+
+    def held_first(*args, **kwargs):
+        if causes:
+            raise StoreBusy("dialogue store busy: database is locked", reason=causes.pop(0))
+        return hearing(*args, **kwargs)
+
+    monkeypatch.setattr(host_service_places, "presence_hearing", held_first)
+    held_up = post(h, 1)
+    assert held_up.status_code == 429 and held_up.json() == {**NO_ROOM, "error": "dialogue store busy: database is locked"}
+    unreadable = post(h, 1)  # a store nobody can read is a failure, not a lack of room
+    assert (unreadable.status_code, unreadable.json()["code"]) == (500, "presence_turn_unavailable")
+    assert h.host.presence_turns.live() == [] and inflight(h) == 0
+    h.script = [finish_call("Answer.")]
+    assert post(h, 1).json()["status"] == "continuing"
+    assert settled(h, turn_ref(h, 1))["text"] == "Answer." and len(h.agents) == 1
+
+
+@pytest.mark.parametrize("where", ["recording", "reading-the-turn", "answering", "in-its-carrier"])
+def test_wherever_the_store_is_held_the_door_says_no_room_and_the_event_gets_its_one_turn(v2, monkeypatch, where):
+    """The two hottest reads of the door typed the held store as a refusal of the event (409), and an answer already
+    earned was lost behind a 500."""
+    from ouroboros import dialogue_store, presence_continuation, task_results
+    from ouroboros.store import StoreBusy
+
+    h, held_once = v2, []
+
+    def holding(module, name, only=lambda *_a: True):
+        real = getattr(module, name)
+
+        def call(*args, **kwargs):
+            if not held_once and only(*args):
+                held_once.append(name)
+                raise StoreBusy("database is locked", reason="contention")
+            return real(*args, **kwargs)
+        monkeypatch.setattr(module, name, call)
+
+    if where == "recording":
+        holding(dialogue_store, "append", lambda _root, stream, *_a: stream == "chat")
+    elif where == "reading-the-turn":
+        holding(task_results, "load_task_result")
+        monkeypatch.setattr("ouroboros.presence_runner.load_task_result", task_results.load_task_result)
+    elif where == "answering":
+        holding(presence_continuation, "turn_response")
+    else:  # the turn's own process reads its record once more before it starts; its error travels as a frame
+        from ouroboros import presence_carrier, presence_runner
+
+        run, read = presence_carrier._runner(h.root), presence_runner.load_task_result
+
+        def held_read(*args, **kwargs):
+            if not held_once:
+                held_once.append("load_task_result")
+                raise StoreBusy("database is locked", reason="contention")
+            return read(*args, **kwargs)
+
+        def carried(**kwargs):
+            with monkeypatch.context() as inside:
+                inside.setattr(presence_runner, "load_task_result", held_read)
+                return run(**kwargs)
+        presence_carrier.set_presence_runner(h.root, carried)
+    h.script = [finish_call("Answer.")]
+    body = {"attention_version": 1} if where == "answering" else {}
+    held_up = post(h, 1, extra=body)
+    assert held_once and held_up.status_code == 429 and {**held_up.json(), "error": ""} == {**NO_ROOM, "error": ""}
+    assert post(h, 1, extra=body).status_code == 200
+    assert settled(h, turn_ref(h, 1))["text"] == "Answer." and len(h.agents) == 1 and len(h.calls) == 1
+
+
+def test_a_store_held_as_a_turn_begins_leaves_its_event_to_come_again(v2, monkeypatch):
+    """Nothing gets past a turn's running record: written before the refusal, it left the person without an answer for good."""
+    from contextlib import closing
+
+    from ouroboros import dialogue_store, place_arrivals
+    from ouroboros.task_results import load_task_result
+    from tests._store_journal_shared import write_hold
+
+    h, turn, keep = v2, turn_ref(v2, 1), place_arrivals.retain_focus_source
+
+    def held(root, task_id, **kwargs):
+        monkeypatch.setattr(place_arrivals, "retain_focus_source", keep)
+        with closing(write_hold(dialogue_store.path(root))) as writer:
+            try:
+                return keep(root, task_id, **kwargs)
+            finally:
+                writer.execute("ROLLBACK")
+
+    monkeypatch.setattr(place_arrivals, "retain_focus_source", held)
+    refused = post(h, 1)
+    assert (refused.status_code, refused.json()["field"], refused.json()["disposition"]) == (429, "capacity", "retry")
+    assert load_task_result(h.root, turn, strict=True) is None
+    h.script = [finish_call("Answer.")]
+    assert post(h, 1).json()["status"] == "continuing" and settled(h, turn)["text"] == "Answer." and len(h.calls) == 1
+
+
+def test_a_store_held_between_a_turns_record_and_its_reading_back_does_not_end_the_turn(v2, monkeypatch):
+    """Off WAL another writer keeps readers out. The record is committed by then and keeps every other attempt away."""
+    from contextlib import closing
+
+    from ouroboros import presence_runner, store
+    from tests._store_journal_shared import exclusive_hold
+
+    h, turn, read, refused = v2, turn_ref(v2, 1), presence_runner.load_task_result, []
+
+    def held_once(root, task_id, *args, **kwargs):
+        if refused or task_id != turn or (read(root, turn, strict=True) or {}).get("status") != "running":
+            return read(root, task_id, *args, **kwargs)
+        with closing(exclusive_hold(store.store_path(root))) as writer:
+            try:
+                return read(root, task_id, *args, **kwargs)
+            except store.StoreBusy as busy:
+                refused.append(busy.reason)
+                raise
+            finally:
+                writer.execute("ROLLBACK")
+
+    monkeypatch.setattr(presence_runner, "load_task_result", held_once)
+    h.script = [finish_call("Answer.")]
+    assert post(h, 1).json()["status"] == "continuing" and refused == ["contention"]
+    assert settled(h, turn)["text"] == "Answer." and len(h.calls) == 1
 
 
 def test_distinct_conversations_run_their_own_authors_side_by_side(v2, monkeypatch):
@@ -840,23 +996,30 @@ def test_a_carried_version_2_author_answers_early_from_its_carrier(v2, monkeypat
     Here the v2 event is admitted to a READY conversation-lane carrier (executor ``worker``), never the degraded
     executor a TestClient Host otherwise uses; this test is that carrier: it runs the real worker body, which
     re-admits the turn and runs the production agent, and hands its frames to the server's handlers. The Host
-    answers ``continuing`` before the author's first model call finishes. As in a booted server, the
-    process owns this root's live queue before its pool arms (``queue.init`` precedes ``spawn_workers``), so the
-    admitted row really lands in this root's snapshot before the carrier takes it."""
+    answers ``continuing`` before the author's first model call finishes and while the spare's replacement is still
+    starting (#5597). As in a booted server, the process owns this root's live queue before its pool arms
+    (``queue.init`` precedes ``spawn_workers``), so the admitted row really lands in this root's snapshot before
+    the carrier takes it."""
     import os
 
     from ouroboros.presence_carrier import handle_presence_turn_initial, handle_presence_turn_settled
-    from supervisor import conversation_lane, queue as supervisor_queue, workers
+    from supervisor import queue as supervisor_queue
     from supervisor.worker_process import run_worker_task
     from tests.conversation_carrier_support import isolate_lane_pool
+    from tests.worker_pool_support import affirm_ready
 
     h = v2
     slot, = isolate_lane_pool(monkeypatch, h.root, spares=1)
+    slot.proc.pid = os.getpid()  # this thread emits frames with the test process's PID
+    affirm_ready(slot)  # readiness is bound to (pid, birth), not the slot alone
     monkeypatch.setattr(supervisor_queue, "INITIALIZED", True)  # undoes host_lane's queueless Host
     monkeypatch.setattr(supervisor_queue, "OWNER_PID", os.getpid())
     monkeypatch.setattr(supervisor_queue, "QUEUE_PUBLICATION", None)  # no other test's last write; restored after
     monkeypatch.setattr(conversation_lane, "_ARMED_TABLE", id(workers.WORKERS))  # a started pool generation
-    monkeypatch.setattr(conversation_lane, "replenish_after_claim", lambda: None)  # this test is the only carrier
+    replacing, answered = threading.Event(), threading.Event()
+    # The spare's replacement takes as long as the answer is late, and starts nothing: this test is the only carrier.
+    monkeypatch.setattr(conversation_lane, "replenish_after_claim",
+                        lambda _arming: (replacing.set(), answered.wait(2 * BARRIER)))
 
     class ServerBus:
         """The server's consumer of the carrier's frames (the Host's waiter is settled from them)."""
@@ -890,16 +1053,71 @@ def test_a_carried_version_2_author_answers_early_from_its_carrier(v2, monkeypat
             request.join(BARRIER)
             assert "response" in box and not release.is_set(), "no early answer while the carried author was working"
             assert box["response"].status_code == 200 and box["response"].json()["status"] == "continuing"
+            assert replacing.wait(BARRIER) and not answered.is_set()  # asked for at once, waited for by nobody
             assert carried and carried[0]["_execution_owner"]["executor"] == "worker"  # a carrier, not degraded
             wait_until(lambda: len(h.calls) == 1, "the carried author's first model call")
         finally:
             release.set()
+            answered.set()
             request.join(BARRIER)
         assert settled(h, turn_ref(h, 1))["text"] == "Carried answer."
         wait_until(lambda: not h.host.presence_turns.live(), "the carried author's settlement")
     finally:
         stop.set()
         thread.join(BARRIER)
+        _join_refill()
+
+
+def test_a_handoff_waits_for_no_carrier_start_and_one_refill_thread_serves_every_claim(lane, monkeypatch):
+    """#5597: the replacement starts at once, on the lane's own thread. Claims made during a start share that thread:
+    one more pass starts exactly the carriers still missing, a waiting turn's first one included; no turn goes twice."""
+    under_way, release, starters, start = threading.Event(), threading.Event(), [], Process.start
+
+    def held_start(process):
+        start(process)  # asserts that Q is not held
+        starters.append(threading.current_thread())
+        under_way.set()
+        assert release.wait(10), "the handoff waited for a carrier's process start"
+
+    monkeypatch.setattr(Process, "start", held_start)
+    try:
+        assert _hand_over(lane, "takes-the-spare")["worker_id"] == lane.spare.wid
+        assert under_way.wait(10) and starters[0] is not threading.current_thread()
+        assert not worker_pool_lifecycle._WORKER_LIFECYCLE_LOCK.acquire(blocking=False)  # a stop waits, as for any start
+        waiting = [_hand_over(lane, source) for source in ("awaits-a-carrier", "awaits-another")]
+    finally:
+        release.set()
+    _join_refill()
+    assert len(lane.created) == 3 and len(set(starters)) == 1  # the spare's successor, then the two still missing
+    assert lane.spare.in_q.qsize() == 1 and [row["worker_id"] for row in waiting] == [None, None]  # none is ready yet
+
+
+def test_a_refill_starts_nothing_beside_a_tick_or_behind_a_stop(lane, monkeypatch):
+    """It takes the lifecycle serializer without waiting, and a request from before a stop is dropped: ``WORKERS`` is
+    one dict across generations, so its id cannot tell the next one's lane from the one the request was made for."""
+    serializer = worker_pool_lifecycle._WORKER_LIFECYCLE_LOCK
+    with serializer:
+        _hand_over(lane, "during-a-tick")
+        _join_refill()
+
+    def after_a_restart(blocking=True):
+        conversation_lane.arm(None)
+        conversation_lane.arm(workers.WORKERS)
+        return serializer.acquire(blocking=blocking)
+
+    monkeypatch.setattr(worker_pool_lifecycle, "_WORKER_LIFECYCLE_LOCK",
+                        SimpleNamespace(acquire=after_a_restart, release=serializer.release))
+    _hand_over(lane, "before-the-stop")
+    _join_refill()
+    assert conversation_lane.armed() and not lane.created
+
+
+def test_a_refused_refill_thread_refills_in_place_and_fails_no_handoff(lane, monkeypatch):
+    def refused(_thread):
+        raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(threading.Thread, "start", refused)
+    assert _hand_over(lane, "no-thread")["worker_id"] == lane.spare.wid and len(lane.created) == 1
 
 
 def test_the_authors_durable_intake_closes_with_its_final_drain_before_the_turn_returns(v2):

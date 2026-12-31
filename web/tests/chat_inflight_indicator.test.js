@@ -136,7 +136,7 @@ test('the header: offline beats every room, whatever the room or the owner\'s se
 });
 
 test('the header: a working room says Working with moving dots and the transcript typing row', () => {
-    // The transcript's typing row follows the moving mark (chat.js syncChatStatus).
+    // The transcript's typing bubble moves only while this mark does (chat_status.js).
     assert.deepEqual(roomStatusView(inRoom('working')), {
         kind: 'thinking', text: 'Working', tone: 'live', mark: 'moving', owner: false, amber: '',
     });
@@ -291,7 +291,7 @@ test('sequenced failures stop stale replies without replacing a newer accepted c
 test('Batch4: a paused or pausing room never drives a working header; a card never drives it at all', () => {
     assert.equal(roomStatusView(inRoom('working', { transition: 'pausing' })).text, 'Pausing…');
     const saved = roomStatusView(inRoom('paused'));
-    assert.deepEqual([saved.text, saved.mark], ['Paused', 'pause'], 'a paused room stands: no moving mark, no typing row');
+    assert.deepEqual([saved.text, saved.mark], ['Paused', 'pause'], 'a paused room stands: no moving mark');
     // Resumed: the server's room says working again.
     assert.equal(roomStatusView(inRoom('working')).text, 'Working');
     // The producer reads no card: the same room with any card set says the same.

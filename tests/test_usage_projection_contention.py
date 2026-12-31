@@ -564,6 +564,52 @@ def test_cost_breakdown_endpoint_reads_the_ledger_off_the_event_loop(data_root, 
     assert json.loads(response.body)["total_cost"] == pytest.approx(0.25)
 
 
+def test_period_and_day_scans_take_turns_and_the_totals_never_wait(data_root, monkeypatch):
+    """A scan of the ledger's window holds a server thread to its end, in the pool history, ``/api/state`` and
+    ``/api/tasks`` share. Asks take turns, also behind a cancelled caller whose thread still runs; one whose page has
+    left is never scanned; the totals pass them all."""
+    from starlette.requests import Request
+
+    from ouroboros.gateway import cost_period
+    from ouroboros.gateway.cost_breakdown import make_cost_breakdown_endpoint
+
+    _spend(data_root, 0.25)
+    scanned, running, release = [], threading.Event(), threading.Event()
+
+    def scan(_root, asked, *_days):
+        scanned.append(asked)
+        running.set()
+        assert release.wait(30)
+        return {"available": True}
+
+    monkeypatch.setattr(cost_period, "cost_period", scan)
+    monkeypatch.setattr(cost_period, "project_days", scan)
+    endpoint = make_cost_breakdown_endpoint(data_root)
+
+    def ask(query, *, left=False):
+        async def receive():
+            return {"type": "http.disconnect" if left else "http.request"}
+
+        return asyncio.create_task(endpoint(Request({"type": "http", "query_string": query}, receive)))
+
+    async def page():
+        try:
+            cancelled = ask(b"period=24h")
+            assert await asyncio.to_thread(running.wait, 30)
+            gone, room = ask(b"period=7d", left=True), ask(b"view=project_days&project_days=main")
+            totals = await asyncio.wait_for(ask(b""), 30)
+            cancelled.cancel()
+            await asyncio.sleep(0.1)
+            assert scanned == ["24h"] and json.loads(totals.body)["total_cost"] == pytest.approx(0.25)
+        finally:
+            release.set()
+        return await asyncio.gather(cancelled, gone, room, return_exceptions=True)
+
+    cancelled, gone, room = asyncio.run(page())
+    assert isinstance(cancelled, asyncio.CancelledError) and gone.status_code == 499
+    assert room.status_code == 200 and scanned == ["24h", "main"]
+
+
 def test_a_shared_deadline_bounds_nested_display_waits_only(monkeypatch):
     from types import SimpleNamespace
 

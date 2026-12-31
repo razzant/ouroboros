@@ -1,4 +1,4 @@
-// stdin is the unmodified production GET /api/tasks response from the Python consumer test.
+// stdin is the unmodified production GET /api/tasks/{id}?quiz_id= response from the Python consumer test.
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { fixture, turn } from './chat_decision_fixture.js';
@@ -30,7 +30,7 @@ try {
         assert.equal(answer, null, 'foreign or missing room proof must refuse');
         assert.equal(input.disabled, true);
     } else {
-        assert.ok(answer, 'real task detail must prove the current question room');
+        assert.ok(answer, 'the real question read must prove its current room');
         assert.equal(card.querySelector('.chat-quiz-comment'), input);
         assert.equal(input.value, 'Retain this draft');
         assert.equal(input.disabled, false);

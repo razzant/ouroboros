@@ -630,12 +630,12 @@ def _open_tunnel(row: dict, require_attach: Callable[[], None]) -> dict:
 
 def _alive(published: dict) -> bool:
     """Whether the forward ``published`` names is still the installation's own: the published pid is a live custody
-    row of its connection's tunnel purpose, by its measured birth and command (``process_custody``). No socket is
+    row of its connection's tunnel purpose, proven by its birth (``process_custody``). No socket is
     opened, so a status read touches no host, and a port another local process took after the forward died is never
     mistaken for the tunnel (its next handshake would hand that process the engine's token). The process that spawned
     it answers from its own child, whose pid no other process can hold until it is reaped: no measurement is needed."""
     from ouroboros import config
-    from ouroboros.process_custody import process_stop_snapshot
+    from ouroboros.process_custody import process_fingerprint_matches, process_stop_snapshot
 
     with _LOCK:
         held = _HELD.get(str(published.get("connection") or ""))
@@ -646,7 +646,7 @@ def _alive(published: dict) -> bool:
         rows = process_stop_snapshot(pathlib.Path(config.DATA_DIR), {tunnel_purpose(str(published.get("connection")))})
     except (OSError, ValueError):  # an unreadable ledger proves no tunnel
         return False
-    return pid > 0 and any(int(row.get("pid") or 0) == pid for row in rows)
+    return pid > 0 and any(row["pid"] == pid and process_fingerprint_matches(row, require_measured=True) for row in rows)
 
 
 def tunnel(name: str, *, new_work: bool = True, settings: Optional[Mapping[str, Any]] = None,
@@ -670,7 +670,7 @@ def tunnel(name: str, *, new_work: bool = True, settings: Optional[Mapping[str, 
     folder = _tunnel_dir(name)
     folder.mkdir(parents=True, exist_ok=True, mode=0o700)
     held = acquire_exclusive_file_lock(folder / "attach.lock", timeout_sec=REMOTE_ENGINE_SSH_COMMAND_SEC * 4,
-                                       stale_sec=REMOTE_ENGINE_SSH_COMMAND_SEC * 8)
+                                       stale_sec=REMOTE_ENGINE_SSH_COMMAND_SEC * 8, recover_released=True)
     if held is None:
         raise _unavailable("remote_engine_busy", f"Another attach to {name} is still in progress; try again shortly.")
     try:
@@ -704,7 +704,7 @@ def retire(name: str, *, reason: str = "disconnected") -> Optional[bool]:
     from ouroboros.runtime_limits import REMOTE_ENGINE_SSH_COMMAND_SEC
 
     lock = _tunnel_dir(name) / "attach.lock"
-    held = acquire_exclusive_file_lock(lock, timeout_sec=0, stale_sec=REMOTE_ENGINE_SSH_COMMAND_SEC * 8)
+    held = acquire_exclusive_file_lock(lock, timeout_sec=0, stale_sec=REMOTE_ENGINE_SSH_COMMAND_SEC * 8, recover_released=True)
     if held is None:
         return None
     try:
@@ -956,7 +956,7 @@ class RemoteEngineGateway(FactMirror, ClaudexorGateway):
                               settings=live_session_settings()[0] if fresh else settings)
 
     def start_run(self, request: Dict[str, Any], *, idempotency_key: str = "", recovering: bool = False,
-                  before_post=None, posting=None, prepared_transfer=None, bound_at=None) -> Dict[str, Any]:
+                  before_post=None, posting=None, prepared_transfer=None, author_check=None, bound_at=None) -> Dict[str, Any]:
         """Stage once, measure the outgoing body, then hand off; retire a new copy only on proven non-start.
         ``bound_at`` (epoch seconds): an absolute end the caller measured before admission, never part of the body."""
         from ouroboros import remote_deadline
@@ -983,9 +983,12 @@ class RemoteEngineGateway(FactMirror, ClaudexorGateway):
                 before_post()  # staging can outlive the replay's first authority check
             if claimed:
                 self.admit_new(fresh=True)  # while custody can still close an unissued claim
+                staged["deadline"] = remote_deadline.note_posting(self, idempotency_key, author_check=author_check)
             self._record_phase(idempotency_key, "posting", **({"expected_phase": "staging"} if indexed else {}))
             phase = "posting"
-            staged["deadline"] = remote_deadline.note_posting(self, idempotency_key, admit=None if claimed else self.admit_new)
+            if not claimed:
+                staged["deadline"] = remote_deadline.note_posting(
+                    self, idempotency_key, admit=self.admit_new, author_check=author_check)
             before_create(idempotency_key, lambda: self._claim_create_admitted(
                 idempotency_key, staged["deadline"]["at"], before_post))
             body = {key: value for key, value in staged.items() if not str(key).startswith("_")}
@@ -1294,16 +1297,10 @@ def target_kinds(repo_dir: Any, target_sha: str) -> Optional[frozenset]:
     if not target_sha:
         return None
     try:
-        if subprocess.run(["git", "cat-file", "-e", f"{target_sha}^{{commit}}"], cwd=str(repo_dir),
-                          capture_output=True).returncode != 0:
-            return None  # an unresolvable target is unread, never "reads nothing"
-        def holds(rel: str) -> bool:
-            return subprocess.run(["git", "cat-file", "-e", f"{target_sha}:{rel}"], cwd=str(repo_dir),
-                                  capture_output=True).returncode == 0
-
-        if holds(CAPABILITY_MARKER):  # its marker decides; one that cannot be read is no guarantee
-            return capability_kinds(target_file_bytes(repo_dir, target_sha, CAPABILITY_MARKER))
-        return _ROUTE_READS if holds(_ROUTE_READER) else frozenset()
+        marker = target_file_bytes(repo_dir, target_sha, CAPABILITY_MARKER)
+        if marker is not None:
+            return capability_kinds(marker)
+        return _ROUTE_READS if target_file_bytes(repo_dir, target_sha, _ROUTE_READER) is not None else frozenset()
     except Exception:
         log.warning("The capability of %s could not be read", target_sha, exc_info=True)
         return None
@@ -1311,13 +1308,14 @@ def target_kinds(repo_dir: Any, target_sha: str) -> Optional[frozenset]:
 
 def next_generation_kinds() -> Tuple[str, Optional[frozenset]]:
     """Ordinary restart: the bound adoption's candidate, otherwise the landed commit, never a pending intent."""
-    from ouroboros import body_adoption, config, store_switch
+    from ouroboros import body_adoption, config, launch_roots, store_switch
 
+    if launch_roots.packaged_body(config.REPO_DIR):  # it restarts the files in its folder: the marker shipped there answers
+        shipped = pathlib.Path(config.REPO_DIR) / CAPABILITY_MARKER
+        return "package", capability_kinds(shipped.read_bytes() if shipped.is_file() else None)
     state, raw = body_adoption.candidate_file_state(config.DATA_DIR, CAPABILITY_MARKER)
-    if state == "changed":
+    if state in ("changed", "unknown"):  # an unknown file carries no bytes: no guarantee
         return "adoption", capability_kinds(raw)
-    if state == "unknown":
-        return "adoption", None
     head = store_switch.rev_parse(config.REPO_DIR, "HEAD")
     return ("adoption" if state == "untouched" else head or "checkout"), target_kinds(config.REPO_DIR, head)
 
@@ -1327,10 +1325,11 @@ def downgrade_report(next_reads: Optional[frozenset] = None, settings: Optional[
     """The one comparison of the bindings this installation uses with those the next body reads (``next_reads``;
     ``None``: no guarantee, every binding in use is named), as ``{"lines": [...], "kinds": [...], ...facts}``, from
     settings and local records only: a remote Main (every possible outcome of its next turn is named only when the next
-    body cannot be read), rooms with a model on another engine (they follow Main's model), placements (Settings and
-    agents: they start on this Mac) and the remote sessions still running (stopped first, those allowed to finish counted).
+    body cannot be read), rooms whose ordinary model is on another engine (they follow Main's model), placements
+    (Settings and agents start on this Mac) and running remote sessions (stopped first, those allowed to finish counted).
     The dialogs before confirmation and the line in Main both come from here."""
     from ouroboros import config, remote_deadline, remote_placement
+    from ouroboros.composer_cognition import ordinary_model_choice, project_model_choice
     from ouroboros.provider_models import claudexor_engine
     from ouroboros.route_choice import box_checked
 
@@ -1353,20 +1352,19 @@ def downgrade_report(next_reads: Optional[frozenset] = None, settings: Optional[
                      + ("" if guaranteed else f", or still runs on {main_engine} if that version reads such a route "
                         "itself") + ", until you choose Main again.")
     try:
-        from ouroboros import projects_registry as registry
-
-        projects = registry._load(root, strict=True)["projects"]
+        from ouroboros import projects_registry
+        projects = projects_registry._load(root, strict=True)["projects"]
     except Exception:
         projects = []
         if "remote_room_model" in missing:
             lines.append("The room list could not be confirmed. Which rooms may switch to Main's model is unknown.")
-    rooms = [{"id": str(row.get("id")), "name": str(row.get("name") or row.get("id")),
-              "model": str((row.get("model_choice") or {}).get("model") or "")}
-             for row in projects if isinstance(row.get("model_choice"), Mapping)
-             and claudexor_engine(str(row["model_choice"].get("model") or ""))]
+    rooms = [{"id": str(row.get("id")), "name": str(row.get("name") or row.get("id")), "model": choice["model"]}
+             for row in projects if (choice := ordinary_model_choice(project_model_choice(row)))["kind"] == "model"
+             and claudexor_engine(choice["model"], use_local=choice["use_local"])]
     if rooms and "remote_room_model" in missing:
         used.append("remote_room_model")
-        lines.append(f"{len(rooms)} room(s) with a model on another computer ({', '.join(r['name'] for r in rooms)}) "
+        lines.append(f"For their ordinary route, {len(rooms)} room(s) with a saved model on another computer "
+                     f"({', '.join(r['name'] for r in rooms)}) {'will' if guaranteed else 'may'} "
                      f"follow Main's model ({main or 'unset'}).")
     off_mac = lambda name: name not in ("", remote_placement.LOCAL)  # noqa: E731
     agents = {agent: name for agent, name in remote_placement.subagent_computers(settings).items() if off_mac(name)}
@@ -1480,7 +1478,7 @@ def before_next_generation(source: str, kinds: Optional[frozenset], *, door: str
     before retirement of the legacy store. No tunnel is opened. Never raises; the remote Stop wait is bounded.
     """
     key = (str(source), kinds)
-    if key in _HANDLED:
+    if kinds == frozenset(BINDING_KINDS) or key in _HANDLED:
         return None
     try:
         report = prepared_report if prepared_report is not None else downgrade_report(kinds, drive_root=drive_root,
@@ -1532,7 +1530,11 @@ def check_next_generation() -> Optional[Dict[str, Any]]:
 
         if panic_termination_requested() or store_switch.read_switch_intent(config.DATA_DIR) is not None:
             return None
-        return before_next_generation(*next_generation_kinds())
+        from ouroboros.tools.shell_process import exit_finalization
+
+        with exit_finalization():  # Only the restart's tracked Git reads pass the generation's closed admission.
+            source, kinds = next_generation_kinds()
+        return None if panic_termination_requested() else before_next_generation(source, kinds)
     except Exception:
         log.warning("The remote check before the next generation failed", exc_info=True)
         return None

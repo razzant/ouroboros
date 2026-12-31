@@ -12,7 +12,7 @@ import uuid
 from functools import partial
 # Before any import resolves a path: the executing checkout is the implicit repository and the data root is
 # settled; an explicit value wins, and APP_ROOT alone never silently leaves historical memory (#1239).
-from ouroboros.launch_roots import enter_direct  # noqa: E402 — standard library only
+from ouroboros.launch_roots import enter_direct, packaged_body  # noqa: E402 — standard library only
 os.environ.update(enter_direct(os.path.dirname(os.path.abspath(__file__))))
 # Protect Python import diagnostics too. Only the forkserver's preload stays thread-free (it forks
 # every pool child); a spawned child, the event-bus manager's included, relays from here.
@@ -29,6 +29,8 @@ from ouroboros.server_control import (PanicIngress, drain_display_projections, e
                                       _half_of_the_grace_left, finish_consciousness_tick, panic_termination_requested,
                                       SUPERVISOR_JOIN_SEC, dialogue_exit_facts, finish_supervisor_progress,
                                       restart_current_process as _restart_current_process_impl)  # noqa: F401 — restart lifecycle binding
+from ouroboros.card_store import is_card_press
+from ouroboros.owner_commands import DIALOGUE, message_command, read_command
 from ouroboros.owned_shutdown import (begin_owned_stop, finish_unconfirmed_stops, start_inherited_import,
                                        stop_begun, stop_owned_work)
 from ouroboros.server_auth import (
@@ -36,14 +38,14 @@ from ouroboros.server_auth import (
     get_network_auth_startup_warning,
     validate_network_auth_configuration,
 )
-from ouroboros.server_entrypoint import (ResetLaunch, ServerAdmissionRefused, admit_data_root, bound_service_socket,
-                                         find_free_port, parse_server_args, raise_gc_threshold, reserved_service_ports,
-                                         shorten_switch_interval, unisolated_test_root, write_port_file)
+from ouroboros.server_entrypoint import (ResetLaunch, ServerAdmissionRefused, admit_data_root, bind_refusal_words,
+                                         bound_service_socket, find_free_port, parse_server_args,
+                                         reserved_service_ports, tune_server_process, unisolated_test_root, write_port_file)
 from ouroboros.launcher_bootstrap import automatic_launch_allowed
 from ouroboros import body_adoption, display_projections, host_notice, places, server_boot, starlette_backport, store_switch
 from ouroboros.server_web import TEXT_COMPRESSION, ServedUI
 from ouroboros.config import resolve_port_file
-from ouroboros import usage_store  # the boot import of the retired journal (run_startup_phase below)
+from ouroboros import usage_days, usage_store  # the boot import of the retired journal (run_startup_phase below), its calls by day
 from ouroboros.gateway import collect_routes
 from ouroboros.gateway import settings as _gateway_settings
 from ouroboros.gateway.ws import (
@@ -91,7 +93,6 @@ from ouroboros.server_event_consumers import rotate_worker_event_journals, start
 from ouroboros.server_maintenance import (  # noqa: F401
     bind_body_lifespan,
     _startup_worker_pids,
-    _installed_skill_names,
     _periodic_supervisor_maintenance,
     _prune_delegated_snapshots,
     _prune_worktrees,
@@ -178,9 +179,8 @@ from ouroboros.server_runtime import (
     has_startup_ready_provider,
     needs_local_model_autostart,
     setup_remote_if_configured,
-    start_ws_heartbeat,
+    start_settings, start_ws_heartbeat,
 )
-from ouroboros.settings_integrity import skill_settings
 
 _supervisor_ready = threading.Event()  # a live generation finished init: the API's `supervisor_ready`
 # Init reached ready or `_supervisor_error`. Stop before init is deliberately no outcome:
@@ -208,16 +208,16 @@ def _ready_consciousness() -> Any:
     return _consciousness if _supervisor_ready.is_set() else None
 
 
-def _describe_bg_consciousness_state(requested_enabled: bool | None) -> dict:
+def _describe_bg_consciousness_state(requested_enabled: bool | None, *, behind: bool = False) -> dict:
     clock = _ready_consciousness()
-    return describe_consciousness_state(clock.status_snapshot() if clock is not None else {}, requested_enabled,
+    return describe_consciousness_state(clock.status_snapshot(behind=behind) if clock is not None else {}, requested_enabled,
                                         supervisor_failed=bool(_supervisor_error))
 
 
 def _start_supervisor_if_needed(settings: dict) -> bool:
-    """Start the supervisor once when runtime providers become available."""
+    """Start the supervisor once when runtime providers become available; a failed boot begins nothing until a restart."""
     global _supervisor_thread, _supervisor_error, _bootstrap_ok, _supervisor_starts
-    if not has_startup_ready_provider(settings):
+    if not has_startup_ready_provider(settings) or BOOT.phase() == "failed":
         return False
     with _readiness_lock:  # the live check, this generation's claim on readiness and its start: one step (#5136)
         if ((_supervisor_thread and _supervisor_thread.is_alive()) or _exit_signalled.is_set()
@@ -328,17 +328,20 @@ def _handle_bridge_update_batch(bridge, updates, offset: int, ctx: Any, cursor: 
             )
             client_message_id = f"host-{uuid.uuid5(uuid.NAMESPACE_URL, identity).hex}"
 
-        # An agent's note (its accepted row's recorded author) is literal text: no command, Panic, stamp or binding.
-        lowered = "" if declared else text.strip().lower()
-        is_slash_command = lowered.startswith("/")
+        # Words that arrived as something else than a typed message are no command: an agent's note (its accepted row's
+        # recorded author), a card's label its author wrote, a forward, a late answer to a question. Panic typed as one here stops;
+        # a skill's answer names no phone, so it could only register one that is not there.
         is_external_transport = source != "web"
+        command = DIALOGUE if declared or is_card_press(client_message_id) else message_command(text, msg.get("transport"))
+        panic = command.name == "/panic"
+        if (msg.get("accepted_source_row") or {}).get("late_answer") and (is_external_transport or not panic):
+            command, panic = DIALOGUE, False
         external_identity_present = (not is_external_transport) or (chat_id > 0 and user_id > 0)
         # Emergency Stop Invariant (#1307): the local door stops before any state read,
         # chat record, state update or reply; an external transport's Panic goes to its door
         # (``PanicIngress``: a positively bound pair, or a slot observed free) and never registers anyone.
-        panic = lowered.startswith("/panic")
         if panic and not is_external_transport:
-            _execute_panic_stop(ctx.consciousness, ctx.kill_workers)
+            _execute_panic_stop(ctx.consciousness)
             return offset  # Never drain another already-queued message after Panic.
         from supervisor.state import StateUnavailable, control_value
 
@@ -350,7 +353,7 @@ def _handle_bridge_update_batch(bridge, updates, offset: int, ctx: Any, cursor: 
         ext_known, owner_ext_id, bound_pair = external_owner_binding(st)
         bound_owner = external_identity_present and ext_known and owner_ext_id is not None and bound_pair == (user_id, chat_id)
         if panic and bound_owner:
-            _execute_panic_stop(ctx.consciousness, ctx.kill_workers)
+            _execute_panic_stop(ctx.consciousness)
             return offset
         # A task's owner binding and the owner's zone match the bridge's positive identities, not the display defaults above.
         bound_external_owner = is_external_transport and bound_owner and all(type(value) is int and value > 0 for value in (sender_id, conversation_id))
@@ -378,7 +381,7 @@ def _handle_bridge_update_batch(bridge, updates, offset: int, ctx: Any, cursor: 
 
         if not declared:
             display_projections.record_owner_activity(
-                ctx, st, now_iso, bind_primary_owner, ordinary=not is_slash_command,
+                ctx, st, now_iso, bind_primary_owner, ordinary=not command.name,
                 sender=(sender_id, conversation_id) if is_external_transport else None,
                 owns_zone=not is_external_transport or bound_external_owner,
                 metadata=task_metadata, accepted=msg.get("accepted_source_row"), message=origin_message_ref)
@@ -386,7 +389,7 @@ def _handle_bridge_update_batch(bridge, updates, offset: int, ctx: Any, cursor: 
         if not text and not image_base64 and not (task_metadata or {}).get("chat_attachment_uploads"):
             continue
 
-        if is_external_transport and is_slash_command:
+        if is_external_transport and command.name:
             if not external_identity_present:
                 reply(*command_line("⚠️ ", "failed", "command_ignored_no_identity", "Command ignored: this transport did not provide owner identity."))
                 continue
@@ -418,7 +421,7 @@ def _handle_bridge_update_batch(bridge, updates, offset: int, ctx: Any, cursor: 
                 reply(*command_line("⚠️ ", "failed", "command_ignored_other_chat", "Command ignored: this transport is not the bound owner chat."))
                 continue
 
-        if lowered.startswith("/restart"):
+        if command.name == "/restart":
             body, said = restart_notice(REPO_DIR, DATA_DIR)
             reply(body, "", said)
             ok, restart_msg = _perform_owner_restart(ctx, reply)
@@ -427,35 +430,26 @@ def _handle_bridge_update_batch(bridge, updates, offset: int, ctx: Any, cursor: 
                 continue
             preserve_unprocessed_updates(bridge, updates, cursor[0])  # best effort; this generation handles nothing more
             return offset  # Remaining accepted rows stay durable; no replay is promised.
-        elif lowered == "/review" or lowered.startswith("/review "):
+        elif command.name == "/review":
             # Target the requesting chat so the ack and results return to the
             # external transport owner, not the default web owner_chat_id.
             # `/review <row>` names the executor (the Web selector sends it);
             # a bare `/review` (Telegram) runs on the Main model.
-            parts = text.split(None, 1)
             ctx.queue_deep_self_review_task(reason="owner:/review", force=True, chat_id=chat_id, client_message_id=client_message_id,
-                                            reviewer=parts[1].strip() if len(parts) > 1 else "", origin={"work_kind": "owner"})
-        elif lowered.startswith("/evolve"):
-            parts = lowered.split()
-            action = parts[1] if len(parts) > 1 else "on"
-            turn_on = action not in ("off", "stop", "0")
-            objective = ""
-            if turn_on and len(parts) > 2:
-                objective = text.split(None, 2)[2].strip()
-            if turn_on:
+                                            reviewer=command.words, origin={"work_kind": "owner"})
+        elif command.name == "/evolve":
+            if command.action == "on":
                 from supervisor.events_runtime_controls import owner_evolution_start
 
-                refusal = owner_evolution_start(objective, source="owner_chat")
+                refusal = owner_evolution_start(command.words, source="owner_chat")
                 reply(*((refusal["text"], "failed", refusal) if refusal else
                         command_line("🧬 ", "completed", "evolution_campaign_on", "Evolution campaign: ON")))
             else:
                 reply(*_owner_evolution_stop(ctx, chat_id, said=True))
-        elif lowered.startswith("/bg"):
-            parts = lowered.split()
-            action = parts[1] if len(parts) > 1 else "status"
-            if action in ("start", "on", "1", "stop", "off", "0"):
+        elif command.name == "/bg":
+            if command.action != "status":
                 from ouroboros.consciousness import OWNER_STOP
-                on = action in ("start", "on", "1")  # the owner's door: the app, Telegram and a custom setup page send /bg
+                on = command.action == "on"  # the owner's door: the app, Telegram and a custom setup page send /bg
                 result = ctx.consciousness.start() if on else ctx.consciousness.stop(source=OWNER_STOP)
                 reply(f"🧠 {result}")
             else:
@@ -463,7 +457,7 @@ def _handle_bridge_update_batch(bridge, updates, offset: int, ctx: Any, cursor: 
                 described = _describe_bg_consciousness_state(bool(enabled) if known else None)
                 from ouroboros.consciousness_view import status_reply
                 reply(status_reply(described))  # the switch's position, its level while on, the state line (5A)
-        elif lowered.startswith("/status"):
+        elif command.name == "/status":
             from supervisor.state import status_text
 
             reply(status_text(ctx.WORKERS, ctx.PENDING, ctx.RUNNING))
@@ -512,6 +506,8 @@ def _bootstrap_supervisor_repo(settings: dict, git_ops_module=None):
         branch_dev=branch_dev,
         branch_stable=branch_stable,
     )
+    if packaged_body(REPO_DIR):  # its installer owns the files and packages: no Git, remote, reset or dependency sync
+        return git_ops_module.safe_restart(reason="bootstrap")
     if refusal := git_ops_module.ensure_repo_present():
         return False, refusal  # no dependent remote setup, checkout or boot receipt
     from supervisor import git_ops_updates
@@ -532,20 +528,20 @@ def _bootstrap_supervisor_repo(settings: dict, git_ops_module=None):
             _managed_update_active = bool(active_update_tx())
         except Exception:
             _managed_update_active = False
-        block = _has_active_evolution_transaction() or _managed_update_active
-        policy = "rescue_and_block" if block else "rescue_and_reset"
+        evolving = _has_active_evolution_transaction()
+        policy = "rescue_and_block" if evolving or _managed_update_active else "rescue_and_reset"
         from ouroboros.server_restart import _noticed_bootstrap  # its failure, not a deferral, is told
         ok, msg = _safe_restart_serialized(
             _noticed_bootstrap(git_ops_module.safe_restart),
             reason="bootstrap",
             unsynced_policy=policy,
         )
-        if not ok and policy == "rescue_and_block":
+        if not ok and evolving:  # an unfinished update blocks this reset too, and says nothing of the campaign
             try:
                 from supervisor.evolution_lifecycle import disable_evolution_projection, pause_evolution_campaign
 
                 disable_evolution_projection()
-                pause_evolution_campaign(f"bootstrap blocked to protect active evolution transaction: {msg}")
+                pause_evolution_campaign("startup_refused", msg)
             except Exception:
                 log.debug("Failed to pause evolution after blocked bootstrap", exc_info=True)
         return ok, msg
@@ -637,11 +633,13 @@ def _run_supervisor(settings: dict, *, body_stop: threading.Event | None = None)
         except Exception:
             log.debug("Failed to stop previous consciousness instance", exc_info=True)
         _consciousness = None
-    prior_worker_pids: set[int] | None = None
+    prior_worker_pids: dict[int, dict] | None = None
     _watchdog_stop = threading.Event()  # per-generation: set on EVERY exit of this generation
-    def stop_requested(stop=_watchdog_stop, *, include_restart=True) -> bool:
-        return (stop.is_set() or (body_stop is not None and body_stop.is_set())
-                or _boot_stopping(include_restart=include_restart))
+    def server_stopping(*, include_restart=True) -> bool:
+        return (body_stop is not None and body_stop.is_set()) or _boot_stopping(include_restart=include_restart)
+
+    def stop_requested(*, include_restart=True) -> bool:
+        return _watchdog_stop.is_set() or server_stopping(include_restart=include_restart)
     bootstrap_ok = None
     try:
         _apply_settings_to_env(settings)
@@ -696,7 +694,8 @@ def _run_supervisor(settings: dict, *, body_stop: threading.Event | None = None)
             terminalized=interrupted_running, waiting=saved_queue, stop_requested=stop_requested))
         if restored_pending is None or stop_requested():  # the restore may already own the saved rows
             return server_boot.stopped_before_init(_watchdog_stop, BOOT)
-        _start_preparation_generation(stop=stop_requested)
+        # A failed pool start ends the watchdog, but the Host still serves Presence on the restored queue.
+        _start_preparation_generation(stop=stop_requested, host_stop=server_stopping)
         run_startup_phase(_loop_liveness, "startup:old_workers_stop", lambda: kill_workers(preserve_pending=True, startup=True))
         run_startup_phase(_loop_liveness, "startup:worker_spawn", lambda: None if stop_requested() else spawn_workers())
         if stop_requested():
@@ -718,12 +717,12 @@ def _run_supervisor(settings: dict, *, body_stop: threading.Event | None = None)
             or recovered_files["protected"] or recovered_files["errors"]), recovery_report=recovered_files))
 
         previous_fault = previous_fault_parts(held_saved_work_count(PENDING))  # the last generation's fault, if one
-        if restored_pending > 0 or interrupted_running or previous_fault:
+        parts = restored_queue_parts(restored_pending, PENDING, DATA_DIR)
+        if parts or interrupted_running or previous_fault:
             st_boot = load_state()
             if st_boot.get("owner_chat_id"):
                 # The second clause states an INTENT, not an outcome: restore only fences an interrupted task with a
                 # durable cancel intent; cancellation custody writes its terminal a watchdog window later (task_lifecycle._INTENT_WATCHDOG_MIN_AGE_SEC).
-                parts = restored_queue_parts(restored_pending, PENDING, DATA_DIR)
                 if interrupted_running:
                     count = len(interrupted_running)
                     noun = "task that was" if count == 1 else "tasks that were"
@@ -935,7 +934,7 @@ def _boot_managed_update_tasks(body_stop: threading.Event | None = None) -> bool
     """Finalize a pending update, restart after rollback, then refresh its feed."""
     try:
         from supervisor import git_ops, git_ops_updates as checkout
-        from supervisor.update_merge import active_update_tx, finalize_managed_update_on_boot
+        from supervisor.update_merge import finalize_managed_update_on_boot
 
         colab = checkout.colab_checkout_kind(REPO_DIR)
         stopping = lambda: (body_stop is not None and body_stop.is_set()) or _boot_stopping()  # noqa: E731
@@ -950,10 +949,10 @@ def _boot_managed_update_tasks(body_stop: threading.Event | None = None) -> bool
         # adoption refuses the update lock before that check and is judged by its own loaded-tree attestation.
         if result.get("reason") not in {"colab_boot_source_mismatch", "foreign_colab_checkout"}:
             body_adoption.settle_on_boot(DATA_DIR, REPO_DIR, supervisor_ready=adoption_ready)
-        server_boot.publish_boot_stash_notice(result, stopping=stopping)
+        restarts = server_boot.publish_boot_stash_notice(result, stopping=stopping)  # its one marker reading decides
         if stopping():
             return False
-        if result.get("rolled_back") is True and active_update_tx():
+        if restarts:
             # Completed restore custody survives re-exec; the restored generation
             # clears it without another checkout or restart.
             from supervisor.workers import close_repo_writer_admission
@@ -972,27 +971,25 @@ def _boot_managed_update_tasks(body_stop: threading.Event | None = None) -> bool
         return False
 
 
-def _execute_panic_stop(consciousness, kill_workers_fn, data_dir=None) -> None:
-    _execute_panic_stop_impl(consciousness, kill_workers_fn, data_dir=DATA_DIR if data_dir is None else data_dir,
+def _execute_panic_stop(consciousness, data_dir=None) -> None:
+    _execute_panic_stop_impl(consciousness, data_dir=DATA_DIR if data_dir is None else data_dir,
                              panic_exit_code=PANIC_EXIT_CODE, log=log)  # the accepting door's folder, end to end (#5015)
 
 def _startup_owner_command(command: str, *, send_kwargs=None, source="web", user_id=0, chat_id=0, reply=None, data_dir=None):
     """Bind the emergency owner directly; startup Restart retains normal routing."""
-    verb = str(command).strip().lower()
+    verb = read_command(command).name
     if verb not in {"/panic", "/restart"}:
         return None
+    if verb == "/panic":  # nothing is loaded for it: a broken module cannot stand between Panic and the exit
+        # ``accepted``: a Panic door's other folder than the one it was built for (#5015)
+        return lambda accepted=None: _execute_panic_stop(_consciousness, data_dir if accepted is None else accepted)
     from supervisor.message_bus import try_get_bridge
 
-    if (verb == "/restart" and _supervisor_thread and _supervisor_thread.is_alive()
+    if (_supervisor_thread and _supervisor_thread.is_alive()
             and _supervisor_ready.is_set() and try_get_bridge() is not None):
         return None  # Preserve the ready transport's ordinary metadata/acceptance path.
 
-    def execute(accepted=None):  # a Panic door's other folder than the one it was built for (#5015)
-        from supervisor import workers
-
-        if verb == "/panic":
-            _execute_panic_stop(_consciousness, workers.kill_workers, data_dir if accepted is None else accepted)
-            return True
+    def execute():
         if source != "web":
             from ouroboros.server_control import external_owner_binding
             from supervisor.state import load_state
@@ -1011,7 +1008,7 @@ def _startup_owner_command(command: str, *, send_kwargs=None, source="web", user
                 bridge.enqueue_local_message(command, source=source, user_id=user_id,
                                              chat_id=chat_id, **(send_kwargs or {}))
             return True
-        from supervisor import state, git_ops
+        from supervisor import state, git_ops, workers
         state.init(DATA_DIR)
         branch_dev, branch_stable = _runtime_branch_defaults()
         git_ops.init(REPO_DIR, DATA_DIR, "", branch_dev, branch_stable)
@@ -1059,7 +1056,6 @@ routes = [
     *collect_routes(
         data_dir=DATA_DIR,
         settings_handlers={
-            "api_onboarding": _gateway_settings.api_onboarding,
             "api_settings_get": api_settings_get,
             "api_settings_post": api_settings_post,
         },
@@ -1085,33 +1081,35 @@ async def lifespan(app):
     display_projections.reopen()  # an earlier lifespan's end closed the display duty: this generation's opens it again
     _dialogue_bridge = None
     lifespan_drive_root = pathlib.Path(getattr(getattr(app, "state", None), "drive_root", DATA_DIR))
+    body_stop = _body_stop = threading.Event()  # lifespan-owned, survives supervisor revival
     pytest_default_real_data_dir = unisolated_test_root(lifespan_drive_root)
     live = not pytest_default_real_data_dir  # a bare pytest run must not initialize the real data root
     if live:  # an imported ASGI app is admitted here; main() already settled the same pre-serve step
         admit_data_root(lifespan_drive_root)
+        server_boot.begin_settings_tier_boot(lifespan_drive_root, body_stop)
         server_boot.prepare_process_scope(lifespan_drive_root)
-    held_reset = live and server_boot.hold_interrupted_reset(lifespan_drive_root, BOOT)
-    if held_reset:
-        settings, _, _ = apply_runtime_provider_defaults(load_settings())
-    else:
-        _event_loop = asyncio.get_running_loop()
-        ws_heartbeat_task = start_ws_heartbeat(_event_loop, _set_ws_event_loop, _has_ws_clients, broadcast_ws)
-        # Only an ordinary settings read persists the two compatibility upgrades. Boot
-        # applies the provider defaults in-process, as launcher_onboarding.prepare_first_run_settings does.
-        # The two normalizations are read-side: every reader applies the vocabulary
-        # through config.normalize_settings_raw; readers that need a route re-derive
-        # the provider defaults (task-start projection, Settings GET, onboarding and
-        # the context-fit route resolver). Boot must not be a second author of those defaults.
-        # Like the wizard, readiness takes operator input, not a previous projection.
-        settings, _, _ = apply_runtime_provider_defaults(
-            skill_settings(lambda: load_settings(migrate=True)))
+    _event_loop = asyncio.get_running_loop()
+    ws_heartbeat_task = start_ws_heartbeat(_event_loop, _set_ws_event_loop, _has_ws_clients, broadcast_ws)
+    held = live and server_boot.hold_interrupted_reset(lifespan_drive_root, BOOT)
+    # Only an ordinary settings read persists the two compatibility upgrades. Boot
+    # applies the provider defaults in-process, as launcher_onboarding.prepare_first_run_settings does.
+    # The two normalizations are read-side: every reader applies the vocabulary
+    # through config.normalize_settings_raw; readers that need a route re-derive
+    # the provider defaults (task-start projection, Settings GET, onboarding and
+    # the context-fit route resolver). Boot must not be a second author of those defaults.
+    # Like the wizard, readiness takes operator input, not a previous projection.
+    saved, unread = (load_settings(), "") if held else start_settings(partial(load_settings, migrate=True))
+    settings, _, _ = apply_runtime_provider_defaults(saved)
+    if unread and live:
+        held = server_boot.hold_boot(lifespan_drive_root, BOOT, "settings", unread)
     _apply_settings_to_env(settings)
     served_ui.apply(app, settings)  # the saved UI choice and process-local restart facts, before serving
     # Pin boot-time runtime-mode after env apply; save_settings compares to this owner baseline.
     from ouroboros.config import initialize_runtime_mode_baseline
     initialize_runtime_mode_baseline()
-    if held_reset:
+    if held:
         yield  # keep the owner controls available, with no store, old queue, supervisor or first-run setup
+        ws_heartbeat_task.cancel()
         return
     has_local = needs_local_model_autostart(settings)
 
@@ -1122,7 +1120,6 @@ async def lifespan(app):
     if not _exit_signalled.is_set():
         _supervisor_stop.clear()  # symmetric with teardown
     from ouroboros.gateway.update_progress import finalizer_retired, finalizer_started
-    body_stop = _body_stop = threading.Event()  # lifespan-owned, survives supervisor revival
     def stopping() -> bool:
         return body_stop.is_set() or _boot_stopping()
     start_body = bind_body_lifespan(
@@ -1186,13 +1183,14 @@ async def lifespan(app):
     def _extensions() -> None:  # reload enabled+reviewed extensions across restarts
         try:
             from ouroboros.config import get_skills_repo_path, load_settings as _load_settings
+            from ouroboros.extension_import_staging import retire_extension_import_trees
             from ouroboros.extension_loader import reload_all as _reload_extensions, set_ws_broadcaster as _set_extension_ws_broadcaster
             _set_extension_ws_broadcaster(broadcast_ws_sync)
-            repo_path = get_skills_repo_path()
             if not live:
                 log.info("Skipping extension reload_all against real DATA_DIR during pytest")
             else:
-                _reload_extensions(lifespan_drive_root, _load_settings, repo_path=repo_path or None)
+                _reload_extensions(lifespan_drive_root, _load_settings, repo_path=get_skills_repo_path() or None)
+                retire_extension_import_trees(lifespan_drive_root)  # before a worker loads any
         finally:
             _extensions_ready.set()  # loaded or not, the subscribers that exist are registered: the supervisor may start
 
@@ -1213,6 +1211,7 @@ async def lifespan(app):
         ("owned_stops", lambda: live and finish_unconfirmed_stops(lifespan_drive_root)),  # before any extension/replacement process (§9)
         ("inherited_records", lambda: live and start_inherited_import(lifespan_drive_root)),  # the one-time disk walk, off the ready path
         ("usage_store", _usage_store),
+        ("usage_days", lambda: live and usage_days.start_count(lifespan_drive_root)),  # the calls by day, off the ready path
         ("event_queue_preparation", lambda: live and startup_provider_ready and server_boot.prepare_event_queue(lifespan_drive_root, stopping)),
         ("pinned_node", lambda: live and server_boot.prepare_pinned_node(lifespan_drive_root)),  # local, before any Playwright
         ("skills", lambda: live and server_boot.seed_skills(lifespan_drive_root, settings, provider_ready=startup_provider_ready)),
@@ -1222,7 +1221,8 @@ async def lifespan(app):
             settings, local_model=has_local, boot_managed_update=lambda: _boot_managed_update_tasks(body_stop), warm_daemon=live,
             body_stop=body_stop,
             update_check=(body_stop, _restart_requested, _owner_restart_requested, _exit_signalled) if live else None)),  # the 6 h check
-        ("host_service", lambda: server_boot.on_loop(_event_loop, server_boot.serve_host_service(lifespan_drive_root, boot))),
+        ("host_service", lambda: server_boot.on_loop(_event_loop, server_boot.serve_host_service(
+            lifespan_drive_root, boot, startup_owner_command=_startup_owner_command))),
         ("peer_door", lambda: live and server_boot.on_loop(_event_loop, server_boot.serve_peer_door(lifespan_drive_root, boot, supervisor_ready_event=_supervisor_ready, repo_dir=REPO_DIR))),
         ("review_jobs", lambda: live and server_boot.reconcile_review_jobs(lifespan_drive_root)),
         ("extensions", _extensions),
@@ -1338,7 +1338,7 @@ app.app.state.app_start = APP_START  # type: ignore[attr-defined]
 app.app.state.supervisor_ready_event = _supervisor_ready  # type: ignore[attr-defined]
 app.app.state.supervisor_init_done_event = _supervisor_init_done  # type: ignore[attr-defined]
 app.app.state.get_supervisor_error = lambda: _supervisor_error  # type: ignore[attr-defined]
-app.app.state.describe_bg_consciousness_state = _describe_bg_consciousness_state  # type: ignore[attr-defined]
+app.app.state.describe_bg_consciousness_state = partial(_describe_bg_consciousness_state, behind=True)  # type: ignore[attr-defined]
 app.app.state.describe_consciousness = lambda: describe_consciousness(_ready_consciousness(), supervisor_failed=bool(_supervisor_error))  # type: ignore[attr-defined]
 app.app.state.startup_owner_command = _startup_owner_command
 app.app.state.request_restart = _request_restart_exit  # type: ignore[attr-defined]
@@ -1391,11 +1391,10 @@ def _emergency_process_cleanup() -> dict:
                          exc_info=True)
     owned_stop = stop_owned_work(DATA_DIR)  # the same one stop: joined until it completes or its deadline
     import multiprocessing
-    from ouroboros.platform_layer import force_kill_pid
     for child in multiprocessing.active_children():
         try:
-            force_kill_pid(child.pid)
-        except (ProcessLookupError, PermissionError):
+            child.kill()  # by its own Process: a number alone may be another program's by now
+        except OSError:
             pass
         try:  # reap it: a zombie would keep active_children non-empty past this exit
             child.join(timeout=2)
@@ -1415,7 +1414,7 @@ def _emergency_process_cleanup() -> dict:
     supervisor = _supervisor_thread  # includes final dialogue handoff after a timed-out join
     clock = sys.modules.get("ouroboros.consciousness")  # no cold import on teardown
     return {"worker_exits": worker_exits, "owned_stop": owned_stop, "display_pass_alive": not drain_display_projections(share),
-            "telemetry_pass_alive": telemetry_in_flight(), "consciousness_pass_alive": bool(clock and clock.tick_in_flight()),
+            "telemetry_pass_alive": telemetry_in_flight(), "consciousness_pass_alive": bool(clock and clock.tick_in_flight(share)),
             "supervisor_alive": supervisor is not None and supervisor.is_alive(), **dialogue_exit_facts(DATA_DIR),
             "live_children": multiprocessing.active_children() + live_background_children(background)}
 
@@ -1438,8 +1437,7 @@ def main() -> int:
     # Sole server.log writer; tests on the real default data root retain only the stream handler.
     configure_process_logging(drive_logs=None if _pytest_default_real_data_dir else DATA_DIR / "logs")
     raise_open_file_limit()  # the body follows each live run on its own transport: hundreds of runs are hundreds of files
-    shorten_switch_interval()  # a computing thread is asked to hand over after 1 ms, not 5, when another waits
-    raise_gc_threshold()  # a large JSON decode no longer starts a collection every 700 new objects
+    tune_server_process()  # threads hand over sooner and collect less often; on a Mac they go before ordinary processes
     try:
         if not _pytest_default_real_data_dir:
             server_boot.prepare_process_scope(DATA_DIR)
@@ -1455,11 +1453,11 @@ def main() -> int:
     except SettingsIntegrityError as refusal:
         log.error("Server not started: settings verification failed: %s", refusal)
         return 2
-    try:
-        saved_host = str(load_settings().get("OUROBOROS_SERVER_HOST") or "").strip()
+    env_host = os.environ.get("OUROBOROS_SERVER_HOST", "").strip()
+    try:  # with a start's patience: a refusal of a few seconds must not bind this server to another address
+        saved_host = "" if env_host else str(start_settings(load_settings)[0].get("OUROBOROS_SERVER_HOST") or "").strip()
     except Exception:
         saved_host = ""
-    env_host = os.environ.get("OUROBOROS_SERVER_HOST", "").strip()
     default_host = (reset_launch and reset_launch.boot_host) or env_host or saved_host or DEFAULT_HOST
     args = parse_server_args(default_host, DEFAULT_PORT)
     host_source = "cli" if args.host_explicit else (
@@ -1476,9 +1474,11 @@ def main() -> int:
         return 2
     server = _SignalStopServer(None)  # the config follows the port choice; the stop watcher must not
     server.watch_launcher_stop()  # wait for it: a launcher quit or exit from here on ends this start
-    actual_port = find_free_port(args.host, args.port, reserved=reserved_service_ports())
-    if actual_port != args.port:
-        log.info("Port %d busy on %s, using %d instead", args.port, args.host, actual_port)
+    try:
+        actual_port = find_free_port(args.host, args.port, reserved=reserved_service_ports())
+    except OSError as refusal:
+        log.error("Server not started: %s", bind_refusal_words(args, refusal))
+        return 2
     if _exit_signalled.is_set():
         log.info("Stop requested before the server started serving; exiting.")
         return 0

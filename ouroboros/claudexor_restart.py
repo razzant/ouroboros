@@ -249,6 +249,7 @@ def restart_engine(token: str) -> Dict[str, Any]:
                                  preview=preview)
         counts = {key: preview["runs"][key] for key in ("status", "total", OWNER_OUROBOROS, OWNER_OTHER)}
         receipt: Dict[str, Any] = {"stop": _stop_engine(), "serving": False, "error": None, "runs": counts}
+        stopped_at = utc_now_iso()  # an exit seen later is the new engine's (claudexor_exit_facts.saved_facts)
         try:
             # The owner's explicit action releases a start-failure latch, as Refresh does.
             get_owned_daemon().clear_start_failure_latch(cleared_by="owner_restart_claudexor")
@@ -259,7 +260,7 @@ def restart_engine(token: str) -> Dict[str, Any]:
         try:
             append_jsonl(pathlib.Path(DATA_DIR) / "logs" / "supervisor.jsonl", {
                 "ts": utc_now_iso(), "type": "claudexor_owner_restart", "purpose": CUSTODY_PURPOSE,
-                "requested_by": "owner", **receipt, "engine": preview["engine"]})
+                "requested_by": "owner", "stopped_at": stopped_at, **receipt, "engine": preview["engine"]})
         except Exception:
             log.warning("Restart Claudexor: the supervisor row was not written", exc_info=True)
         return receipt

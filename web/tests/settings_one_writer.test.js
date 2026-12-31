@@ -38,7 +38,9 @@ const READS = /\b(immediate_changed|next_task_changed|restart_required)\b/;
 /** What a module's source does that only the helper may: `write`, `read`, both, or nothing. Comments do not count. */
 function offences(source) {
     const code = source.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '').replace(/\s\/\/ .*$/gm, '');
-    return [WRITES.test(code) ? 'write' : '', READS.test(code) ? 'read' : ''].filter(Boolean);
+    // Apply uses 'restart_required' as a status value. Keep checking the client for reads of the field.
+    const fields = code.replace(/\.status\s*===\s*(['"])restart_required\1/g, '');
+    return [WRITES.test(code) ? 'write' : '', READS.test(fields) ? 'read' : ''].filter(Boolean);
 }
 
 test('the guard fires on a second writer and on a reader of the old answer, and is quiet on the helper\'s callers', () => {
@@ -50,6 +52,8 @@ test('the guard fires on a second writer and on a reader of the old answer, and 
     assert.deepEqual(offences('jsonPost(`/api/engine-connections/${encodeURIComponent(name)}/silent-period`, body);'), ['write']);
     assert.deepEqual(offences('<button data-silent-period="3600">1 h</button>'), [], 'the strip\'s own attribute writes nothing');
     assert.deepEqual(offences('if (data.next_task_changed) say("applies to new tasks");'), ['read']);
+    assert.deepEqual(offences("if (body?.status === 'restart_required') return body;"), []);
+    assert.deepEqual(offences("if (body?.status === 'restart_required' || body.restart_required) restart();"), ['read']);
     assert.deepEqual(offences("const outcome = await commitSetting(row, value); // never apiClient.saveSettings(\nconst data = await fetchJson('/api/settings', { cache: 'no-store' });"), []);
     assert.deepEqual(offences('/* restart_required */ const row = settingsRow(rowById(id));'), []);
 });

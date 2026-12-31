@@ -1134,6 +1134,61 @@ def test_error_type_other_cause_excludes_counts_on_both_paths():
     assert sr.body_counts(_capture(), body) is None
 
 
+def test_returned_body_counts_read_the_same_size_statement_as_the_loop():
+    from ouroboros.llm_attempt import body_error_facts
+
+    detail = "prompt is too long: 90000 tokens > 80000 maximum"
+    error = {"code": 400, "message": "[{'type': 'string_type', 'loc': ('body', 'messages', 3, 'content', 'str'), "
+                                     "'msg': 'Input should be a valid string', 'input': 'four'}]"}
+    payload = {"error": error, "detail": detail, "choices": []}
+    captured = _capture(provider="openai-compatible")
+    assert body_error_facts(error, False, body=payload)["answer"]["sentence"] == detail
+    assert sr.body_counts(captured, error) is None
+    row = sr.response_counts(captured, payload)
+    assert row is not None and row["physical_attempt_id"] == captured.attempt_id
+    assert row["provider_counts"] == {"input": 90000, "input_given": "stated", "window": 80000}
+
+
+@pytest.mark.parametrize("extra,source,cause,has_counts", [
+    ({"nativeCompaction": {"trigger": "auto", "preTokens": 190000}}, "claude", "context_overflow", True),
+    ({}, "claude", "context_overflow", True),
+    ({}, "claude", "unknown", False),
+    ({}, "codex", "context_overflow", False),
+], ids=["compacted", "outgrown", "other-incomplete", "other-source"])
+def test_a_returned_claude_size_refusal_is_bound_to_its_observed_send(extra, source, cause, has_counts):
+    capture = _capture(provider="claudexor")
+    result = {"outcome": "incomplete", "message": None, "route": {"source": source}, "problem": {
+        "code": "context_overflow" if cause == "context_overflow" else "provider_incomplete",
+        "message": "No model reply returned.", "context": {**extra, "failure": {"cause": cause}},
+    }}
+    row = sr.response_counts(capture, result)
+    if not has_counts:
+        assert row is None
+        return
+    assert row["physical_attempt_id"] == capture.attempt_id and row["host"]["input"] == 1500
+    assert not row["provider_counts"]  # pre-compaction usage is not the provider's rejected window or input count
+    assert sr.response_counts(_capture(provider="claudexor", state="released"), result) is None
+    assert sr.response_counts(capture, {**result, "modelMismatch": {"requested": "a", "observed": "b"}}) is None
+
+
+@pytest.mark.parametrize("wrote, window, told, says", [
+    (54_000, 1_000_000, {}, "provider answer (its reply was cut off where the window ended): input 990,000, reply 54,000."),
+    (3_000, 1_000_000, {}, "provider answer (its whole reply was lost): input 990,000, reply 3,000."),
+    (3_000, None, {}, "provider answer: input 990,000, reply 3,000."),
+    (0, 1_000_000, {}, "provider answer: input not established."),
+    *((wrote, 1_000_000, {"providerResponses": 1, "apiRetries": 6, "continuationRequests": 0, "lastInputTokens": 990_000},
+       "provider answer: input not established.") for wrote in (3_000, 54_000)),
+], ids=["cut", "lost", "no-window", "no-reply", "lost-after-retries", "cut-after-retries"])
+def test_a_lost_reply_is_told_with_its_counts_and_how_it_ended(wrote, window, told, says):
+    """The engine leaves its count of replies out where there was one and nothing was repeated: the counts are that one's.
+    Where it states that count, they may be sums, and nothing is told by them."""
+    result = {"outcome": "incomplete", "message": None, "route": {"source": "claude"},
+              "usage": {"input_tokens": 990_000, "output_tokens": wrote},
+              "modelLimits": {"model": "opus", "maxOutputTokens": None, "contextWindow": window, "firstInputTokens": 990_000}, "problem": {
+                  "code": "context_overflow", "message": "No model reply returned.", "context": {**told, "failure": {"cause": "context_overflow"}}}}
+    assert sr.response_counts(_capture(provider="claudexor"), result)["text"].endswith(says)
+
+
 @pytest.mark.parametrize("n", [0, 140_001])
 def test_typed_input_without_a_token_limit_is_display_only(n):
     inner = {"error": {"type": "invalid_request_error", "message": f"Input too long: {n} input tokens, limit is 120000 for this model"}}

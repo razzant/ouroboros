@@ -84,7 +84,7 @@ def _jobs(run, base, scope="chain"):
 
 
 @pytest.mark.parametrize("case", ["green", "measured red", "push only", "mixed continuity", "no selection", "one leg", "other attempt",
-                                  "different bases", "unreadable", "legacy", "still running", "cancelled"])
+                                  "different bases", "unreadable", "legacy", "still running", "cancelled", "shared by machines"])
 def test_update_keeps_direct_results_and_covers_only_the_joint_attempt_range(case):
     newer, tip, cancelled, missing, base, older = (f"{i:040x}" for i in range(6, 0, -1))
     run = _attempt(tip, "in_progress" if case == "still running" else "completed",
@@ -113,11 +113,14 @@ def test_update_keeps_direct_results_and_covers_only_the_joint_attempt_range(cas
             jobs[0]["name"] = jobs[0]["name"].replace(base, older)
         elif case == "no selection":
             jobs[0]["steps"][0]["conclusion"] = "skipped"
+        elif case == "shared by machines":  # post-merge.yml's `windows-part` jobs, one of them cut: no leg, and no reader of one
+            jobs[:0] = [{**jobs[1], "name": f"windows part {number} of 2 from {base}", "conclusion": conclusion}
+                        for number, conclusion in ((1, "success"), (2, "failure"))]
         return {"total_count": len(jobs), "jobs": jobs}
 
     commits = [{"sha": sha} for sha in (newer, tip, cancelled, missing, base, older)]
     fact = qualification.post_merge_checks(commits, "https://github.com/owner/repo", get_json=get)
-    covered = case in ("green", "measured red", "push only", "mixed continuity")
+    covered = case in ("green", "measured red", "push only", "mixed continuity", "shared by machines")
     assert fact["runs"][0]["conclusion"] == run["conclusion"] and fact["runs"][1]["conclusion"] == "cancelled"
     assert fact["runs"][0].get("covered_shas", []) == ([cancelled, missing] if covered else [])
     assert fact["missing_shas"] == sorted([newer, base, older] + ([] if covered else [missing]))

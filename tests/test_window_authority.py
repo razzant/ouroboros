@@ -320,9 +320,11 @@ def test_cached_and_fresh_equal_reads_do_not_release_a_refusal(tmp_path):
         assert resolve_window(evidence, 8192, root=tmp_path).total.tokens == 40000
 
 
-@pytest.mark.parametrize('raiseable,owner,expected', [(True, 80000, None), (False, 80000, 80000), (True, 120000, 120000)])
-def test_acceptance_disproves_each_smaller_raiseable_statement(tmp_path, raiseable, owner, expected):
-    evidence = ce.CapabilityEvidence(owner, 'asserted', 'user_setting', 'r', provider='openai-compatible',
+@pytest.mark.parametrize('source,raiseable,owner,expected', [
+    ('owner_ack', True, 80000, None), ('owner_ack', False, 80000, 80000), ('owner_ack', True, 120000, 120000),
+    ('user_setting', True, 80000, 80000)])  # the number typed for a role is the person's limit
+def test_acceptance_disproves_each_smaller_raiseable_statement(tmp_path, source, raiseable, owner, expected):
+    evidence = ce.CapabilityEvidence(owner, 'asserted', source, 'r', provider='openai-compatible',
         route_facts={'acceptance_can_raise': raiseable},
         server_window=dict(tokens=80000, kind='total', source='server_metadata', observed_at=ce.utc_now_iso()))
     resolve_window(evidence, 8192, root=tmp_path)
@@ -330,6 +332,28 @@ def test_acceptance_disproves_each_smaller_raiseable_statement(tmp_path, raiseab
     result = resolve_window(evidence, 8192, root=tmp_path)
     assert (result.total.tokens if result.total else None) == expected
     assert result.input.tokens == 100000
+
+
+@pytest.mark.parametrize('provider,source', [('openrouter', ce.SOURCE_PROVIDER_METADATA), ('claudexor', ce.SOURCE_PROVIDER_METADATA),
+                                             ('openai-compatible', ce.SOURCE_SERVER_METADATA)])
+@pytest.mark.parametrize('accepted_before', [True, False])
+def test_a_window_typed_for_a_role_holds_whatever_the_route_took(tmp_path, provider, source, accepted_before):
+    """Weeks ago the route took a request of 900,000 tokens; the person then types 200,000 for Main to spend less, and the
+    long works sent as much as before, with no word that the number was set aside (owner 25.12, 9A). A larger request
+    taken later does not lift it either."""
+    from ouroboros.context_view_facts import window_projection
+
+    stated = ce.CapabilityEvidence(1_048_576, 'confirmed', source, 'r', provider=provider, ts=ce.utc_now_iso(),
+                                   server_window=dict(tokens=1_048_576, kind='total', source=source, observed_at=ce.utc_now_iso()))
+    typed = ce.with_role_window(stated, 200_000)
+    if not accepted_before:
+        resolve_window(typed, 65536, root=tmp_path, observation_fp='r')
+    record_observation(tmp_path, 'r', accepted=900_000)
+    record = resolve_window(typed, 65536, root=tmp_path, observation_fp='r')
+    shown = window_projection(record, under_way=True)
+    assert (shown['tokens'], shown['source']) == (200_000, ce.SOURCE_USER_SETTING) and record.usable == 200_000 - 65536
+    without = resolve_window(stated, 65536, root=tmp_path, observation_fp='r')
+    assert without.usable > 800_000  # the same history without the typed number
 
 
 def test_window_preview_does_not_publish(tmp_path):

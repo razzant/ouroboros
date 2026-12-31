@@ -10,8 +10,7 @@ from ouroboros import budget_pause, extension_loader, owner_pause, task_store
 from ouroboros.tools import extension_dispatch
 from tests._extension_loader_shared import _prepare_extension
 from tests._extension_loader_shared import _clear_loader_state  # noqa: F401 -- autouse isolation
-from tests.test_batch4_producer_custody import _registry
-from tests.test_invocation_ownership import claims, owner, run
+from tests._invocation_harness import _registry, claims, owner, released_future, run
 
 
 
@@ -130,7 +129,7 @@ def test_cancel_resistant_async_runner_retains_same_invocation_until_finally(tmp
                 with budget_pause._TOOL_LOCK:
                     key = budget_pause.tool_scope_key(case.registry._ctx)
                     row = budget_pause._TOOL_FUTURES[key][invocation]
-                    assert row["future"].done() and row["holds"] == 1
+                assert released_future(row) and row["holds"] == 1
                 assert not budget_pause.drain_local_tool_futures(case.registry._ctx, timeout_sec=0)["drained"]
                 retained = claims(case.root)
                 assert list(retained) == [invocation] and case.writes == [invocation]

@@ -20,6 +20,16 @@ if (typeof navigator === 'undefined') {
     globalThis.navigator = { userAgent: 'node-test/1.0' };
 }
 
+test('the press of Start tells the language chosen on its page, else the device\'s, beside a message\'s own snapshot', async () => {
+    mockWindow();
+    const { startSurface, clientSurfaceSnapshot } = await import('../modules/client_surface.js');
+    const told = startSurface('pt-BR');
+    assert.equal(told.language, 'pt-BR');
+    assert.deepEqual(Object.keys(told).sort(), [...Object.keys(clientSurfaceSnapshot()), 'language'].sort());
+    assert.equal(startSurface().language, navigator.language, 'nothing chosen: the device says');
+    assert.ok(!('language' in clientSurfaceSnapshot()), 'a message says nothing new');
+});
+
 test('snapshot measures raw observables at call time', async () => {
     mockWindow({ narrow: true, coarse: false });
     const { clientSurfaceSnapshot } = await import('../modules/client_surface.js');

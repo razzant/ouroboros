@@ -102,7 +102,8 @@ def test_canonical_floor_keeps_unreadable_originals(host_world):
     rows=[look(host_world.host,i,readable=i!=0) for i in range(5)]
     original=copy.deepcopy(rows[0])
     assert evict_stale_image_blocks(rows,owner_mode='nano',readable_only=True)
-    assert rows[0]==original and len(image_positions(rows))==3
+    # the newest frame stands for the screen, and the one without a file stays: nothing could show it again
+    assert rows[0]==original and [row for row, _block in image_positions(rows)]==[0,4]
     assert 'frame-1.jpg' in rows[1]['content'][0]['text']
 
 

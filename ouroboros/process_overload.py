@@ -122,8 +122,27 @@ def stop_reason(total: int, memory, *, floor: int) -> str:
     return ""
 
 
+@dataclass(frozen=True)
+class OverloadStop:
+    """Why the watch stopped its tree, in the numbers of the sample that decided it. It says nothing of what still
+    runs: that is the container's answer (``ProcessContainer.unproven``)."""
+
+    why: str
+    tree_bytes: int
+    floor_bytes: int
+    available_bytes: int
+    reserve_bytes: int
+    largest: MemberMemory
+
+    def __str__(self) -> str:
+        return (f"overload_stop: {self.why}; tree_rss={self.tree_bytes} floor={self.floor_bytes} "
+                f"available={self.available_bytes} reserve={self.reserve_bytes}; "
+                f"largest pid={self.largest.pid} name={self.largest.name!r} rss={self.largest.rss_bytes}")
+
+
 class OverloadWatch:
-    """A joined owner thread; a stop always survives as a nonempty reap error."""
+    """A joined owner thread. A memory stop (``stopped``) always survives as a nonempty reap answer.
+    The container verifies exit after joining the watch."""
 
     def __init__(self, container, slots: int = 1):
         from ouroboros.config import TEST_PROCESS_SAMPLE_SEC, TEST_WORKER_PEAK_RSS_BYTES
@@ -136,7 +155,9 @@ class OverloadWatch:
         self._interval = TEST_PROCESS_SAMPLE_SEC
         self._done = threading.Event()
         self._thread = None
-        self.diagnostic = ""
+        self.stopped = None  # its one memory stop, an ``OverloadStop``
+        self._unconfirmed = ""
+        self.peak_bytes = 0  # the most the tree held at a sample
 
     def start(self) -> None:
         thread = threading.Thread(target=self._run, name="test-overload-watch", daemon=True)
@@ -164,24 +185,22 @@ class OverloadWatch:
                     print(self.degraded, file=sys.stderr, flush=True)
             else:
                 total = sum(member.rss_bytes for member in members)
+                self.peak_bytes = max(self.peak_bytes, total)
                 why = stop_reason(total, memory, floor=self.floor_bytes)
                 if members and why:
-                    largest = max(members, key=lambda member: member.rss_bytes)
-                    self.diagnostic = (
-                        f"overload_stop: {why}; tree_rss={total} floor={self.floor_bytes} "
-                        f"available={memory.available_bytes} reserve={memory.reserve_bytes}; "
-                        f"largest pid={largest.pid} name={largest.name!r} rss={largest.rss_bytes}"
-                    )
+                    self.stopped = OverloadStop(why, total, self.floor_bytes, memory.available_bytes, memory.reserve_bytes,
+                                                max(members, key=lambda member: member.rss_bytes))
                     try:
-                        self._container.stop_tree()
+                        self._container.stop_tree(memory_stop=True)
                     except Exception as exc:
-                        self.diagnostic += f"; tree stop unconfirmed: {exc}"
+                        self._unconfirmed = f"tree stop unconfirmed: {exc}"
                     return
             if self._done.wait(self._interval):
                 return
 
     def stop(self) -> str:
+        """Join the watch and return the diagnostic if its attempt to stop the tree raised."""
         self._done.set()
         if self._thread is not None:
             self._thread.join()  # all process-table/memory probes have bounded waits
-        return self.diagnostic
+        return self._unconfirmed

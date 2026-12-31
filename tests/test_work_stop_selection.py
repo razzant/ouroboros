@@ -252,6 +252,166 @@ def test_failed_exact_root_resume_preserves_the_owners_existing_child_choice(tmp
     assert q.resume_budget_paused_task("child", selected_by="root")["ok"]
 
 
+@pytest.mark.parametrize("waits", [
+    "behind-it", "nominated", "marked-by-it", "for-a-choice", "another-parks", "new-latch", "new-stop"])
+def test_a_latch_lifted_while_a_childs_resume_is_read_refuses_nothing_a_new_one_does(tmp_path, monkeypatch, waits):
+    """The root's accepted Resume lifts the tree's money latch and leaves the child a wait for a choice: the one this
+    press makes. ``nominated``: the root's lands on the second reading, after the press put its own wait on the row.
+    ``another-parks``: a member parking later under the same latch only moves its date."""
+    from ouroboros.cancel_intents import request_cancel
+    from supervisor import queue_transitions
+    from tests._budget_pause_exact_helpers import _parked
+    from tests._work_stop_helpers import act_at
+    from tests.test_budget_pause_holds import _fenced_member
+
+    q, state, workers = _install_queue(tmp_path, monkeypatch)
+    monkeypatch.setattr(state, "budget_remaining", lambda *a, **k: 5.0)
+    _parked(tmp_path, monkeypatch, task_id="root", scope="root")
+    child, answers = _fenced_member(workers, "child", "root"), []
+    if waits == "marked-by-it":
+        child["_budget_pause"] = {**q.BUDGET_ROOT_FENCES["root"], "status": "paused_before_dispatch",
+                                  "replay_safe": True, "physical_calls": 0}
+    elif waits == "for-a-choice":
+        eb.hold_budget_row(child, reason=eb.HOLD_ROOT_FENCE_LIFTED, extra={
+            "root_task_id": "root", "root_grant_id": "earlier", "root_resume_generation": 1})
+
+    def meanwhile():
+        if waits == "new-latch":
+            eb._set_root_budget_pause_locked("root", {"fence_id": "next", "scope": "root"})
+        elif waits == "new-stop":
+            assert request_cancel(tmp_path, "root", reason="Stop")
+        elif waits == "another-parks":
+            eb.latch_root_park_locked({"scope": "root", "root_task_id": "root", "paused_at": "later"}, "")
+        else:
+            answers.append(q.resume_budget_paused_task("root"))
+
+    def at_the_next_reading(act):
+        act_at(monkeypatch, queue_transitions, "pending_member_replay_safe", act, after=True)
+
+    at_the_next_reading((lambda: at_the_next_reading(meanwhile)) if waits == "nominated" else meanwhile)
+    answers.append(q.resume_budget_paused_task("child"))
+    if waits in {"new-latch", "new-stop"}:
+        assert answers[0]["error"] == "selection_authority_changed" and SELECTION_KEY not in child, answers
+        return
+    started = ["child"] if waits == "another-parks" else ["child", "root"]
+    assert [answer["ok"] for answer in answers] == [True] * len(started), answers
+    assert child[SELECTION_KEY].get("root_grant_id") == answers[0].get("grant_id")
+    sent = []
+    _idle_worker(workers, sent)
+    for _ in range(2):
+        workers.WORKERS[0].busy_task_id = None
+        workers.assign_tasks()
+    assert sorted(row["id"] for row in sent) == started
+
+
+@pytest.mark.parametrize("marked", [False, True], ids=["behind-it", "marked-by-it"])
+@pytest.mark.parametrize(("first", "held_at", "stop"), [
+    ("root", "read", ""), ("child", "read", ""), ("child", "nominated", ""), ("child", "reread", ""),
+    ("child", "read", "owner"), ("child", "read", "money")])
+def test_a_root_and_its_helper_pressed_together_both_resume(tmp_path, monkeypatch, first, held_at, stop, marked):
+    """Both never started and stand behind one money latch. The root's own accepted Resume holds its row while it is
+    read once more: that wait for its own choice changes nothing for the helper pressed beside it. A real ``stop`` of
+    the tree, a new owner Pause or money latch, landing while the root waits so refuses both. The root's hold lands
+    just before each of the helper's three comparisons (``held_at``): once it is first read, nominated for its own
+    choice, and read again."""
+    import threading
+
+    from supervisor import queue_transitions
+    from tests.test_budget_pause_holds import _fenced_member
+
+    q, state, workers = _install_queue(tmp_path, monkeypatch)
+    monkeypatch.setattr(state, "budget_remaining", lambda *a, **k: 5.0)
+    latch = dict(eb._set_root_budget_pause_locked("root", {"scope": "root", "root_task_id": "root"}))
+    rows = {tid: _fenced_member(workers, tid, "root") for tid in ("root", "child")}
+    rows["root"].pop("parent_task_id")
+    if marked:
+        for row in rows.values():
+            row["_budget_pause"] = {**latch, "status": "paused_before_dispatch", "replay_safe": True,
+                                    "physical_calls": 0}
+    answers, looks, waits = {}, {"root": 0, "child": 0}, []
+    child_read, root_holds = threading.Event(), threading.Event()
+    real, observe = queue_transitions.pending_member_replay_safe, eb.observe_held_budget_selection
+
+    def press(tid):
+        answers[tid] = q.resume_budget_paused_task(tid)
+
+    helper = threading.Thread(target=press, args=("child",), daemon=True)
+
+    def helper_waits():  # what it compares next is read; the root's hold is not there yet
+        child_read.set()
+        waits.append(root_holds.wait(20))
+
+    def observed(queue, tid, picked=None):
+        if (tid, picked, held_at) == ("child", None, "nominated"):
+            helper_waits()
+        return observe(queue, tid, picked)
+
+    def read(queue, member):
+        answer, tid = real(queue, member), member["id"]
+        looks[tid] += 1
+        if (tid, looks[tid]) == ("child", {"read": 1, "reread": 2}.get(held_at)):
+            helper_waits()
+        elif (tid, looks[tid]) == ("root", 1) and first == "root":
+            helper.start()
+            waits.append(child_read.wait(20))
+        elif (tid, looks[tid]) == ("root", 2):
+            assert eb.budget_hold_fact(rows["root"])["reason"] == eb.HOLD_ROOT_FENCE_MEMBER_SELECTION
+            if stop == "owner":
+                assert request_owner_pause("root", request_id="beside-both")["ok"]
+            elif stop == "money":
+                eb._set_root_budget_pause_locked("root", {"fence_id": "next", "scope": "root", "root_task_id": "root"})
+            root_holds.set()
+            helper.join(20)
+        return answer
+
+    monkeypatch.setattr(queue_transitions, "pending_member_replay_safe", read)
+    monkeypatch.setattr(eb, "observe_held_budget_selection", observed)
+    if first == "child":
+        helper.start()
+        assert child_read.wait(20)
+    press("root")
+    helper.join(20)
+    assert not helper.is_alive() and all(waits)
+    refused = "selection_authority_changed" if stop else ""
+    assert [answers[tid].get("error", "") for tid in ("root", "child")] == [refused, refused], answers
+    assert stop or q.BUDGET_ROOT_FENCES["root"] == latch, "a choice of one row lifts no latch"
+    sent = []
+    _idle_worker(workers, sent)
+    for _ in range(3):
+        workers.WORKERS[0].busy_task_id = None
+        workers.assign_tasks()
+    assert sorted(row["id"] for row in sent) == ([] if stop else ["child", "root"])
+
+
+def test_a_held_rows_authority_takes_other_works_rows_only_for_a_writer_census(tmp_path, monkeypatch):
+    """Without one it holds no other work's row and reads the latches by key, never the whole map; finding the root's
+    own row still looks through the queue."""
+    from tests.test_budget_pause_holds import _fenced_member
+
+    class NotWalked(dict):
+        def _walked(self):
+            raise AssertionError("every entry was taken into the authority")
+
+        __iter__ = keys = items = values = _walked
+
+    q, _state, workers = _install_queue(tmp_path, monkeypatch)
+    for root in ("root", "other", "third"):
+        eb._set_root_budget_pause_locked(root, {"scope": "root", "root_task_id": root})
+    child = _fenced_member(workers, "child", "root")
+    _fenced_member(workers, "late", "other")
+    with monkeypatch.context() as walked:
+        for name in ("BUDGET_ROOT_FENCES", "RUNNING"):
+            walked.setattr(q, name, NotWalked(getattr(q, name)))
+        with q._queue_lock:
+            alone = eb._held_selection_authority(q, child)
+    assert alone["rows"] == [] and set(alone["fences"]) == {"root"}
+    child["metadata"] = {"continuation": {"predecessor_task_id": "other"}}
+    with q._queue_lock:
+        after_other = eb._held_selection_authority(q, child)
+    assert set(after_other["fences"]) == {"root", "other"}
+    assert [[row["id"] for row in rows] for rows in after_other["rows"]] == [["late"], []]
+
+
 def test_panic_sleep_child_after_two_root_resumes_keeps_its_own_pause(tmp_path, monkeypatch):
     from ouroboros import model_sleep
     from tests._budget_pause_exact_helpers import _fast_hold, _quiet_external

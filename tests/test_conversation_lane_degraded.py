@@ -22,6 +22,7 @@ from tests.worker_pool_support import affirm_ready
 
 _REAL_THREAD = threading.Thread  # captured at collection: the pool fixture stubs the lifecycle's threads
 _REAL_LANE_RECONCILE = conversation_lane.reconcile_conversation_lane  # the shared pool fixture stubs it
+_REAL_WRITER_GATE = workers.repo_writer_admission_closed
 
 
 class Actor:
@@ -44,6 +45,7 @@ def degraded(pool, monkeypatch):
     monkeypatch.setattr(workers, "send_with_budget", lambda *a, **k: sent.append((a, k)))
     monkeypatch.setattr(conversation_lane, "_ARMED_TABLE", id(workers.WORKERS))
     monkeypatch.setattr(conversation_lane, "_SPAWN_REFUSED", [""])  # a fresh generation records no refusal
+    monkeypatch.setattr(conversation_lane, "_SPAWN_RETRY_AT", 0.)
     actor = Actor()
     monkeypatch.setattr(workers, "_get_chat_agent", lambda: actor)
     monkeypatch.setattr(inline_carrier, "_INLINE", type(inline_carrier._INLINE)(maxlen=50))
@@ -65,12 +67,23 @@ def _await_inline(slot):
 
 @pytest.mark.parametrize("fact", ["spawn_refused", "marker_window"])
 def test_a_physical_fact_runs_the_turn_inline_and_discloses_it(degraded, monkeypatch, fact):
+    # A fast actor can retire before admission returns. Observe its slot at the actual start.
+    started, start = [], inline_carrier.InlineCarrier.start
+
+    def observe(carrier):
+        started.append(_inline_slot())
+        start(carrier)
+
+    monkeypatch.setattr(inline_carrier.InlineCarrier, "start", observe)
     if fact == "spawn_refused":
         monkeypatch.setattr(conversation_lane, "_SPAWN_REFUSED", ["carrier_spawn_refused:OSError"])
     else:
-        monkeypatch.setattr(worker_chat_lane, "marker_window_closed", lambda: True)
+        from supervisor import update_merge
+
+        monkeypatch.setattr(workers, "repo_writer_admission_closed", _REAL_WRITER_GATE)
+        monkeypatch.setattr(update_merge, "read_update_tx_strict", lambda: ("valid", {"phase": "assisted_resolution"}))
     worker_chat_lane.handle_chat_direct(1, "hello", None, task_metadata={"client_message_id": "cm-d"})
-    slot = _inline_slot()
+    [slot] = started
     assert slot is not None and slot.lane == LANE_CONVERSATION and slot.proc.pid is None
     _await_inline(slot)
     assert degraded.actor.ran and degraded.actor.ran[0]["text"] == "hello"
@@ -275,6 +288,245 @@ def _ready_spare(wid=5):
     return spare
 
 
+@pytest.fixture
+def draining(degraded, monkeypatch):
+    """Apply closes and finishes its real empty-registry drain between publication and binding."""
+    from supervisor import active_activity, worker_process
+
+    for name in ("_repo_writer_gate_reason", "_repo_writer_return_id"):
+        monkeypatch.setattr(workers, name, "")
+    monkeypatch.setattr(workers, "_repo_writer_gate_owner", None)
+    monkeypatch.setattr(workers, "_repo_writer_boot_quiz_proof", None)
+    monkeypatch.setattr(workers, "repo_writer_admission_closed", _REAL_WRITER_GATE)
+    monkeypatch.setattr(conversation_lane, "reconcile_conversation_lane", _REAL_LANE_RECONCILE)
+    monkeypatch.setattr(conversation_lane, "_SPAWN_REFUSED", ["carrier_spawn_refused:OSError"])
+    monkeypatch.setattr(worker_process, "run_worker_task", lambda agent, task, **kw: degraded.actor.ran.append(task))
+    registry = active_activity.get_direct_activity_registry()
+    register, publish = registry.register, conversation_lane.publish_awaiting_rows
+    degraded.binds = []
+
+    def observe(*args, **kwargs):
+        degraded.binds.append((args[0], workers._queue_lock._is_owned(), workers._repo_writer_gate_lock._is_owned()))
+        return register(*args, **kwargs)
+
+    def close():
+        workers.close_repo_writer_admission("managed_update:smart", "apply")
+        assert workers.drain_repo_writers(timeout=0) == []
+
+    def publish_then_close():
+        assert not workers._queue_lock._is_owned() and not workers._repo_writer_gate_lock._is_owned()
+        result = publish()
+        if not degraded.drained:
+            close()
+            degraded.drained = True
+        return result
+
+    degraded.drained = False
+    monkeypatch.setattr(registry, "register", observe)
+    monkeypatch.setattr(conversation_lane, "publish_awaiting_rows", publish_then_close)
+    return degraded
+
+
+@pytest.mark.parametrize("door", ["admission", "tick", "process", "failed_boot_presence"])
+def test_drained_update_cannot_gain_a_late_conversation_writer(draining, monkeypatch, door):
+    from supervisor import queue
+
+    presence = door == "failed_boot_presence"
+    if presence:
+        monkeypatch.setattr(conversation_lane, "_ARMED_TABLE", None)
+    task = {"id": "late", "chat_id": 1, "text": "once", "_is_direct_chat": True}
+    if presence:
+        task.update(_presence_turn=True, _presence_run={"request_waits": True})
+    spare = _ready_spare() if door == "process" else None
+    with queue._queue_lock, workers._repo_writer_gate_lock:
+        meta = conversation_lane.admit_turn(task, chat_id=1)
+    if door == "tick":
+        conversation_lane.replenish_after_claim()
+    elif presence:
+        with pytest.raises(conversation_lane.ConversationAdmissionUnconfirmed):
+            conversation_lane.dispatch_admitted_turn(meta)
+    else:
+        conversation_lane.dispatch_admitted_turn(meta)
+    assert draining.drained and not draining.binds and not draining.actor.ran
+    assert meta["worker_id"] is None and "_unpublished" not in meta
+    if presence:
+        assert "late" not in workers.RUNNING  # a failed boot has no tick. Its Host can retry this event.
+        return
+    conversation_lane.replenish_after_claim()
+    assert workers.RUNNING["late"] is meta and not draining.binds and not draining.created
+    assert meta["task"]["_execution_owner"]["executor"] == "worker"
+    if spare is None:
+        spare = _ready_spare()
+    assert spare.in_q.empty()
+    assert workers.open_repo_writer_admission("managed_update:smart")
+    for _ in range(2):
+        conversation_lane.replenish_after_claim()
+    assert meta["worker_id"] == spare.wid and spare.in_q.get_nowait()["id"] == "late" and spare.in_q.empty()
+
+
+def test_drained_update_refuses_and_closes_a_call_reserved_before_the_drain(draining, monkeypatch):
+    from ouroboros import call_peers, live_conversation
+
+    class Turn:
+        model = "synthetic"
+        spec = SimpleNamespace(call_id="late-call")
+
+    closed = []
+    monkeypatch.setattr(live_conversation, "LiveConversationTurn", Turn)
+    monkeypatch.setattr(call_peers, "close_hub", lambda call_id, reason, **_: closed.append((call_id, reason)))
+    worker_chat_lane.handle_chat_direct(1, "call", task_metadata={"client_message_id": "late-call"}, realtime_turn=Turn())
+    assert draining.drained and closed == [("late-call", "call_start_failed")]
+    assert not draining.binds and not draining.actor.ran and not conversation_lane.lane_turn_rows()
+    assert not workers.PENDING and _inline_slot() is None
+    assert [sent["system_type"] for _, sent in draining.sent] == ["task_not_started"]
+
+
+def test_resolver_window_still_binds_a_chat_under_both_locks(draining, monkeypatch):
+    from supervisor import update_merge
+
+    draining.drained = True  # this latch belongs to the resolver, not the destructive drain
+    tx = {"task_id": "resolver", "phase": "assisted_resolution", "attempt_id": "one"}
+    def read():
+        assert not workers._queue_lock._is_owned()
+        return "valid", tx
+
+    monkeypatch.setattr(update_merge, "read_update_tx_strict", read)
+    workers.close_repo_writer_admission(update_merge.assisted_writer_gate_reason(tx))
+    with workers._queue_lock, workers._repo_writer_gate_lock:
+        meta = conversation_lane.admit_turn({"id": "chat", "chat_id": 1, "text": "while resolving"}, chat_id=1)
+    conversation_lane.dispatch_admitted_turn(meta)
+    assert draining.binds == [("chat", True, True)]
+    if slot := _inline_slot():
+        _await_inline(slot)
+    assert [task["id"] for task in draining.actor.ran] == ["chat"]
+
+
+@pytest.mark.parametrize("dispatcher", ["admission", "tick", "inline"])
+def test_assisted_binding_serializes_the_last_read_with_the_real_marker_writer(draining, monkeypatch, dispatcher):
+    from contextlib import contextmanager
+    from supervisor import active_activity, git_ops, queue, update_merge
+
+    draining.drained = True
+    (draining.root / ".git").mkdir()
+    monkeypatch.setattr(git_ops, "REPO_DIR", draining.root)
+    monkeypatch.setattr(git_ops, "DRIVE_ROOT", draining.root)
+    tx = {"task_id": "resolver", "phase": "committing_assisted", "attempt_id": "one"}
+    update_merge.write_update_tx(tx)
+    if dispatcher != "tick":  # a recovered resolver has only the durable marker
+        workers.close_repo_writer_admission(update_merge.assisted_writer_gate_reason(tx))
+    with queue._queue_lock, workers._repo_writer_gate_lock:
+        meta = conversation_lane.admit_turn({"id": "race", "chat_id": 1, "text": "once"}, chat_id=1)
+    assert conversation_lane.publish_awaiting_rows()
+    lock, read = git_ops.bootstrap_transition_lock, update_merge.read_update_tx_strict
+    transitions, protected, handoffs = [], [], []
+
+    @contextmanager
+    def observe_lock(timeout_sec=None):
+        assert not queue._queue_lock._is_owned()
+        with lock(timeout_sec=0):
+            transitions.append(timeout_sec)
+            try:
+                yield
+            finally:
+                transitions.pop()
+                assert not queue._queue_lock._is_owned()
+
+    def observe_read():
+        assert not queue._queue_lock._is_owned()
+        marker = read()
+        if transitions:
+            with pytest.raises(git_ops.BootstrapTransitionBusy):
+                update_merge.write_update_tx({**tx, "phase": "rolling_back"})
+            protected.append(list(transitions))
+        return marker
+
+    target, method = ((active_activity.get_direct_activity_registry(), "register") if dispatcher == "inline"
+                      else (_ready_spare().in_q, "put"))
+    bind = getattr(target, method)
+
+    def observe_bind(*args, **kwargs):
+        handoffs.append((list(transitions), queue._queue_lock._is_owned(), workers._repo_writer_gate_lock._is_owned()))
+        return bind(*args, **kwargs)
+
+    monkeypatch.setattr(target, method, observe_bind)
+    monkeypatch.setattr(git_ops, "bootstrap_transition_lock", observe_lock)
+    monkeypatch.setattr(update_merge, "read_update_tx_strict", observe_read)
+    dispatch = (conversation_lane.dispatch_awaiting_turns if dispatcher == "tick"
+                else lambda: conversation_lane.dispatch_admitted_turn(meta))
+    with lock(timeout_sec=0):  # the writer already owns it, leave the exact row for a later pass
+        dispatch()
+    assert not handoffs and meta["worker_id"] is None and not meta.get("_inline_preparing")
+    with monkeypatch.context() as busy:
+        def refuse_q(blocking=True):
+            assert not blocking and transitions
+            return False
+
+        busy.setattr(queue._queue_lock, "acquire", refuse_q)
+        dispatch()
+    assert not handoffs and not transitions and meta["worker_id"] is None and not meta.get("_inline_preparing")
+    dispatch()
+    if slot := _inline_slot():
+        _await_inline(slot)
+    assert protected and all(attempt == [0] for attempt in protected)
+    assert handoffs == [([0], True, True)] and not transitions
+    update_merge.write_update_tx({**tx, "phase": "pending_boot_smoke"})
+
+
+def test_drain_during_actor_construction_keeps_the_text_for_exactly_one_later_thread(draining, monkeypatch):
+    draining.drained = True  # let the first check pass, close immediately before registration instead
+    with workers._queue_lock, workers._repo_writer_gate_lock:
+        meta = conversation_lane.admit_turn({"id": "race", "chat_id": 1, "text": "once"}, chat_id=1)
+
+    def prepare():
+        assert not workers._repo_writer_gate_lock._is_owned()
+        workers.close_repo_writer_admission("managed_update:smart", "apply")
+        assert not workers.drain_repo_writers(timeout=0)
+        return draining.actor
+
+    with monkeypatch.context() as patch:
+        patch.setattr(workers, "_get_chat_agent", prepare)
+        conversation_lane.dispatch_admitted_turn(meta)
+    assert not draining.binds and workers.RUNNING["race"] is meta and meta["worker_id"] is None
+    assert meta["task"]["_execution_owner"]["executor"] == "worker"
+    assert workers.open_repo_writer_admission("managed_update:smart")
+    for _ in range(2):
+        conversation_lane.replenish_after_claim()
+    if slot := _inline_slot():
+        _await_inline(slot)
+    assert draining.binds == [("race", True, True)]
+    assert [row["id"] for row in draining.actor.ran] == ["race"]
+
+
+@pytest.mark.parametrize("dispatcher", ["admission", "tick", "call"])
+def test_same_resolver_latch_cannot_hide_rollback_during_agent_construction(draining, monkeypatch, dispatcher):
+    from supervisor import update_merge
+
+    draining.drained = True
+    tx = {"task_id": "resolver", "phase": "committing_assisted", "attempt_id": "one"}
+    workers.close_repo_writer_admission(update_merge.assisted_writer_gate_reason(tx))
+    locks = []
+
+    def prepare():
+        locks.append((workers._queue_lock._is_owned(), workers._repo_writer_gate_lock._is_owned()))
+        tx["phase"] = "rolling_back"
+        return draining.actor
+
+    monkeypatch.setattr(workers, "_get_chat_agent", prepare)
+    monkeypatch.setattr(update_merge, "read_update_tx_strict", lambda: ("valid", dict(tx)))
+    if dispatcher == "call":
+        inline_carrier.run_inline_turn(1, "call", None, None, {})
+        assert not conversation_lane.lane_turn_rows()
+    else:
+        with workers._queue_lock, workers._repo_writer_gate_lock:
+            meta = conversation_lane.admit_turn({"id": "chat", "chat_id": 1, "text": "once"}, chat_id=1)
+        if dispatcher == "tick":
+            conversation_lane.replenish_after_claim()
+        else:
+            conversation_lane.dispatch_admitted_turn(meta)
+        assert meta["worker_id"] is None and workers.RUNNING["chat"] is meta
+    assert not draining.binds and not draining.actor.ran and locks == [(False, False)]
+
+
 def test_a_live_call_turn_is_reserved_for_its_inline_executor_from_admission_to_bind(degraded, monkeypatch):
     """The row's barrier runs outside Q, and the supervisor tick reconciles the lane in that window with a READY idle
     spare at hand. The row is the admitting executor's: the tick hands it to no carrier, spawns no carrier for it,
@@ -395,7 +647,7 @@ def test_a_still_live_inline_executor_has_a_stop_wait_not_a_failed_kill(degraded
 
     def handle(_task):
         entered.set()
-        release.wait(10)
+        release.wait()  # Only the test's finally may end the turn under observation.
         return []
 
     def arm(task_id):
@@ -485,7 +737,6 @@ def author(degraded, monkeypatch):
     monkeypatch.setattr(workers, "mp", SimpleNamespace(get_context=lambda method: SimpleNamespace(Queue=InputQueue)))
     monkeypatch.setattr(worker_process, "spawn_worker_process",
                         lambda ctx, wid, in_q, event_q, repo_dir, drive_root: Process(3000 + wid))
-    monkeypatch.setattr(workers, "_record_worker_processes", lambda: None)
     monkeypatch.setattr(workers, "_verify_worker_sha_after_spawn", lambda *a, **k: None)
 
     entered, release, ran = threading.Event(), threading.Event(), []
@@ -550,7 +801,8 @@ def test_boot_sweep_keeps_a_live_presence_author_its_row_and_the_new_pool(author
     assert workers.kill_workers(preserve_pending=True, startup=True)
 
     assert 0 not in workers.WORKERS and "owner" not in workers.RUNNING  # retired and settled, as at every boot
-    assert author.torn == [42]  # its process tree met only the inert record; the author has none
+    # The number of a worker that is dead may be a stranger's: left alone, but on Windows, where it is given to nobody yet.
+    assert author.torn == ([42] if workers.IS_WINDOWS else [])  # met only the inert record; the author has no process
     assert workers.WORKERS[slot.wid] is slot and slot.proc.is_alive()
     assert not slot.reaping and not slot.proc.stop_requested  # neither asked to stop nor reaped
     assert workers.RUNNING["t-live-author"] is meta and meta["worker_id"] == slot.wid
@@ -567,8 +819,8 @@ def test_boot_sweep_keeps_a_live_presence_author_its_row_and_the_new_pool(author
     assert worker_pool_lifecycle._worker_pool_execution_state()["available"] is True
 
     # One Host result: released, the author sends its one settlement through its own frames; the real handler
-    # answers the Host's waiter and releases the row, and the body's exit owns its pseudo-slot. (The waiter is
-    # answered before the row is released: join the carrier before reading the rest.)
+    # releases the row and answers the Host's waiter, and the body's exit owns its pseudo-slot. (The waiter can
+    # be answered before that exit: join the carrier before reading the rest.)
     author.release.set()
     assert execution.result.result(timeout=10).text == "Hi"
     slot.proc.join(10)
@@ -637,7 +889,7 @@ def test_boot_sweep_spares_a_published_unbound_presence_admission_for_the_new_po
             meta = workers.RUNNING[turn_id]
             assert "_unpublished" not in meta and meta["worker_id"] is None
             assert workers.kill_workers(preserve_pending=True, startup=True)
-            assert 0 not in workers.WORKERS and author.torn == [42]
+            assert 0 not in workers.WORKERS and author.torn == ([42] if workers.IS_WINDOWS else [])
             assert "stale-worker-presence" not in workers.RUNNING and "stale-direct" not in workers.RUNNING
             assert workers.RUNNING[turn_id] is meta and meta["worker_id"] is None
             workers.spawn_workers()

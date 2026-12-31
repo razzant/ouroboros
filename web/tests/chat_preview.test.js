@@ -7,7 +7,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import vm from 'node:vm';
-import { createChatPreview, clearChatPreviews, forgetProjectPreviews, forgetUnlistedProjectPreviews, previewsRefused,
+import { createChatPreview, clearChatPreviews, forgetProjectPreviews, forgetUnlistedProjectPreviews, previewsRefused, projectPreviewCheck,
     previewEntryKey, PREVIEW_FAMILY, PREVIEW_KEY, PREVIEW_RECORD } from '../modules/chat_preview.js';
 import { senderLabel, stampNodeTimestamp } from '../modules/chat_activity.js';
 import { stampHistoryNode } from '../modules/chat_history_replay.js';
@@ -68,6 +68,8 @@ test('speakers are frozen as the canonical bubble names them; words and names st
         row('chat:3', 'An autonomous thought', { initiator: 'consciousness' }),
         row('chat:4', 'A reviewed skill', { role: 'system', system_type: 'skill_review' }),
         row('chat:5', '<b>not markup</b>'),
+        row('chat:6', 'Publish it', { role: 'user', source: 'telegram', sender_label: 'Telegram (owner)', forwarded_from: 'Vera' }),
+        row('chat:7', 'Publish it', { role: 'user', source: 'telegram', sender_label: 'Telegram (owner)', forwarded_from: '' }),
     ]);
     assert.doesNotMatch(f.raw(), /another-window-private|sender_session_id|initiator|source/);
     preview.destroy();
@@ -75,7 +77,8 @@ test('speakers are frozen as the canonical bubble names them; words and names st
     fresh.show();
     const bubbles = f.painted().children.slice(1);
     assert.deepEqual(bubbles.map(node => node.children[0].textContent),
-        ['<img src=x onerror=alert(1)> Mira', 'You', 'Ouroboros · Consciousness', 'Skill Review', 'Ouroboros']);
+        ['<img src=x onerror=alert(1)> Mira', 'You', 'Ouroboros · Consciousness', 'Skill Review', 'Ouroboros',
+            'Telegram (owner) · forwarded from Vera', 'Telegram (owner) · forwarded']);
     assert.equal(bubbles[0].children[1].textContent, 'First line\nSecond line');
     assert.equal(bubbles[4].children[1].textContent, '<b>not markup</b>');
     assert.equal(f.mount.querySelectorAll('img').length + f.mount.querySelectorAll('b').length, 0);
@@ -301,6 +304,7 @@ test('a list that says it is complete under its profile takes that profile\'s ro
     for (const answer of [{ projects: listed, complete: false, profile_scope: PREVIEW_SCOPE }, { projects: listed },
         { projects: listed, complete: true }, { projects: listed, complete: true, profile_scope: 'installation' },
         { projects: listed, complete: 'true', profile_scope: PREVIEW_SCOPE }, { complete: true, profile_scope: PREVIEW_SCOPE },
+        { projects: listed, complete: true, profile_scope: PREVIEW_SCOPE, next_key: null },
         undefined]) {
         forgetUnlistedProjectPreviews(answer, asked, f.storage);
         assert.deepEqual(keys(), all, `${JSON.stringify(answer)} takes nothing`);
@@ -313,6 +317,37 @@ test('a list that says it is complete under its profile takes that profile\'s ro
         JSON.stringify([PREVIEW_SCOPE, [103, 'new']])]);
     assert.doesNotThrow(() => forgetUnlistedProjectPreviews({ projects: [], complete: true, profile_scope: PREVIEW_SCOPE }, 1,
         { getItem() { throw new Error('denied'); } }));
+});
+
+test('a catalog page may forget only the exact saved addresses it checked under the same proven profile', t => {
+    const f = fixture(t);
+    t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 });
+    const rooms = [[1, ''], [10, 'absent'], [11, 'deleting'], [12, 'closed'], [13, 'changed'],
+        [14, 'saved again'], [15, 'confirmed'], [16, 'absent']];
+    const save = (room, scope = PREVIEW_SCOPE) => f.make({ room, scope }).save([row('chat:1', 'Saved words')]);
+    rooms.forEach(room => save(room));
+    save(rooms[1], OTHER_PROFILE);
+    save([99, 'other'], OTHER_PROFILE);
+    t.mock.timers.tick(1);
+    const check = projectPreviewCheck(PREVIEW_SCOPE, f.storage);
+    assert.deepEqual(check.chats, [10, 11, 12, 13, 14, 15, 16]);
+    assert.equal(projectPreviewCheck('', f.storage), null);
+    t.mock.timers.tick(1);
+    save(rooms[5]);
+    save([17, 'new']);
+    const before = f.family();
+    const data = { complete: true, profile_scope: PREVIEW_SCOPE, next_key: 'another slice', projects: [
+        { id: 'deleting', lifecycle: 'deleting', chat_id: 11 },
+        { id: 'closed', closed: { at: 'yesterday' }, lifecycle: 'active', chat_id: 12 },
+        { id: 'someone else', lifecycle: 'deleting', chat_id: 13 },
+        { id: 'absent', lifecycle: 'active', chat_id: 16 },
+    ] };
+    for (const fields of [{ complete: false }, { profile_scope: '' }, { profile_scope: OTHER_PROFILE }]) {
+        check.applyCatalogProof({ ...data, ...fields }, () => false);
+        assert.deepEqual(f.family(), before);
+    }
+    check.applyCatalogProof(data, id => id === 'confirmed');
+    assert.deepEqual(before.filter(key => !f.family().includes(key)), [1, 2].map(index => previewEntryKey(PREVIEW_SCOPE, rooms[index])));
 });
 
 test('a refusal anywhere in this document takes every entry and every painted copy, selection or not; nothing else does', t => {

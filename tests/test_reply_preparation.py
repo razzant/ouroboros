@@ -91,6 +91,9 @@ class _Supervisor:
     def kinds(self):
         return [event["type"] for event in self.seen]
 
+    def typing_starts(self):
+        return [(event["task_id"], event["chat_id"]) for event in self.seen if event["type"] == "typing_start"]
+
 
 def _until(predicate, timeout=5.0):
     deadline = time.monotonic() + timeout
@@ -346,6 +349,13 @@ def test_a_park_request_and_a_slot_held_on_mail_are_waits_not_work(world):
     assert _chats(world) == [4]
     announced = events.get_nowait()
     assert announced["type"] == "typing_start" and announced["task_id"] == "root-s"
+    # A work redialing its unreachable model all night prepares nothing either (``loop_transport``).
+    model_sleep.declare_in_slot_wait(ctx, "model:", time.time() + 60, kind="connection_wait")
+    _handle_cognitive_operation(events.get_nowait(), running)
+    assert _chats(world) == []
+    model_sleep.end_in_slot_wait(ctx, "model:")
+    _handle_cognitive_operation(events.get_nowait(), running)
+    assert _chats(world) == [4]
     assert call_segments(["await_messages", "read_file"]) == [[0], [1]], (
         "a wait tool never shares its round with working tools")
 
@@ -390,16 +400,22 @@ def test_a_held_delegated_run_prepares_while_observed_running_and_not_while_it_w
         body.engine.fail = False
         assert _observed(world, "run-1", answered=True, run_state="running")
         assert _until(lambda: _chats(world) == [6]), "an observed running run works for the reply"
-        announced = supervisor.kinds().count("typing_start")
+        # The observer publishes the running state before it records and announces the transition.
+        first = [("nanny", 6)]
+        assert _until(lambda: supervisor.typing_starts() == first), "the first working read is announced"
         body.engine.waiting = True
         assert _observed(world, "run-1", waiting_on_user=True) and _chats(world) == [], \
             "a run paused on its question prepares nothing"
+        _wait_for_next_observation(body, "run-1")
+        assert supervisor.typing_starts() == first
         body.engine.waiting = False
         assert _observed(world, "run-1", waiting_on_user=False) and _chats(world) == [6]
-        assert _until(lambda: supervisor.kinds().count("typing_start") == announced + 1), "working again re-announces"
+        assert _until(lambda: supervisor.typing_starts() == first * 2), "working again re-announces once"
         body.engine.state = "queued"
         assert _observed(world, "run-1", run_state="queued") and _chats(world) == [], \
             "a run queued for capacity is an access wait"
+        _wait_for_next_observation(body, "run-1")
+        assert supervisor.typing_starts() == first * 2
     finally:
         body.engine.state = "succeeded"
         thread.join(10)
@@ -489,9 +505,10 @@ def panel(world, monkeypatch):
             with usage_scope(UsageScope(review_slot_id=slot_id)):
                 try:
                     waiter.wait(None, SimpleNamespace(code="subscription_window_exhausted"),
-                                {"model_role": "review", "model": "plain-model"}, caller_cancel=cancel)
+                                {"model_role": "review", "model": "plain-model",
+                                 "model_poll_control": lambda: "cancelled" if cancel.is_set() else None})
                 except ModelWaitInterrupted as exc:
-                    assert cancel.is_set() and exc.control_reason == "caller_cancelled"
+                    assert cancel.is_set() and exc.control_reason == "cancelled"
         thread = threading.Thread(target=run, daemon=True)
         thread.start()
         state.threads[(waiter.owner_id, slot_id)] = thread
@@ -606,7 +623,7 @@ def test_a_left_review_park_prepares_only_while_a_seat_of_its_panel_works(world,
 
 def test_a_cold_sleep_beside_a_working_helper_parks_and_types_only_while_it_works(world, monkeypatch):
     """A sleep is a wait: a cold root beside a working native helper parks; its reply is prepared through the helper."""
-    from tests.test_sleep_tree_lease import cold_park
+    from tests._budget_pause_exact_helpers import cold_park
 
     _pooled(world, "root-c", chat_id=5)
     _pooled(world, "kid-c", chat_id=5, parent="root-c")
@@ -653,6 +670,12 @@ def _observed(world, run_id, **expect):
                               for key, value in expect.items()))
 
 
+def _wait_for_next_observation(body, run_id):
+    # Reads of one run are serial. The previous read has finished its announcement step by the next one.
+    seen = body.runtime.observation(run_id)["at"]
+    assert _until(lambda: body.runtime.observation(run_id)["at"] > seen), run_id
+
+
 def test_a_warm_sleep_on_its_own_run_types_while_the_body_sees_it_work(world, body, monkeypatch):
     """await_messages(mode=warm, runs=[own run]) through request_sleep, wait_after_tools and the
     pool's real park: the selected run counts while the body currently observes it working."""
@@ -680,7 +703,7 @@ def test_a_warm_sleep_on_its_own_run_types_while_the_body_sees_it_work(world, bo
     assert _until(lambda: "typing_start" in supervisor.kinds()), "a first read that works is announced too"
     armed = model_sleep.request_sleep(ctx, model_sleep.selectors(ctx, runs=["run-ws"]), "warm")
     assert armed["reason"] == "sleep_armed"
-    parked, release = threading.Event(), threading.Event()
+    parked, release, released = threading.Event(), threading.Event(), []
 
     def park(_ctx, checkpoint):
         worker_owner_wait.handle_owner_wait({
@@ -690,7 +713,7 @@ def test_a_warm_sleep_on_its_own_run_types_while_the_body_sees_it_work(world, bo
         assert _until(lambda: (worker_owner_wait.retry_pending_owner_waits(world.workers)
                                or "owner_wait" in meta)), "the assignment tick completes a deferred park"
         parked.set()
-        assert release.wait(10)
+        released.append(release.wait(90))  # outlast the observations on the test thread
         return "run:run-ws"
 
     ctx.owner_wait_callback = park
@@ -704,13 +727,14 @@ def test_a_warm_sleep_on_its_own_run_types_while_the_body_sees_it_work(world, bo
         body.engine.state = "queued"
         assert _observed(world, "run-ws", run_state="queued")
         assert _chats(world) == [], "a run queued for capacity is an access wait"
-        announced = supervisor.kinds().count("typing_start")
+        _wait_for_next_observation(body, "run-ws")
+        assert supervisor.typing_starts() == [("root-ws", 6)]
         body.engine.state = "running"
         assert _observed(world, "run-ws", run_state="running") and _chats(world) == [6]
-        assert _until(lambda: supervisor.kinds().count("typing_start") > announced), "working again is announced"
+        assert _until(lambda: supervisor.typing_starts() == [("root-ws", 6)] * 2), "working again is announced"
         seen = body.runtime.observation("run-ws")["at"]
         assert _until(lambda: body.runtime.observation("run-ws")["at"] > seen + 0.25)
-        assert supervisor.kinds().count("typing_start") == announced + 1, "once per transition, not per read"
+        assert supervisor.typing_starts() == [("root-ws", 6)] * 2, "once per transition, not per read"
         body.engine.fail = True
         assert _observed(world, "run-ws", answered=False)
         state = reply_preparation(world.root)
@@ -721,6 +745,7 @@ def test_a_warm_sleep_on_its_own_run_types_while_the_body_sees_it_work(world, bo
         release.set()
         sleeper.join(10)
     assert not sleeper.is_alive()
+    assert released == [True], "the warm park ended before the test released it"
 
 
 def test_a_direct_turns_warm_sleep_counts_only_the_runs_it_selected(world, body):
@@ -774,12 +799,16 @@ def test_a_cold_sleep_on_its_own_run_types_while_the_body_holds_it(world, body, 
     from tests import test_cold_external_custody as cold
     from tests._budget_pause_exact_helpers import _supervisor_ctx
 
-    env = cold._setup(world.root, monkeypatch)  # re-installs the queue: record events after it
+    body.engine.state = "queued"  # _setup publishes the run before it installs the task in the new queue.
+    env = cold._setup(world.root, monkeypatch)
     supervisor = _Supervisor(world)
     monkeypatch.setattr(sc, "_runtime", lambda _root: body.runtime)
     monkeypatch.setattr(world.workers, "get_event_q", lambda **_kw: supervisor)
     env.task.update(chat_id=6, metadata=dict(ORIGIN))
+    body.engine.state = "running"
     assert _observed(world, "run-one", run_state="running")
+    first = [("sleeper", 6)]
+    assert _until(lambda: supervisor.typing_starts() == first), "the first working read is announced"
     assert _chats(world) == [6], "the author works before it sleeps"
     model_sleep.request_sleep(env.ctx, model_sleep.selectors(env.ctx, runs=["run-one"]), "cold")
     during = []
@@ -807,10 +836,11 @@ def test_a_cold_sleep_on_its_own_run_types_while_the_body_holds_it(world, body, 
     assert _chats(world) == [6], "a cold sleeper's body-held run works for the reply"
     body.engine.state = "queued"
     assert _observed(world, "run-one", run_state="queued") and _chats(world) == []
-    announced = supervisor.kinds().count("typing_start")
+    _wait_for_next_observation(body, "run-one")
+    assert supervisor.typing_starts() == first
     body.engine.state = "running"
     assert _observed(world, "run-one", run_state="running") and _chats(world) == [6]
-    assert _until(lambda: supervisor.kinds().count("typing_start") > announced), "working again is announced"
+    assert _until(lambda: supervisor.typing_starts() == first * 2), "working again re-announces once"
     for wrong in ({"task_id": "another"}, {"invocation_id": "invoke-other"}, {"at": time.monotonic() - 60}):
         with body.runtime.lock:
             saved = dict(body.runtime.observed["run-one"])
@@ -829,6 +859,7 @@ def test_a_cold_sleep_on_its_own_run_types_while_the_body_holds_it(world, body, 
     from ouroboros.delegate_collection import stop_body_runtime
 
     stop_body_runtime(world.root, wait=True)
+    assert supervisor.typing_starts() == first * 2
     state = reply_preparation(world.root)
     assert state["chats"] == [] and state["complete"] is False, "no current observer: unknown, never a positive"
 

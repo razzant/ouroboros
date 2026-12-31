@@ -36,6 +36,7 @@ from ouroboros.contracts.task_contract import (
 )
 from ouroboros.delegate_shared import refusal_host_code
 from ouroboros.headless import prepare_task_drive, task_state_dir
+from ouroboros.helper_receipt import scheduled_folderless
 from ouroboros.owner_held_state import schedule_attachment_owner_words
 from ouroboros.owner_words import governing_words_for_schedule
 from ouroboros.subagent_history import snapshot_handle
@@ -57,7 +58,7 @@ from ouroboros.tools.control_delegation import (
     profile_from_task_constraint,
     record_depth_limit_refusal,
     resolve_cooperative_write_root,
-    schedule_delegation_refusal,
+    schedule_delegation_refusal, writer_folder_refusal,
 )
 from ouroboros.tools.control_events import _SCHEDULE_EMIT_LOCK, _emit_control_event
 from ouroboros.tools.control_subagent_spec import (
@@ -365,10 +366,8 @@ def _schedule_receipt_facts(emission: Dict[str, Any], route_kind: str, selected_
             facts["access_lowering"] = (requested, row_access)
     if session and not write_surface:
         workspace = str(emission.get("workspace_root") or "").strip()
-        # Folderless as its start makes it (``folderless_scratch_dir``): a place's child has no scratch of its own
-        # whatever its intent says, so its selection stays outside and no lineage copy is promised.
-        folderless = ((emission.get("resource_intent") or {}).get("kind") == "explicit_none"
-                      and not emission.get("place_bound"))
+        # Folderless as its start makes it, and as its requested row keeps it for the result's receipt line.
+        folderless = scheduled_folderless(workspace, emission.get("resource_intent"), emission.get("place_bound"))
         facts["folder"] = (f"workspace_root={inline_path(workspace)}, one directory" if workspace else
                            ("none, folderless " + ("selected files" if selected else "task/artifact lineage"))
                            if folderless else "inherited repository/folder")
@@ -492,6 +491,9 @@ def _build_acting_constraint(
             "⚠️ TOOL_ARG_ERROR (schedule_subagent): write_surface=external_workspace "
             "requires write_root (the external project directory) or a parent workspace."
         )
+    source = {"external_workspace": resolved_write_root, "self_worktree": parent_workspace_root}.get(write_surface)
+    if refusal := writer_folder_refusal(ctx, source, copy=write_surface == "self_worktree"):
+        return refusal
     return {
         "mode": ACTING_SUBAGENT_MODE,
         "surface": write_surface,
@@ -615,12 +617,11 @@ def _child_project(ctx: ToolContext, metadata: Dict[str, Any], current_task_id: 
     A move binds the moved root alone, and a running worker keeps the room it started in
     (``ctx.project_id``): the room the lineage's nearest binding names now wins, else that
     scope. An unreadable or damaged binding refuses this call before anything is prepared."""
-    from ouroboros.project_admission import lineage_project
+    from ouroboros.project_admission import child_project_lineage, lineage_project
     from ouroboros.supervisor_route import cognitive_parent_context
 
-    lineage = [current_task_id, *(metadata.get(key) for key in (
-        "original_task_id", "timeout_retry_from", "parent_task_id", "root_task_id"))]
     try:
+        lineage = child_project_lineage(current_task_id, metadata)
         bound = lineage_project(status_drive_root, lineage)
     except Exception as exc:  # the store's typed errors and a damaged row alike: not an unbound lineage
         return "", _publish_scheduling_refusal(
@@ -786,8 +787,9 @@ def _child_workspace(ctx, metadata, params):
     from ouroboros import body_candidate
     from ouroboros.workspace_copies import same_directory
 
-    own_body_copy = str(params.get("write_surface") or "").strip().lower() == "self_worktree"
-    from ouroboros.tool_access_reads import admit_child_start_folder, capture_parent_workspace
+    surface = str(params.get("write_surface") or "").strip().lower()
+    own_body_copy = surface == "self_worktree"
+    from ouroboros.tool_access_reads import admit_child_start_folder, capture_parent_workspace, folder_from_parent
 
     parent_workspace = capture_parent_workspace(ctx)
     unavailable = parent_workspace.get("availability") == "unavailable"
@@ -803,24 +805,22 @@ def _child_workspace(ctx, metadata, params):
         workspace_root, workspace_mode = str(body_candidate.descriptor(ctx)["path"]), "self_worktree"
     if not unavailable or parent_workspace.get("root"):
         workspace_root, workspace_mode = _inherited_workspace_from_active_repo(ctx, workspace_root, workspace_mode)
-    if selected_folder:
-        try:
+    try:
+        if surface == "external_workspace" and (written := _mapped_param_write_root(ctx, params)):  # no other surface uses it
+            params["write_root"] = str(folder_from_parent(parent_workspace, written, "write_root"))
+        if selected_folder:
             from ouroboros.workspace_executor import executor_ref_from_ctx
             from ouroboros.workspace_executor_paths import map_executor_backend_folder
 
             selected_folder = map_executor_backend_folder(executor_ref_from_ctx(ctx), selected_folder)
-            selected_path = Path(selected_folder).expanduser()
-            if not selected_path.is_absolute() and (not parent_workspace["root"]
-                    or parent_workspace.get("availability") == "unavailable"):
-                raise ValueError("relative workspace_root needs an available parent folder; name an absolute readable folder")
-            selected_path = selected_path if selected_path.is_absolute() else Path(parent_workspace["root"]) / selected_path
+            selected_path = folder_from_parent(parent_workspace, selected_folder, "workspace_root")
             if (own_body_copy and body_candidate.is_bound(ctx)
                     and same_directory(selected_path, body_candidate.serving_repo_dir_for(ctx))):
                 selected_path = Path(body_candidate.descriptor(ctx)["path"])
             workspace_root = admit_child_start_folder(ctx, selected_path, params)
             workspace_mode = "read_only"
-        except (OSError, ValueError, RuntimeError) as exc:
-            return workspace_root, workspace_mode, parent_workspace, f"⚠️ TOOL_ARG_ERROR (schedule_subagent): {exc}"
+    except (OSError, ValueError, RuntimeError) as exc:
+        return workspace_root, workspace_mode, parent_workspace, f"⚠️ TOOL_ARG_ERROR (schedule_subagent): {exc}"
     return workspace_root, workspace_mode, parent_workspace, ""
 
 
@@ -856,8 +856,8 @@ def _inherited_execution_allowance(ctx: ToolContext) -> Any:
 def _schedule_resource_intent(ctx: ToolContext, metadata: Dict[str, Any], workspace_root: str,
                               parent_workspace: Optional[dict] = None, project_id: str = "") -> Dict[str, Any]:
     """Resolve the requested child's resource scope once, before its requested row is persisted. A folder given is
-    the child's own choice; a real folderless scratch (``folderless_scratch_dir``, which a place's own work never
-    has) makes the child folderless. Otherwise work acting for a place (its turn, root, follow-up or helper;
+    the child's own choice; a real folderless scratch (``folderless_scratch_dir``, which a place's own work has only
+    when packaged) makes the child folderless. Otherwise work acting for a place (its turn, root, follow-up or helper;
     ``presence_caller_binding``) writes no intent of its own beyond an explicit one it carries (a folder, none or
     the system repository): its child keeps the place's binding, capabilities and default, never an inherited room
     default or a system repository nothing chose, wherever its parent's room has moved. For other work an inherited
@@ -982,15 +982,13 @@ def _schedule_task(ctx: ToolContext, internal: Dict[str, Any] | None = None, /, 
     if refusal:
         return refusal
     try:
-        from ouroboros.supervisor_route import capture_cognitive_route, work_effort, work_tier
+        from ouroboros.supervisor_route import capture_cognitive_route, with_work_tier, work_effort
 
         _require_room_subagents()
         settings = runtime_subagent_settings(settings_reader=_ctl().load_settings)
         configured_subagent, legacy_selection = select_subagent_snapshot(
-            settings, work_tier=work_tier(acting, settings),
-            subagent_id=str(params.get("subagent_id") or ""), access=params.get("access"),
-            legacy_model_lane=params.get("model_lane"),
-            legacy_executor=params.get("executor"),
+            settings, subagent_id=str(params.get("subagent_id") or ""), access=params.get("access"),
+            legacy_model_lane=params.get("model_lane"), legacy_executor=params.get("executor"),
             legacy_model_lane_supplied="model_lane" in params,
             legacy_executor_supplied="executor" in params,
         )
@@ -1000,6 +998,7 @@ def _schedule_task(ctx: ToolContext, internal: Dict[str, Any] | None = None, /, 
             configured_subagent, computer_label = computer_candidate(ctx, configured_subagent, params)
         except ValueError as exc:
             return _computer_schedule_refusal(ctx, exc)
+        configured_subagent = with_work_tier(acting, configured_subagent, settings)
         parent_cognitive_route = capture_cognitive_route(
             acting, configured_subagent, settings, **({"supervisor": params["supervisor"]} if "supervisor" in params else {}))
         if level := work_effort(acting):  # an Auto leaf's start at dispatch, whichever supervisor cognition it gets
@@ -1039,7 +1038,8 @@ def _schedule_task(ctx: ToolContext, internal: Dict[str, Any] | None = None, /, 
         return _publish_scheduling_refusal(ctx, "error", "TOOL_ARG_ERROR", folder_error)
     try:
         write_root = _mapped_param_write_root(ctx, params) if computer_label else ""
-        choice = confirm_computer(ctx, configured_subagent, computer_label, door="schedule_subagent", args=params,
+        choice = confirm_computer(ctx, configured_subagent, computer_label, door="schedule_subagent",
+                                  args=params, supervisor=parent_cognitive_route,
                                   geometry=(workspace_root, workspace_mode, str(Path(write_root).resolve()) if write_root else ""))
     except ValueError as exc:
         return _computer_schedule_refusal(ctx, exc)
@@ -1218,8 +1218,8 @@ def _schedule_task(ctx: ToolContext, internal: Dict[str, Any] | None = None, /, 
             drive_root=str(child_drive) if child_drive is not None else "",
             child_drive_root=str(child_drive) if child_drive is not None else "",
             **child_facts,
-            # the call's access request, kept for its result's receipt line, outside its work order and event
-            requested_access=params.get("access"),
+            requested_access=params.get("access"),  # both for the result's receipt line only: no work order or event
+            scheduled_folderless=scheduled_folderless(workspace_root, resource_intent, PRESENCE_BINDING_AUTHORITY_KEY in evt),
             result="Subagent request queued. Awaiting supervisor acceptance.",
         )
     except Exception:
@@ -1279,7 +1279,7 @@ def _child_constraint(ctx, params, requested_surface, workspace, metadata, named
 
     FR2: a flat parent requesting external_workspace with no write_root builds cooperatively in ONE host-minted
     shared tree. The caller's own check of the notes comes first, so a refused choice creates no tree; the child's
-    check in a fresh tree comes before the tree is registered (``ensure_cooperative_shared_root``)."""
+    check in a fresh tree comes before its address is kept (``ensure_cooperative_shared_root``)."""
     fields, child, session = named
     workspace_root, workspace_mode = workspace
     from ouroboros.workspace_executor_paths import (
@@ -1408,9 +1408,9 @@ def _materialize_child_attachment_manifest(
 ) -> tuple[dict, str]:
     """Copy inherited task inputs into the child's own artifact store.
 
-    ``selected`` (``attachment_paths``) must name staged, non-image inputs of the owner; a
-    ``declared`` child receives only those, its declared material (the caller copies nothing
-    for a declared child without a selection). Each copy carries the owner's ready document
+    ``selected`` (``attachment_paths``) names staged inputs of the owner; a
+    ``declared`` child receives only those (no copies without a selection).
+    Each copy can carry the owner's observed engine
     imports (``engine_imports``), so the child reuses those resourceIds.
     """
 
@@ -1422,8 +1422,7 @@ def _materialize_child_attachment_manifest(
         if parent_contract.get("attachment_manifest_ref") and (owner_drive is None or not owner_task_id):
             return {}, "attachment manifest source owner is unavailable"
         if inherited_paths is not None:
-            inherited = select_inputs(retained_inputs(owner_drive, owner_task_id, parent_contract),
-                                      inherited_paths, allow_images=True)
+            inherited = select_inputs(retained_inputs(owner_drive, owner_task_id, parent_contract), inherited_paths)
         else:
             inherited = resolve_attachment_manifest(owner_drive, owner_task_id, parent_contract)
             if owner_drive is not None and owner_task_id:
@@ -1435,7 +1434,7 @@ def _materialize_child_attachment_manifest(
             if declared:
                 inherited = [row for row in inherited if row.get("status") == "staged" and row.get("relpath") in chosen]
         if custody_drive is not None and owner_task_id:
-            carry_owner_receipts(custody_drive, owner_task_id, inherited)
+            carry_owner_receipts(custody_drive, owner_task_id, inherited, selected=selected)
         copied, error = materialize_inherited_attachment_manifest(inherited, target_root, task_id)
         if error:
             return {}, error

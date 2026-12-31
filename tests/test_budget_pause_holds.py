@@ -120,6 +120,63 @@ def test_unrestorable_source_holds_the_row_with_its_marker_and_a_later_grant_rel
     assert [t["id"] for t in sent] == ["corrupt-1"]
 
 
+@pytest.mark.parametrize("asks", ["resume", "wake", "busy_resume", "busy_wake"])
+def test_a_start_asks_whether_saved_work_is_there_and_the_read_that_needs_it_refuses_a_damaged_one(
+        tmp_path, monkeypatch, asks):
+    """A start reads no saved work. The Resume, or the wake of a ready sleep, reads it whole: damaged, it is refused
+    typed and nothing starts. The wake then holds the row as a start holds a missing source, and later passes do not
+    read it again; a source its store cannot answer for now holds nothing: the next pass wakes the sleeper, and a Resume
+    says to try again, never to give the work up."""
+    from ouroboros import artifacts, budget_pause, evidence_packs
+    from ouroboros.work_stop import continuation_refusal
+    from tests._source_store_helpers import corrupt_retained_source, read_retained_source_bytes
+
+    queue, state, workers = _install_queue(tmp_path, monkeypatch)
+    monkeypatch.setattr(state, "budget_remaining", lambda _st, **_k: 5.0)
+    task, row = _parked(tmp_path, monkeypatch, task_id="damaged-1")
+    if asks.endswith("wake"):
+        row = budget_pause.set_budget_pause(tmp_path, "damaged-1", {
+            **row, "state": budget_pause.STATE_PAUSED, "reason": "sleep", "sleep": {"sleep_id": "s", "mode": "cold"},
+            "sleep_ready": {"reason": "alarm"}})
+        task["_budget_pause"] = budget_pause.exact_pause_marker(row, default_root="damaged-1")
+    good = read_retained_source_bytes(tmp_path, "damaged-1", row["source_ref"])
+    if not asks.startswith("busy"):
+        corrupt_retained_source(tmp_path, "damaged-1", row["source_ref"])
+    queue.persist_queue_snapshot(reason="test")
+    workers.PENDING[:] = []
+    reads, real = [], artifacts.read_actor_source_bytes
+
+    def read(*args, **kwargs):
+        reads.append(args[1])
+        if asks.startswith("busy") and len(reads) == 1:
+            raise evidence_packs.EvidenceUnavailable("container busy", reason="busy")
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(artifacts, "read_actor_source_bytes", read)
+    assert queue.restore_pending_from_snapshot() == 1
+    [held] = workers.PENDING
+    assert reads == [] and not continuation_refusal(held)
+    sent = []
+    workers.WORKERS[0] = affirm_ready(SimpleNamespace(wid=0, busy_task_id=None, reaping=False,
+                                         in_q=SimpleNamespace(put=lambda t: sent.append(dict(t)))))
+    workers.assign_tasks()  # its pass over ready sleepers comes first
+    assert sent == [] and held["_budget_pause"]["exact_continuation"] is True
+    if asks == "wake":
+        assert continuation_refusal(held)["reason"] == "restore_refused:pause_source_unreadable" and len(reads) == 1
+        workers.assign_tasks()
+        assert sent == [] and len(reads) == 1
+    if asks != "busy_wake":
+        refused = queue.resume_budget_paused_task("damaged-1")
+        action = "retry_or_cancel" if asks == "busy_resume" else "cancel_or_new_run"
+        assert (refused["error"], refused["action"]) == ("pause_source_unreadable", action)
+        assert held["_budget_pause"]["exact_continuation"] is True
+        corrupt_retained_source(tmp_path, "damaged-1", row["source_ref"], good)
+        assert queue.resume_budget_paused_task("damaged-1")["ok"]
+    assert not continuation_refusal(held)
+    workers.assign_tasks()
+    assert [t["id"] for t in sent] == ["damaged-1"]
+
+
 def test_orphaned_unwritten_revocation_is_written_by_the_next_resume_before_a_new_grant(tmp_path, monkeypatch):
     """A revocation the queue could not write HOLDS the row with its marker (the
     handoff leaves with the hold, so that grant is never dispatched); the next
@@ -402,6 +459,31 @@ def test_selecting_one_member_of_a_fenced_root_never_lifts_the_latch(tmp_path, m
     _idle_worker(workers, sent)
     workers.assign_tasks()
     assert [t["id"] for t in sent] == ["m1-f2"]  # no fan-out of the fenced tree
+
+
+def test_a_nomination_whose_second_reading_fails_says_it_could_not_be_read(tmp_path, monkeypatch):
+    """The nomination is read again after its own hold is on the row. A failed reading compares nothing: it is said as
+    the unreadable state it is (a marked 503 at the door), never as a stop that changed."""
+    from supervisor import queue_transitions
+    from supervisor.events_budget import SELECTION_KEY, _set_root_budget_pause_locked
+
+    queue, state, workers = _install_queue(tmp_path, monkeypatch)
+    monkeypatch.setattr(state, "budget_remaining", lambda _st, **_k: 5.0)
+    _set_root_budget_pause_locked("root-f2c", {"scope": "root", "root_task_id": "root-f2c"})
+    member = _fenced_member(workers, "m1-f2c", "root-f2c")
+    readings, real = [], queue_transitions.pending_member_replay_safe
+
+    def second_fails(*args, **kwargs):
+        readings.append(1)
+        if len(readings) == 2:
+            raise OSError("the store did not answer")
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(queue_transitions, "pending_member_replay_safe", second_fails)
+    refused = queue.resume_budget_paused_task("m1-f2c")
+    assert len(readings) == 2 and refused["error"] == "selection_observation_unavailable", refused
+    assert SELECTION_KEY not in member
+    assert queue.resume_budget_paused_task("m1-f2c")["ok"], "the same press again, once it can be read"
 
 
 @pytest.mark.parametrize("worker_busy", [False, True])

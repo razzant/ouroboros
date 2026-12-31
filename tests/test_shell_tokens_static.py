@@ -8,12 +8,13 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
 Z_TOKENS = ("--z-page-header", "--z-sidebar", "--z-room", "--z-resize-handle", "--z-project-scrim", "--z-project-panel",
-            "--z-project-layer", "--z-drawer-scrim", "--z-popover")
+            "--z-project-layer", "--z-place-scrim", "--z-place", "--z-drawer-scrim", "--z-popover")
 SHELL_RULES = {
     "web/style.css": ("#primary-sidebar {", ".resize-handle {", ".chat-page-header {",
                       'html[data-layout="stack"] .nav-drawer-backdrop {', 'html[data-layout="stack"] #primary-sidebar {',
                       'html[data-layout="stack"] #content {',
-                      ".project-panel {", ".project-panel-backdrop {", 'html[data-layout="stack"] .project-panel {'),
+                      ".project-panel {", ".project-panel-backdrop {", 'html[data-layout="stack"] .project-panel {',
+                      ".place-scrim {", ".place-window {"),
     "web/ui.css": (".ui-popup {",),
 }
 def _read(rel: str) -> str:
@@ -33,8 +34,9 @@ def test_shell_rules_read_the_z_tokens_and_the_scale_stays_ordered():
     assert list(values.values()) == sorted(values.values()), values
     assert values["--z-project-scrim"] < values["--z-project-panel"]
     # On a phone the drawer lies under the room it pushes aside (a Project open over Main is that room), and the clear
-    # scrim that brings the room back lies over all of them.
-    assert values["--z-sidebar"] < values["--z-room"] < values["--z-project-layer"] < values["--z-drawer-scrim"], values
+    # scrim that brings the room back lies over all of them. An open place covers every room, a Project over Main too.
+    assert values["--z-sidebar"] < values["--z-room"] < values["--z-project-layer"] < values["--z-place-scrim"], values
+    assert values["--z-place-scrim"] < values["--z-place"] < values["--z-popover"], values
     for rel, selectors in SHELL_RULES.items():
         css = _read(rel)
         for selector in selectors:

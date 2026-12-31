@@ -8,14 +8,15 @@ on ``execution_owner`` are additive and old rows decode as they did.
 
 import threading
 import time
+from types import SimpleNamespace
 
 import pytest
 
 from ouroboros.task_carrier import (
-    EXECUTOR_INLINE_DEGRADED, EXECUTOR_WORKER, LANE_CONVERSATION, LANE_PROJECT,
+    EXECUTOR_INLINE_CALL, EXECUTOR_INLINE_DEGRADED, EXECUTOR_WORKER, LANE_CONVERSATION, LANE_PROJECT,
     carrier_executor, conversation_origin, execution_kind, inline_execution,
 )
-from supervisor import conversation_lane, queue, worker_chat_lane, worker_pool_lifecycle as lifecycle, workers
+from supervisor import conversation_lane, inline_carrier, queue, worker_chat_lane, worker_pool_lifecycle as lifecycle, workers
 from tests.test_owner_wait_pool import InputQueue, Process, pool as pool  # noqa: F401 -- fixture
 from tests.worker_pool_support import affirm_ready
 
@@ -24,12 +25,15 @@ _THREAD = threading.Thread  # the real class: the pool fixture stubs ``threading
 
 # The shared pool fixture stubs the lane's maintenance; these tests read the real one.
 _REAL_LANE_RECONCILE = conversation_lane.reconcile_conversation_lane
+_REAL_ADMISSION_CLOSED = workers.repo_writer_admission_closed
 
 
 @pytest.fixture(autouse=True)
 def real_lane(pool, monkeypatch):
     monkeypatch.setattr(conversation_lane, "reconcile_conversation_lane", _REAL_LANE_RECONCILE)
     monkeypatch.setattr(conversation_lane, "_ARMED_TABLE", id(workers.WORKERS))  # a started generation
+    monkeypatch.setattr(conversation_lane, "_SPAWN_REFUSED", [""])
+    monkeypatch.setattr(conversation_lane, "_RETURNS_WAITING", [0])
     return pool
 
 
@@ -110,6 +114,339 @@ def test_lane_spare_is_not_doubled_beside_a_parked_unready_carrier(pool):
     parked.proc.alive = False
     lifecycle.reconcile_worker_capacity(lambda: 0)
     assert not pool.created
+
+
+@pytest.fixture
+def recovery(assigning, monkeypatch):
+    """The ordinary readiness watcher, stepped by the test on the pool's fake processes."""
+    clock = SimpleNamespace(now=0., interval=lifecycle.WORKER_READY_CEILING_SEC, watches=[], notices=[])
+    monkeypatch.setattr(conversation_lane, "time", SimpleNamespace(time=time.time, monotonic=lambda: clock.now))
+    monkeypatch.setattr(workers, "load_state", lambda: {"owner_chat_id": 7})
+    monkeypatch.setattr(workers, "send_with_budget",
+                        lambda *a, **kw: clock.notices.append(kw["progress_meta"]["notice"]))
+    monkeypatch.setattr(lifecycle, "threading", SimpleNamespace(
+        Thread=lambda target, args, **kw: SimpleNamespace(start=lambda: clock.watches.append(args))))
+    monkeypatch.setattr(workers, "_LAST_SPAWN_TIME", 0.)
+    monkeypatch.setattr(conversation_lane, "_SPAWN_RETRY_AT", 0.)
+    return clock
+
+
+def _exhaust_carrier(wid):
+    slot = workers.Worker(wid, Process(7000 + wid), InputQueue(), lane=LANE_CONVERSATION, reaping=True, booting=True)
+    workers.WORKERS[wid] = slot
+    slot.proc.alive, slot.proc.exitcode = False, 74
+    lifecycle._verify_worker_sha_after_spawn({wid: slot}, lifecycle.events_log_cursor(),
+                                             lifecycle.WORKER_READY_MAX_ATTEMPTS)
+    assert slot.readiness_exhausted and slot.reaping and not slot.booting
+    return slot
+
+
+def _ready(slot, *, birth="fresh"):
+    return lifecycle._open_ready_slot(slot.wid, slot, {"pid": slot.proc.pid, "process_birth": birth},
+                                      "", 0, time.time(), lifecycle.WORKER_READY_MAX_ATTEMPTS)
+
+
+def test_recovery_replaces_one_dead_carrier_then_resumes_demand_only_on_its_own_ready(pool, recovery):
+    first, second = _exhaust_carrier(1), _exhaust_carrier(2)
+    healthy = add_slot(3, lane=LANE_CONVERSATION)
+    turn = conversation_lane.admit_turn(task("served"), chat_id=1, standalone_host=True)
+    workers.assign_tasks()
+    assert turn["worker_id"] == 3 and healthy.in_q.get_nowait()["id"] == "served"
+    project = add_slot(4, lane=LANE_PROJECT, busy="another")
+    project.booting = project.reaping = True
+    assert _ready(project, birth=project.process_birth)
+    recovery.now = recovery.interval - .01
+    workers.assign_tasks()
+    assert not pool.created and inline_carrier.refused_carrier_reason() == "carrier_readiness_exhausted"
+    assert conversation_lane.carrier_vitals()["idle"] == 0
+    recovery.now = recovery.interval
+    assert not inline_carrier.refused_carrier_reason()
+    waiting = [conversation_lane.admit_turn(task(tid), chat_id=1, standalone_host=True) for tid in ("a", "b")]
+    workers.assign_tasks()
+    assert len(pool.created) == 1
+    slots, _, attempt, _ = recovery.watches[0]
+    assert attempt == lifecycle.WORKER_READY_MAX_ATTEMPTS and len(slots) == 1
+    probe, = slots.values()
+    old, other = (first, second) if probe.wid == 1 else (second, first)
+    assert workers.WORKERS[old.wid] is probe and old.in_q.closed and not old.proc.alive
+    assert conversation_lane.carrier_vitals()["idle"] == 0
+    assert not lifecycle.worker_ready(probe) and not conversation_lane.idle_carriers()
+    probe.process_birth = "fresh"
+    assert not _ready(probe, birth="stale") and not _ready(old)
+    recovery.now += recovery.interval * 2
+    for _ in range(3):
+        workers.assign_tasks()
+    assert all(row["worker_id"] is None for row in waiting) and len(pool.created) == 1
+    assert _ready(probe)
+    assert not inline_carrier.refused_carrier_reason()
+    workers.assign_tasks()
+    assert other.wid not in workers.WORKERS and other.in_q.closed
+    assert workers.WORKERS[3] is healthy and workers.WORKERS[4] is project
+    assert waiting[0]["worker_id"] == probe.wid and probe.in_q.get_nowait()["id"] == "a"
+    assert len(pool.created) == 3  # the probe, one waiting turn and the spare
+    _exhaust_carrier(8)
+    assert len(recovery.notices) == 2  # the successful probe ended the first outage
+
+
+@pytest.mark.parametrize("failure", ["spawn", "timeout", 74, 1])
+def test_recovery_failure_restarts_the_full_interval_without_rearming_the_notice(pool, recovery, monkeypatch, failure):
+    _exhaust_carrier(1)
+    _exhaust_carrier(2)
+    recovery.now = recovery.interval
+    refused = []
+    with monkeypatch.context() as patch:
+        if failure == "spawn":
+            def refuse(*_args, **_kw):
+                refused.append(True)
+                recovery.now += 10
+                raise OSError("no process")
+            patch.setattr("supervisor.worker_process.spawn_worker_process", refuse)
+        workers.assign_tasks()
+        assert len(pool.created) + len(refused) == 1
+    if failure != "spawn":
+        recovery.now += 10
+        slots, cursor, attempt, started = recovery.watches[0]
+        probe, = slots.values()
+        if failure == "timeout":
+            started -= recovery.interval + 1
+        else:
+            probe.proc.alive, probe.proc.exitcode = False, failure
+        lifecycle._verify_worker_sha_after_spawn(slots, cursor, attempt, started)
+        assert probe.readiness_exhausted and probe.reaping
+    recovery.now += recovery.interval - 1
+    for _ in range(3):
+        workers.ensure_workers_healthy()
+        workers.assign_tasks()
+    assert queue._reap_queue.empty() and len(pool.created) + len(refused) == 1
+    assert inline_carrier.refused_carrier_reason() and len(recovery.notices) == 1
+    assert recovery.notices[0]["step"] == "retry_self"
+    recovery.now += 1
+    workers.assign_tasks()
+    assert len(pool.created) + len(refused) == 2
+
+
+def _queue_return(pool):
+    from ouroboros.task_results import STATUS_SCHEDULED, write_task_result
+
+    write_task_result(pool.root, "returned", STATUS_SCHEDULED, chat_id=1, root_task_id="returned")
+    row = task("returned", chat_id=1, _is_direct_chat=True, metadata={"origin_suppressed": True}, _attempt=1,
+               budget_drive_root=str(pool.root), _project_scope_none=True)
+    conversation_lane.stamp_conversation_seed(row, "cm", quiet=False, reply_expected=True, census={})
+    workers.PENDING.append(row)
+    return row
+
+
+def test_a_returned_turn_recovers_on_the_only_parked_address_without_new_messages(pool, recovery, monkeypatch):
+    from ouroboros.task_results import load_task_result
+
+    workers.WORKERS.clear()
+    workers.RUNNING.clear()
+    _exhaust_carrier(0)
+    monkeypatch.setattr(workers, "_WORKER_POOL_DISABLED_REASON", "worker_readiness_exhausted")
+    row = _queue_return(pool)
+    workers.assign_tasks()
+    assert workers.PENDING == [row] and not pool.created
+    recovery.now = recovery.interval
+    workers.assign_tasks()
+    assert len(pool.created) == 1 and workers.PENDING == [row] and not workers.RUNNING
+    probe = workers.WORKERS[0]
+    assert probe.booting and _ready(probe)
+    workers.assign_tasks()
+    assert not workers.PENDING and workers.RUNNING["returned"]["worker_id"] == 0
+    assert load_task_result(pool.root, "returned")["admitted_dispatch_attempt"] == 1
+    assert probe.in_q.get_nowait()["id"] == "returned" and probe.in_q.empty()
+    workers.assign_tasks()
+    assert len(pool.created) == 2 and probe.in_q.empty()
+
+
+def test_a_carrier_probe_respects_restart_and_stale_generation(pool, recovery, monkeypatch):
+    from supervisor import workspace_preparation
+
+    _exhaust_carrier(1)
+    recovery.now = recovery.interval
+    with monkeypatch.context() as patch:
+        patch.setattr(workers, "repo_writer_admission_closed", lambda: "managed_update")
+        conversation_lane.replenish_after_claim()
+    with monkeypatch.context() as patch:
+        patch.setattr(workspace_preparation, "current_generation", lambda: SimpleNamespace(launches_closed=lambda: True))
+        conversation_lane.replenish_after_claim()
+    assert not pool.created
+    conversation_lane.replenish_after_claim()
+    assert len(pool.created) == 1
+    previous = workers.WORKERS[1]
+    conversation_lane.arm(None)
+    conversation_lane.replenish_after_claim()
+    assert len(pool.created) == 1
+    conversation_lane.arm(workers.WORKERS)
+    replacement = _exhaust_carrier(1)
+    assert not _ready(previous)
+    workers.assign_tasks()
+    assert workers.WORKERS[1] is replacement and len(pool.created) == 1
+
+
+@pytest.mark.parametrize("gate", ["generation", "marker", "drain"])
+@pytest.mark.parametrize("probe", [False, True])
+def test_closure_at_the_spawn_boundary_spends_no_readiness_interval(pool, recovery, monkeypatch, gate, probe):
+    parked = _exhaust_carrier(1) if probe else None
+    recovery.now = recovery.interval
+    spawn = lifecycle._spawn_worker_slot
+
+    def closed(*a, **kw):
+        if gate == "generation":
+            patch.setitem(queue.RETURNS_NAMED, "door", "planned_restart")
+        elif gate == "marker":
+            patch.setattr(worker_chat_lane, "marker_window_closed", lambda: True)
+        else:
+            patch.setattr(workers, "repo_writer_admission_closed", lambda: "managed_update:smart")
+        return spawn(*a, **kw)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(lifecycle, "_spawn_worker_slot", closed)
+        conversation_lane.replenish_after_claim()
+    assert not pool.created and not conversation_lane.spawn_refusal()
+    if parked:
+        assert parked.readiness_retry_at == recovery.now and workers.WORKERS[1] is parked
+    conversation_lane.replenish_after_claim()
+    assert len(pool.created) == 1
+
+
+def test_only_a_completed_boot_rollback_allows_a_spare_replacement(pool, monkeypatch):
+    from supervisor import update_merge
+
+    spare = add_slot(1, lane=LANE_CONVERSATION)
+    spare.proc.alive = False
+    monkeypatch.setattr(workers, "repo_writer_admission_closed", _REAL_ADMISSION_CLOSED)
+    monkeypatch.setattr(workers, "_repo_writer_gate_reason", "managed_update:rollback")
+    handoff = {"phase": update_merge.MARKER_CLEANUP_RETRY_PHASE, "gate_blocked_reason": "rollback_restart_pending"}
+    for status, marker in (("absent", {}), ("future", handoff), ("valid", {**handoff, "phase": "rolling_back"}),
+                           ("valid", {**handoff, "gate_blocked_reason": "stash_marker_cleanup_failed"})):
+        monkeypatch.setattr(update_merge, "read_update_tx_strict", lambda result=(status, marker): result)
+        with pytest.raises(lifecycle.SpawnDeferred):
+            lifecycle.respawn_worker(1, expected_worker=spare)
+
+    monkeypatch.setattr(update_merge, "read_update_tx_strict", lambda: ("valid", handoff))
+    with monkeypatch.context() as patch:
+        patch.setattr(workers, "_repo_writer_gate_reason", "managed_update:smart")
+        with pytest.raises(lifecycle.SpawnDeferred):
+            lifecycle.respawn_worker(1, expected_worker=spare)
+    monkeypatch.setattr(workers, "_repo_writer_gate_reason", "")  # only the durable handoff remains
+    with monkeypatch.context() as patch:
+        patch.setitem(queue.RETURNS_NAMED, "door", "planned_restart")
+        with pytest.raises(lifecycle.SpawnDeferred):
+            lifecycle.respawn_worker(1, expected_worker=spare)
+    assert not pool.created and lifecycle.respawn_worker(1, expected_worker=spare)
+    assert len(pool.created) == 1 and workers.repo_writer_admission_closed()
+    assert not worker_chat_lane.owner_conversation_gate_open()
+
+
+def test_final_attempt_without_a_watcher_still_reports_the_first_park(pool, recovery, monkeypatch):
+    def refuse():
+        raise RuntimeError("no thread")
+
+    monkeypatch.setattr(lifecycle.threading, "Thread", lambda **kw: SimpleNamespace(start=refuse))
+    spare = add_slot(1, lane=LANE_CONVERSATION)
+    spare.proc.alive = False
+    with pytest.raises(RuntimeError, match="no thread"):
+        lifecycle.respawn_worker(1, ready_attempt=lifecycle.WORKER_READY_MAX_ATTEMPTS, expected_worker=spare)
+    job = queue._reap_queue.get_nowait()
+    assert not recovery.notices
+    lifecycle.finish_unready_teardown(job)
+    assert workers.WORKERS[1].readiness_exhausted
+    assert [notice["step"] for notice in recovery.notices] == ["retry_self"]
+
+
+@pytest.mark.parametrize("closure", ["generation", "marker", "spawn"])
+def test_a_replacement_keeps_the_attempt_after_an_early_exit(pool, recovery, monkeypatch, closure):
+    import json
+
+    from supervisor import worker_process
+
+    workers.WORKERS.clear()
+    dead = workers.Worker(0, Process(801), InputQueue(), lane=LANE_CONVERSATION, booting=True, reaping=True)
+    dead.proc.alive, dead.proc.exitcode = False, 1
+    workers.WORKERS[0] = dead
+    spawn = worker_process.spawn_worker_process
+    with monkeypatch.context() as patch:
+        if closure == "generation":
+            patch.setitem(queue.RETURNS_NAMED, "door", "owner_restart")
+        elif closure == "marker":
+            patch.setattr(worker_chat_lane, "marker_window_closed", lambda: True)
+        else:
+            def refuse_once(*a, **kw):
+                patch.setattr(worker_process, "spawn_worker_process", spawn)
+                raise OSError("no child")
+            patch.setattr(worker_process, "spawn_worker_process", refuse_once)
+        lifecycle._verify_worker_sha_after_spawn({0: dead}, lifecycle.events_log_cursor())
+        if closure != "spawn":
+            assert not pool.created and not dead.booting and not dead.reaping
+            dead.retiring = dead.reaping = True  # a retirement that ended the last process
+            assert lifecycle.retire_or_replace_worker(0, dead) == ""
+            assert not dead.retiring and not dead.reaping
+    if closure != "spawn":
+        assert lifecycle.respawn_worker(0, expected_worker=dead)
+    assert not dead.readiness_exhausted and not recovery.notices
+    assert len(pool.created) == 1 and recovery.watches[0][2] == (3 if closure == "spawn" else 2)
+    journal = (pool.root / "logs/supervisor.jsonl").read_text().splitlines()
+    [exit_row] = [row for line in journal if (row := json.loads(line)).get("reason") == "died_during_boot"]
+    assert (exit_row["worker_id"], exit_row["pid"], exit_row["attempt"], exit_row["exitcode"]) == (0, 801, 1, 1)
+
+
+def test_a_probe_cannot_spend_another_slots_ready(pool, recovery):
+    _exhaust_carrier(1)
+    other = _exhaust_carrier(2)
+    recovery.now = recovery.interval
+    conversation_lane.replenish_after_claim()
+    probe = workers.WORKERS[1]
+    assert not lifecycle._open_ready_slot(1, probe, {"worker_id": 2, "pid": probe.proc.pid},
+                                          "", 0, time.time(), lifecycle.WORKER_READY_MAX_ATTEMPTS)
+    assert probe.booting and probe.readiness_probe and workers.WORKERS[2] is other
+    assert _ready(probe) and 2 not in workers.WORKERS
+
+
+def test_one_growth_refusal_retries_before_the_exhaustion_interval(pool, recovery, monkeypatch):
+    def refuse(*args, **kwargs):
+        raise OSError("temporary process limit")
+
+    with monkeypatch.context() as patch:
+        patch.setattr("supervisor.worker_process.spawn_worker_process", refuse)
+        conversation_lane.replenish_after_claim()
+    assert conversation_lane.carrier_start()[0] == "carrier_spawn_refused:OSError"
+    recovery.now = lifecycle.WORKER_READY_WINDOW_SEC
+    conversation_lane.replenish_after_claim()
+    assert len(pool.created) == 1 and not conversation_lane.spawn_refusal() and not recovery.notices
+
+
+def test_unconfirmed_probe_teardown_holds_its_place_until_the_reaper_can_park_it(pool, recovery, monkeypatch):
+    _exhaust_carrier(1)
+    recovery.now = recovery.interval
+    workers.assign_tasks()
+    probe = workers.WORKERS[1]
+    monkeypatch.setattr(lifecycle, "kill_worker_tree", lambda *_a, **_kw: False)
+    lifecycle._replace_unready_slot(1, probe, 7, time.time(), lifecycle.WORKER_READY_MAX_ATTEMPTS)
+    job = queue._reap_queue.get_nowait()
+    assert not probe.booting and probe.reaping and not probe.readiness_exhausted
+    recovery.now += 2 * recovery.interval
+    workers.assign_tasks()
+    assert len(pool.created) == 1 and not _ready(probe)
+    probe.proc.alive, probe.proc.exitcode = False, -9
+    lifecycle.finish_unready_teardown(job)
+    workers.assign_tasks()
+    assert probe.readiness_exhausted and len(pool.created) == 1 and len(recovery.notices) == 1
+    recovery.now += recovery.interval
+    workers.assign_tasks()
+    assert len(pool.created) == 2
+
+
+def test_unpublished_turn_never_buys_and_retires_extra_capacity(pool, recovery, monkeypatch):
+    spare = add_slot(1, lane=LANE_CONVERSATION)
+    turn = conversation_lane.admit_turn(task("waiting"), chat_id=1)
+    with monkeypatch.context() as patch:
+        patch.setattr(queue, "publish_queue_snapshot", lambda **kw: False)
+        for _ in range(3):
+            workers.assign_tasks()
+    assert not pool.created and spare.in_q.empty() and turn["worker_id"] is None
+    workers.assign_tasks()
+    assert len(pool.created) == 1 and spare.in_q.get_nowait()["id"] == "waiting"
 
 
 def test_project_pool_keeps_no_spare_once_the_lane_holds_one(pool, monkeypatch):
@@ -201,7 +538,6 @@ def test_execution_state_counts_project_slots_only(pool):
 
 def test_spawn_workers_starts_the_lane_spare_first(pool, monkeypatch):
     workers.WORKERS.clear()
-    monkeypatch.setattr(workers, "_record_worker_processes", lambda *a, **k: None)
     monkeypatch.setattr(workers.threading, "Thread", lambda **kw: type("T", (), {"start": lambda self: None})())
     monkeypatch.setattr(workers, "events_log_cursor", lambda: (0, 0, 0))
     monkeypatch.setattr(workers, "event_queue_generation", lambda: "gen")
@@ -221,7 +557,6 @@ def test_a_failed_boot_spawn_is_recorded_and_the_next_generation_clears_it(pool,
     degraded executor instead of a typed retry forever; the next started generation clears it."""
     workers.WORKERS.clear()
     monkeypatch.setattr(conversation_lane, "_ARMED_TABLE", None)  # the boot: no generation has armed yet
-    monkeypatch.setattr(workers, "_record_worker_processes", lambda *a, **k: None)
     monkeypatch.setattr(workers.threading, "Thread", lambda **kw: type("T", (), {"start": lambda self: None})())
     monkeypatch.setattr(workers, "events_log_cursor", lambda: (0, 0, 0))
     monkeypatch.setattr(workers, "event_queue_generation", lambda: "gen")
@@ -302,12 +637,15 @@ def test_a_lane_turn_admitted_during_a_project_stops_teardown_survives_the_stop(
 def test_a_turn_admitted_while_the_spare_boots_is_dispatched_through_a_marker_window(pool, monkeypatch):
     """S43 defect 3: a marker window forbids a spawn, never a waiting turn's carrier. The spare that was
     booting at admission takes the turn on the next reconcile, inside the window; nothing spawns."""
+    from supervisor import update_merge
+
     spare = add_slot(7, lane=LANE_CONVERSATION)
     spare.booting = spare.reaping = True  # spawned, not yet opened by the readiness owner
     meta = conversation_lane.admit_turn(task("t", _is_direct_chat=True), chat_id=1, client_message_id="cm")
     worker_chat_lane._degrade_if_no_carrier_can_start(meta)
     assert meta["worker_id"] is None and all(w.executor == EXECUTOR_WORKER for w in workers.WORKERS.values())
-    monkeypatch.setattr(workers, "repo_writer_admission_closed", lambda: "managed_update")  # the window closes
+    monkeypatch.setattr(workers, "repo_writer_admission_closed", _REAL_ADMISSION_CLOSED)
+    monkeypatch.setattr(update_merge, "read_update_tx_strict", lambda: ("valid", {"phase": "assisted_resolution"}))
     spare.booting = spare.reaping = False  # the readiness owner opened the spare
     conversation_lane.reconcile_conversation_lane()
     assert meta["worker_id"] == 7 and spare.busy_task_id == meta["task"]["id"]
@@ -434,14 +772,61 @@ def test_a_stop_never_holds_q_while_a_carrier_spawn_holds_the_lifecycle_serializ
     assert workers.WORKERS[5].lane == LANE_CONVERSATION and 0 not in workers.WORKERS  # the project stop spared the carrier
 
 
-def _host_negative_slot(wid=-2, busy="p-turn", alive=True):
+def _inline_slot(wid=-2, busy="p-turn", alive=True, executor=EXECUTOR_INLINE_DEGRADED):
     proc = Process(None)
     proc.alive = alive
-    slot = workers.Worker(wid, proc, InputQueue(), busy_task_id=busy, lane=LANE_CONVERSATION,
-                          executor=EXECUTOR_INLINE_DEGRADED)
+    slot = workers.Worker(wid, proc, InputQueue(), busy_task_id=busy, lane=LANE_CONVERSATION, executor=executor)
     slot.booting = slot.reaping = False
     workers.WORKERS[wid] = slot
     return slot
+
+
+@pytest.mark.parametrize("executor", [EXECUTOR_INLINE_CALL, EXECUTOR_INLINE_DEGRADED, EXECUTOR_WORKER])
+def test_queued_return_runs_after_peer_exits(pool, recovery, monkeypatch, executor):
+    from supervisor.worker_process import WORKER_CUSTODY_FAILED
+
+    workers.RUNNING.clear()
+    dead = add_slot(0, lane=LANE_CONVERSATION)
+    dead.active_capacity = dead.proc.alive = False  # Stop ended a parked turn
+    if executor == EXECUTOR_WORKER:
+        _stop_doubles(monkeypatch)
+        project = workers.Worker(1, Process(7001), InputQueue(), lane=LANE_PROJECT, booting=True, reaping=True)
+        workers.WORKERS[1] = project
+    else:
+        _inline_slot(1, executor=executor)
+    conversation_lane._SPAWN_REFUSED[0] = "carrier_spawn_refused:OSError"
+    monkeypatch.setattr(conversation_lane, "_SPAWN_RETRY_AT", lifecycle.WORKER_READY_WINDOW_SEC)
+    row = _queue_return(pool)
+    workers.assign_tasks()  # the dead sleeper comes up for retirement during the growth cooldown
+    assert workers.PENDING == [row]
+    if executor == EXECUTOR_WORKER:
+        project.proc.alive, project.proc.exitcode = False, WORKER_CUSTODY_FAILED
+        lifecycle._verify_worker_sha_after_spawn({1: project}, lifecycle.events_log_cursor(),
+                                                 lifecycle.WORKER_READY_MAX_ATTEMPTS)
+        assert workers._WORKER_POOL_DISABLED_REASON == "worker_readiness_exhausted" and 1 not in workers.WORKERS
+    else:
+        with queue._queue_lock:
+            workers.WORKERS.pop(1)  # the thread finished
+    with queue._queue_lock:
+        assert conversation_lane.has_dispatch_tick()
+    assert len(pool.created) == 1 and workers.PENDING == [row]
+    assert _ready(workers.WORKERS[0])
+    recovery.now = lifecycle.WORKER_READY_WINDOW_SEC
+    workers.assign_tasks()
+    assert not workers.PENDING and workers.RUNNING["returned"]["worker_id"] == 0
+
+
+def test_update_hold_keeps_only_the_last_dead_carrier_beside_project_work(assigning, monkeypatch):
+    for wid in (1, 2):
+        slot = add_slot(wid, lane=LANE_CONVERSATION)
+        slot.active_capacity = slot.proc.alive = False
+    with monkeypatch.context() as patch:
+        patch.setattr(workers, "repo_writer_admission_closed", lambda: "managed_update")
+        workers.assign_tasks()
+    remaining, = conversation_lane.lane_carriers()
+    assert not remaining.proc.is_alive() and not assigning.created
+    workers.assign_tasks()
+    assert len(assigning.created) == 1 and workers.WORKERS[remaining.wid].booting
 
 
 class _GuardedTable(dict):
@@ -468,7 +853,7 @@ def test_host_negative_pseudo_slot_alone_is_not_a_started_pool(pool, monkeypatch
     monkeypatch.setattr(workers, "WORKERS", table)
     monkeypatch.setattr(conversation_lane, "_ARMED_TABLE", id(table))
     workers.RUNNING.clear()
-    _host_negative_slot(-2, busy="p-turn")
+    _inline_slot(-2, busy="p-turn")
     with queue._queue_lock:
         waiting = conversation_lane.admit_turn(task("waiting", _is_direct_chat=True), chat_id=1, client_message_id="cm")
     assert conversation_lane.publish_awaiting_rows()
@@ -495,10 +880,10 @@ def test_host_negative_pseudo_slot_alone_is_not_a_started_pool(pool, monkeypatch
     assert 1 in workers.WORKERS  # replenished beside -2, with Q dropped across publish_awaiting_rows
 
 
-def test_sole_physical_worker_beside_a_host_negative_slot_keeps_last_member_protections(pool, monkeypatch):
-    """#3149: ``len(WORKERS) == 2`` with ``{0: worker, -2: host_slot}`` still has ``pool_member_count() == 1``, so
-    quiescence keeps the sole idle worker, critical memory pressure and missing readings hold rather than retire it,
-    and a noncritical reading replaces ``0`` in place while dead negative slots retire without spawning."""
+@pytest.mark.parametrize("wid, executor", [(-2, EXECUTOR_INLINE_DEGRADED), (1, EXECUTOR_INLINE_DEGRADED),
+                                           (1, EXECUTOR_INLINE_CALL)])
+def test_sole_physical_worker_beside_an_inline_slot_keeps_last_member_protections(pool, monkeypatch, wid, executor):
+    """Even a positive inline address disappears with the turn. Keep the last physical worker through retirement."""
     import json
     from ouroboros.host_memory import MemorySnapshot
     from supervisor.pool_admission import Reading
@@ -507,10 +892,10 @@ def test_sole_physical_worker_beside_a_host_negative_slot_keeps_last_member_prot
     monkeypatch.setattr(conversation_lane, "reconcile_conversation_lane", lambda: None)
     workers.RUNNING.clear()
     pool.original.busy_task_id = None
-    host = _host_negative_slot(-2, busy="p-turn")
+    host = _inline_slot(wid, executor=executor)
 
     lifecycle.reconcile_worker_capacity(lambda: 0)
-    assert pool.original.in_q.empty() and not pool.original.retiring  # sole physical member kept despite -2
+    assert pool.original.in_q.empty() and not pool.original.retiring
 
     pool.original.proc.alive = False
     critical = Reading(MemorySnapshot(64 * 2 ** 30, 48 * 2 ** 30, pressure=True), "", "2026-11-24T00:00:00Z")
@@ -519,9 +904,10 @@ def test_sole_physical_worker_beside_a_host_negative_slot_keeps_last_member_prot
     rows = [json.loads(line) for line in (pool.root / "logs" / "supervisor.jsonl").read_text().splitlines()]
     assert rows[-1]["type"] == "worker_replacement_held" and rows[-1]["outcome"] == "kept_last_member"
 
-    dead_host = _host_negative_slot(-3, busy=None, alive=False)
-    assert lifecycle.retire_or_replace_worker(-3, dead_host) == "retired"
-    assert -3 not in workers.WORKERS and pool.created == []
+    dead_id = -3 if wid < 0 else 2
+    dead_host = _inline_slot(dead_id, busy=None, alive=False, executor=executor)
+    assert lifecycle.retire_or_replace_worker(dead_id, dead_host) == "retired"
+    assert dead_id not in workers.WORKERS and pool.created == []
 
     pool.original.replacement_pressure_held = False
     assert lifecycle.retire_or_replace_worker(0, pool.original) == ""  # no reading: last dead project member is held
@@ -530,9 +916,9 @@ def test_sole_physical_worker_beside_a_host_negative_slot_keeps_last_member_prot
     reading = lifecycle.pool_admission.read()  # noncritical reading obtained outside Q
     assert lifecycle.retire_or_replace_worker(0, pool.original, reading=reading) == "replaced"
     assert len(pool.created) == 1 and workers.WORKERS[0] is not pool.original and workers.WORKERS[0].booting
-    assert workers.WORKERS[-2] is host
+    assert workers.WORKERS[wid] is host
 
     workers.WORKERS.clear()
-    lone_dead_host = _host_negative_slot(-4, busy=None, alive=False)
-    assert lifecycle.retire_or_replace_worker(-4, lone_dead_host) == "retired"
+    lone_dead_host = _inline_slot(wid, busy=None, alive=False, executor=executor)
+    assert lifecycle.retire_or_replace_worker(wid, lone_dead_host) == "retired"
     assert workers.WORKERS == {} and len(pool.created) == 1

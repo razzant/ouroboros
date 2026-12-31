@@ -22,15 +22,42 @@ with no task result fails immediately.
 
 The entry uses `MODEL_API`, `MODEL_NAME`, `MODEL_BASE_URL` and `MODEL_API_KEY`
 from the kit. The main loop, helpers, native children, Safety Supervisor and
-independent packet reviewer use one Chat Completions route. The entry uses
-Advanced access, a cap of two native workers, required result review where
-the native policy applies, an empty starter list and disabled web search.
-The trial's default reasoning effort also applies to its packet reviewer.
-Specialized calls such as the Safety Supervisor retain their own effort policy.
+independent packet reviewer use one Chat Completions route. The trial's
+default reasoning effort also applies to its packet reviewer. Specialized calls
+such as the Safety Supervisor retain their own effort policy.
+
+A trial's settings are a fresh install's plus the deviations `runtime.trial_profile`
+names, each with its reason; no installation is read. The deviations are the
+organizer's endpoint, key and consent to that unnamed server; the kit's one
+effort as minimum, default and maximum; the one model in every role with one
+packet reviewer; required result review; a cap of two native workers; no local
+dollar limit (the organizer controls spending); no post-task evolution (the
+trial's usage is the server's whole ledger); an empty starter list and provider
+search off; the task MCP servers with a 620-second tool timeout, above the kit's
+600-second command limit; and, on a timed trial, the shortened finalization
+grace. Everything else is a fresh install's value: Advanced access, Low context,
+light Safety, no round cap.
+
+Before the task is sent, the adapter reads the started server back at its own
+loopback address (`common/run_profile.observe_server`: no proxy, no redirect)
+and compares what it serves with that document. A server that serves another
+chosen value, another data root or a web route the method did not open fails
+the trial during startup, before any model call of the task. The task MCP
+servers are the one declared route (`runtime.DECLARED_DOORS`).
+
+The trial's record is three lines on the entry's stderr, since the runtime
+directory is removed after the trial: `PLE settings_source` (the deviations and
+reasons), `PLE server_observation` (served values, mismatches, open routes) and
+`PLE task_receipt` (the model the task's own record names, and that its contract
+withheld the tools). They hold typed public values and fixed words: the
+endpoint, key, MCP addresses and model name are published as `withheld`, and no
+response body, path or task material is written.
 
 The launcher puts `127.0.0.1` and `localhost` in `NO_PROXY` for its isolated
 server and relay. Compatible model sends and their recovery probes use the
 same route: loopback stays direct, and remote calls honor the configured proxy.
+Only a recovery question to a plain-http address goes past the proxy, which could
+answer it for the server; a closed network leaves it unanswered.
 The kit's container and egress policy enforce the competition boundary.
 
 The work's tools are a positive set, `policy.WORK_TOOLS`: finishing, context
@@ -41,7 +68,8 @@ registered built-in, so no local file, data, memory, shell, web, messaging or
 review-request tool can read the trial's serving settings. Helpers scheduled by
 the task inherit that contract, and the bundled skills that register tools are
 turned off before admission. Safety and required result review are host organs
-of the runtime and still run.
+of the runtime and still run; the reviewer is a packet seat, so it opens no file
+there either.
 
 The root's admission sets `review_answer`, so the required result review has the
 final answer to review on every trial. That review reads the task's recorded
@@ -125,7 +153,10 @@ The installer fetches that commit into disposable build space, exports the
 tracked files to `/opt/harness/ouroboros` and creates a synthetic root commit
 for the runtime's Git attestation. It records the submitted source SHA
 separately. The installed repository holds only the snapshot and its one
-commit. The installer prepares the locked Python environment and checksum-pinned
+commit. The build stops unless the snapshot contains the adapter and the shared
+profile module the trial compiles its settings with
+(`devtools/benchmarks/common/run_profile.py`), so an entry bound to an older
+commit cannot start without them. The installer prepares the locked Python environment and checksum-pinned
 Node. The entry listens on `0.0.0.0:$PORT` and starts Ouroboros on loopback upon
 receiving a task.
 

@@ -4,7 +4,6 @@ from __future__ import annotations
 import gzip
 import hashlib
 import json
-import pathlib
 
 import pytest
 
@@ -100,18 +99,9 @@ def test_blob_byte_cap_bounds_loose_reads_and_refuses_oversize_pack_before_decod
 
 
 def test_unpacker_readme_is_in_wheel_package_data():
-    try:
-        import tomllib
-    except ImportError:
-        import tomli as tomllib
+    from tests._wheel_layout import wheel_payload
 
-    repo = pathlib.Path(__file__).resolve().parents[1]
-    readme = repo / "ouroboros" / "unpack_evidence.README.md"
-    assert readme.is_file()
-    with (repo / "pyproject.toml").open("rb") as config_file:
-        package_data = tomllib.load(config_file)["tool"]["setuptools"]["package-data"]
-    patterns = package_data["ouroboros"]
-    assert any(readme in readme.parent.glob(pattern) for pattern in patterns), (
+    assert "ouroboros/unpack_evidence.README.md" in wheel_payload(), (
         "a non-editable wheel must include ouroboros/unpack_evidence.README.md"
     )
 
@@ -120,6 +110,7 @@ def test_a_corrupt_sidecar_fails_the_switch_at_its_handle_restore_before_the_own
     """The preflight sums no handles any more: the restore of packed handles meets the corrupt sidecar, the export
     fails with it and the switching owner is never called."""
     from ouroboros import store_import, store_switch
+    from tests._workspace_git import stub_switch_target
 
     _task(root, "switch", blobs=1)
     assert legacy.pack_settled(root)["packed"] == 1
@@ -127,7 +118,7 @@ def test_a_corrupt_sidecar_fails_the_switch_at_its_handle_restore_before_the_own
     original = sidecar.read_bytes()
     sidecar.write_text("{", encoding="utf-8")
     store_import.ensure_current_store(root)
-    monkeypatch.setattr(store_switch, "switch_needs", lambda *a: {"handles": True, "money": False, "facts": True})
+    stub_switch_target(monkeypatch, {"ouroboros/store.py": None, "ouroboros/evidence_packs.py": None})
     store_switch.record_switch_intent(root, target_sha="example-target", target_ref="example", reason="test", door="ui_rollback")
     report = store_switch.run_switch_seam(root, repo_dir=root, owner=lambda *a: pytest.fail("owner called"))
     assert report["status"] == "failed" and "SidecarCorrupt" in report["error"], report

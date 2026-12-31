@@ -146,6 +146,7 @@ SETTINGS_FIELDS = {
         "OPENAI_COMPATIBLE_CONTINUE_UNCONFIRMED",  # exclude saved consent from launch input
     },
     "ouroboros/settings_integrity.py": {"OPENAI_BASE_URL"},  # omit an empty SDK endpoint in child environments
+    "ouroboros/skill_mcp.py": {CONNECTIONS_KEY},  # mask the keys of the rows a skill was granted, in its own server's texts
 }
 # Every other production module that names one, and why it may.
 JUSTIFIED = {
@@ -154,6 +155,7 @@ JUSTIFIED = {
     "ouroboros/gateway/contracts.py": "ABI: Provider Test's closed selector names a built-in pair by its key setting; reads no value",
     "ouroboros/gateway/management_contracts.py": "ABI: discovery's closed selector names a built-in pair by its key setting; reads no value",
     "ouroboros/settings_setup_contract.py": "onboarding writer: the wizard's fields are the built-in settings it saves",
+    "ouroboros/setup_bootstrap.py": "onboarding reader: the page is told of a saved legacy address; no credential is chosen",
     "supervisor/state.py": "OpenRouter ground-truth drift diagnostic of the built-in key; never a money owner",
     "scripts/run_external_review.py": "operator wrapper: provisions the built-in keys from the operator's own secrets",
     "scripts/reconcile_openrouter_cost.py": "explicit reconciliation: the saved OpenRouter key whose fingerprint bought "

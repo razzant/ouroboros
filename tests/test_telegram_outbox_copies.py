@@ -5,7 +5,7 @@ reloads and the finished-record bound, never sent again, until the owner deletes
 telemetry never keeps one; content a verified home in the app holds lets its copy go once that home is read again.
 The host's own producer (supervisor.message_bus) writes the history rows, chat media and task files on a disposable
 data root and publishes the events; the shipped bridge, handlers and journal run them against the loopback Bot API
-origin of tests/test_telegram_outbox.py. Nothing leaves the machine; no owner token or setting is read.
+origin of tests/_telegram_bridge.py. Nothing leaves the machine; no owner token or setting is read.
 """
 from __future__ import annotations
 
@@ -24,21 +24,13 @@ import pytest
 from starlette.applications import Starlette
 from starlette.routing import Route
 
-from tests.test_telegram_outbox import _BOT, _Bridge, _closed_base, _not_delivered, _Origin, _run, _until
+from tests._telegram_bridge import _BOT, _Bridge, _bridge, _closed_base, _not_delivered, _Origin, _run, _until
 
 _REPO = Path(__file__).resolve().parents[1]
 _WAITING = {"pending", "retry_wait", "sending"}
 # Line breaks a stray file's own name can hold: a POSIX file system stores a line feed, Windows refuses such a name
 # (Errno 22), so there the name breaks only at U+2028, where ``str.splitlines`` ends a line just the same.
 _NAME_BREAKS = ("\n", "\u2028") if os.name != "nt" else ("\u2028",)
-
-
-def _bridge(data: Path, base: str, **settings) -> _Bridge:
-    """One load of the skill with its state where an installation keeps it: ``<data>/state/skills/telegram``."""
-    (data / "state" / "skills").mkdir(parents=True, exist_ok=True)
-    bridge = _Bridge(data / "state" / "skills" / "telegram", base, **settings)
-    bridge.api.get_runtime_info = lambda: {"data_dir": str(data)}
-    return bridge
 
 
 class _Producer:
@@ -802,6 +794,7 @@ def test_kept_copy_recipe_empty_file_and_invalid_modes(tmp_path, monkeypatch, ca
 
 def _retrieve_kept_copy(data, repo, recipe, copy_id, name, monkeypatch, mode=None):
     from starlette.testclient import TestClient
+
     from ouroboros.gateway.tasks import api_task_artifact
     from ouroboros.tools.registry import ToolContext, ToolRegistry
 

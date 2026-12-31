@@ -16,6 +16,7 @@ import pytest
 
 import supervisor.git_ops as git_ops
 from tests._git_ops_recovery_shared import _git, _history_repo
+from tests._workspace_git import current_store_files, stub_switch_target
 
 
 def _ignored_check_stubbed(monkeypatch):
@@ -281,10 +282,13 @@ def test_prepare_managed_update_blocks_when_ahead_check_fails(monkeypatch, tmp_p
     assert ok is False
     assert "Could not compare local branch with managed update target" in payload["error"]
 
-def test_safe_restart_fallback_does_not_rewrite_dev_branch(monkeypatch):
+def test_safe_restart_fallback_does_not_rewrite_dev_branch(monkeypatch, source_checkout):
+    from ouroboros import store_switch
+
     checkout_calls = []
 
-    def fake_checkout(branch, reason="unspecified", unsynced_policy="ignore"):
+    def fake_checkout(branch, reason="unspecified", unsynced_policy="ignore", *, recovery_sha=""):
+        assert recovery_sha == (source_checkout.first if branch == "ouroboros-stable" else "")
         checkout_calls.append((branch, reason, unsynced_policy))
         return True, "ok"
 
@@ -294,6 +298,8 @@ def test_safe_restart_fallback_does_not_rewrite_dev_branch(monkeypatch):
     ]
 
     monkeypatch.setattr(git_ops, "_is_launcher_managed_repo", lambda: True)
+    stub_switch_target(monkeypatch)
+    monkeypatch.setattr(store_switch, "_prepare_remote_switch", lambda *_: None)
     monkeypatch.setattr(git_ops, "checkout_and_reset", fake_checkout)
     monkeypatch.setattr(git_ops, "sync_runtime_dependencies", lambda reason: (True, reason))
     monkeypatch.setattr(git_ops, "import_test", lambda: import_results.pop(0))
@@ -475,20 +481,28 @@ def test_nothing_short_of_boot_identity_or_an_armed_update_moves_a_source_checko
     assert scene.served() == before
 
 
+def _stage_current_readers(repo):
+    """The replay target must carry the constitution and the readers its restart will use."""
+    (repo / "ouroboros").mkdir()
+    for path, marker in current_store_files().items():
+        (repo / path).write_bytes(marker)
+    (repo / "BIBLE.md").write_bytes(b"constitution\n")
+    _git(repo, "add", "--", "BIBLE.md", "ouroboros")
+
+
 def test_an_armed_update_still_lands_through_restart_on_an_unlaunched_checkout(source_checkout, monkeypatch):
     """Update's replay: the intent `prepare_managed_update` armed is applied by the restart that follows."""
-    from supervisor import git_ops_reset, update_merge
+    from supervisor import update_merge
 
     scene = source_checkout
     monkeypatch.setattr(git_ops, "_has_remote", lambda *_a: False)
-    target = _git(scene.repo, "commit-tree", "ouroboros^{tree}", "-p", "ouroboros", "-m", "official")
+    _stage_current_readers(scene.repo)
+    target = _git(scene.repo, "commit-tree", _git(scene.repo, "write-tree"), "-p", "ouroboros", "-m", "official")
     (scene.repo / ".git" / git_ops.MANAGED_REPO_META_NAME).write_text(
         json.dumps({"managed_repo_dir": str(scene.repo.resolve())}), encoding="utf-8")
     git_ops._write_update_intent({"branch": "ouroboros", "target_sha": target})
     monkeypatch.setattr(update_merge, "read_update_tx_strict", lambda: (
         "valid", {"phase": "applying_replace", "target_sha": target, "pre_update_branch": "ouroboros"}))
-    monkeypatch.setattr(git_ops._update_source, "official_ref_has_constitution", lambda *_a, **_k: True)
-    monkeypatch.setattr(git_ops_reset, "_target_lacks_store", lambda _sha: False)
 
     assert git_ops.safe_restart(reason="owner_restart") == (True, "OK: ouroboros")
     assert scene.identity() == ("ouroboros", target) and not git_ops._read_update_intent()
@@ -522,7 +536,7 @@ def test_a_kept_checkout_drops_a_stale_stamped_identity_and_nothing_else(source_
     if keeper == "managed_checkout_disabled":
         monkeypatch.setenv("OUROBOROS_DISABLE_MANAGED_UPDATES", "1")
     if keeper == "managed_by_deployment":
-        monkeypatch.setattr(git_ops_reset, "body_replacement_refusal", lambda: "the administrator's program")
+        monkeypatch.setattr(git_ops_reset, "body_owner", lambda: "managed_by_deployment")
     receipt, watermarks = git_ops_reset._bootstrap_receipt_path(), git_ops.DRIVE_ROOT / "state" / "migrations.json"
     receipt.parent.mkdir(parents=True, exist_ok=True)
     receipt.write_text(json.dumps({"schema_version": 1, "head": scene.first}), encoding="utf-8")
@@ -685,12 +699,8 @@ def test_checkout_keeps_reader_only_on_the_proven_bootstrap_paths(monkeypatch, t
     target = head
     armed = shape in {"clean_armed", "dirty_armed"}
     if armed:
-        # This target includes the facts store, so an already-landed Replace
-        # follows the ordinary checkout rather than deferring a store switch.
-        store = repo / "ouroboros" / "store.py"
-        store.parent.mkdir()
-        store.write_bytes(b"# fixture facts store\n")
-        assert git(repo, "add", "--", "ouroboros/store.py").returncode == 0
+        # An already-landed Replace with every current reader can use the ordinary checkout.
+        _stage_current_readers(repo)
         assert git(repo, "commit", "-qm", "landed target").returncode == 0
         target = git(repo, "rev-parse", "HEAD").stdout.strip()
         update_merge.write_update_tx({

@@ -419,7 +419,6 @@ def test_a_periodic_pass_settlement_is_cleared_in_that_same_pass_and_only_once(t
     _emit_started(tmp_path, "run-5", "t-late")
     _stale_terminal_result(tmp_path, "t-late", delegated_runs_unreconciled=["run-5"])
     monkeypatch.setattr(server_mod, "DATA_DIR", tmp_path)
-    monkeypatch.setattr(server_mod, "_installed_skill_names", lambda: None)
     monkeypatch.setattr(terminal_projection, "reconcile_terminal_projections", lambda *_a: None)
     monkeypatch.setattr(claudexor_daemon, "get_owned_daemon", lambda: types.SimpleNamespace(
         clear_start_failure_latch=lambda *, cleared_by: False))

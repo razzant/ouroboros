@@ -146,14 +146,6 @@ def _diagnosis(header: str, remediation: str, body: str, max_output: int) -> str
     return prefix + _bounded(body, room)
 
 
-def _prepend_reading(message: str, lines: str, max_output: int) -> str:
-    """Keep the classifying first line and the assertion tail around the bound reading."""
-    header, sep, rest = message.partition("\n")
-    if not lines or len(header) + len(lines) + 1 > max_output:
-        return message
-    return _diagnosis(header, lines, rest if sep else "", max_output)
-
-
 _TIMEOUT_EXCERPT_HEADER = (
     "\nlast output before the kill (the hung test is usually the last one started):\n"
 )
@@ -231,7 +223,7 @@ def _crash_remediation(recorded: Optional[dict] = None) -> str:
         "Rerun the test it was running on its own and read that output before choosing a fix; name the host "
         "resource it cannot isolate (@pytest.mark.serial(\"<resource>\"): a fixed port, a daemon, a process-global "
         "its fixture cannot restore) only once it proves to share one, serial(\"exclusive\") only when it harms "
-        "or needs no live sibling; never a flake/retry."
+        "or needs no live sibling."
     )
 
 
@@ -291,23 +283,43 @@ def _classify_pass_result(
     return _diagnosis(f"⚠️ PRE_PUSH_TEST_ERROR: {head}", "", output, max_output)
 
 
-def _containment_failed(label: str, reap_error: str, max_output: int) -> str:
-    """The pass ran, but the scan says processes it spawned are still alive (or cannot tell): a live tree
-    outlives this whole run, so the pass verdict is not accepted, whatever it was."""
-    return _diagnosis(
-        "⚠️ PRE_PUSH_TEST_ERROR: PREFLIGHT_CONTAINMENT_FAILED (hard block): "
-        f"the {label} pass ran, but processes it spawned were still "
-        "alive afterwards (or could not be determined to be gone)",
-        "The container DETECTS leaked processes; it does not promise to kill "
-        "them, and a process it cannot inspect counts as leaked. The pass "
-        "verdict is not accepted, whatever it was, because a leaked tree "
-        "survives into the next pass and past teardown. Find the test that "
-        "spawns a real process, binds a real port, or daemonises a helper "
-        "and does not wait for it — make it clean up (an owned child it waits "
-        "for marks nothing; a shared host resource is named with "
-        "@pytest.mark.serial(\"<resource>\")); never a "
-        "flake/retry. Kill any pid named below before re-running; when the "
-        "report names none it states the reason instead — read that line, "
-        "since more than one cause leaves no pid to name.",
-        reap_error, max_output,
-    )
+_PROCESS_IDENTITY = "PIDs can be reused. Stop a process only if its start time and command line match this run."
+
+_LEAK_GUIDANCE = (
+    "The container DETECTS leaked processes; it does not promise to kill "
+    "them, and a process it cannot inspect counts as leaked. The pass "
+    "verdict is not accepted, whatever it was, because a leaked tree "
+    "survives into the next pass and past teardown. Find the test that "
+    "spawns a real process, binds a real port, or daemonises a helper "
+    "and does not wait for it — make it clean up (an owned child it waits "
+    "for marks nothing; a shared host resource is named with "
+    "@pytest.mark.serial(\"<resource>\")); never a "
+    f"flake/retry. Before re-running, stop whatever this run left alive. {_PROCESS_IDENTITY} "
+    "If the report names no process, read the reason it gives instead."
+)
+
+
+def lane_block(what: str, unproven: str, stop, max_output: int, *, leak: str = _LEAK_GUIDANCE, detail: str = "") -> tuple:
+    """``(cause, refusal)`` of a lane whose exit answers nothing, whatever it was; ``(None, None)`` for any other.
+
+    ``unproven``: the scan says processes it spawned are still alive (or cannot tell), and a live tree outlives this
+    whole run. ``stop`` (``process_overload.OverloadStop``): the memory watch ended the lane, which blames no test, and
+    what helps stands in the first line. Where both are so, both are said."""
+    if not stop:
+        if not unproven:
+            return None, None
+        return "containment", _diagnosis(
+            f"⚠️ PRE_PUSH_TEST_ERROR: PREFLIGHT_CONTAINMENT_FAILED (hard block): {what} ran, but processes it spawned "
+            "were still alive afterwards (or could not be determined to be gone)", leak, unproven, max_output)
+    held, free, admitted = (f"{size / 1024**3:.1f} GiB" for size in (stop.tree_bytes, stop.available_bytes, stop.floor_bytes))
+    pressure = "low memory" if stop.available_bytes < stop.reserve_bytes else "critical pressure"
+    teardown = " PREFLIGHT_CONTAINMENT_FAILED: exit unconfirmed." if unproven else ""
+    advice = f"Confirm exit before running again. {_PROCESS_IDENTITY} " if unproven else ""
+    # The managed review preview has 300 characters including the commit gate's own prefix.
+    return "memory_stop", _diagnosis(
+        f"⚠️ PRE_PUSH_TEST_ERROR: PREFLIGHT_MEMORY_STOP: {what}, {held} RSS, {free} free, {pressure}.{teardown} "
+        "Free memory or reduce OUROBOROS_PREFLIGHT_TEST_WORKERS.",
+        f"{advice}The run exceeded its {admitted} allowance while the computer was short of memory. "
+        "The watch cannot tell which change or test, if any, caused this. This run provides no proof. "
+        "The sample below identifies the largest process at the time of the stop.",
+        "\n".join(filter(None, (str(stop), unproven, detail))), max_output)

@@ -139,7 +139,7 @@ def test_only_affirmative_answer_evidence_survives_the_compact_projection():
 @pytest.mark.parametrize("change,label", [
     ({}, "Done with warnings"),
     ({"result": ""}, "Failed"),
-    ({"status": "failed", "outcome_axes": {"objective": {"status": "fail", "source": "acceptance"}}}, "Failed"),
+    ({"status": "failed", "outcome_axes": {"objective": {"status": "fail", "source": "task_acceptance_review"}}}, "Failed"),
 ])
 def test_stamp_sources_keep_raw_objective_while_compact_history_interprets_it(tmp_path, monkeypatch, change, label,
                                                                              healthy_main):

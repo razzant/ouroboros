@@ -68,7 +68,8 @@ def test_two_native_turns_are_independently_addressable_and_drainable(monkeypatc
     workers.close_repo_writer_admission("test-update")
     try:
         workers.handle_chat_direct(3, "must wait for update")
-        assert set(lane_rows(workers)) == ids, "the closed gate admits no third turn"
+        assert set(lane_rows(workers)) == ids, "the closed gate starts no third turn"
+        assert [task["text"] for task in workers.PENDING] == ["must wait for update"]
     finally:
         workers.open_repo_writer_admission()
     # Each carrier runs exactly its own turn.

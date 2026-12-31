@@ -1,6 +1,11 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { CAUSES, EMPTY_LIST, KEPT_REASONS, MANUAL_ROWS, OUTDATES_PLAN, acceptPage, confirmCopy, doneSentences, doorOffered, freeSum, goLabel, holdsPhrase, manualConfirmCopy, manualFacts, manualKnown, manualOf, namesPending, notStarted, resultSentences, savedGroups, sumComplete, trayHtml, trayState } from '../modules/storage_free.js';
+import { CAUSES, EMPTY_LIST, KEPT_REASONS, MANUAL_ROWS, OUTDATES_PLAN, acceptPage, confirmCopy, doneSentences, doorOffered, freeSum, goLabel, manualConfirmCopy, manualFacts, manualKnown, manualOf, namesPending, notStarted, resultSentences, savedGroups, sumComplete, trayHtml, trayState } from '../modules/storage_free.js';
+import { whenLabel } from '../modules/storage_format.js';
+import { holdsPhrase } from '../modules/storage_removers.js';
+
+import { renderConfirmDialogDetails } from '../modules/confirm_dialog.js';
+import { overlayPage } from './helpers/overlay_page.js';
 
 // Text is escaped through document.createElement, as a browser's innerHTML does.
 globalThis.document = globalThis.document || {
@@ -552,7 +557,7 @@ const CONTRACT_CAUSES = ['child_result_unadopted', 'adoption_deferred', 'child_r
     'task_result_unreadable', 'unread_mailbox_unreadable', 'record_unreadable', 'review_state_unreadable', 'marker_unreadable',
     'capture_unproven', 'capture_incomplete', 'retained_process_environment', 'undeclared_environment', 'producer_retained',
     'changed', 'nothing_unsaved', 'nested_repository', 'commits_unprotected', 'unproven_excluded_inputs', 'owner_keep',
-    'generation_closed', 'in_use', 'run_open', 'seat_open', 'seat_busy', 'custody_unreadable', 'capture_failed', 'removal_failed',
+    'generation_closed', 'in_use', 'run_open', 'run_fate_unknown', 'seat_open', 'seat_busy', 'custody_unreadable', 'capture_failed', 'removal_failed',
     'younger_than_retention', 'no_call_records', 'source_recovery_pending', 'closed_set_unrecorded', 'prior_workers_unconfirmed',
     'closed_set_changed', 'child_container_changed', 'child_artifact_store_unsafe', 'child_artifact_store_unreadable',
     'owner_receipt_owed',
@@ -571,6 +576,13 @@ test('every exact cause reads its own words from the one map, the same in the Fr
     const tray = resultSentences(free('done', { run: run({ kept: [{ reason: 'in_use', count: 1, causes: [{ cause: 'some_new_hold', count: 1 }] }] }) })).rest.join(' ');
     assert.match(tray, /1 was kept: 1 still in use \(some_new_hold\)\./);
     assert.equal(holdsPhrase({ holds: [{ class: 'some_new_hold', count: 1 }] }, NOW), 'holding 1: 1 some new hold');
+});
+
+test('a hold only its owner can end is said with its own age, not only the line’s earliest date', () => {
+    const holds = [{ class: 'run_fate_unknown', count: 76, since: '2026-10-27T09:00:00Z' }, { class: 'run_open', count: 9, since: '2026-10-01T09:00:00Z' }];
+    const said = holdsPhrase({ holds, held_since: holds[1].since }, NOW);
+    assert.ok(said.includes(`76 ${CAUSES.run_fate_unknown} (the oldest from ${whenLabel(holds[0].since, NOW)})`), said);
+    assert.ok(said.endsWith(`9 ${CAUSES.run_open}`), said);
 });
 
 test('a saved state the queue holds is said true whether a work may load it or the queue could not be read', () => {
@@ -804,7 +816,7 @@ test('the dialog says the whole copy goes with what is not verified saved in it,
     assert.equal(dialog.confirmLabel, 'Discard 3 copies');
     assert.deepEqual(dialog.details.rows, [
         { label: 'Task a', value: '2.0 GB · 3 files not verified saved' }, { label: 'Task b', value: '2.0 GB · 61 files not verified saved' },
-        { label: 'Task c', value: 'size unknown · no file unsaved' }]);
+        { label: 'Task c', value: 'size unknown · no file unsaved' }].map((row) => ({ ...row, authored: true })));
     const single = manualConfirmCopy(byHand([copy('a', { manual: unsaved({ not_proven_saved_count: 0, not_proven_saved_bytes: 0, not_proven_saved: [], keeps_commits: true }) })]).manual, new Set(['a']));
     assert.equal(single.body, 'This deletes 1 copy whole. No file in them is unsaved. Task results, history and commits on a branch that stays are kept.');
     assert.equal(single.confirmLabel, 'Discard 1 copy');
@@ -873,7 +885,7 @@ test('marked session scratch reads as scratch its run kept, never as a copy; cop
     const dialog = manualConfirmCopy(byHand([marked('s')]).manual, new Set(['s']));
     assert.equal(dialog.title, 'Discard the marked scratch?');
     assert.equal(dialog.body, 'This deletes 1 scratch folder its run marked to keep, and the evidence in it. Task results and history are kept.');
-    assert.deepEqual(dialog.details.rows, [{ label: 'Task s', value: `5.0 MB · marked to keep: ${MARKER}` }]);
+    assert.deepEqual(dialog.details.rows, [{ label: 'Task s', authored: true, value: `5.0 MB · marked to keep: ${MARKER}` }]);
     assert.equal(dialog.confirmLabel, 'Discard 1 scratch folder');
     // Both kinds at once: each says its own words, and the door and the dialog name both.
     const mixed = pool({ manual: { count: 3, bytes: 4e9, bytes_complete: true, retained: 1 }, excluded: [{ reason: 'capture_unproven', count: 2, manual_count: 2 }] });
@@ -967,7 +979,7 @@ test('the leftover environments\' group says it also deletes the ordinary list\'
     assert.match(trayHtml(ready, flow), /Leftover environments and test-run records[\s\S]*It also deletes 1 temporary environment of the ordinary list, chosen there or not\./);
     const dialog = confirmCopy(ready, flow.checked, flow.pool.items);
     assert.match(dialog.body, /It also deletes 1 temporary environment of the ordinary list, chosen there or not\.$/);
-    assert.deepEqual(dialog.details.rows.at(-1), { label: 'Port the header', value: 'Temporary environment of the ordinary list · /copies/dlg_env1.env' });
+    assert.deepEqual(dialog.details.rows.at(-1), { label: 'Port the header', authored: true, value: 'Temporary environment of the ordinary list · /copies/dlg_env1.env' });
     assert.equal(dialog.details.rows.length, 2, 'the work folder of the pool is not named');
     const unread = confirmCopy(ready, flow.checked);
     assert.match(unread.body, /It also deletes 1 temporary environment/, 'the count stands without the list read');
@@ -1012,4 +1024,18 @@ test('Free for the leftover environments waits for the ordinary list it overlaps
     assert.doesNotMatch(trayHtml(ready, { ...read(), saved: true, checked: new Set(['service_folders']) }), /Reading the list…|to name the temporary|cannot be named yet/, 'read whole: Free stands');
     assert.equal(namesPending(ready, late({ loading: true })), true);
     assert.equal(namesPending(free('ready', { groups: [leftover], pool: pool({ kinds: { work_folder: 1 } }) }), late({ loading: true })), false, 'nothing overlaps: nothing to wait for');
+});
+
+test('the questions before a removal never hand a task\'s name, a path or a finished sentence to the translator, and ask for their templates', (t) => {
+    const page = overlayPage(t);
+    const env = entry('env1', { group: 'service_folders', kind: 'environment', name: 'Quill: port the header', path: '/copies/quill.env' });
+    const ready = free('ready', { groups: [group('service_folders', { count: 4, bytes: 3 * GB })], pool: pool({ count: 1, kinds: { environment: 1 } }) });
+    const dialogs = [manualConfirmCopy(byHand([copy('a', { name: 'Settings' }), copy('b', { name: 'Quill banner' })]).manual, new Set(['a', 'b'])),
+        confirmCopy(ready, new Set(['service_folders']), [env])];
+    for (const dialog of dialogs) assert.equal(dialog.composed, true, 'its body, labels and button are said here (confirm_dialog.js keeps the overlay off them)');
+    const root = page.draw(dialogs.map((dialog) => renderConfirmDialogDetails(dialog.details, dialog.composed)).join(''));
+    assert.equal(root.querySelector('dt').textContent, 'Settings', 'a task may be called Settings');
+    const asked = page.asked();
+    assert.deepEqual(asked.filter((key) => /quill/i.test(key)), []);
+    for (const words of ['{count} copies', 'Discard {copies}', '{files} not verified saved', 'Temporary environment of the ordinary list']) assert.ok(asked.includes(words), words);
 });

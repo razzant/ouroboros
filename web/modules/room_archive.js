@@ -13,6 +13,7 @@ import { fmt, tr } from './i18n.js';
 import { bindScrollFade } from './scroll_fade.js';
 import { SHELL_ICONS } from './page_icons.js';
 import { bindDialogFocus } from './ui_interactions.js';
+import { bindDialogLayer } from './layers.js';
 import { formatMsgTime } from './utils.js';
 
 /** Whether a refused read is Main's refusal for the Project registry: the archive is what it offers. */
@@ -228,11 +229,12 @@ export function openRoomArchive({ doc = globalThis.document, read = apiClient.ch
         }
     }
 
-    let disposeFocus = null;
+    let disposeFocus = null, disposeLayer = null;
     const disposeFade = bindScrollFade(body);
     function close({ restoreFocus = true } = {}) {
         if (closed) return;
         closed = true;
+        disposeLayer?.();
         state.controller?.abort();
         // Native close may restore the old opener by itself. Navigation removes the dialog instead.
         if (restoreFocus && dialog.open && typeof dialog.close === 'function') dialog.close();
@@ -261,6 +263,7 @@ export function openRoomArchive({ doc = globalThis.document, read = apiClient.ch
     doc.body.appendChild(dialog);
     if (typeof dialog.showModal === 'function') dialog.showModal(); else dialog.setAttribute('open', '');
     disposeFocus = bindDialogFocus(dialog, { initialFocus: body, returnFocus, preventScroll: true, onEscape: close });
+    disposeLayer = bindDialogLayer(dialog, close);
     reconcileRooms([{ room: 'main', name: 'Main' }]);
     void load();
     return { close, get closed() { return closed; }, dialog };

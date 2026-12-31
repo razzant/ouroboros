@@ -12,6 +12,7 @@ import pytest
 import supervisor.git_ops as git_ops
 import supervisor.update_merge as update_merge
 from ouroboros.dialogue_store import THREAD_FORMAT
+from tests._file_tools import repo_write
 
 
 def _git(repo, *args):
@@ -65,7 +66,7 @@ def _authority_metadata(tx):
 
 
 def _conflict_repo(tmp_path, monkeypatch):
-    """A repo where the official target and a local uncommitted edit collide on a.txt."""
+    """A legacy assisted transaction could merge the dirty snapshot instead of stashing it."""
     repo, head = _init_repo(tmp_path)
     _git(repo, "checkout", "-q", "-b", "remote-sim")
     (repo / "a.txt").write_text("remote change\n")
@@ -80,7 +81,8 @@ def _conflict_repo(tmp_path, monkeypatch):
 
 def test_materialize_sets_merge_head_and_markers(tmp_path, monkeypatch):
     repo, head, plan = _conflict_repo(tmp_path, monkeypatch)
-    assert plan["kind"] == "conflicting", plan
+    # Today's plan fast-forwards after stashing. A legacy resolver must still handle the old snapshot.
+    assert plan["kind"] == "clean" and plan["local_snapshot"] != plan["base_sha"], plan
     ok, msg, _m0 = update_merge.materialize_assisted_merge_live(
         head, plan["local_snapshot"], plan["target_sha"], plan["base_sha"]
     )
@@ -181,13 +183,16 @@ def test_materialize_projects_version_to_target_and_pins_m0(tmp_path, monkeypatc
         assert update_merge._merge_head_sha() == plan["target_sha"]
         if path.endswith("unreadable"):
             assert result["reason"] == "unknown_assisted_state" and not enqueued
-            assert update_merge.read_update_tx() == {**before, "assisted_recovery_hold": "git_unverified"}
+            held = update_merge.read_update_tx()
+            assert held.pop("resolution_tree")  # what this start saw of the merge is kept, though it is not counted
+            assert held == {**before, "assisted_recovery_hold": "git_unverified"}
             assert _git(repo, "show", ":VERSION").stdout == "2.0.0\n"
             assert not _supervisor_events(tmp_path, "managed_update_rescue_captured")
             assert not update_merge.authorized_assisted_task("resolver", _authority_metadata(before))
             result = update_merge.finalize_managed_update_on_boot()
             assert "assisted_recovery_hold" not in update_merge.read_update_tx()
-        assert result["resumed"] and result["resolution_attempts"] == 2
+        # The held start projected VERSION itself, so the next one finds the merge further along and is the first again.
+        assert result["resumed"] and result["resolution_attempts"] == (1 if path.endswith("unreadable") else 2)
         saved = update_merge.read_update_tx()
         assert saved["conflict_paths"] == enqueued[0]["conflict_paths"] == []
         m0 = saved["m0_tree"]
@@ -549,16 +554,22 @@ def test_marker_guarded_restore_replay_does_not_wipe_restored_work(tmp_path, mon
 
 
 def test_carrier_guidance_reaches_the_resolver_objective():
-    from supervisor.update_merge_policy import assisted_objective
+    """Keeping both histories can break P9 even when each side fits on its own."""
+    from ouroboros.tools.release_sync import carrier_spans_for, check_history_limit, substitute_carrier_spans
+    from supervisor.update_merge_policy import assisted_objective, carrier_guidance
+
+    history = next(span for span in carrier_spans_for("README.md") if span.carrier_id == "readme_history")
+    official = "".join(f"| 1.0.{i} | Official release |\n" for i in range(5, 0, -1))
+    local = "| 1.0.6 | Local release |\n"
+    assert check_history_limit(local + official)
+    merged, error = substitute_carrier_spans("Local intro\n" + local, (history,), official)
+    assert not error and merged == "Local intro\n" + official
+    assert not check_history_limit(merged)
 
     tx = {"target_sha": "t" * 40, "conflict_paths": ["README.md", "ouroboros/loop.py"]}
-    objective = assisted_objective(tx)
-    assert "Version carriers" in objective
-    assert "never delete this fork's local history rows" in objective
-    # No carrier in the conflict set -> no carrier lecture.
-    assert "Version carriers" not in assisted_objective(
-        {"target_sha": "t" * 40, "conflict_paths": ["ouroboros/loop.py"]}
-    )
+    guidance = carrier_guidance(tx["conflict_paths"]).strip()
+    assert guidance and guidance in assisted_objective(tx)
+    assert guidance not in assisted_objective({**tx, "conflict_paths": ["ouroboros/loop.py"]})
 
 
 def test_assisted_head_state_in_progress_then_committed(tmp_path, monkeypatch):
@@ -615,7 +626,6 @@ def test_managed_update_tool_gate_fails_closed_when_state_is_unavailable(monkeyp
 
 
 def test_authorized_resolver_can_edit_any_conflicting_official_file(tmp_path, monkeypatch):
-    from ouroboros.tools import git as git_tool
     from ouroboros.tools.registry import ToolContext
 
     repo, head = _init_repo(tmp_path)
@@ -627,7 +637,7 @@ def test_authorized_resolver_can_edit_any_conflicting_official_file(tmp_path, mo
     }
     metadata = _authority_metadata(tx_data)
     update_merge.write_update_tx(tx_data)
-    monkeypatch.setattr(git_tool, "_current_runtime_mode", lambda: "advanced")
+    monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "advanced")
 
     authorized = ToolContext(
         repo_dir=repo,
@@ -641,8 +651,8 @@ def test_authorized_resolver_can_edit_any_conflicting_official_file(tmp_path, mo
         task_id="unrelated-task",
     )
 
-    result = git_tool._repo_write(authorized, path="BIBLE.md", content="reconciled\n")
-    blocked = git_tool._repo_write(other, path="BIBLE.md", content="unrelated\n")
+    result = repo_write(authorized, path="BIBLE.md", content="reconciled\n")
+    blocked = repo_write(other, path="BIBLE.md", content="unrelated\n")
 
     assert "Written 1 file" in result
     assert (repo / "BIBLE.md").read_text(encoding="utf-8") == "reconciled\n"
@@ -717,7 +727,8 @@ def test_cancelled_resolver_task_done_keeps_event_authority(tmp_path, monkeypatc
     }
 
 
-def test_assisted_objective_is_truthful_for_any_conflict_free_reviewed_merge():
+def test_assisted_objective_never_calls_a_merge_clean_because_nothing_is_unmerged():
+    """No path is unmerged after a mechanical resolution, and after an interrupted attempt that staged its own."""
     from supervisor.update_merge_policy import assisted_objective
 
     objective = assisted_objective({
@@ -725,8 +736,8 @@ def test_assisted_objective_is_truthful_for_any_conflict_free_reviewed_merge():
         "conflict_paths": [],
     })
 
-    assert "merge itself is clean" in objective
-    assert "combines local and official history" in objective
+    assert "clean" not in objective
+    assert f'base="{"b" * 40}"' in objective  # the whole result is compared with the official version all the same
     assert "conflicts are marked" not in objective
     assert "see `git status` for unmerged paths" not in objective
     # No prior rescue on the tx → the objective must not invent one.
@@ -1750,6 +1761,42 @@ def test_boot_cap_rollback_rescues_before_reset(tmp_path, monkeypatch):
     assert rolled[-1]["reason"] == "assisted_resolution_expired"
 
 
+def test_boot_counts_only_the_starts_that_brought_a_merge_nothing(tmp_path, monkeypatch):
+    """My human closes the app every evening while I merge an update with their own changes. A start that finds the merge
+    further along, or waiting for money, is the first again; the fourth start used to roll it back, paid work and all.
+    A merge that stands still is still given up after three."""
+    from supervisor import workers
+
+    repo, _head, plan, _tx = _materialized_conflict_tx(tmp_path, monkeypatch)
+    monkeypatch.setattr(update_merge, "enqueue_assisted_resolution_task", lambda current: "resolver")
+    _stub_worker_gates(monkeypatch)
+
+    def starts(times):
+        return [update_merge.finalize_managed_update_on_boot().get("resolution_attempts") for _ in range(times)]
+
+    for evening in range(4):
+        (repo / "a.txt").write_text(f"resolved as far as step {evening}\n", encoding="utf-8")
+        assert starts(1) == [1]
+    assert starts(2) == [2, 3]
+    for pause in ({"status": "paused_before_dispatch", "continuation": "working"}, {"reason": "budget", "checkpoint": {"pause_id": "p"}}):
+        with monkeypatch.context() as money:  # both rows the queue keeps for it: refused before its first call, stopped in mid-work
+            money.setattr(workers, "PENDING", [{"id": "resolver", "_budget_pause": pause}, {"id": "another"}])
+            assert starts(1) == [1]
+    with monkeypatch.context() as own:  # my human's own Pause rides the same marker, and is no wait for money
+        own.setattr(workers, "PENDING", [{"id": "resolver", "_budget_pause": {"reason": "owner", "checkpoint": {"pause_id": "p"}}}])
+        assert starts(2) == [2, 3]
+    (repo / "a.txt").write_text("resolved further, then paused by my human\n", encoding="utf-8")
+    with monkeypatch.context() as paused:  # a start under a Pause is not counted, and keeps what it saw of the progress
+        paused.setattr(update_merge, "assisted_owner_control", lambda *_args: "pause")
+        assert starts(1) == [None]
+    assert starts(3) == [1, 2, 3]
+    with monkeypatch.context() as unread:  # a full disk: the state of the merge could not be taken, so nothing is given up
+        unread.setattr(update_merge, "worktree_snapshot_tree", lambda *_args: ("", "No space left on device"))
+        assert starts(1) == [3]
+    assert update_merge.finalize_managed_update_on_boot()["rolled_back"] is True
+    assert _git(repo, "rev-parse", "HEAD").stdout.strip() == plan["base_sha"]
+
+
 def test_boot_keeps_an_assisted_merge_resolved_to_ours(tmp_path, monkeypatch):
     repo, _head, plan, tx = _materialized_conflict_tx(tmp_path, monkeypatch)
     (repo / "a.txt").write_text(_git(repo, "show", "HEAD:a.txt").stdout, encoding="utf-8")
@@ -1826,17 +1873,16 @@ def test_boot_does_not_spend_or_discard_an_assisted_resolution_on_unknown_git(tm
         resolver = {"id": "resolver", "chat_id": 1, "metadata": _authority_metadata(tx)}
         assert not workers.repo_writer_task_allowed(resolver)
         assert budget_resume._restart_or_update_refusal(
-            SimpleNamespace(DRIVE_ROOT=git_ops.DRIVE_ROOT, send_with_budget=lambda *_a, **_kw: None),
-            resolver, git_ops.DRIVE_ROOT, "resolver")["error"] == "update_in_progress"
+            SimpleNamespace(DRIVE_ROOT=git_ops.DRIVE_ROOT), resolver)["error"] == "update_in_progress"
         assert not update_merge.abort_orphaned_assisted_tx("resolver", resolver["metadata"])["acted"]
         assert update_merge.managed_assisted_tx_for("resolver", resolver["metadata"])[1]
         assert all(path.read_bytes() == content for path, content in before.items())
         # A marker from another installation can be out of scope; that does not release its old resolver.
         door = SimpleNamespace(DRIVE_ROOT=git_ops.DRIVE_ROOT, repo_writer_admission_closed=lambda: "",
                                repo_writer_task_allowed=lambda task: "managed_update" not in task.get("metadata", {}))
-        assert budget_resume._restart_or_update_refusal(door, resolver, git_ops.DRIVE_ROOT, "resolver")["error"] == (
+        assert budget_resume._restart_or_update_refusal(door, resolver)["error"] == (
             "selection_authority_unavailable")
-        assert budget_resume._restart_or_update_refusal(door, {"id": "ordinary"}, git_ops.DRIVE_ROOT, "ordinary") is None
+        assert budget_resume._restart_or_update_refusal(door, {"id": "ordinary"}) is None
 
 
 def test_rollback_on_clean_tree_creates_no_rescue(tmp_path, monkeypatch):
@@ -1972,12 +2018,20 @@ def test_boot_rematerialize_rescues_dirty_work_and_points_resolver_at_it(tmp_pat
     it must not lose the pointer), and the resumed resolver's objective points at it.
     A further boot keeps that pointer, because `materialize_assisted_merge_live` sets
     MERGE_HEAD and dirties the tree WITHOUT replaying the rescued edits — dropping the
-    pointer on those two signals would lose the rescue nobody has read yet."""
+    pointer on those two signals would lose the rescue nobody has read yet.
+    Both boots repeat the comparison of the histories that the start saved, and make none."""
     import supervisor.queue as queue
     import supervisor.workers as workers
     from ouroboros.task_results import write_task_result
+    from supervisor.update_merge_policy import duplicate_commit_leads
 
-    repo, head, plan, _tx = _materialized_conflict_tx(tmp_path, monkeypatch)
+    repo, head, plan, tx = _materialized_conflict_tx(tmp_path, monkeypatch)
+    tx["duplicate_local_commits"] = {
+        "scan": "partial", "matches": [{"sha": plan["base_sha"], "subject": "local a", "kind": "patch"}]}
+    update_merge.write_update_tx(tx)
+    leads = duplicate_commit_leads(tx)
+    monkeypatch.setattr(update_merge, "detect_duplicate_local_commits",
+                        lambda *_a: pytest.fail("a resumed resolver reads the saved comparison"))
     # The interrupted resolver's readable result: the managed resume of the same id.
     write_task_result(git_ops.DRIVE_ROOT, "resolver", "interrupted", admitted_dispatch="possible")
     (repo / "a.txt").write_text("half-finished resolution\n")
@@ -2017,7 +2071,7 @@ def test_boot_rematerialize_rescues_dirty_work_and_points_resolver_at_it(tmp_pat
     assert meta["reason"] == "managed_update_rescue:assisted_rematerialize"  # not rollback:*
     assert captured, "the resumed resolver task must be enqueued"
     assert str(rescue_dirs[0]) in captured[0]["text"]
-    assert "do not run git commands" in captured[0]["text"]
+    assert plan["base_sha"][:12] in leads and leads in captured[0]["text"]
     # Second boot with the merge state intact (has_progress=True). "MERGE_HEAD +
     # dirty" is exactly what the materialize above just produced, and materialize
     # never re-applies the rescued edits — so this state is NOT evidence that the
@@ -2026,7 +2080,7 @@ def test_boot_rematerialize_rescues_dirty_work_and_points_resolver_at_it(tmp_pat
     assert result2.get("resumed") is True, result2
     assert update_merge.read_update_tx()["progress_rescue"]["path"] == str(rescue_dirs[0])
     assert str(rescue_dirs[0]) in captured[-1]["text"]
-    assert "was rescued to" in captured[-1]["text"]
+    assert "was rescued to" in captured[-1]["text"] and leads in captured[-1]["text"]
 
 
 @pytest.mark.parametrize("post_read_outage", [False, True])

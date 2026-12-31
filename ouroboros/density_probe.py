@@ -29,6 +29,7 @@ def cold_start_density_probe(
     task_id: str,
     call_type: str,
     model_role: str = "", model_account_override: Optional[str] = None,
+    processing_preference: str | None = None, processing_connection: tuple[str, str] | None = None,
     tokenizer: Optional[str] = None, use_local: Optional[bool] = None, evidence_root: Any = None,
 ) -> str:
     """The cold-start density rung for the commit triad packet.
@@ -85,6 +86,7 @@ def cold_start_density_probe(
                 ],
                 model=model,
                 model_role=model_role, model_account_override=model_account_override,
+                processing_preference=processing_preference, processing_connection=processing_connection,
                 use_local=bool(use_local),
                 tools=None,
                 reasoning_effort=DENSITY_PROBE_EFFORT,

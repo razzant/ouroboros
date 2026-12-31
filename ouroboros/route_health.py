@@ -62,6 +62,72 @@ _KEY_AUTH_CODES = frozenset({"invalid_api_key", "authentication_error"})
 _OPENROUTER_KEY_LIMIT = "openrouter_key_limit"
 
 
+def openrouter_key_limit(provider: str, status: Any, error: Any) -> bool:
+    """Only the router's own error names the key, never an upstream, a previous attempt or scope alone."""
+    # OpenRouter documents a pre-routing 403 (Errors and Debugging, Budget errors).
+    # On 2026-12-25 we also observed its structured error.metadata.limit_source on a 402.
+    meta = error.get("metadata") if isinstance(error, dict) else None
+    return (provider == "openrouter" and type(status) is int and status in (402, 403)
+            and isinstance(meta, dict) and meta.get("limit_source") == _OPENROUTER_KEY_LIMIT)
+
+
+def _payer(attempt_id, binding):
+    """Compare this send's price binding without publishing a key fingerprint or linking different attempts."""
+    from ouroboros.utils import sha256_text
+
+    if not (attempt_id and isinstance(binding, dict) and binding.get("endpoint") and binding.get("credential_sha256")):
+        return ""
+    return sha256_text(f"{attempt_id}:{binding['endpoint']}:{binding['credential_sha256']}")
+
+
+def refused_key_stamp(request, attempt_id, status, exc, payload) -> str:
+    """Keep the veto even when prior work leaves the bill open or the stream's words must stay private."""
+    from ouroboros._usage_response import provider_body_error, provider_failure_payload
+
+    if request.provider != "openrouter" or not request.provider_receipt_binding:
+        return ""
+    if exc is None:
+        error = provider_body_error(payload)
+        status = error and error.get("code")
+    elif status in (402, 403):
+        receipt = getattr(exc, "stream_receipt", None) or {}
+        if (not isinstance(receipt, dict) or receipt.get("generation_conflict") or receipt.get("generation_binding_error")
+                or receipt.get("attempt_id") not in (None, "", attempt_id)):
+            return ""
+        body = provider_failure_payload(exc)
+        error = body.get("error", body) if isinstance(body, dict) else None  # SDK may unwrap it
+    else:
+        return ""
+    return _payer(attempt_id, request.provider_receipt_binding) if openrouter_key_limit(request.provider, status, error) else ""
+
+
+def same_refused_key(stamp, attempt_id, model, llm) -> bool:
+    """A connection edit can change only routing. Compare the actual endpoint and credential."""
+    from ouroboros.llm_attempt import ConnectionUnavailable
+    from ouroboros.llm_routing import resolve_target
+    from ouroboros.openrouter_cost import binding_for_target
+
+    if parse_model_route(model, use_local=False).kind != "openrouter":
+        return False
+    try:
+        target = resolve_target(model, api_key_override=getattr(llm, "_api_key_override", None))
+    except ConnectionUnavailable:
+        return False  # the ordinary missing-connection path owns this route
+    return bool(stamp and stamp == _payer(attempt_id, binding_for_target(target)))
+
+
+def refused_key_in_round(usage, round_idx, model, use_local, llm=None) -> dict:
+    """The unanswered round's refusal on this payer, across models, connection aliases and routing edits."""
+    from ouroboros.transport_custody import round_call_tail
+
+    for row in round_call_tail(usage, round_idx) if not use_local else ():
+        if row.get("usable_reply"):
+            break
+        if (stamp := row.get("refused_key")) and same_refused_key(stamp, row.get("physical_attempt_id"), model, llm):
+            return row
+    return {}
+
+
 def api_key_error_body(body: Any) -> bool:
     """Whether the returned JSON carries a terminal error envelope to read for key refusal, not its cause."""
     from ouroboros._usage_response import provider_body_error, responses_body
@@ -77,8 +143,11 @@ def provider_content_refusal(answer: Any, status: Optional[int]) -> bool:
         if not answer.direct_error(index):
             continue
         metadata = obj.value.get("metadata")
+        # OpenRouter types its own refusals of content, and its moderation answer names the input it flagged:
+        # https://openrouter.ai/docs/api/reference/errors-and-debugging (2026-12-24).
         if (any(code.lower() in _CONTENT_POLICY_CODES for code in obj.codes)
-                or (isinstance(metadata, dict) and metadata.get("error_type") == "content_policy_violation")
+                or isinstance(metadata, dict) and (metadata.get("error_type") in ("content_policy_violation", "refusal")
+                                                   or "flagged_input" in metadata)
                 or _PROVIDER_TOS_403 in obj.message.lower()):
             return True
     return False
@@ -100,18 +169,18 @@ def api_key_refusal_reason(status: Optional[int], codes: List[str], *, provider:
             or declared & (_CONTENT_POLICY_CODES | {"openrouter_in_flight_budget"})
             or provider_content_refusal(answer, status)):
         return ""
-    if provider == "openai-compatible" and status == 429 and kimi_kind == "quota_exhausted":
-        return API_KEY_BILLING  # the Kimi Code profile's own verdict, never a substring on an arbitrary key
+    if provider == "openai-compatible" and status == 429:
+        # The Code profile's own verdict outranks generic codes such as insufficient_quota.
+        if kimi_kind == "subscription_window_exhausted":
+            return ""
+        if kimi_kind == "quota_exhausted":
+            return API_KEY_BILLING
     if declared & {"rate_limit_exceeded", "rate_limit_error"}:
         return ""
     if status == 401 or (status in {None, 400, 403} and declared & _KEY_AUTH_CODES):
         return API_KEY_AUTH
-    if status == 403 and provider == "openrouter" and answer and answer.objects:
-        # OpenRouter Errors and Debugging, Budget errors (2026-12-14, docs only): a key's own limit is a
-        # pre-routing 403 under this exact error.metadata field. Workspace and guardrail limits are separate.
-        metadata = answer.objects[0].value.get("metadata")
-        if isinstance(metadata, dict) and metadata.get("limit_source") == _OPENROUTER_KEY_LIMIT:
-            return API_KEY_BILLING
+    if answer and answer.objects and openrouter_key_limit(provider, status, answer.objects[0].value):
+        return API_KEY_BILLING
     if qwencloud:  # its reference reads its own codes: `insufficient_quota` is its token rate, never money (qwencloud.py)
         if qwencloud_refusal(status, codes)[0] == "billing":
             return API_KEY_BILLING
@@ -122,40 +191,58 @@ def api_key_refusal_reason(status: Optional[int], codes: List[str], *, provider:
 
 
 class ApiKeyBodyRefusal(RuntimeError):
-    """A completed, empty reply with a typed key refusal; the full body already belongs to its attempt.
+    """A completed, empty reply with a typed access refusal; the full body already belongs to its attempt.
 
-    Its codes are read both ways a compatible key's answer can mean (``readings``: a generic key's, then a QwenCloud
-    profile row's); ``bind`` keeps the one its own send's target names, which that lane marks on its body error."""
+    The private capture names the profile. For legacy QwenCloud captures, ``bind`` can still read its lane's own
+    body-error stamp. A membership window can only be established by the capture itself."""
 
-    def __init__(self, capture, answer, readings):
+    def __init__(self, capture, answer, readings, kimi_refusal):
         from ouroboros.qwencloud import qwencloud_refusal
         from ouroboros.utils import sanitize_tool_result_for_log
 
         super().__init__(sanitize_tool_result_for_log(answer.innermost()[1] or "Provider refused API key access"))
         self.readings, self.reason = readings, readings[0]
-        # Keep only the recognized diagnostic. The compatible lane will bind its origin.
+        self.kimi_code_refusal = ((kimi_refusal[0], sanitize_tool_result_for_log(kimi_refusal[1]), str(self))
+                                  if kimi_refusal else None)
         self._profile_refusal = qwencloud_refusal(answer.status, answer.own_codes()) if readings[1] == API_KEY_BILLING else ("", "")
         self.profile_refusal = ("", "")
         self.physical_attempt_capture, self.status_code = capture, answer.status
         self.body = {"error": {"code": answer.status, "message": str(self)}}
 
     def bind(self, qwencloud: bool):
+        from ouroboros.qwencloud import KIND, PROFILE
+
+        capture = self.physical_attempt_capture
+        if capture.connection_profile is not None:
+            qwencloud = capture.provider == KIND and capture.connection_profile == PROFILE
         self.reason = self.readings[1 if qwencloud else 0]
         self.profile_refusal = self._profile_refusal if qwencloud else ("", "")
-        return self if self.reason else None
+        return self if self.reason or self.kimi_code_refusal else None
 
     @classmethod
     def from_received(cls, capture, payload):
+        from ouroboros import kimi_code
         from ouroboros._usage_response import provider_answer
         from ouroboros.transport_custody import returned_refusal_conflicts
 
         if not api_key_error_body(payload):
             return None
         answer = provider_answer(payload)
-        readings = tuple(api_key_refusal_reason(answer.status, answer.own_codes(), provider=capture.provider, qwencloud=profile, answer=answer)
+        kimi_refusal = kimi_code.returned_refusal(capture.provider, capture.connection_profile, answer)
+        readings = tuple(api_key_refusal_reason(answer.status, answer.own_codes(), provider=capture.provider,
+                         qwencloud=profile, answer=answer, kimi_kind=kimi_refusal[0] if kimi_refusal else "")
                          for profile in (False, True))
-        if any(readings) and answer.walk_complete and not returned_refusal_conflicts(capture, payload, answer.status):
-            return cls(capture, answer, readings)
+        if (kimi_refusal or any(readings)) and answer.walk_complete and not returned_refusal_conflicts(capture, payload, answer.status):
+            return cls(capture, answer, readings, kimi_refusal)
+
+
+def received_resource_wait_reason(error: Exception, *, model: str) -> str:
+    """The send observer can offer a returned subscription window or a key refusal to the wait owner."""
+    from ouroboros.failure_classification import confirmed_api_key_refusal, confirmed_subscription_refusal
+
+    if isinstance(error, ApiKeyBodyRefusal) and confirmed_subscription_refusal(error, model=model):
+        return "quota"
+    return confirmed_api_key_refusal(error, model=model, use_local=False)
 
 
 def _health_path(drive_root: Any) -> pathlib.Path:
@@ -193,10 +280,15 @@ def connection_revision_key(
     """
     if use_local:
         return ""
+    return connection_revision_for_id(api_connection_for_model(model, False),
+                                      dispatch_account=dispatch_account, connection_document=connection_document)
+
+
+def connection_revision_for_id(conn_id: str, *, dispatch_account: str, connection_document: str) -> str:
+    """Use the connection and document resolved for this send, even if the key has since changed."""
     account = str(dispatch_account or "").strip()
     if account:
         return account
-    conn_id = api_connection_for_model(str(model or ""), False)
     if not conn_id:
         return ""
     doc = str(connection_document or "").strip()
@@ -209,22 +301,14 @@ def live_connection_revision_key(model: str, *, use_local: bool = False) -> str:
     """Current non-secret revision identity for ``model`` from live settings/document state."""
     if use_local:
         return ""
-    account = ""
+    model = str(model or "")
     try:
-        account = live_connection_account(str(model or ""))
+        account = live_connection_account(model)
     except Exception:
         account = ""
-    doc = ""
-    if not account:
-        snap = settings_snapshot()
-        if snap:
-            doc = "document:" + ":".join(str(part) for part in snap[1:])
-    return connection_revision_key(
-        str(model or ""),
-        dispatch_account=account,
-        connection_document=doc,
-        use_local=False,
-    )
+    snap = None if account else settings_snapshot()
+    doc = "document:" + ":".join(map(str, snap[1:])) if snap else ""
+    return connection_revision_key(model, dispatch_account=account, connection_document=doc)
 
 
 def connection_display_for_route(
@@ -252,7 +336,7 @@ def connection_display_for_id(
     kind = str(provider or "").strip().lower()
     if kind not in PROVIDER_KINDS:
         return ""
-    conn = "" if str(connection or "").strip() in ("", "default") else str(connection).strip()
+    conn = _norm_connection(connection)
     try:
         if settings is not None:
             raw_rows = settings.get(CONNECTIONS_KEY)
@@ -308,7 +392,12 @@ def extract_provider_words(
     folded = " ".join(text.split()).strip()
     if not folded:
         return ""
-    return folded if len(folded) <= limit else folded[: max(1, limit - 1)].rstrip() + "…"
+    return _whole_words(folded, limit)
+
+
+def _whole_words(text: str, limit: int) -> str:
+    """``text`` within ``limit``, cut between words: these words are links on a card, and half an address leads elsewhere."""
+    return text if len(text) <= limit else text[: max(1, limit - 1)].rsplit(" ", 1)[0].rstrip() + "…"
 
 
 def extract_openrouter_attempts(
@@ -370,7 +459,7 @@ def _is_tos_or_content_refusal(exc: Any, words: str, code: str) -> bool:
         if _is_tos_rejection(exc):
             return True
     low = str(words or "").lower()
-    return _PROVIDER_TOS_403 in low or "content moderation" in low or "flagged by" in low
+    return _PROVIDER_TOS_403 in low or "content moderation" in low
 
 
 def is_connection_refusal_episode(
@@ -406,7 +495,8 @@ def is_connection_refusal_episode(
     if low_kind in ("subscription_window_exhausted", "context_overflow", "request_too_large",
                     "provider_transient", "transport_unavailable", "provider_outcome_unknown"):
         return False
-    if (all_codes & _CONTENT_POLICY_CODES) or _is_tos_or_content_refusal(exc, words, low_code or low_pcode):
+    if all_codes & _CONTENT_POLICY_CODES or status_code not in (401, 402) and _is_tos_or_content_refusal(
+            exc, words, low_code or low_pcode):  # a 401 or a 402 is about the key or its money whatever its words say
         return False
     if "connection_unavailable" in all_codes:
         return True
@@ -422,6 +512,16 @@ def is_connection_refusal_episode(
     if status_code in (400, 429) and billing_hit:
         return True
     return low_kind in ("auth_error", "quota_exhausted")
+
+
+def names_the_key(status: Any, code: str, error_kind: str = "", words: str = "") -> bool:
+    """Whether a refusal types a cause in the key, its money or the connection itself: a person's news once.
+
+    A bare 403 or 404 refuses one request (a banned model, no eligible endpoint, a filter), and its error class is
+    read off that status alone. Its episode is current state and clears on the next accepted call; a row stays."""
+    return (status not in (403, 404) or str(code or "").strip().lower() in (
+                _KEY_AUTH_CODES | API_KEY_WAIT_REASONS | BILLING_CREDIT_CODES | {_OPENROUTER_KEY_LIMIT})
+            or error_kind == "quota_exhausted" or ANTHROPIC_BYOK_LOW_CREDIT_PHRASE in str(words or "").lower())
 
 
 def _read_store(drive_root: Any, *, bypass_memo: bool = False) -> Dict[str, Any]:
@@ -637,7 +737,7 @@ def observe_attempt_outcome(
             return
         from ouroboros._usage_response import provider_answer, typed_values
         from ouroboros.failure_classification import raised_refusal_conflicts
-        from ouroboros.kimi_code import PROFILE as KIMI_PROFILE
+        from ouroboros import kimi_code
         from ouroboros.llm_stream import ProviderStreamError
         from ouroboros.qwencloud import KIND, PROFILE, qwencloud_refusal
         from ouroboros.transport_custody import http_response_on_chain, returned_refusal_conflicts, stream_refusal_pre_output
@@ -672,13 +772,15 @@ def observe_attempt_outcome(
         codes = typed_values(exc, answer) if exc is not None and not stream else answer.own_codes()
         qwencloud = provider == KIND and connection_profile == PROFILE
         vendor_kind, vendor_code = qwencloud_refusal(status, codes) if qwencloud else ("", "")
-        kimi_kind = (getattr(exc, "kimi_code_refusal", None) or ("",))[0] if connection_profile == KIMI_PROFILE else ""
+        kimi_refusal = (kimi_code.returned_refusal(provider, connection_profile, answer) if exc is None and api_key_error_body(body)
+                        else getattr(exc, "kimi_code_refusal", None) if connection_profile == kimi_code.PROFILE else None)
+        kimi_kind = kimi_refusal[0] if kimi_refusal else ""
         if vendor_kind == "rate" or kimi_kind in {"subscription_window_exhausted", "provider_transient"}:
             return
         reading = api_key_refusal_reason(None if unnumbered else status, codes, provider=provider, qwencloud=qwencloud,
                                          answer=answer, kimi_kind=kimi_kind)
         http = not stream and reading and http_response_on_chain(exc)
-        if http and raised_refusal_conflicts(exc, status, payload=body):
+        if http and raised_refusal_conflicts(exc, status, payload=body, provider=provider):
             return  # an actual received reply with contrary work must not open a key episode
         key_reason = reading if stream or http or (exc is None and api_key_error_body(body)) else ""
         kind = {API_KEY_AUTH: "auth_error", API_KEY_BILLING: "quota_exhausted"}.get(key_reason, "")
@@ -736,17 +838,18 @@ def is_org_fixed_connection(conn_id: str) -> bool:
 
 
 def announce_api_key_wait(waiter: Any, error: Exception, model: str, reason: str) -> None:
-    """Use the normal broken-capability outbox before holding a work for key recovery, about the refused key itself:
-    once its saved connection has another revision, the wait wakes on that edit and no notice names the old refusal."""
+    """Report the refused connection through the normal outbox before waiting; a new revision retires the notice."""
     from ouroboros.failure_classification import exception_status_code
     from ouroboros.llm_substitution import announce_api_connection_refusal
 
-    refused = refused_dispatch_account(error, model)
     capture = getattr(error, "physical_attempt_capture", None)
+    if getattr(capture, "refused_key", ""):  # the card can follow a new alias, the refusal cannot
+        model = capture.model
+    refused = refused_dispatch_account(error, model)
     status = error.status_code if isinstance(error, ApiKeyBodyRefusal) else (
         None if getattr(error, "stream_rejected", False) is True else exception_status_code(error))
     announce_api_connection_refusal(
-        waiter.canonical_root, model=model, task_id=waiter.task_id, task=waiter.task, event_queue=waiter.event_queue,
+        waiter.canonical_root, model=model, task_id=waiter.task_id, task=waiter.task, event_queue=waiter.event_queue, waits=True,
         failure={"ts": utc_now_iso(), "status_code": status, "provider_code": reason,
                  "physical_attempt_id": getattr(capture, "attempt_id", ""), "upstream": extract_openrouter_attempts(exc=error),
                  "failure_code": "auth_error" if reason == API_KEY_AUTH else "quota_exhausted",
@@ -859,7 +962,7 @@ def terminal_connection_refusal_fact(
         "connection_id": cid,
         "connection_display": connection_display_for_id(parsed.kind, parsed.connection) or cid,
         "status_code": status if isinstance(status, int) else None,
-        "words": " ".join(words.split()).strip()[:200],
+        "words": _whole_words(" ".join(words.split()), 200),
         "org_fixed": is_org_fixed_connection(cid),
     }
 

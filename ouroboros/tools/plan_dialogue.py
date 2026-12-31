@@ -1,48 +1,93 @@
-"""Bind full room evidence to the existing plan request and source-handle custody."""
+"""Fits the conversation of the room into a plan question for each reviewer's window, newest first.
+
+Bind full room evidence to the existing plan request and source-handle custody."""
 from __future__ import annotations
 
 import copy
 import json
 import logging
 import pathlib
+import re
+import sqlite3
 import subprocess
 from bisect import bisect_right
 from functools import cached_property
 from itertools import accumulate
 from typing import Any, Iterator, Mapping
 
-from ouroboros.dialogue_evidence import own_room_chat, read_room_source, task_room_record
+from ouroboros.dialogue_evidence import EvidenceRooms, WorkRoom, read_room_source, task_room_record, work_room
 from ouroboros.owner_words import owner_words_text
-from ouroboros.projects_registry import all_task_bindings, list_reserved_projects, RoomResolver
+from ouroboros.projects_registry import reserved_rooms, RoomResolver
+from ouroboros.store_bindings import one_read
 from ouroboros.task_results import load_plan_review_state
+from ouroboros.tool_access import canonical_data_root
 
 log = logging.getLogger(__name__)
 
 
-def related_rooms(ctx: Any, root: pathlib.Path, own_chat: int | None) -> list[dict]:
+def _project_maps(root: pathlib.Path) -> tuple[dict, dict]:
+    """Main's implicit mirrors need every reservation, including proof of first use on a miss."""
+    from ouroboros.room_membership import HistoryReservations
+    from ouroboros.store_bindings import history_index, room_address
+
+    def checked_rows():
+        for row in reserved_rooms(root):  # identities only, including closed rooms and legacy addresses
+            if not room_address(row["chat_id"]):
+                raise ValueError("Project chat is outside the dialogue store's address range")
+            yield row
+
+    # Lend the checked map to the chat and progress probes. An enclosing read may
+    # already hold a display map, which can have skipped a damaged reservation.
+    index = HistoryReservations(checked_rows())
+    held = history_index(root, lambda: index)
+    if held is not index and (len(held.by_chat) != len(index.by_chat) or any(
+            (held.room(chat) or {}).get("id") != row["id"] for chat, row in index.by_chat.items())):
+        raise ValueError("Project reservations do not match the history addresses")
+    return index.by_chat, index.by_id
+
+
+def related_rooms(ctx: Any, root: pathlib.Path, own_chat: int | None, *, project_maps=None,
+                  gaps: set | None = None) -> list[dict]:
     """Only Main and task-lineage rooms, using existing registry activity facts."""
-    task_id = str(getattr(ctx, "task_id", "") or "")
-    task = {**(task_room_record(root, task_id)), **(getattr(ctx, "task_metadata", {}) or {}), "task_id": task_id}
-    bindings, rooms = all_task_bindings(root), RoomResolver(root)
-    chats = {1} if own_chat != 1 else set()
-    for field in ("task_id", "parent_task_id", "root_task_id"):
-        tid = str(task.get(field) or "")
-        if tid:
-            source = task_room_record(root, tid)
-            chat = rooms(tid) or source.get("chat_id")
-            if chat is not None:
-                chats.add(int(chat))
+    from ouroboros.store import StoreError
+    from ouroboros.store_binding_rows import binding_address
     from ouroboros.task_results import resolve_task_lineage
-    lineage_root = resolve_task_lineage(task_id, metadata=task)["root_task_id"]
-    for bound_id, chat in bindings.items():
-        related = task_room_record(root, bound_id)
-        if related and resolve_task_lineage(bound_id, metadata=related)["root_task_id"] == lineage_root:
-            chats.add(int(chat))
-    projects = {int(p["chat_id"]): p for p in list_reserved_projects(root)}
+
+    task_id = str(getattr(ctx, "task_id", "") or "")
+    task = {**task_room_record(root, task_id, gaps=gaps), **(getattr(ctx, "task_metadata", {}) or {})}
+    lineage = resolve_task_lineage(task_id, metadata=task)
+    relatives = {lineage["parent_task_id"], lineage["root_task_id"]} - {"", task_id}
+    projects, reserved = project_maps if project_maps is not None else _project_maps(root)
+    # Even an unbound relative can inherit a binding whose held chat now names someone else's Project.
+    rooms = RoomResolver(root, strict=True, reserved=reserved)
+    chats = {1}
+    for tid in relatives:
+        try:
+            chat = rooms(tid, history=False) or task_room_record(root, tid, gaps=gaps).get("chat_id")
+            if chat is not None and (address := int(chat)) in projects:
+                chats.add(address)
+        except (StoreError, OSError, TypeError, ValueError, OverflowError, sqlite3.Error):
+            if gaps is None:
+                raise
+            gaps.add("address")
+    for tid, binding in rooms.bindings.items():
+        if tid == task_id or tid in relatives:
+            continue
+        project, held = binding_address(binding)
+        chat = reserved[project]["chat_id"] if project in reserved else None
+        if chat is not None and (chat == own_chat or chat in chats):
+            continue  # Another task cannot add a pointer to a room we already have.
+        if not held or chat is None:
+            # No usable address. Leave the search incomplete without opening the task or assuming kinship.
+            if gaps is None:
+                raise ValueError("Project binding is unavailable")
+            gaps.add("address")
+            continue
+        related = task_room_record(root, tid, gaps=gaps)
+        if related and resolve_task_lineage(tid, metadata=related)["root_task_id"] == lineage["root_task_id"]:
+            chats.add(chat)
     pointers = []
     for chat in sorted(chats - {own_chat}):
-        if chat != 1 and chat not in projects:
-            continue
         row = projects.get(chat, {})
         pointers.append({"locator": f"chat:{chat}", "label": row.get("name") or "Main",
                          "last_active_at": row.get("last_active_at"), "message_count": None,
@@ -83,7 +128,8 @@ def attach_own_dialogue(ctx: Any, root: pathlib.Path, manifest: dict,
         from ouroboros.tools.plan_review_artifacts import authority_wave
 
         exact = authority_wave(root, task_id, recorded)
-        previous = (exact.get("evidence_manifest_full") or {}).get("own_dialogue") or {}
+        saved = exact.get("evidence_manifest_full") or {}
+        previous = saved.get("own_dialogue") or {}
         if recorded.get("dialogue_source_ref"):
             ref = recorded["dialogue_source_ref"]
             raw = read_actor_source_bytes(root, task_id, ref)
@@ -91,24 +137,52 @@ def attach_own_dialogue(ctx: Any, root: pathlib.Path, manifest: dict,
             own = _source_view(root, task_id, source, ref)
         else:
             own = dict(previous)  # An explicit missing-room fact also replays exactly.
-        pointers = (exact.get("evidence_manifest_full") or {}).get("related_rooms") or []
-        words = (exact.get("evidence_manifest_full") or {}).get("owner_words") or ""
+        pointers = saved.get("related_rooms") or []
+        related_gap = saved.get("related_rooms_gap")
+        words = saved.get("owner_words") or ""
     else:
-        chat = own_room_chat(ctx, root)
-        source = (read_room_source(root, chat, task_id=task_id, mailbox_root=ctx.drive_root, with_rows=False)
-                  if chat is not None else None)
+        from ouroboros.tools.plan_evidence import SOURCE_READ_ERRORS
+
+        room = WorkRoom(None, None)
+        gaps = set()
+        # History shares reservations by path spelling. Use the same root as owner_words_text
+        # for every live room read. The plan and its saved sources stay under root.
+        data_root = canonical_data_root(ctx)
+        with one_read():
+            try:
+                room = work_room(ctx, data_root, strict=True)
+                project_maps = _project_maps(data_root)
+                if room.project:
+                    room = room._replace(history=EvidenceRooms(data_root))
+            except SOURCE_READ_ERRORS:
+                # Project words would reuse the rejected history map. A proven non-Project still gets Main's marks.
+                if room.project:
+                    room = WorkRoom(room.chat, None)
+                source = pointers = None
+            else:
+                try:
+                    source = (read_room_source(data_root, room.chat, task_id=task_id, mailbox_root=ctx.drive_root,
+                                               with_rows=False, projects=project_maps[0], resolver=room.history)
+                              if room.chat is not None else None)
+                except SOURCE_READ_ERRORS:
+                    source = None
+                try:
+                    pointers = related_rooms(ctx, data_root, room.chat, project_maps=project_maps, gaps=gaps)
+                except SOURCE_READ_ERRORS:
+                    pointers = None
+            words = owner_words_text(ctx, audience="plan", room=room)
+        related_gap = pointers is None or bool(gaps)
         if source is None:
-            own = {"chat_id": chat, "gap": "own_room_unavailable", "text": ""}
+            own = {"chat_id": room.chat, "gap": "own_room_unavailable", "text": ""}
         else:
             ref = store_actor_source_bytes(
-                root, task_id, category="context_checkpoints", source_id=f"plan-dialogue-{chat}",
+                root, task_id, category="context_checkpoints", source_id=f"plan-dialogue-{room.chat}",
                 data=source["text"].encode("utf-8"), extension="jsonl", loose=True,
             ) if persist else None
             own = _source_view(root, task_id, source, ref)
-        pointers = related_rooms(ctx, root, chat)
-        words = owner_words_text(ctx, audience="plan")
     return {**manifest, "author_request_fingerprint": author_fingerprint,
-            "own_dialogue": own, "related_rooms": pointers, **({"owner_words": words} if words else {})}
+            "own_dialogue": own, "related_rooms": pointers or [], **({"related_rooms_gap": related_gap} if related_gap else {}),
+            **({"owner_words": words} if words else {})}
 
 
 def _copy_gap(exc: BaseException, *, reading: bool = False) -> str:
@@ -133,7 +207,7 @@ def session_copies(root: pathlib.Path, task_id: str, manifest: dict, session_roo
     file: the room snapshot, and each retained exhibit when a read-only seat reads it there (a writable one gets them
     through its checking instructions, ``plan_packet.evidence_delivery``). Their stored bytes, verified against their
     refs, go once per distinct file in one placement (``review_session_preparation.plan_work_copy``) with a body plan's
-    ``books`` (``plan_packet.work_engine_books``); a copy is named by ``session_file`` and ``placed`` maps each book to
+    ``books`` (``plan_body_pack.BodyPack.books``); a copy is named by ``session_file`` and ``placed`` maps each book to
     its own. A source that cannot be read or placed carries ``session_gap`` instead (a book stays out of ``placed``),
     which the seat's reading names. Unmanaged, or with no session seat, ``(manifest, {})``. ``file`` stays this
     computer's address, which other readers name."""
@@ -199,8 +273,8 @@ def _recorded_masking(root: pathlib.Path, task_id: str, wave: dict, digest: str,
     return {"secrets_redacted": True} if recorded else {}
 
 
-def plan_chat_reader(root: pathlib.Path, task_id: str):
-    """Resolve snapshot-qualified chat ranges only through recorded task custody.
+def plan_chat_reader(root: pathlib.Path, task_id: str, *, ctx: Any = None):
+    """Read live chats on the work's data drive and snapshot-qualified ranges only from the plan's store.
 
     An earlier-schema wave's snapshot keeps the masking flag that wave recorded, or a named
     coverage gap when that wave record is unreadable. An ask's carrier records none, so a
@@ -214,7 +288,10 @@ def plan_chat_reader(root: pathlib.Path, task_id: str):
         except ValueError:
             return None
         if not sep:
-            return read_room_source(root, chat_id, with_rows=False)
+            data_root = canonical_data_root(ctx) if ctx is not None else pathlib.Path(root).resolve(strict=False)
+            with one_read():
+                projects, _ = _project_maps(data_root)
+                return read_room_source(data_root, chat_id, with_rows=False, projects=projects)
         from ouroboros import plan_record
 
         # The organ's asks carry the snapshot each council saw (``dialogue_ref``); an
@@ -290,7 +367,7 @@ def _offered(quiz: dict) -> list[dict]:
 
 def _addressed_choice(row: Mapping[str, Any]) -> str:
     """The exact row's chosen terms and comment, without a second read of the card or its files."""
-    from ouroboros.answer_facts import option_answer, pressed_index
+    from ouroboros.answer_facts import option_answer, pressed_index, quoted_part
     from ouroboros.quiz_input_facts import bound_late_answer
 
     if row.get("type") == "quiz_answer":
@@ -305,22 +382,124 @@ def _addressed_choice(row: Mapping[str, Any]) -> str:
     if (index is None or quiz.get("state") != "answered" or quiz.get("secret_outcome")
             or not isinstance(options := quiz.get("options"), list) or not 0 <= index < len(options)):
         return ""
-    return f"[answer {str(quiz.get('quiz_id') or '')}] " + option_answer(
-        quiz, index, quiz.get("comment"), asker=asker, model_input=True)
+    said = f"[answer {str(quiz.get('quiz_id') or '')}] " + option_answer(quiz, index, quiz.get("comment"), asker=asker, model_input=True)
+    return "\n".join(filter(None, (said, quoted_part(quiz), _question(quiz, whole=True))))
+
+
+def _question(quiz: Mapping[str, Any], *, whole: bool = False) -> str:
+    """The question of a card beside its answer: the sentence that asks, or the opening of one that asks nothing, as it was
+    written, with "…" where more of it stands at the row's address; ``whole``: all of it, in a line of its own. "" where
+    none was kept."""
+    from ouroboros.answer_facts import host_written_card
+    from ouroboros.text_sentences import first_whole_sentence
+
+    text = str(quiz.get("question") or "").strip()
+    whose = "the host's question" if host_written_card(quiz) else "my question"
+    if whole or not text:
+        return text and f"[{whose}] {text}"
+    asks = re.search(r"[?？][^\w\s]*(?=\s|$)", text)  # with the bold or the quotes it closes; a link's mark is followed by a word
+    start, end = 0, asks.end() if asks else len(first_whole_sentence(text))
+    while after := text[start + len(first_whole_sentence(text[start:end])):end].lstrip():
+        start = end - len(after)
+    return f"{whose} «{'… ' if start else ''}{text[start:end]}{' …' if end < len(text) else ''}»"
+
+
+def _closing_question(text: str) -> str:
+    """What a message asks last, with the line it stands in, or its first sentence where nothing is asked, at most as long
+    as a Reply's preview: a message closes with what it asks."""
+    from ouroboros.chat_references import _snippet
+    from ouroboros.text_sentences import first_whole_sentence
+
+    # A question mark inside a code fence asks nothing, and a link's address would take the whole preview.
+    text = re.sub(r"\]\([^)\s]*\)", "]", re.sub(r"```.*?(?:```|$)", " ", text, flags=re.S))
+    asks = [found.end() for found in re.finditer(r"[?？][^\w\s]*(?=\s|$)", text)]
+    if not asks:
+        opening = _snippet(first_whole_sentence(text))
+        return opening + (" …" if not opening.endswith("…") and len(opening) < len(" ".join(text.split())) else "")
+    before, _break, line = text[:asks[-1]].rpartition("\n")
+    line = " ".join(line.split())
+    return (("… " if before.strip() or len(line) > 160 else "") + line[-160:].lstrip()
+            + (" …" if text[asks[-1]:].strip() else ""))
+
+
+def _on_card(row: Any) -> str | None:
+    """The card ``row`` answers, fills in or closes: its question, or its title, with the option or button they pressed
+    and the part of it they quote; "" for a secret request, None for a row about no card."""
+    from ouroboros.answer_facts import living_card_input, pressed_index, quoted_part
+    from ouroboros.chat_references import _snippet
+    from ouroboros.quiz_input_facts import bound_late_answer
+
+    if form := living_card_input(row, embedded_only=True):
+        return f"my card «{_snippet(form['reply_to']['text'])}»" if form.get("reply_to") else ""
+    late = bound_late_answer(row) if row.get("late_answer") else None
+    quiz = late["answer_snapshot"]["quiz"] if late else row.get("quiz") if row.get("type") in ("quiz_answer", "quiz_closed") else None
+    if not isinstance(quiz, dict) or quiz.get("secret_request"):
+        return "" if isinstance(quiz, dict) else None
+    index, options, asked = pressed_index(quiz), quiz.get("options"), _question(quiz)
+    chose = isinstance(options, list) and index is not None and 0 <= index < len(options)
+    return asked + (f", choosing ({index + 1}) «{' '.join(str(options[index]).split())}»" if asked and chose else
+                    ", closing it" if asked and quiz.get("closed_actor") == "owner" else "") + (
+                        f" {part}" if asked and (part := quoted_part(quiz)) else "")
+
+
+def answered(row: Any, replied: Any = None, *, progress: bool = False) -> str:
+    """What a row of my human's answered, where it records that: the question of a card, with the option they pressed beside
+    their words, or the message they replied to (``replied``: its stored row, ``progress`` one of my running notes), by the
+    passage they marked in it, as their client reports it, else by what it asks last or its opening. "" for any other row:
+    that it came next proves nothing of what it meant."""
+    from ouroboros.chat_references import _snippet, excerpt_source_text, reference_from_row
+
+    if (card := _on_card(row)) is not None:
+        return card
+    reply = row.get("reply_to") if isinstance(row.get("reply_to"), dict) else {}
+    if replied is None:  # a work's card and a letter are no rows of the chat: the Reply keeps what they showed
+        kept = {"work_card": "the card of my work", "peer_letter": f"a letter of {reply.get('author_label')}"}.get(reply.get("kind"))
+        return f"{kept} «{reply['snippet']}»" if kept and reply.get("snippet") else ""
+    if replied.get("type") in ("quiz", "quiz_closed") and isinstance(replied.get("quiz"), dict):
+        question = "" if replied["quiz"].get("secret_request") else _question(replied["quiz"])
+        return question and ("the closed card of " if replied["type"] == "quiz_closed" else "") + question
+    if (card := _on_card(replied)) is not None:
+        return card and f"their answer to {card}"
+    source, marked = reference_from_row(replied, progress=progress), reply.get("excerpt")
+    if source.get("program_source"):
+        return "a program's message"  # its words are data, shown at its address alone
+    whose = ({"assistant": "my message", "user": "their own words"}.get(source["role"], "the host's message")
+             if source.get("author_default") else f"a message of {source['author_label']}")
+    words = (_snippet(marked.get("text")) if isinstance(marked, dict) else
+             _closing_question(excerpt_source_text(replied) or str(replied.get("content") or "")))
+    return f"{'a passage they marked in ' if marked else ''}{whose}" + (f" «{words}»" if words else "")
+
+
+def late_act(row: Any, *, addressed: bool = False) -> Any:
+    """The message that carried a late answer to the work it woke, as my history reads it: the act and its question in the
+    place of the button's label, which stood there as if my human had typed it. Any other row as it came."""
+    from ouroboros.quiz_input_facts import bound_late_answer, is_late_answer_row
+
+    if not is_late_answer_row(row) or row.get("text_placeholder"):
+        return row
+    if (late := bound_late_answer(row)) is None:  # its text may be a label or an old host's frame
+        return {**row, "text": f"[an answer to a card; its question is not proved from this row] {row.get('text') or ''}"}
+    answer = {"type": "quiz_answer", "quiz": late["answer_snapshot"]["quiz"], "task_id": late["task_id"]}
+    return {**row, "text": addressed and _addressed_choice(row) or _quiz_text(answer, addressed=addressed)}
 
 
 def _quiz_text(row: Mapping[str, Any], *, provenance: bool = False, addressed: bool = False) -> str:
-    if addressed:
-        if choice := _addressed_choice(row):
-            return choice
-        if row.get("type") not in {"quiz", "quiz_answer", "quiz_closed"}:
-            return ""  # a late row without proved selected terms keeps its ordinary rendering
+    from ouroboros.quiz_input_facts import OWNER_CLOSE_REASON, closing_words
+
+    if addressed and (choice := _addressed_choice(row)):
+        return choice
     quiz = row.get("quiz") if isinstance(row.get("quiz"), dict) else {}
+    # The council's snapshot holds the question's own row; an addressed read names the card's id and gives the question whole.
+    asked, whole = "" if provenance or addressed else _question(quiz), _question(quiz, whole=True) if addressed else ""
     options = [str(o) for o in quiz.get("options") or []] if isinstance(quiz.get("options"), list) else []
     qid = str(quiz.get("quiz_id") or "")
     if row.get("type") == "quiz_closed":
         actor = "owner" if quiz.get("closed_actor") == "owner" else f"task {quiz.get('closed_by_task_id')}"
-        return f"[question closed without answer {qid}] by {actor}: {quiz.get('closed_reason') or ''}. No approval recorded."
+        what = f"{asked} closed without answer" if asked else f"question closed without answer {qid}"
+        reason = str(quiz.get("closed_reason") or "")
+        why = ("" if reason.strip() in ("", OWNER_CLOSE_REASON)  # the host's own sentence for a closing without words
+               else f': "{reason}"' if closing_words(row) else f": {reason}")
+        return "\n".join(filter(None, (f"[{what}] by {actor}{why}. No approval recorded.", whole)))
     if row.get("type") == "quiz_answer" and quiz.get("secret_request") and isinstance(quiz.get("secret_outcome"), dict):
         from ouroboros.owner_quiz import secret_outcome_summary
 
@@ -328,19 +507,22 @@ def _quiz_text(row: Mapping[str, Any], *, provenance: bool = False, addressed: b
     if row.get("type") == "quiz_answer":
         index = quiz.get("answered_index")
         # The council's snapshot also spells out the author and detail; ordinary room views keep their bytes.
-        from ouroboros.answer_facts import host_written_card
+        from ouroboros.answer_facts import host_written_card, quoted_part
 
-        author = "the host's" if host_written_card(quiz) else "the asking task's"
+        host = host_written_card(quiz)
+        author = "the host's" if host else "the asking task's"
         label = f" (the choice is my human's; the option's words are {author})" if provenance else ""
         options = [button["label"] for button in _offered(quiz)] if provenance else options
         # The council's view also keeps the answer's attachment facts: a file this work received by
         # its name, a declaration whose file never arrived by the transport's own reason (the
         # chat_uploads shapes: name and reason only, never a stored id, a path, a URL or contents).
-        # A reception the recorded facts do not state is never claimed; ordinary views keep the
-        # host frame's own words for every answer shape.
+        # A reception the recorded facts do not state is never claimed. Every view names files that are
+        # the whole answer, else the frame, card included, would stand as my human's own words; an
+        # addressed read prints that frame too, as the host's record written to the task that asked.
         received: list[str] = []
         missed: list[str] = []
-        if provenance:
+        pressed = type(index) is int and 0 <= index < len(options)  # a bool is no press
+        if provenance or not (pressed or quiz.get("comment")):
             from ouroboros.chat_uploads import DELIVERY_FAILURES, delivery_failure_line
 
             for ordinal, ref in enumerate(quiz.get("attachments") or []):
@@ -353,7 +535,6 @@ def _quiz_text(row: Mapping[str, Any], *, provenance: bool = False, addressed: b
                     missed.append(f"- {name}: unavailable ({ref['unavailable']})")
                 else:
                     received.append(name)
-        pressed = type(index) is int and 0 <= index < len(options)  # a bool is no press
         files_only = bool(received or missed) and not quiz.get("comment") and not pressed
         chosen = (f"chose ({index + 1}) {options[index]}{label}" if pressed
                   # Files alone carry no words: the row's text is then the host's frame, never quoted as theirs.
@@ -361,14 +542,28 @@ def _quiz_text(row: Mapping[str, Any], *, provenance: bool = False, addressed: b
                   if files_only and received
                   else "answered without words or a choice; attachments unavailable"
                   if files_only
+                  else f"chose option {index + 1}, whose label is not recorded" if type(index) is int and not quiz.get("comment")
                   else f'own answer: "{quiz.get("comment") or row.get("text") or ""}"')
         comment = str(quiz.get("comment") or "")
         # Beside a press or written words the answer's files are named by the host, never in owner words.
         note = f"[answer attachments: {', '.join(received)}]" if received and not files_only else ""
+        asker, about = row.get("task_id"), []
+        if provenance and row.get("mailbox_deliveries"):
+            # The work also got this decision as a letter, joined to the row as one more delivery (``dialogue_evidence``).
+            # Whose question it was and what that task went on under come from the row's own card, never from the
+            # letter's envelope. A snapshot older than the join names no such delivery and keeps its view.
+            from ouroboros.owner_quiz import asker_went_on
+
+            about = [f"[question {qid} of task {asker}] {quiz.get('question') or 'not recorded'}"
+                     + (" (the question's words are the host's)" if host else "")]
+            about += [f"[host record] {went_on}"] if (went_on := asker_went_on(quiz, asker)) else []
+        to = f"task {asker}, which asked" if asker else "the task that asked"
         return "\n".join(part for part in (
             # Their words once: beside a press, or as the own answer itself.
-            f"[answer {qid}] {chosen}" + (f' — "{comment}"' if comment and pressed else ""),
-            note, *missed) if part)
+            f"[answer {f'to {asked}' if asked else qid}] {chosen}" + (f' — "{comment}"' if comment and pressed else ""),
+            "" if addressed and files_only else quoted_part(quiz), note,  # the recorded frame below names the part itself
+            *missed, *about, whole,
+            f"[recorded by the host, to {to}] {row.get('text')}" if addressed and files_only else "") if part)
     from ouroboros.answer_facts import host_written_card, question_text
 
     text = question_text(row, {**quiz, "options": _offered(quiz)} if provenance else quiz)
@@ -389,9 +584,10 @@ def _line(number: int, row: dict) -> str:
     return f"{number} · {row.get('ts') or '-'} · {row.get('author') or '?'} · {body}"
 
 
-def _gap_summary(own: dict) -> str:
+def _gap_counts(own: dict) -> dict[str, int]:
+    coverage = own.get("coverage") if isinstance(own.get("coverage"), dict) else {}
     counts: dict[str, int] = {}
-    for section in (own.get("coverage") or {}).values() if isinstance(own.get("coverage"), dict) else ():
+    for section in coverage.values():
         if isinstance(section, dict):
             for gap in section.get("gaps") or []:
                 kind = str(gap.get("kind") if isinstance(gap, dict) else gap)
@@ -399,9 +595,9 @@ def _gap_summary(own: dict) -> str:
             if section.get("complete") is False:
                 counts["mailbox_incomplete"] = counts.get("mailbox_incomplete", 0) + 1
     for key in ("room_gap", "ordering_gap"):
-        if (own.get("coverage") or {}).get(key):
-            counts[str(own["coverage"][key])] = counts.get(str(own["coverage"][key]), 0) + 1
-    return ", ".join(f"{kind}×{n}" for kind, n in counts.items()) or "none"
+        if kind := str(coverage.get(key) or ""):
+            counts[kind] = counts.get(kind, 0) + 1
+    return counts
 
 
 class RoomReading:
@@ -412,6 +608,7 @@ class RoomReading:
 
     def __init__(self, own: dict, *, managed: bool = False) -> None:
         self.own, self.managed, self.numbers, self.lines = own, managed, [], []
+        self.gaps = _gap_counts(own)
         self.others = self.progress = 0
         for number, row in _snapshot_rows(own):
             if _is_conversation(row):
@@ -453,6 +650,8 @@ class RoomReading:
         snapshot is read). ``keep`` limits the inline conversation to its NEWEST rows (all
         when None); every omitted row stays addressable by its snapshot line number.
         """
+        from ouroboros.chat_chain import ROOM_RULE_GAPS
+
         own, total = self.own, len(self.lines)
         omitted = 0 if keep is None else total - min(keep, total)
         first = self.numbers[omitted] if omitted < total else None
@@ -460,8 +659,11 @@ class RoomReading:
         facts = {"source_sha256": own.get("sha256"), "snapshot_lines": int(own.get("lines") or 0),
                  "conversation_rows": total, "conversation_inline_rows": total - omitted,
                  "conversation_first_inline_line": first, "other_rows": self.others}
-        if own.get("gap") or not total + self.others:
-            body = f"Explicit gap: own room source unavailable ({own.get('gap') or 'no snapshot rows'})."
+        # A placement failure can leave only the header. It still carries the gap and has an exact reader.
+        placement_gap = any(kind in ROOM_RULE_GAPS for kind in self.gaps)
+        if own.get("gap") or not own.get("text") or not (total or self.others or placement_gap):
+            reason = str(own.get("gap") or "no snapshot rows")
+            body = f"Explicit gap: own room source unavailable ({ROOM_RULE_GAPS.get(reason, reason)})."
             return ("## OWN ROOM DIALOGUE (exact recorded snapshot)\n\n" + body + "\n"), "", facts
         label = own.get("label") or own.get("chat_id")
         conversation_section = (
@@ -472,9 +674,10 @@ class RoomReading:
             + "Every inline line carries its snapshot line number, so a gap in the numbering is a row not shown. Both "
             "speakers keep their source and author; a peer suggestion is not an owner instruction.\n"
         )
+        gaps = ", ".join(f"{ROOM_RULE_GAPS.get(kind, kind)}×{n}" for kind, n in self.gaps.items()) or "none"
         header = (f"Room {label} · locator `{locator}` · {facts['snapshot_lines']} snapshot "
                   f"lines, {own.get('bytes', '?')} bytes · {total} conversation rows, {self.others} other rows · "
-                  f"gaps: {_gap_summary(own)}")
+                  f"gaps: {gaps}")
         cut = (f"; {omitted} earlier conversation rows before line {first} (exact omitted prefix: "
                f"`{locator}::lines=2-{first - 1}`)" if omitted and first is not None else
                f"; all {omitted} conversation rows (nothing fit inline; exact omitted prefix: "
@@ -509,8 +712,12 @@ def render_dialogue(manifest: Any, *, room: RoomReading | None = None, keep: int
     """The own room in a packet: the conversation (its ``keep`` newest rows, all when None), which precedes the
     plan, and this ask's snapshot facts with the related rooms (their ``last_active_at`` moves too), which follow it."""
     conversation, snapshot, _facts = (room or RoomReading(manifest.get("own_dialogue") or {})).view(keep)
+    pointers = json.dumps(manifest.get("related_rooms") or [], ensure_ascii=False, default=str)
+    if manifest.get("related_rooms_gap"):
+        pointers = ("Explicit gap: the list of related rooms could not be checked in full.\n" + pointers
+                    if manifest.get("related_rooms") else "Explicit gap: related rooms could not be checked.")
     related = ("## RELATED ROOMS (pointers only; ask in prose for a room you need — the mind can attach "
-               "chat:<id>)\n\n" + json.dumps(manifest.get("related_rooms") or [], ensure_ascii=False, default=str) + "\n")
+               "chat:<id>)\n\n" + pointers + "\n")
     return conversation, "\n".join(part for part in (snapshot, related) if part)
 
 
@@ -583,6 +790,11 @@ def session_input_limits(slots: list) -> dict:
             gateway.close()
 
 
+def seat_line(seat_id: str) -> str:
+    """Each send ends with its own seat, after the cache-stable prefix, so a participant knows which seat it answers as."""
+    return f"\n## YOUR PANEL SEAT\n\n`{seat_id}`\n"
+
+
 def dialogue_slot_inputs(slots: list, *, system_prompt: str, user_content: str,
                          session_task: str, manifest: dict, slot_messages: dict,
                          native_mandatory_chars: int, data_root: Any = "",
@@ -603,7 +815,8 @@ def dialogue_slot_inputs(slots: list, *, system_prompt: str, user_content: str,
     seat's first send, a session seat's prompt plus the instruction room it keeps (a writable
     seat's own checking instructions are written at dispatch).
     """
-    from ouroboros.tools.plan_review_runtime import PLAN_REVIEW_MAX_TOKENS, ROOM_SNAPSHOT_ROLE, slot_retrieves, slot_is_session
+    from ouroboros.tools.plan_review_runtime import (
+        PLAN_REVIEW_MAX_TOKENS, ROOM_SNAPSHOT_ROLE, packet_input_limits, slot_retrieves, slot_is_session)
     from ouroboros.tools.review_brief_coupling import SESSION_INLINE_DIFF_CEILING_CHARS
     from ouroboros.tools.review_synthesis import build_plan_review_messages, per_slot_input_token_limits
     from ouroboros.tools.plan_packet import plan_user_stable_len
@@ -619,9 +832,7 @@ def dialogue_slot_inputs(slots: list, *, system_prompt: str, user_content: str,
     own = manifest.get("own_dialogue") or {}
     room = room or RoomReading(own)
     messages, tasks, lengths, coverage, restarted = dict(slot_messages), {}, {}, {}, {}
-    api = [slot for slot in slots if not slot_retrieves(slot)]
-    limits = per_slot_input_token_limits([s.model for s in api], output_reserve=PLAN_REVIEW_MAX_TOKENS,
-                                       tokenizer_margin=155_000, slots=api)
+    limits = packet_input_limits(slots)
     # What each retrieving reviewer may read of the room: the snapshot declared as an OBSERVED
     # source (never a required manifest, which would order multi-MB reads), so the host's or
     # the harness journal's fold records per-reviewer coverage as a fact.
@@ -632,9 +843,7 @@ def dialogue_slot_inputs(slots: list, *, system_prompt: str, user_content: str,
     task_seams = (seams[0] + shift, seams[1] + shift) if seams and session_task.endswith(user_content) else None
     for slot in slots:
         sid = str(slot.slot_id)
-        # Each slot's send ends with its own seat, after the cache-stable prefix, so a
-        # participant always knows which seat it answers as.
-        seat = f"\n## YOUR PANEL SEAT\n\n`{sid}`\n"
+        seat = seat_line(sid)
         if not slot_retrieves(slot):
             capacity = int(limits[sid]) * 4
             existing = messages.get(sid)
@@ -713,7 +922,7 @@ def dialogue_slot_inputs(slots: list, *, system_prompt: str, user_content: str,
             coverage[sid]["delivery"] = ("delegated_session" if slot_is_session(slot) else
                                          "native_retrieving" if slot_retrieves(slot) else "packet")
     return {"slot_messages": messages, "slot_session_tasks": tasks, "slot_prompt_chars": lengths,
-            "packet_sizing": {slot.slot_id: (slot, limits[slot.slot_id]) for slot in api},
+            "packet_sizing": {slot.slot_id: (slot, limits[slot.slot_id]) for slot in slots if slot.slot_id in limits},
             "dialogue_delivery": coverage, "continuation_restarted": restarted,
             "native_mandatory_read_chars": native_mandatory_chars,
             "request_policy": {"output_contract": contract,

@@ -24,6 +24,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from ouroboros.config import get_auto_grant_enabled
 from ouroboros.review_ledger import ledger_root
 from ouroboros.review_price import skill_result_usage
+from ouroboros.review_waiting import begin_review_wait, review_invocation
 from ouroboros.skill_candidate import is_candidate_review
 from ouroboros.skill_loader import (
     SkillReviewState,
@@ -116,7 +117,8 @@ class SkillReviewOutcome:
     review_profile: str = ""
     # The wave's facts: ``paid`` = a panel was physically dispatched for this outcome (the shared paid
     # stamp); ``record_id`` names its ledger record; ``reused`` = a settled record of the same subject
-    # answered at $0; ``pending`` = the record is still open (the author left, or a seat still answers).
+    # answered at $0; ``pending`` = still waiting for this record. A job can stop waiting for a
+    # continuation while its start remains open in the ledger.
     paid: bool = False
     record_id: str = ""
     reused: bool = False
@@ -232,10 +234,10 @@ def _run_deterministic_preflight(
         # Record what the skill requests (transparency in the review block) but
         # NEVER auto-grant a skill that FAILED the deterministic preflight gate
         # (invalid manifest, binary payload, path escape).
-        from ouroboros.skill_loader import requested_core_setting_keys, requested_skill_permissions
+        from ouroboros.skill_loader import asked_keys, requested_skill_permissions
 
         manifest = getattr(skill, "manifest", None)
-        outcome.requested_keys = requested_core_setting_keys(list(getattr(manifest, "env_from_settings", []) or []))
+        outcome.requested_keys = asked_keys(manifest) if manifest else []
         outcome.requested_permissions = requested_skill_permissions(
             list(getattr(manifest, "permissions", []) or []), list(getattr(manifest, "subscribe_events", []) or []))
     return outcome
@@ -463,11 +465,61 @@ def review_skill(ctx: Any, skill_name: str, *, persist: bool = True, review_rebu
     return outcome
 
 
-def await_skill_review_record(ctx: Any, outcome: SkillReviewOutcome, still_owned: Any) -> dict:
-    """Read the originating wave while the lifecycle lane is lent. Never dispatch a seat."""
+_NOT_STARTED = "The continuation hasn’t started."
+_UNCONFIRMED = "The continuation’s start is unconfirmed. The reviewer may still be working."
+_PAGE_RETRY = " Choose Try again in Skills for the same files."
+CONTINUATION_RETRY = _NOT_STARTED + _PAGE_RETRY
+
+
+def _waiting_for_first_send(root, record) -> str:
+    """Why the first send of every open choice needs an active retry or confirmation, if known."""
+    from ouroboros import delegate_invocation as inv
+    from ouroboros.delegate_engine_claims import _recorded_store, _tuple, first_handoff
+    from ouroboros.review_continuation import current_decisions
+    from ouroboros.review_dispatch import invocation_mismatch
+    from ouroboros.review_ledger import seat_open
+
+    choices = current_decisions(record)
+    if not choices or record.get("state") != "pending" or len(choices) != sum(map(seat_open, record["rows"])):
+        return ""
+    unconfirmed = False
+    try:
+        starts = inv.snapshot(root, (choice["invocation_id"] for choice in choices.values()))
+        for seat, choice in choices.items():
+            key = choice["invocation_id"]
+            start, bound = starts[key]
+            if (not start or bound or start.get("state") != "pending" or start.get("resume_decisions")
+                    or start.get("run_id") or inv.RECEIPT in start):
+                return ""
+            request = start.get("request") or {}
+            expected = {"task_id": record["task_id"], "review_wave_id": record["review_wave_id"], "slot_id": seat,
+                        "operation_id": choice["operation_id"], "surface": choice["surface"], "idempotency_key": key}
+            if request.get(inv.MODE) is not True or invocation_mismatch(request, expected, {key}):
+                return ""
+            if first_handoff(start) and not start.get(inv.CLAIM_RETURNED):
+                continue
+            if start.get("handoff") != inv.HANDOFF_ENTERED or start.get(inv.CLAIM_RETURNED) is not True:
+                return ""
+            # A returned sender with a saved claim may have created a run. Only active recovery can decide.
+            claim = start[inv.CLAIM]
+            if claim is not None:
+                if _tuple(claim) != claim or claim["store_id"] != _recorded_store(request):
+                    return ""
+                unconfirmed = True
+    except (OSError, RuntimeError, ValueError, KeyError, TypeError):
+        return ""  # Unreadable custody leaves the job with its waiter.
+    if record["task_id"] == "api_skill_review":
+        return _UNCONFIRMED + _PAGE_RETRY if unconfirmed else CONTINUATION_RETRY
+    return (_UNCONFIRMED if unconfirmed else _NOT_STARTED) + (
+        " Only the original task can retry this continuation. A manual check in Skills may start a new paid review.")
+
+
+def await_skill_review_record(ctx: Any, outcome: SkillReviewOutcome, still_owned: Any) -> dict | None:
+    """Read the wave without sending. Return None when only a new request can continue it."""
     import time
     from ouroboros import review_pause
     from ouroboros.review_ledger import ledger_root, load_record
+    from ouroboros.review_state_custody import _known_wave_holders, wave_has_live_review_operation
 
     duty, notification = outcome.settlement or ({}, None)
     root = ledger_root(ctx)
@@ -487,6 +539,12 @@ def await_skill_review_record(ctx: Any, outcome: SkillReviewOutcome, still_owned
             raise RuntimeError("The paid review is recorded but its settlement custody is unavailable.")
         if review_pause._left_roster_settled(duty) and review_pause._settled_aggregate(duty):
             continue
+        # Release only the idle job. The wave retains its exact starts, including any unresolved claims.
+        if (reason := _waiting_for_first_send(root, record)) and not wave_has_live_review_operation(
+                root, duty["retry_key"], holders=_known_wave_holders(duty["task_id"], record)):
+            outcome.pending = False
+            outcome.error = reason
+            return None
         time.sleep(15)
     raise RuntimeError("The review job that owned these files has ended or was replaced.")
 
@@ -576,7 +634,7 @@ def continue_skill_review(ctx: Any, skill_name: str, *, reference: Any, continue
 def publish_skill_review_refusal(ctx: Any, code: str, text: str) -> str:
     from ouroboros.tools.tool_result import TOOL_CODE_SPECS, ToolResult, _publish_tool_result
 
-    code = {"missing_credential": "SKILL_REVIEW_AUTH_REQUIRED",
+    code = {"missing_credential": "SKILL_REVIEW_AUTH_REQUIRED", "payload_too_large": "LEGACY_UNAVAILABLE",
             "connection_unavailable": "SKILL_REVIEW_CONNECTION_UNAVAILABLE"}.get(code, code)
     return _publish_tool_result(ctx, ToolResult(status=TOOL_CODE_SPECS[code].status, code=code, text=text))
 
@@ -798,42 +856,44 @@ def bind_skill_review(ctx, args, *, bind):
         raise BindingRefused(ToolResult(status=status, code=code, text=f"{exc.code}: {exc}")) from exc
 
 
+@review_invocation
 def review_candidate_tool(ctx, name, candidate, *, source_binding=None, reviewers=None, reason="", review_rebuttal=""):
     """The detached review response contains a normal wave receipt and a replacement preview."""
     from ouroboros import review_pause
     from ouroboros.skill_candidate import prepare_candidate
     from ouroboros.skill_dependencies import manual_install_specs_for_skill, payload_declared_install_specs
-    from ouroboros.skill_grant_follow import requested_core_setting_keys, requested_skill_permissions
+    from ouroboros.skill_grant_follow import requested_skill_permissions
+    from ouroboros.skill_loader import asked_keys
     from ouroboros.skill_source_install import SkillInstallError
     from ouroboros.tools.commit_gate import resolve_root_task_id
 
     try:
         with prepare_candidate(ctx, name, candidate, _source_binding=source_binding) as staged:
-            review_ctx = copy(ctx)
             root = resolve_root_task_id(ctx)
             if not root:
                 raise SkillInstallError("candidate_access", "Candidate review requires a recorded root task.")
-            review_ctx._skill_review_group_id = f"task:{root}:{name}"
-            review_ctx._skill_review_source = "candidate"
-            review_ctx._left_review_wait = None
-            with review_pause.receptive_author(review_pause.receptive_binding(review_ctx, report_running=True)):
-                outcome = review_skill(review_ctx, name, _candidate=staged, reviewers=reviewers, reason=reason or "",
+            ctx._skill_review_group_id = f"task:{root}:{name}"
+            ctx._skill_review_source = "candidate"
+            with review_pause.receptive_author(review_pause.receptive_binding(ctx, report_running=True)):
+                outcome = review_skill(ctx, name, _candidate=staged, reviewers=reviewers, reason=reason or "",
                                        review_rebuttal=review_rebuttal)
-            ctx._left_review_wait = review_ctx._left_review_wait
             manifest = staged.skill.manifest
             manual, warnings = manual_install_specs_for_skill(staged.skill)
             preview = {"base_hash": staged.base_hash, "content_hash": staged.skill.content_hash, "bucket": staged.bucket,
                        "permissions": list(manifest.permissions or []),
                        "permission_grants_requested": requested_skill_permissions(manifest.permissions, manifest.subscribe_events),
-                       "keys_requested": requested_core_setting_keys(manifest.env_from_settings),
+                       "keys_requested": asked_keys(manifest),
                        "automatic_dependencies": payload_declared_install_specs(staged.skill),
                        "manual_dependencies": manual, "dependency_warnings": warnings,
                        # Even an identical release replaces the installation that owns form grants and dependencies.
                        "possible_grant_or_dependency_downtime": bool(staged.installed.enabled)}
     except SkillInstallError as exc:
+        begin_review_wait(ctx)
         code = "ACCESS_BLOCKED" if exc.code == "candidate_access" else "TOOL_ARG_ERROR"
         return publish_skill_review_refusal(ctx, code, f"{exc.code}: {exc}")
-    text = render_skill_review_block(outcome, detached=True) + (
+    if not (ctx._left_review_wait or outcome.paid or outcome.reused):
+        begin_review_wait(ctx)  # listening during preflight alone chose no wait
+    text = render_skill_review_block(outcome, detached=True, ledger=ledger_root(ctx)) + (
         "\n\nThe installed skill was left in place. Replacement preview: " + json.dumps(preview, ensure_ascii=False, sort_keys=True))
     if outcome.record_id:
         from ouroboros.review_ledger import load_record
@@ -924,8 +984,11 @@ def _persist_projection(ctx: Any, skill: Any, drive_root: pathlib.Path, outcome:
         skill.review = state
     from ouroboros.skill_grant_follow import finish_local_edit_grants
 
-    finish_local_edit_grants(drive_root, skill)
-    _apply_auto_grant_outcome(outcome, skill, auto_grant_if_enabled(drive_root, skill))
+    try:
+        finish_local_edit_grants(drive_root, skill)
+        _apply_auto_grant_outcome(outcome, skill, auto_grant_if_enabled(drive_root, skill))
+    except OSError as exc:  # the verdict is saved and stands; what it would have granted is asked for on the page
+        outcome.error = f"{outcome.error}; the verdict is saved, but its grants could not be ({exc})".strip("; ")
 
 
 __all__ = [

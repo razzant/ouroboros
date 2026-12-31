@@ -6,10 +6,24 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import json
+import time
 
 from ouroboros.loop_tool_execution import _execute_with_timeout
 from ouroboros.model_wait import task_model_wait_scope
+from ouroboros.task_results import load_task_result
 from tests._budget_pause_exact_helpers import _install_queue
+
+
+def claims(root):
+    return load_task_result(root, "root", strict=True).get("launch_handoffs", {})
+
+
+def released_future(row):
+    """A finished call drops its Future in the Future's own done callback, which runs just after the waiter wakes."""
+    deadline = time.monotonic() + 5
+    while row["future"] is not None and time.monotonic() < deadline:
+        time.sleep(.005)
+    return row["done"] and row["future"] is None
 
 
 def _running(root, workers, task_id="root"):

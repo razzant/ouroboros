@@ -140,23 +140,59 @@ def test_bound_row_parses_without_command_and_refuses_stored_launch_fields():
     assert "takes command, args and cwd from its skill" in errors[0]
 
 
-def test_unbound_identity_is_the_previous_formula_and_bound_identity_follows_the_revision():
-    import dataclasses
+def test_unbound_identity_is_the_previous_formula_and_bound_identity_follows_the_revision(tmp_path, monkeypatch):
     import hashlib
 
+    from ouroboros.mcp_task_session import session_identity
+
     plain = mcp_client.normalize_server_config({"id": "files", "transport": "stdio", "command": "npx", "args": ["-y"]})
-    fields = dataclasses.asdict(plain)
-    for key in ("enabled", "allowed_tools", "name", "configuration_warnings", "secret_values", "schemas_at_start",
-                "task_session", "browser_policy", "skill", "skill_revision", "skill_settings", "skill_error",
-                "skill_installation"):
-        fields.pop(key)
-    assert mcp_catalog.identity(plain) == hashlib.sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest()
+    # The v1 writer's inputs, independent of fields added to today's config.
+    fields = {"id": "files", "transport": "stdio", "url": "", "command": "npx", "args": ["-y"],
+              "auth_header": "Authorization", "auth_token": "", "cwd": "", "env_from_settings": {},
+              "env": {}, "headers": {}}
+    previous = hashlib.sha256(json.dumps(fields, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+    assert mcp_catalog.identity(plain) == previous
+    localized = dict(fields, args=["café"])
+    assert mcp_catalog.identity(dataclasses.replace(plain, args=["café"])) == hashlib.sha256(
+        json.dumps(localized, sort_keys=True, ensure_ascii=False).encode()
+    ).hexdigest()
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path)
+    path = mcp_catalog.catalog_path("files")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    catalog = {"_schema_version": 1, "server_id": "files", "identity": previous, "complete": True,
+               "listed_at": "2026-01-01T00:00:00Z", "items": [{"name": "read"}], "latest_attempt": {"ok": True}}
+    path.write_text(json.dumps(catalog), encoding="utf-8")
+    assert mcp_catalog.CatalogReader().load(plain) == catalog
+
     bound = mcp_client.normalize_server_config(_bound_row())
     one = dataclasses.replace(bound, command="/a/node", args=["/s/x"], cwd="/s", skill_revision="r1")
     moved = dataclasses.replace(one, command="/b/node", args=["/moved/x"], cwd="/moved", skill_error="")
     assert mcp_catalog.identity(one) == mcp_catalog.identity(moved)  # a relocated runtime keeps the catalog
     assert mcp_catalog.identity(one) != mcp_catalog.identity(dataclasses.replace(one, skill_revision="r2"))
     assert mcp_catalog.identity(one) != mcp_catalog.identity(dataclasses.replace(one, skill_settings="other digest"))
+    preview = dataclasses.replace(one, window_preview=True)
+    assert mcp_catalog.identity(one) == mcp_catalog.identity(preview)
+    assert session_identity(one) != session_identity(preview)
+
+
+def test_window_preview_binds_only_to_the_enabled_task_session_with_frame(world):
+    def bind(**extra):
+        row = _bound_row(task_session=False, browser_policy=False, **extra)  # predates the declaration
+        cfg = skill_mcp.bind_config(mcp_client.normalize_server_config(row))
+        assert not cfg.skill_error and cfg.task_session
+        return cfg
+
+    assert not bind().window_preview
+    viewer = '[{"id": "viewer", "entry": "scripts/server.mjs", "task_session": true}]'
+    text = _manifest().replace(
+        "mcp_servers:", f"optional_mcp_servers: {viewer}\nwindow_preview_mcp_server: viewer\nmcp_servers:"
+    )
+    (world.skill_dir / "SKILL.md").write_text(text, encoding="utf-8")
+    assert not bind().window_preview  # the skill's other task session
+    assert bind(id="viewer").window_preview
+    assert bind(id="viewer", allowed_tools=["frame"]).window_preview
+    assert not bind(id="viewer", allowed_tools=["other"]).window_preview
+    assert not bind(id="viewer", enabled=False).window_preview
 
 
 def test_bind_derives_the_launch_and_refuses_every_not_ready_state(world):
@@ -695,6 +731,41 @@ def test_a_real_start_gets_its_skill_scripts_environment_and_nothing_undeclared(
     with pytest.raises(work_domain.WorkDomainRefused, match="MCP_SKILL_UNAVAILABLE") as refused:
         asyncio.run(opened(rotated))
     assert refused.value.mcp_unsent_joined is True
+
+
+@pytest.mark.parametrize("granted", [["MCP_SERVERS", "OUROBOROS_CONNECTIONS"], []], ids=["granted", "refused"])
+def test_the_keys_inside_a_list_a_skill_receives_are_masked_in_its_own_servers_errors(tmp_path, monkeypatch, granted):
+    """``MCP_SERVERS`` and ``OUROBOROS_CONNECTIONS`` are handed over whole: a server's error could tell the key of another
+    server or connection in them. A blank, a number, a local stub, or a word of the list that is somebody else's custom
+    setting is no key: masking it would blank the server's texts and withhold its tools."""
+    from unittest.mock import Mock
+
+    from ouroboros.mcp_schema import _redact_error_text
+
+    settings = {"MCP_SERVERS": [{"id": "notes", "url": "https://notes.example/mcp", "auth_token": " inner-token-0123 ",
+                                 "headers": {"X-Team": "blue-team"}, "enabled": True},
+                                {"id": "blank", "auth_token": " "}, {"id": "odd", "auth_token": 1}, {"id": "none"}],
+                "OUROBOROS_CONNECTIONS": [{"kind": "openrouter", "name": "byok", "api_key": " inner-key-4567 "},
+                                          {"kind": "openrouter", "name": "short", "api_key": " short "},
+                                          {"kind": "openrouter", "name": "other", "api_key": " Bonjour..."},
+                                          {"kind": "openai-compatible", "name": "box", "api_key": "default"}],
+                "TEAM_NAME": "blue-team", "A_SWITCH": "enabled", "A_KIND": "openrouter"}
+    read = Mock(side_effect=[settings, {}])  # A later read might no longer contain the keys just handed over.
+    for reader in ("ouroboros.tools.skill_exec.load_settings", "ouroboros.config.load_settings"):
+        monkeypatch.setattr(reader, read)
+    monkeypatch.setattr("ouroboros.skill_loader.grant_status_for_skill", lambda *_a, **_k: {"granted_keys": granted})
+    skill = types.SimpleNamespace(name="lister", skill_dir=str(tmp_path), manifest=types.SimpleNamespace(
+        env_from_settings=["MCP_SERVERS", "OUROBOROS_CONNECTIONS"]))
+    env, secrets, _digest = skill_mcp._skill_env(tmp_path, skill, start=False)
+    assert ("inner-token-0123" in env.get("MCP_SERVERS", "")) is bool(granted)
+    assert ("inner-key-4567" in env.get("OUROBOROS_CONNECTIONS", "")) is bool(granted)
+    assert set(secrets) == ({"inner-token-0123", "inner-key-4567", "Bonjour..."} if granted else set())  # what was not sent is not masked
+    read.assert_called_once()
+    cfg = dataclasses.replace(mcp_client.parse_servers([{"id": "own", "transport": "stdio", "command": "/bin/echo"}])[0],
+                              secret_values=secrets)
+    said = "401 for {} and {} of blue-team, enabled by default on openrouter, None left"
+    assert _redact_error_text(said.format("inner-token-0123", "inner-key-4567"), cfg) == (
+        said.format("***", "***") if granted else said.format("inner-token-0123", "inner-key-4567"))
 
 
 @pytest.mark.parametrize("blocker", ["skill_disabled", "review_stale", "deps_missing", "skill_conflict:calendar"])

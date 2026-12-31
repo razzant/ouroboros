@@ -185,9 +185,9 @@ html[data-layout="docked"] .shell-back[data-named] > .shell-back-label {
     text-overflow: ellipsis;
     white-space: nowrap;
 }
-/* Only on a desk outside Telegram's fullscreen (whose row positions its titles itself): no capsule draws anywhere else,
-   and a container also holds its positioned children. */
-html[data-layout="docked"]:not([data-telegram-fullscreen="active"]) :is(:not(.section-place) > .app-page-header:not(.chat-page-header, .project-panel-bar) > .app-page-title-block, .section-lead-page) {
+/* Only on a desk: no capsule draws anywhere else, and a container also holds its positioned children (in Telegram's
+   fullscreen a room's bar). */
+html[data-layout="docked"] :is(:not(.section-place) > .app-page-header:not(.chat-page-header, .project-panel-bar) > .app-page-title-block, .section-lead-page) {
     container: pagereturn / inline-size;
 }
 html[data-layout="docked"]:not([data-telegram-fullscreen="active"]) :is(.chat-page-header, .project-panel-bar) {
@@ -219,7 +219,7 @@ html[data-layout="docked"]:not([data-telegram-fullscreen="active"]) :is(.chat-pa
     }
 }
 
-/* A desk has a docked sidebar: no ☰ in the headers (the stack layout shows it) and no drawer × (.nav-rail). */
+/* A desk has a docked sidebar: no ☰ (the stack layout shows it) and no drawer × (.nav-rail). */
 .mobile-nav-toggle {
     display: none;
 }
@@ -343,8 +343,7 @@ html[data-layout="docked"] #primary-sidebar {
 
 /* The rail (owner 24.11, «Рельс снаружи»; pages.js renderNavRail): the sections at its top and, at its foot,
    Dashboard and Settings. Each place is its glyph alone in a round target, its word its name and its
-   tooltip, as the shell's other icon controls have; the chosen one is the strong crimson disc (.nav-row.active), and
-   Settings stands chosen for Extensions, which opens through its door (owner 24.11, «как задумано»). It runs the
+   tooltip, as the shell's other icon controls have; the chosen one is the strong crimson disc (.nav-row.active). It runs the
    column's height beside it, its first line on the head's and its last on the bottom inset; in a window that scrolls
    the whole column it stays in view, and where it is taller than the window it scrolls with the column, its foot at
    the end. In the drawer the drawer's × caps it (stack layout below), as the traffic lights cap it on a Mac. */
@@ -599,12 +598,12 @@ html[data-layout="docked"] #primary-sidebar {
     min-height: max(var(--shell-icon-size), calc(2 * var(--window-chrome-mid, 28px)));
     padding-block: max(0px, calc(var(--window-chrome-mid, 28px) - var(--shell-icon-size) / 2));
 }
-/* The lights stay on the window's physical left in an RTL page too, over the room's or a page's header there, so that
+/* The lights stay on the window's physical left in an RTL page too, over the room's header there, so that
    header starts past them; the sidebar's row is clear on the right. A Project panel beside Main pays only what of the
    clearance its own left edge does not already keep (its width against the content column's: nothing at a wide
    window, all of it where it reaches the window's edge); a finger's docked Project fills the column. --drag-width
    does not inherit, so the panel mirrors its width for its bar. */
-:root[data-window-chrome="integrated"][data-layout="docked"][dir="rtl"] :is(.chat-page-header, #content > .page > .app-page-header),
+:root[data-window-chrome="integrated"][data-layout="docked"][dir="rtl"] .chat-page-header,
 :root[data-window-chrome="integrated"][data-layout="docked"][data-pointer="coarse"][dir="rtl"] .project-panel-bar {
     padding-left: max(var(--room-side-inset, var(--page-header-padding-x)), var(--window-chrome-clearance));
 }
@@ -1113,9 +1112,11 @@ html[data-layout="stack"] .resize-handle { display: none; }
     }
 }
 .project-answer-limitation { color: var(--text-meta); white-space: normal; overflow-wrap: anywhere; }
-/* A Project ending with no authored answer (project_answer.js paintEnding): the work's name and true outcome, then its
-   cause, recorded details and labelled preserved output, in the System voice at reading size; the Project's name is the
-   reference under it. The same details follow an answer's limitation that names an undescribed code. */
+/* A Project ending with no authored answer (project_answer.js paintEnding): the work's name, its true outcome and its
+   cause on one line, then recorded details and labelled preserved output, in the System voice at reading size; the
+   Project's name is the reference under it, and at that row's end Continue or, once the work went on, Continued and the
+   continuation's present state (ending_continue.js). The same details follow an answer's limitation that names an
+   undescribed code. */
 .chat-bubble.system > .message.project-ending {
     display: flex;
     flex-direction: column;
@@ -1124,14 +1125,37 @@ html[data-layout="stack"] .resize-handle { display: none; }
     white-space: normal;
     overflow-wrap: anywhere;
 }
-.project-ending-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 var(--space-2); min-width: 0; }
-.project-ending-title { min-width: 0; font-weight: 500; }
-.project-ending-cause, .project-ending-salvage { margin: 0; }
-.project-ending-salvage { color: var(--text-meta); }
+.project-ending-head { min-width: 0; }
+.project-ending-head > .ui-status { white-space: nowrap; }
+.project-ending-title { font-weight: 500; }
+.project-ending-title + .ui-status { margin-inline-start: var(--space-1); }
+.project-ending-salvage { margin: 0; color: var(--text-meta); }
+.project-ending-next {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--space-2);
+    margin-inline-start: auto;
+    color: var(--text-meta);
+    font-size: var(--type-meta);
+    font-weight: 600;
+    line-height: var(--line-meta);
+    white-space: nowrap;
+}
+/* The row keeps its height whatever stands at that end, so what became of the work never moves the rows above: a wide
+   column lets a long Project name give way, a narrow one keeps the end on a line of its own, as tall as Continue and
+   clear of the reference's reach under a finger. */
+.system-message-actions:has(> .project-ending-next) { flex-wrap: nowrap; }
+@container chatcol (max-width: 560px) {
+    .system-message-actions:has(> .project-ending-next) {
+        flex-wrap: wrap;
+        row-gap: max(var(--space-3), calc(var(--touch-target-min) - var(--control-h-sm)));
+    }
+    .project-ending-next { flex: 1 0 100%; min-height: var(--control-h-sm); margin-inline-start: 0; }
+}
 .project-ending-details, .chat-episode-codes { color: var(--text-meta); font-size: var(--type-meta); line-height: var(--line-meta); overflow-wrap: anywhere; }
 .project-answer-limitation + .project-ending-details { margin-top: var(--space-1); }
-.project-ending-details > summary { width: fit-content; min-height: var(--touch-target-min); align-content: center; cursor: pointer; }
-.project-ending-details > summary:focus-visible { outline: 2px solid var(--focus-accent-border); outline-offset: 2px; }
+.project-ending-details > summary, .msg-attachment-access > details > summary { width: fit-content; min-height: var(--touch-target-min); align-content: center; cursor: pointer; }
+.project-ending-details > summary:focus-visible, .msg-attachment-access > details > summary:focus-visible { outline: 2px solid var(--focus-accent-border); outline-offset: 2px; }
 .project-ending-details > p { margin: var(--space-1) 0 0; }
 /* Main's questions and owner actions (docs/DESIGN.md "Project question mirror"). The waiting
    pill is one of the composer's pills (Swarm / Context / Effort): their row, height and type, at
@@ -1163,6 +1187,7 @@ html[data-layout="stack"] .resize-handle { display: none; }
 .chat-question-nav:not(:disabled):active { filter: var(--press); }
 .chat-question-nav[hidden] { display: none; }
 .chat-question-nav:focus-visible { outline: 2px solid var(--focus-accent-border); outline-offset: 2px; }
+.chat-question-nav[aria-expanded="true"] { border-color: color-mix(in srgb, currentColor 45%, transparent); }  /* its list is open */
 .chat-question-nav-arrow.down { transform: rotate(180deg); }
 .chat-toolbar-row[data-owner-solo] .chat-question-nav { display: none; }
 @container composer (max-width: 460px) {
@@ -1285,21 +1310,99 @@ html[data-layout="stack"] .resize-handle { display: none; }
     position: relative;
 }
 .page.active { display: flex; }
-/* A page that keeps its box while another is shown stays laid out, unseen and skipped. Main keeps its feed: a return
-   lays out only what changed while it was away (its rows keep their sleep, chat_row_sleep.js); its bar and composer
-   hide as on any page left, so what asks whether they are shown (the mic, notices) finds them hidden. Widgets keeps a
-   frame the owner keeps running (`retain`): WebKit draws a frame that was made, or whose zoom or theme changed, while
-   it had no box with the zoom applied twice once it is shown again. Where content-visibility is unknown the page hides
-   as any other. */
+/* Main is always on screen: a place opens over it. */
+#page-chat { display: flex; }
+
+/* An open place is one window over everything (place_window.js; DESIGN "Shell"): the veil takes every press outside it, and
+   the box holds the five pages, one of them shown. Closed, the box keeps its layout, unseen, and the page last shown is drawn
+   until the window has gone (`data-leaving`). Its width is a share of the app's box, never of 100vw, which an Interface
+   size makes wider; the page's notices, which stand in it, and a sheet opened from it read the same lengths. */
+:root {
+    --place-air: max(min(48px, var(--vvh) * 0.08), (var(--vvh) - 900px) / 2);  /* above the window and below it, less in a short app */
+}
+.place-window, #toast-stack {
+    --place-max: 1104px;
+    --place-width: min(var(--place-max), 100% - 152px);
+}
+/* The board holds as many widgets beside one another as the whole page did. The window keeps its place's name until the
+   next one opens: it is measured before the page is shown and drawn after it is left. */
+.place-window[data-place="widgets"], :root[data-place-open="widgets"] #toast-stack { --place-max: 1408px; }
+/* The room, the list and the icons stay recognisable, and clearly behind: more blur than under a dialog, whose window is
+   small, and in light less ink. */
+.place-scrim {
+    --scrim-filter: blur(5px);
+    position: fixed;
+    inset: 0;
+    z-index: var(--z-place-scrim);
+    background: var(--scrim);
+    backdrop-filter: var(--scrim-filter);
+    -webkit-backdrop-filter: var(--scrim-filter);
+}
+:root[data-theme="light"] .place-scrim { background: color-mix(in srgb, var(--scrim) 58%, transparent); }
+.place-scrim:not(.open, [data-leaving]) { display: none; }
+.place-window {
+    position: absolute;
+    inset: 0;
+    margin: auto;
+    z-index: var(--z-place);
+    box-sizing: border-box;
+    width: var(--place-width);
+    height: calc(100% - 2 * var(--place-air));
+    overflow: hidden;
+    border-radius: var(--radius-sheet);
+    background: var(--bg-secondary);
+    box-shadow: var(--elev-float);
+    outline: 1px solid transparent;  /* the edge forced colours paint */
+}
+:root[data-theme="light"] .place-window { background: var(--bg-primary); }
+.place-window:not(.open, [data-leaving]) { visibility: hidden; }
+/* A press on its way out reaches nothing in it, whatever a control inside takes for itself (the head of Files). */
+.place-window[data-leaving]::after { content: ""; position: absolute; inset: 0; z-index: calc(var(--z-page-header) + 2); }
+.place-window > .page[data-leaving] { display: flex; }
+.place-close {
+    position: absolute;
+    z-index: calc(var(--z-page-header) + 1);
+    top: calc((58px - var(--control-h-float)) / 2);
+    inset-inline-end: 26px;
+}
+/* Telegram's Back closes the window, where it works at all (host_telegram.js), and the head's row is the place's alone. */
+html[data-host-back] .place-close { display: none; }
+/* A place's head clears the window's own × and nothing of the app's: the lights stand outside it. */
+.place-window > .page { --page-header-row-h: 58px; --window-chrome-row: 58px; --window-chrome-mid: 29px; --window-chrome-clearance: 0px; }
+html:not([data-host-back]) .place-window > .page > .app-page-header { padding-inline-end: calc(26px + var(--control-h-float) + var(--space-2)); }
+/* On a phone, and in Telegram under its own row, it is a sheet from below, under a strip of the room. */
+html:is([data-layout="stack"], [data-telegram-fullscreen]) .place-window {
+    inset: calc(var(--inset-top) + 52px) 0 0;
+    margin: 0;
+    width: auto;
+    height: auto;
+    border-radius: var(--radius-sheet) var(--radius-sheet) 0 0;
+}
+html:is([data-layout="stack"], [data-telegram-fullscreen]) .place-window > .page { --inset-top: 0px; padding-bottom: var(--inset-bottom); }
+html[data-layout="stack"] .place-close { top: 7px; inset-inline-end: 12px; }
+html[data-layout="stack"] .place-window > .page > .app-page-header { padding-top: 7px; }  /* its row on the line of the × */
+html[data-layout="stack"]:not([data-host-back]) .place-window > .page > .app-page-header { padding-inline-end: 68px; }
+/* Files keeps its whole switch beside the × at 390 px, as it stood there without one; a narrower row scrolls. */
+html[data-layout="stack"]:not([data-host-back]) .place-window > #page-files > .app-page-header { padding-inline-end: 62px; }
+html[data-layout="stack"]:not([data-host-back]) .place-window > #page-files > .app-page-header > .app-page-toolbar { gap: 5px; }
+/* A finger pulls the sheet down by its head and closes it (drawer_drag.js bindSheetPull); the browser scrolls nothing from
+   there but the head's own rows, sideways. */
+html:is([data-layout="stack"], [data-telegram-fullscreen]) .place-window :is(.place-close, .page > .app-page-header) { touch-action: pan-x pinch-zoom; }
+/* What lies under an open place rests its own motion until the window has gone: nobody sees it, and a blur is drawn anew
+   over every frame of it. */
+[data-still] { --mark-wave: none; }
+[data-still] *, [data-still] *::before, [data-still] *::after { animation-play-state: paused !important; }
+/* Widgets keeps its box, unseen and skipped, while it holds a frame the owner keeps running (`retain`): WebKit draws a frame
+   that was made, or whose zoom or theme changed, while it had no box with the zoom applied twice once it is shown again.
+   Where content-visibility is unknown the page hides as any other. */
 @supports (content-visibility: hidden) {
-    #content > :is(#page-chat, #page-widgets:has(iframe.widgets-frame)):not(.active):not([data-leaving]) {
+    .place-window > #page-widgets:has(iframe.widgets-frame):not(.active, [data-leaving]) {
         display: flex;
         position: absolute;
         inset: 0;
         visibility: hidden;
         content-visibility: hidden;
     }
-    #content > #page-chat:not(.active):not([data-leaving]) > :not(#chat-messages) { display: none; }
 }
 
 /* The room is plain (DESIGN.md design bible): no wash, glow or texture behind the page. */
@@ -1309,7 +1412,6 @@ html[data-layout="stack"] .resize-handle { display: none; }
 
 /* Containment for narrow screens and unbroken runtime text. */
 #content,
-#content .page,
 #chat-messages,
 .chat-messages,
 #log-entries,
@@ -1375,6 +1477,8 @@ html[data-layout="stack"] .resize-handle { display: none; }
 
 #page-files > :is(.app-page-header, .files-band) { position: relative; z-index: 2; pointer-events: none; }
 #page-files > :is(.app-page-header, .files-band) :is(button, input, label) { pointer-events: auto; }
+/* In a sheet the whole head takes the finger that pulls the sheet down (drawer_drag.js), as every place's does. */
+html:is([data-layout="stack"], [data-telegram-fullscreen]) #page-files > .app-page-header { pointer-events: auto; }
 /* A location or a row of actions that scrolls takes the pointer whole, so a sideways wheel or swipe between two of its
    controls moves it as one on a control does; the band's other empty parts stay the list's. */
 #page-files > :is(.app-page-header, .files-band) :is(.files-breadcrumb, .app-page-toolbar):is([data-scroll-start], [data-scroll-end]) { pointer-events: auto; }
@@ -1692,9 +1796,9 @@ html[data-layout="stack"] .resize-handle { display: none; }
     .files-entry[data-unsaved] .files-entry-size { display: none; }
 }
 
-/* The one header (page_header.js; DESIGN "Shell"): one row, `☰ · title · status … actions · ×`. The leading
-   slot holds ☰ (shown by the stack layout), the title row the place's name and the room's status, the toolbar the
-   actions, the trailing slot a Project's ×. On a desk a page's tabs or location take the hidden title's place in
+/* The one header (page_header.js; DESIGN "Shell"): one row, `title · status … actions · ×`. The title row holds the
+   place's name and the room's status, the toolbar the actions, the trailing slot a Project's ×; an open place's × is
+   its window's. On a desk a page's tabs or location take the hidden title's place in
    the row (`.app-page-lead`); in the stack layout they are their own strip under it. A page has no caption line. */
 .page-header,
 .app-page-header {
@@ -1709,14 +1813,6 @@ html[data-layout="stack"] .resize-handle { display: none; }
     flex-shrink: 0;
     border-bottom: none;
 }
-
-.app-page-leading {
-    grid-area: leading;
-    display: flex;
-    align-items: center;
-    min-width: 0;
-}
-.app-page-leading:empty { display: none; }
 
 .app-page-title-block {
     grid-area: title;
@@ -1768,13 +1864,6 @@ html[data-layout="docked"] .section-place > .app-page-header:not([data-sidebar-n
         margin-inline-start: calc(var(--section-rail-start) - var(--page-header-padding-x));
         padding-inline-start: var(--space-3);
     }
-}
-/* Widgets' band holds its name alone: without the macOS band (a browser, Windows, Linux) its row is as low as the
-   name needs, where it drew no row before; in the macOS window the band is the window's height, as Circles'. */
-:root:not([data-window-chrome="integrated"])[data-layout="docked"] #page-widgets > .app-page-header[data-lead] {
-    min-height: 0;
-    padding-block: var(--page-header-padding-y) var(--space-2);
-    overflow: visible;  /* nothing scrolls sideways in a name and a return: the return's shadow stays whole */
 }
 /* One column holding a page: Back and the page's name take the row; the place's name stays for readers. */
 @container sectionplace (max-width: calc(40rem - 0.02px)) {
@@ -1875,7 +1964,6 @@ html[data-telegram-back="back"] .app-page-return { display: none; }
 .app-page-header[data-return="column"] > .app-page-title-block { display: block; }
 .app-page-header[data-return] .app-page-lead { flex: 1; }
 html[data-layout="stack"] .app-page-header[data-return] { grid-template-columns: minmax(0, auto) minmax(0, 1fr) auto; grid-template-areas: "back title toolbar"; }
-html[data-layout="stack"] .app-page-header[data-return] > .app-page-leading { display: none; }
 html[data-layout="stack"] .app-page-header[data-return] > .app-page-title-block { display: contents; }
 html[data-layout="stack"] .app-page-header[data-return] .app-page-title-row { grid-area: title; }
 html[data-layout="stack"] .app-page-header[data-return] > .app-page-title-block > .app-page-return { grid-area: back; }
@@ -1897,16 +1985,17 @@ html[data-layout="docked"] .app-page-header[data-lead]::-webkit-scrollbar { disp
 /* In the macOS window the row is the window's band, so its tabs and actions sit level with the traffic lights at every
    Interface size: a larger size shrinks the band in CSS px, and the strip's insets shrink with it, the bottom one
    keeping the tabs' 16px of shadow room (at 100 % they are the 10px and 26px above; once the band is shorter than a
-   control the row grows below the band). */
-:root[data-window-chrome="integrated"][data-layout="docked"] .app-page-header[data-lead] {
-    --lead-inset: min(10px, max(0px, calc((var(--window-chrome-row) - var(--control-h-float)) / 2)));
+   control the row grows below the band). An open place's head is such a band in its window everywhere. */
+:root[data-window-chrome="integrated"][data-layout="docked"] .app-page-header[data-lead],
+html[data-layout="docked"] .place-window > .page > .app-page-header[data-lead] {
+    --lead-inset: min(10px, max(0px, calc((var(--page-header-row-h) - var(--control-h-float)) / 2)));
     min-height: var(--page-header-row-h);
 }
-:root[data-window-chrome="integrated"][data-layout="docked"] .app-page-lead .app-tab-strip {
+:root[data-window-chrome="integrated"][data-layout="docked"] .app-page-lead .app-tab-strip,
+html[data-layout="docked"] .place-window .app-page-lead .app-tab-strip {
     padding-top: var(--lead-inset);
     padding-bottom: calc(16px + var(--lead-inset));
 }
-html[data-layout="docked"] .app-page-header[data-lead] > .app-page-leading { display: none; }
 html[data-layout="docked"] .app-page-header[data-lead] > .app-page-toolbar {
     --control-h: var(--control-h-float);
     min-width: max-content;
@@ -2016,7 +2105,6 @@ html[data-layout="docked"] .app-page-lead .files-crumb-sep { font-size: var(--ty
     mask-image: none;
     overflow: visible;
 }
-.chat-page-header > .app-page-leading { flex: 0 0 auto; }
 .chat-page-header > .app-page-title-block { flex: 0 1 auto; min-width: 0; }
 .chat-page-header > .app-page-actions { flex: 0 0 auto; justify-content: flex-end; }
 /* A room's bar (Main's and a Project's) ends in one group of capsules: the consciousness chip leads it
@@ -2386,27 +2474,36 @@ html[data-layout="stack"] .chat-find {
     gap: inherit;
 }
 .chat-saved-preview > .chat-load-older-note { align-self: center; }
-/* The transcript's typing bubble: the shared moving mark (status_mark.js) in the bubble's secondary ink, on a line of
-   its own height. */
-.typing-bubble { opacity: 0.7; color: var(--text-secondary); }
-.typing-bubble > .typing-mark { height: 20px; }
+/* The transcript's typing bubble: the shared mark (status_mark.js) on a line of its own height, its moving dots in the
+   live chip's ink, its still ones grey. */
+:is(.typing-bubble, .typing-picture) { color: var(--text-meta); }
+:is(.typing-bubble, .typing-picture) > .typing-mark { height: 20px; }
+:is(.typing-bubble, .typing-picture) > .typing-mark[data-shape="moving"] { --mark-ink: var(--status-live-fg); }
+/* The bubble's picture in the first corner of the answer that grows out of it, on the answer's own fill (chat_status.js). */
+.typing-picture { position: absolute; inset-block-start: -1px; inset-inline-start: -1px; padding: 12px 18px 10px; border: 1px solid transparent; border-radius: inherit; background: inherit; pointer-events: none; }
 
 
 .onboarding-overlay {
     position: fixed;
     inset: 0;
-    z-index: 50;
+    z-index: calc(var(--z-drawer-scrim) + 1);  /* setup blocks a place opened at the start too */
     display: flex;
     align-items: stretch;
     justify-content: center;
+    outline: none;
 }
 
+/* The sheet's own calm ground (onboarding_sheet.css), up to the window's edges: nothing under setup works yet, so
+   nothing of it shows. */
 .onboarding-overlay-backdrop {
     position: absolute;
     inset: 0;
-    background: rgba(var(--media-rgb), 0.78);
-    backdrop-filter: var(--scrim-filter);
-    -webkit-backdrop-filter: var(--scrim-filter);
+    background: rgb(var(--media-rgb));
+}
+
+/* Fullscreen in Telegram its own controls lie over the page's edges; the frame inside cannot know of them. */
+html[data-telegram-fullscreen="active"] .onboarding-overlay {
+    padding: var(--inset-top) var(--inset-right) var(--inset-bottom) var(--inset-left);
 }
 
 .onboarding-surface {
@@ -2430,7 +2527,6 @@ html[data-layout="stack"] .chat-find {
     display: flex;
     justify-content: flex-end;
     padding: 8px;
-    background: var(--bg-primary);
 }
 
 .onboarding-restart-card {
@@ -2456,6 +2552,9 @@ html[data-layout="stack"] .chat-find {
     color: var(--text-secondary);
     line-height: 1.5;
 }
+.onboarding-restart-card[data-onboarding-restart="asking"] p { margin: 0; text-align: center; }
+.onboarding-restart-card .status-mark { --mark-ink: var(--status-live-fg); margin-inline-start: 6px; }
+.onboarding-restart-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 
 /* A wide room reads in one column (DESIGN "A wide room reads in one column"): the conversation and the composer share
    one inset, the room's ordinary one or, past --room-reading-width, the one that centres the column in the room (100%
@@ -2521,6 +2620,10 @@ html[data-layout="stack"] :is(.project-panel, .chat-instance-panel) {
        must respond to this column's width, not to the outer viewport. */
     container-type: inline-size;
     container-name: chatcol;
+    /* A stacking context of its own: its rows paint into its one scrolled layer whatever runs among them. Without it
+       WebKit gives every row after a work card's moving dots a layer apart, asleep or not, and a fling under live work
+       runs into rows not painted yet. */
+    isolation: isolate;
     /* One measure for every object of the left voice (U009): Ouroboros' bubbles, System rows, work and living cards
        end on one right edge — 760px at most, the 80% gutter only while 80% is still 620px or more, the whole column
        from 620px down. Resolved against each object's own column. */
@@ -2537,16 +2640,27 @@ html[data-layout="stack"] :is(.project-panel, .chat-instance-panel) {
     contain-intrinsic-size: auto 160px;
 }
 
-/* While a key's page or a finger still moves the feed, the reading owner keeps the place by moving the feed's content,
-   not its scroll, as a write would stop that move: an empty first box takes it (--feed-owed, set on the feed until it
-   rests, then written into its scroll in that task), its margin below giving back the column's gap. In the flow, so
-   the feed's end moves with its rows: a move run on to the end meets the end it shows, nothing to settle there (rows
-   drawn by a transform leave the end where they lie in the flow). */
+/* While a key's page, a finger or a wheel still moves the feed, the reading owner keeps the place by moving the feed's
+   content, not its scroll, as a write would stop that move or cross it: an empty first box takes it (--feed-owed, set on
+   the feed until it rests, then written into its scroll in that task), its margin below giving back the column's gap. In
+   the flow, so the feed's end moves with its rows: a move run on to the end meets the end it shows, nothing to settle
+   there (rows drawn by a transform leave the end where they lie in the flow). */
 :is(#chat-messages, .chat-messages)::before {
     content: '';
     flex: 0 0 0;
     margin-top: var(--feed-owed, 0px);
     margin-bottom: calc(-1 * var(--chat-feed-gap));
+}
+/* A feed that gives a helper's card the way its words need to grow upwards from the graph (task_map_face.js room): that
+   first box stands that far under the feed's own height, so the range is just this much, or the rows' where they need more.
+   Its bar, which nothing asked for, would take the card's width. */
+:is(#chat-messages, .chat-messages)[data-map-room] { scrollbar-width: none; }
+:is(#chat-messages, .chat-messages)[data-map-room]::before {
+    position: relative;
+    top: calc(100% + var(--map-room) - 1px);   /* its own height ends it at just that range: a pixel more would let the graph drift */
+    height: 1px;
+    flex-basis: 1px;
+    margin-bottom: calc(-1 * var(--chat-feed-gap) - 1px);
 }
 
 /* Lazy rows while the column's width keeps moving (a live window resize, the sidebar's or a Project panel's handle):
@@ -2721,6 +2835,67 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
 .chat-bubble.user .sender { color: var(--user-sender); }
 .chat-bubble.assistant .sender { color: var(--assistant-sender); }
 .chat-bubble.system .sender { color: var(--system-sender); }
+
+/* A work's earlier message in Main (earlier_words.js; DESIGN under that name): the shared quiet button, one calm line on
+   the room's paper where the message stood; open, its caret in the message's corner. Each line gives half the feed's
+   gap on either side, so lines stand close to one another: a rule reading the neighbour (`+`) would restyle the whole
+   feed with every row that lands. */
+.chat-bubble.assistant:where(.chat-earlier.is-folded) {
+    width: 100%;
+    margin-block: calc(var(--chat-feed-gap) / -2);
+    padding: 0;
+    border: 0;
+    border-radius: var(--radius-inner);
+    background: none;
+    box-shadow: none;
+}
+.chat-earlier.is-folded > :not(.chat-earlier-line),
+.chat-earlier:not(.is-folded) > .chat-earlier-line > :not(.ui-caret) { display: none; }
+.chat-earlier:not(.is-folded) .sender { padding-inline-end: var(--space-5); }
+.chat-earlier:not(.is-folded) > .chat-earlier-line {
+    --control-h: var(--space-5);
+    --control-pad-x: 0;
+    position: absolute;
+    top: 9px;
+    inset-inline-end: var(--space-3);
+    z-index: 3;
+    width: var(--control-h);
+    color: var(--text-meta);
+}
+.chat-earlier.is-folded > .chat-earlier-line {
+    --control-h: 30px;
+    --control-pad-x: 18px var(--space-3);
+    --control-radius: var(--radius-inner);
+    --tone-quiet-hover: var(--room-hover);
+    --focus-accent-border: var(--room-focus);
+    display: grid;
+    grid-template-columns: minmax(38px, max-content) 7px 224px minmax(0, 1fr) var(--space-5);
+    gap: 0 var(--space-2);
+    width: 100%;
+    color: var(--room-ink-quiet);
+    font-weight: 400;
+    line-height: 20px;
+    text-align: start;
+}
+.chat-earlier-time { font-size: var(--type-meta); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.chat-earlier-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--room-project); opacity: 0.75; }
+.chat-earlier-dot[data-own] { background: var(--assistant-sender); }
+.chat-earlier-name { font-weight: 500; }
+.chat-earlier-name, .chat-earlier-line:hover > .chat-earlier-words { color: var(--room-ink); }
+.chat-earlier-name, .chat-earlier-words { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.chat-earlier-line > .ui-caret { justify-self: center; opacity: 0.8; }
+@media (pointer: coarse) {
+    .chat-earlier.is-folded > .chat-earlier-line { --control-h: var(--touch-target-min); }
+}
+/* A narrow column (a phone): the address on the first row, the words on the second. */
+@container chatcol (max-width: 620px) {
+    .chat-earlier.is-folded > .chat-earlier-line {
+        --control-h: auto;
+        --control-pad-y: 6px;
+        grid-template-columns: max-content 7px minmax(0, 1fr) var(--space-5);
+    }
+    .chat-earlier-words { grid-area: 2 / 1 / auto / -1; }
+}
 
 .chat-bubble .message {
     font-size: var(--type-section);
@@ -2967,14 +3142,17 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
     overflow-wrap: anywhere;
 }
 
-/* A file the host could not attach to the task: wraps (names must stay readable on a phone). */
-.msg-attachment-outcome {
-    margin-top: 6px;
-    color: var(--status-warn-fg);
+/* Attachment gaps stay in view; confirmed full delivery has a quiet details door. */
+.msg-attachment-outcome, .msg-attachment-access {
+    margin-top: var(--space-1);
     font-size: var(--type-meta);
     line-height: var(--line-meta);
     overflow-wrap: anywhere;
 }
+.msg-attachment-outcome, .msg-attachment-gaps { color: var(--status-warn-fg); }
+.msg-attachment-gaps > * + *, .msg-attachment-access details > div > * + * { margin-top: var(--space-1); }
+.msg-attachment-access details { margin-top: var(--space-1); color: var(--text-meta); }  /* the door's focus ring stands 4px out */
+.msg-attachment-access details[open] > div { margin-top: var(--space-1); padding-inline-start: var(--space-2); }
 
 /* Air is spacing, never paleness: a timestamp keeps its meta ink. */
 .msg-time {
@@ -3167,7 +3345,7 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
 
 /* A root card reads top to bottom (owner 30.10, B): its status row (chip, quiet fact and clock) with its doors on the
    right, then the work's name on a line of its own, at the card-title size and title weight 500. */
-.chat-live-card:not(.subagent) > .chat-live-summary-button > .chat-live-summary {
+.chat-live-card:is(:not(.subagent), [data-task-map]) > .chat-live-summary-button > .chat-live-summary {
     flex-wrap: wrap;
     align-items: center;
     row-gap: var(--space-2);
@@ -3175,11 +3353,11 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
 
 /* The status box spans its row and centres its own chip, so an empty status (a terminal projection) starts at
    the row's top with the doors instead of floating to the row's middle. */
-.chat-live-card:not(.subagent) > .chat-live-summary-button .chat-live-summary-main {
+.chat-live-card:is(:not(.subagent), [data-task-map]) > .chat-live-summary-button .chat-live-summary-main {
     align-self: stretch;
 }
 
-.chat-live-card:not(.subagent) > .chat-live-summary-button .chat-live-title {
+.chat-live-card:is(:not(.subagent), [data-task-map]) > .chat-live-summary-button .chat-live-title {
     flex: 1 1 100%;
     font-size: var(--type-section);
     line-height: var(--line-title);
@@ -3187,7 +3365,7 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
 
 /* The whole name wraps at the reading measure of the line under it (a portal keeps its own two lines), its status row's
    8px above it: the head's 4px gap is the one before its latest line. */
-.chat-live-card:not(.subagent):not([data-portal="1"]) > .chat-live-summary-button .chat-live-title {
+.chat-live-card:is(:not(.subagent), [data-task-map]):not([data-portal="1"]) > .chat-live-summary-button .chat-live-title {
     margin-block-start: var(--space-1);
     font-weight: 600;
     line-height: 1.45;
@@ -3195,7 +3373,7 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
 
 /* A status row of the doors' height, whose box takes the room the doors leave: its clock wraps under the chip before
    a door leaves the row. A portal has no doors and keeps its chip's own box. */
-.chat-live-card:not(.subagent):not([data-portal="1"]) > .chat-live-summary-button .chat-live-summary-main {
+.chat-live-card:is(:not(.subagent), [data-task-map]):not([data-portal="1"]) > .chat-live-summary-button .chat-live-summary-main {
     flex: 1 1 0;
     min-width: min-content;
     min-height: var(--space-5);
@@ -3209,7 +3387,7 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
     display: contents;
 }
 
-.chat-live-card:not(.subagent):not([data-portal="1"]) > .chat-live-summary-button .chat-live-doors {
+.chat-live-card:is(:not(.subagent), [data-task-map]):not([data-portal="1"]) > .chat-live-summary-button .chat-live-doors {
     order: 2;
     display: inline-flex;
     align-self: flex-start;
@@ -3219,12 +3397,12 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
     margin-inline: auto calc(var(--space-2) * -1);
 }
 
-.chat-live-card:not(.subagent) > .chat-live-summary-button .chat-live-doors > .chat-live-summary-side {
+.chat-live-card:is(:not(.subagent), [data-task-map]) > .chat-live-summary-button .chat-live-doors > .chat-live-summary-side {
     margin-inline: 0;
 }
 
 /* Beside Details, the Reviews door is its twin: the same box, words and chevron. */
-.chat-live-card:not(.subagent) > .chat-live-summary-button .chat-live-doors > .chat-live-review-summary {
+.chat-live-card:is(:not(.subagent), [data-task-map]) > .chat-live-summary-button .chat-live-doors > .chat-live-review-summary {
     box-sizing: content-box;
     min-height: calc(1.45 * var(--type-body));
     margin: calc(var(--space-1) * -1) 0;
@@ -3233,7 +3411,7 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
     font-weight: inherit;
 }
 
-.chat-live-card:not(.subagent) > .chat-live-summary-button .chat-live-doors > .chat-live-review-summary > .chat-live-chevron {
+.chat-live-card:is(:not(.subagent), [data-task-map]) > .chat-live-summary-button .chat-live-doors > .chat-live-review-summary > .chat-live-chevron {
     color: var(--text-disabled);
 }
 
@@ -3368,8 +3546,8 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
    (owner 30.10, B). Expanded cards keep the ordinary wrapping behavior; complete activity/review/result text lives
    in their existing timeline disclosure rather than in a mouse-only tooltip. `:where` keeps the old weight, so the
    `:empty` rules below still win. */
-.chat-live-card:where(.subagent, [data-portal="1"]):not([data-expanded="1"]) > .chat-live-summary-button .chat-live-title,
-.chat-live-card:where(.subagent, [data-portal="1"]):not([data-expanded="1"]) > .chat-live-summary-button .chat-live-activity {
+.chat-live-card:where(.subagent:not([data-task-map]), [data-portal="1"]):not([data-expanded="1"]) > .chat-live-summary-button .chat-live-title,
+.chat-live-card:where(.subagent:not([data-task-map]), [data-portal="1"]):not([data-expanded="1"]) > .chat-live-summary-button .chat-live-activity {
     display: -webkit-box;
     -webkit-box-orient: vertical;
     -webkit-line-clamp: 2;
@@ -3417,7 +3595,7 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
     overflow-wrap: anywhere;
 }
 /* A root card's latest line follows its name closely: the two are one statement (B's 4px). */
-.chat-live-card:not(.subagent):not([data-portal="1"]) > .chat-live-summary-button {
+.chat-live-card:is(:not(.subagent), [data-task-map]):not([data-portal="1"]) > .chat-live-summary-button {
     row-gap: var(--space-1);
 }
 .chat-live-card > .chat-live-summary-button .chat-live-activity:empty { display: none; }
@@ -3517,7 +3695,7 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
 
 /* A root card's action row, wherever it stands, keeps the controls' height, so a row of words breathes like a row
    of buttons. */
-.chat-live-card:not(.subagent) > .chat-live-foot > .chat-live-foot-end {
+.chat-live-card:is(:not(.subagent), [data-task-map]) > .chat-live-foot > .chat-live-foot-end {
     min-height: calc(var(--space-5) + var(--space-1));
 }
 
@@ -3526,7 +3704,7 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
    a button (over a narrow card's open map the A2's two rows stand instead, below). It sits 12px under the card's line
    and keeps the card's 16px inset below. With no receipt, fact or command it closes the card on its summary (`> *`,
    never `:empty`, inside `:has()`: WebKit re-matches that when a late Continue lands). */
-.chat-live-card:not(.subagent):not([data-portal="1"]) > .chat-live-foot {
+.chat-live-card:is(:not(.subagent), [data-task-map]):not([data-portal="1"]) > .chat-live-foot {
     flex-direction: row;
     flex-wrap: wrap;
     align-items: center;
@@ -3537,11 +3715,11 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
     padding-bottom: var(--space-4);
 }
 
-.chat-live-card:not(.subagent):not([data-portal="1"]) > .chat-live-foot > .chat-live-meta {
+.chat-live-card:is(:not(.subagent), [data-task-map]):not([data-portal="1"]) > .chat-live-foot > .chat-live-meta {
     flex: 0 1 auto;
 }
 
-.chat-live-card:not(.subagent):not([data-portal="1"]) > .chat-live-foot > .chat-live-foot-end {
+.chat-live-card:is(:not(.subagent), [data-task-map]):not([data-portal="1"]) > .chat-live-foot > .chat-live-foot-end {
     margin-inline-start: auto;
 }
 
@@ -3565,25 +3743,25 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
 
 /* The band's own gap stands between the model and the telemetry line, so a wrap leaves no separator at a line's end.
    A remote session's line keeps its own row above them. */
-.chat-live-card:not(.subagent):not([data-portal="1"]) > .chat-live-foot > .remote-session-line:has(~ .chat-live-model:not([hidden])) {
+.chat-live-card:is(:not(.subagent), [data-task-map]):not([data-portal="1"]) > .chat-live-foot > .remote-session-line:has(~ .chat-live-model:not([hidden])) {
     flex: 0 0 100%;
 }
 
 /* A Swarm root's receipt stays one line of its own, first in the foot (DESIGN "Composer owner controls"), the band under
    it; with no fact beside it, the empty meta adds no line. */
-.chat-live-card:not(.subagent):not([data-portal="1"]) > .chat-live-foot > .chat-live-swarm-receipt {
+.chat-live-card:is(:not(.subagent), [data-task-map]):not([data-portal="1"]) > .chat-live-foot > .chat-live-swarm-receipt {
     flex: 0 0 100%;
 }
 
-.chat-live-card:not(.subagent):not([data-portal="1"]) > .chat-live-foot > .chat-live-meta:empty {
+.chat-live-card:is(:not(.subagent), [data-task-map]):not([data-portal="1"]) > .chat-live-foot > .chat-live-meta:empty {
     display: none;
 }
 
-.chat-live-card:not(.subagent):not([data-portal="1"]) > .chat-live-foot:not(:has(> .chat-live-swarm-receipt, > .remote-session-line, > .chat-live-model:not([hidden]), > .chat-live-meta > *, > .chat-live-foot-end > .chat-live-actions > *)) {
+.chat-live-card:is(:not(.subagent), [data-task-map]):not([data-portal="1"]) > .chat-live-foot:not(:has(> .chat-live-swarm-receipt, > .remote-session-line, > .chat-live-model:not([hidden]), > .chat-live-meta > *, > .chat-live-window-toggle:not([hidden]), > .chat-live-window-note:not([hidden]), > .chat-live-foot-end > .chat-live-actions > *)) {
     display: none;
 }
 
-.chat-live-card:not(.subagent):not([data-portal="1"]) > .chat-live-summary-button:not(:has(~ .chat-live-foot > .chat-live-swarm-receipt, ~ .chat-live-foot > .remote-session-line, ~ .chat-live-foot > .chat-live-model:not([hidden]), ~ .chat-live-foot > .chat-live-meta > *, ~ .chat-live-foot > .chat-live-foot-end > .chat-live-actions > *)) {
+.chat-live-card:is(:not(.subagent), [data-task-map]):not([data-portal="1"]) > .chat-live-summary-button:not(:has(~ .chat-live-foot > .chat-live-swarm-receipt, ~ .chat-live-foot > .remote-session-line, ~ .chat-live-foot > .chat-live-model:not([hidden]), ~ .chat-live-foot > .chat-live-meta > *, ~ .chat-live-foot > .chat-live-window-toggle:not([hidden]), ~ .chat-live-foot > .chat-live-window-note:not([hidden]), ~ .chat-live-foot > .chat-live-foot-end > .chat-live-actions > *)) {
     padding-bottom: var(--space-4);
 }
 
@@ -3591,13 +3769,13 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
    area (ui.css .ui-hit-area), which reaches out above and below; rows that wrap on a phone part by that overshoot, so a
    finger's targets never overlap. A root's doors stand in its head, a row away from them. */
 @media (pointer: coarse) {
-    .chat-live-card:not(.subagent):not([data-portal="1"]) > .chat-live-foot,
+    .chat-live-card:is(:not(.subagent), [data-task-map]):not([data-portal="1"]) > .chat-live-foot,
     .chat-live-foot-end,
     .chat-live-foot-end > .chat-live-actions {
         row-gap: calc(var(--touch-target-min) - var(--space-5) - var(--space-1));
     }
 
-    .chat-live-card:not(.subagent):not([data-portal="1"]) > .chat-live-foot:has(> .chat-live-model:not([hidden])) {
+    .chat-live-card:is(:not(.subagent), [data-task-map]):not([data-portal="1"]) > .chat-live-foot:has(> .chat-live-model:not([hidden])) {
         padding-top: var(--space-2);
     }
     /* Over an open map the band is a grid with no row gap: the lines above its model part by the two overshoots too (a
@@ -3609,8 +3787,8 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
     }
     /* Beside a wide card's fork the band is a column: its rows part by the two overshoots too (the model's, Team's). */
     @container livecard (min-width: 561px) {
-        .chat-live-card[data-band="beside"]:not(.subagent) > .chat-live-foot > .chat-live-foot-end { margin-block-start: var(--space-4); }
-        .chat-live-card[data-band="beside"]:not(.subagent) > .chat-live-foot > :is(.chat-live-swarm-receipt, .remote-session-line):has(~ .remote-session-line, ~ .chat-live-model:not([hidden]), ~ .chat-live-meta > *) {
+        .chat-live-card[data-band="beside"]:not([data-portal="1"]) > .chat-live-foot > .chat-live-foot-end { margin-block-start: var(--space-4); }
+        .chat-live-card[data-band="beside"]:not([data-portal="1"]) > .chat-live-foot > :is(.chat-live-swarm-receipt, .remote-session-line):has(~ .remote-session-line, ~ .chat-live-model:not([hidden]), ~ .chat-live-meta > *) {
             margin-block-end: var(--space-4);
         }
     }
@@ -3626,6 +3804,254 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
    name gives way first. */
 .chat-live-foot-end:has(> .chat-live-bound-pointer) { flex-wrap: nowrap; }
 .chat-live-foot-end > .chat-live-bound-pointer ~ .chat-live-actions { flex-shrink: 0; }
+
+/* App Cast (window_preview.js, window_preview_view.js): a running task's windows, closed by default. Its door is the
+   shared quiet control at the end of the facts row, after the telemetry line, so its coming and going moves no fact
+   before it; like the model's fact its body shows only under the pointer and the press, offset into the gutter so a
+   wrapped door keeps the facts' edge. Its caret turns with the panel, as Details' does. */
+button.chat-live-window-toggle.btn-ghost {
+    --control-pad-x: var(--space-2);
+    position: relative;
+    inset-inline-start: calc(-1 * var(--space-2));
+    flex: 0 0 auto;
+    font-weight: 500;
+}
+/* Where the windows cannot open here (a browser tab, an older desktop app), the card says where they can: a fact of
+   the row in meta ink, no control. */
+.chat-live-window-note {
+    flex: 0 1 auto;
+    min-width: 0;
+    color: var(--text-meta);
+    font-size: var(--type-meta);
+    line-height: var(--line-meta);
+}
+.chat-live-window-glyph { display: inline-flex; color: var(--text-secondary); }
+
+/* The panel: the card's windows one under another inside the card, under its foot; each window its pictures, its
+   commands, what a command said and the owner's point. */
+.chat-live-window {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-4);
+    padding: 0 var(--live-card-inset-inline) var(--space-4);
+}
+.chat-live-window-view {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-2);
+    min-width: 0;
+}
+.chat-live-window-heading {
+    margin: 0;
+    color: var(--text-secondary);
+    font-size: var(--type-meta);
+    line-height: var(--line-meta);
+    font-weight: 600;
+}
+/* Live and Guide side by side while the card holds both, one under the other where it does not. The box keeps one
+   shape (16:10), so frames, a changed window or a blank never move the card; the picture is contained and centred in
+   it, never larger than its own pixels (window_preview_view.js fitStage), and the box's fill stands where nothing is
+   shown. Expand gives each the card's width and a steady box, half the app's height, that scrolls (scroll_fade.js),
+   with the picture at its own pixels or 1.4 times its fitted size, whichever is more (1.4 × 480px still fits the
+   widest card). */
+.chat-live-window-figures {
+    --figure-max: 480px;
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-3);
+    min-width: 0;
+}
+.chat-live-window-figure {
+    display: flex;
+    flex: 1 1 220px;
+    flex-direction: column;
+    gap: var(--space-1);
+    min-inline-size: 0;
+    max-inline-size: var(--figure-max);
+    margin: 0;
+}
+.chat-live-window-view[data-expanded="1"] .chat-live-window-figure { flex-basis: 100%; max-inline-size: none; }
+.chat-live-window-box {
+    position: relative;
+    display: flex;
+    inline-size: 100%;
+    aspect-ratio: 16 / 10;
+    border-radius: var(--radius-inner);
+    background: var(--surface-tray);
+    overflow: hidden;
+}
+.chat-live-window-view[data-expanded="1"] .chat-live-window-box {
+    block-size: max(300px, calc(var(--vvh) * 0.5));
+    aspect-ratio: auto;
+    overflow: auto;
+    overscroll-behavior-x: contain;
+}
+.chat-live-window-stage {
+    --frame-fit: min(var(--frame-w) * 1px,
+        min(100%, var(--figure-max)) * min(1, var(--frame-w) / var(--frame-h) / 1.6));
+    position: relative;
+    flex: none;
+    inline-size: var(--frame-fit);
+    aspect-ratio: var(--frame-w) / var(--frame-h);
+    margin: auto;
+}
+.chat-live-window-view[data-expanded="1"] .chat-live-window-stage {
+    inline-size: max(var(--frame-w) * 1px, 1.4 * var(--frame-fit));
+}
+.chat-live-window-frame {
+    display: block;
+    inline-size: 100%;
+    block-size: 100%;
+}
+/* Pointing: either picture takes a press as a place to check, never as a click in the window. Keyboard focus is drawn
+   on the picture's box, which clips what lies past the picture; its fade steps aside for the ring. */
+.chat-live-window-view[data-pointing="1"] .chat-live-window-frame { cursor: crosshair; }
+.chat-live-window-frame:focus { outline: none; }
+.chat-live-window-box:has(> .chat-live-window-stage > .chat-live-window-frame:focus-visible) {
+    outline: 2px solid var(--focus-accent-border);
+    outline-offset: 2px;
+    -webkit-mask-image: none;
+    mask-image: none;
+}
+/* The marks over a picture are hollow rings, never pressable, so what lies under them stays readable: where Ouroboros
+   points without clicking (Guide), where it acted on the frame shown (Live, for a moment) and the keyboard's pin while
+   pointing. Their words are in the captions, never over the picture. The accent's ring has a light core so it reads
+   over any picture; the owner's pin is drawn in the ink. */
+.chat-live-window-point,
+.chat-live-window-action,
+.chat-live-window-pin,
+.chat-live-window-crop-pin {
+    position: absolute;
+    inline-size: 0;
+    block-size: 0;
+    pointer-events: none;
+}
+.chat-live-window-point-ring,
+.chat-live-window-action::before,
+.chat-live-window-pin::before,
+.chat-live-window-crop-pin::before {
+    position: absolute;
+    inset-inline-start: -12px;
+    inset-block-start: -12px;
+    inline-size: 24px;
+    block-size: 24px;
+    box-sizing: border-box;
+    border-radius: var(--pill-radius);
+    border: 2px solid var(--tone-crimson);
+    box-shadow: 0 0 0 1px var(--tone-crimson-ink), inset 0 0 0 1px var(--tone-crimson-ink);
+}
+.chat-live-window-action::before,
+.chat-live-window-pin::before,
+.chat-live-window-crop-pin::before { content: ''; }
+.chat-live-window-action::before { inset-inline-start: -16px; inset-block-start: -16px; inline-size: 32px; block-size: 32px; }
+.chat-live-window-pin::before,
+.chat-live-window-crop-pin::before {
+    border-color: var(--text-primary);
+    box-shadow: 0 0 0 1px var(--surface-object), inset 0 0 0 1px var(--surface-object);
+}
+/* A caption has two lines of room at every state: changing the age, target or status does not move the pictures or
+   the commands. The live word takes the room's live ink; the owner's hold takes the primary ink. */
+.chat-live-window-status {
+    margin: 0;
+    min-width: 0;
+    block-size: calc(2 * var(--type-meta) * var(--line-meta));
+    color: var(--text-secondary);
+    font-size: var(--type-meta);
+    line-height: var(--line-meta);
+    font-weight: 500;
+    overflow-wrap: anywhere;
+    overflow: hidden;
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
+}
+.chat-live-window-status[data-state="live"] > .chat-live-window-lead { color: var(--tone-crimson-word); }
+.chat-live-window-control-status { color: var(--text-primary); margin: 0; }
+.chat-live-window-control-status:not([hidden]) { display: block; overflow-wrap: anywhere; }
+.chat-live-window-control-status[hidden] { display: none; }
+.chat-live-window-guide-caption {
+    display: flex;
+    align-items: flex-start;
+    gap: var(--space-2);
+    min-width: 0;
+}
+.chat-live-window-guide-caption > .chat-live-window-status { flex: 1 1 auto; }
+.chat-live-window-guide-caption > button { flex: 0 0 auto; }
+.chat-live-window-clear-receipt {
+    position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap;
+}
+.chat-live-window-commands,
+.chat-live-window-located-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-2);
+}
+.chat-live-window-command[aria-pressed="true"] { background: var(--tone-crimson-soft); color: var(--tone-crimson-soft-ink); }
+/* What a command said is the shared status sentence (.ui-status, its ink and a warning's dot); this places it. */
+.chat-live-window-said {
+    margin: 0;
+    overflow-wrap: anywhere;
+}
+.chat-live-window-located-meta {
+    margin: 0;
+    color: var(--text-meta);
+    font-size: var(--type-meta);
+    line-height: var(--line-meta);
+    overflow-wrap: anywhere;
+}
+/* The owner's point: the crop it would attach, the owner's pin on it and the control the window described there, with
+   what can be done with it. A tray in the card; its crop is drawn on it without a fill of its own. */
+.chat-live-window-located {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-start;
+    gap: var(--space-3);
+    padding: var(--space-3);
+    border-radius: var(--radius-inner);
+    background: var(--surface-tray);
+}
+.chat-live-window-crop {
+    position: relative;
+    flex: 0 0 auto;
+    max-inline-size: 100%;
+    line-height: 0;
+    overflow: hidden;
+}
+.chat-live-window-crop-frame {
+    display: block;
+    inline-size: auto;
+    block-size: auto;
+    max-inline-size: min(240px, 100%);
+    max-block-size: 150px;
+}
+.chat-live-window-crop-bounds {
+    position: absolute;
+    box-sizing: border-box;
+    border: 2px solid var(--tone-crimson);
+    box-shadow: 0 0 0 1px var(--tone-crimson-ink);
+    pointer-events: none;
+}
+.chat-live-window-located-text {
+    display: flex;
+    flex: 1 1 200px;
+    flex-direction: column;
+    gap: var(--space-1);
+    min-width: 0;
+}
+.chat-live-window-match {
+    margin: 0;
+    color: var(--text-primary);
+    font-size: var(--type-body);
+    line-height: var(--line-body);
+    font-weight: 500;
+    overflow-wrap: anywhere;
+}
+.chat-live-window-located[data-match="pending"] .chat-live-window-match { color: var(--text-secondary); }
+.chat-live-window-toggle[hidden],
+.chat-live-window-note[hidden],
+.chat-live-window[hidden],
+.chat-live-window [hidden] { display: none; }
 
 /* Episodes of one work (Continue): one meta line each under the title, never a chip column. */
 .chat-live-episodes {
@@ -3701,6 +4127,7 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
 .chat-live-fact { display: contents; }
 .chat-live-fact > dt { color: var(--text-secondary); }
 .chat-live-fact > dd { margin: 0; min-width: 0; color: var(--text-primary); overflow-wrap: anywhere; }
+.chat-live-fact > dd > .chat-live-effort { color: inherit; }
 @container livecard (max-width: 400px) {
     .chat-live-facts { grid-template-columns: minmax(0, 1fr); row-gap: 0; }
     .chat-live-fact > dd { margin-bottom: var(--space-1); }
@@ -4200,8 +4627,8 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
 }
 
 /* The subagent map (DESIGN §5 "The subagent map", task_map.js; A2 fork): beside a root's
-   words (under them on a narrow card) its team forks from the team's centre token in thin curves to at most four named
-   rows, and the member the reader picks is read under the card in its own card. The map gives each member card a
+   words (under them on a narrow card) its team forks from the root's token in thin curves to at most four
+   rows, and the member the reader picks is read in its own card in place of those words. The map gives each member card a
    place: `plate` the picked one, `path` its ancestors (only their child containers stay, so the plate keeps its
    nesting), `off` the rest. Every card stays in the DOM, so counting, hydration and completion read the whole team; a
    container that shows none of them takes no room. */
@@ -4218,7 +4645,59 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
 .chat-subagents[data-map] .chat-live-card.subagent:not([data-map-place]),   /* a newcomer until the map places it */
 .chat-live-card.subagent[data-map-place="path"] > :not(.chat-subagents) { display: none; }
 
-/* The root's words flow around its open fork (`data-task-map="fork"`, the owner's A2). On a wide card the fork stands at
+/* A helper read (task_map_face.js): its real card stands where the root's words stood and takes the root's form, for it
+   carries `data-task-map` then as a root's does. The root puts its own parts away, never itself, and gives that card its
+   whole inside: no frame, ground or inset of its own, so the fork lands on the pixels it stood on. */
+.chat-live-card[data-reading-helper] > :not(.chat-subagents) { display: none !important; }   /* over its own composition's rules */
+.chat-live-card[data-reading-helper] > .chat-subagents[data-map] { margin: 0; }
+.chat-live-card.subagent[data-task-map] {
+    border: 0;
+    border-radius: 0;
+    background: none;
+    box-shadow: none;
+}
+/* `‹`, its state and its facts share a row, so Details stands on the next one, at the end of its name's. */
+.chat-live-card.subagent[data-task-map]:not([data-portal="1"]) > .chat-live-summary-button > .chat-live-summary { column-gap: var(--space-3); }
+.chat-live-card.subagent[data-task-map] > .chat-live-summary-button .chat-live-phase { min-width: min-content; white-space: normal; }
+.chat-live-name { display: flex; align-items: flex-start; gap: var(--space-2); }
+/* Its model is a plain run of its line's text (a copied line reads as it looks), the mark in it. */
+.chat-live-meta-part > .card-model-fact { display: inline; overflow-wrap: anywhere; }
+.chat-live-meta-part > .card-model-fact > .card-model-mark { margin-inline-end: 6px; vertical-align: -2px; }
+.chat-live-card.subagent[data-task-map]:not([data-portal="1"]) > .chat-live-summary-button > .chat-live-name > .chat-live-title {
+    flex: 1 1 0;
+    min-width: 0;
+    margin-block-start: 0;
+}
+/* The room kept for the words it has fewer of on a narrow card (task_map_face.js stand) lies under them, over its foot. */
+.chat-live-card.subagent[data-task-map] > .chat-live-summary-button > * { flex: none; }
+/* Its way home has the height of the card's commands at every width; a finger's reach is the shared hit area's. */
+.chat-live-summary > .shell-back[data-back] { align-self: flex-start; width: calc(var(--space-5) + var(--space-1)); height: calc(var(--space-5) + var(--space-1)); }
+.chat-live-run {
+    display: inline-flex;
+    flex-wrap: wrap;
+    gap: 0 var(--space-1);
+    min-width: 0;
+    color: var(--text-secondary);
+    font-size: var(--type-meta);
+    line-height: var(--line-meta);
+    font-variant-numeric: tabular-nums;
+}
+.chat-live-run:empty,
+.chat-live-steps:empty { display: none; }
+.chat-live-steps { color: var(--text-secondary); font-size: var(--type-meta); line-height: var(--line-meta); }
+.chat-live-steps > div { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.chat-live-steps > div::before {
+    content: "";
+    display: inline-block;
+    width: 6px;
+    height: 8px;
+    margin-inline-end: var(--space-2);
+    background: var(--text-disabled);
+    clip-path: polygon(0 0, 100% 50%, 0 100%);
+}
+:root[dir="rtl"] .chat-live-steps > div::before { scale: -1 1; }
+
+/* The root's words flow around its open fork (`data-task-map="fork"`, the owner's A2); so do a helper's read in its place. On a wide card the fork stands at
    the end beside the status row, from the card's top inset; the head is no box there, so the root's name, origin and
    latest line wrap beside it and take the card's width under it, its rows still as the words grow. The band closes the
    card under both; where the fork overhangs the words by more than a command (task_map.js `data-band`), it is the
@@ -4226,43 +4705,43 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
    there (task_map.js seats it), under the foot otherwise: a narrow card's fork, the team's list (`team`), a fold. What
    follows (Reviews, Details, notes, the member read, earlier episodes) spans the card under both. An engine without
    the logical sides reads the physical ones. */
-.chat-live-card[data-task-map="fork"]:not(.subagent, [hidden]) { display: flow-root; }
+.chat-live-card[data-task-map="fork"]:not([hidden]) { display: flow-root; }
 .chat-live-card[data-task-map] > .task-map { padding: 0 var(--live-card-inset-inline) var(--space-4); }
 .chat-subagents[data-map] > .task-map { padding-bottom: var(--space-3); }   /* an earlier episode's, over its team */
 @container livecard (min-width: 561px) {
-    .chat-live-card[data-task-map="fork"]:not(.subagent) > .chat-live-summary-button { display: block; }
+    .chat-live-card[data-task-map="fork"]:not([data-portal="1"]) > .chat-live-summary-button { display: block; }
     /* The status row keeps the A2's start column on the small gaps between its chip and its quiet doors; a pixel's slack
        keeps rounding from dropping the fork under it. */
-    .chat-live-card[data-task-map="fork"]:not(.subagent) > .chat-live-summary-button > .chat-live-summary {
+    .chat-live-card[data-task-map="fork"]:not([data-portal="1"]) > .chat-live-summary-button > .chat-live-summary {
         float: left;
         float: inline-start;
         inline-size: calc(50% - var(--space-4) - 1px);
         margin-block-end: var(--space-2);
         column-gap: var(--space-1);
     }
-    .chat-live-card[data-task-map="fork"]:not(.subagent) > .chat-live-summary-button .chat-live-doors {
+    .chat-live-card[data-task-map="fork"]:not([data-portal="1"]) > .chat-live-summary-button .chat-live-doors {
         gap: var(--space-1);
         margin-inline-end: calc(-1 * var(--space-1));
     }
-    .chat-live-card[data-task-map="fork"]:not(.subagent) > .chat-live-summary-button .chat-live-doors > button {
+    .chat-live-card[data-task-map="fork"]:not([data-portal="1"]) > .chat-live-summary-button .chat-live-doors > button {
         padding-inline: var(--space-1);
     }
     /* Its gutter parts its first control (Back, the centre) from the status row's last door. */
-    .chat-live-card[data-task-map="fork"]:not(.subagent) > .chat-live-summary-button > .task-map {
+    .chat-live-card[data-task-map="fork"]:not([data-portal="1"]) > .chat-live-summary-button > .task-map {
         float: right;
         float: inline-end;
         inline-size: calc(50% + var(--space-1));
         margin-inline-start: var(--space-3);
         margin-block-end: var(--space-3);
     }
-    .chat-live-card[data-band="beside"]:not(.subagent) > .chat-live-summary-button > .task-map { margin-block-end: var(--space-4); }
+    .chat-live-card[data-band="beside"]:not([data-portal="1"]) > .chat-live-summary-button > .task-map { margin-block-end: var(--space-4); }
     /* The words start under the status row, beside the fork or under it, at the head's 4px rhythm. */
-    .chat-live-card[data-task-map="fork"]:not(.subagent) > .chat-live-summary-button > :not(.chat-live-summary, .task-map) {
+    .chat-live-card[data-task-map="fork"]:not([data-portal="1"]) > .chat-live-summary-button > :not(.chat-live-summary, .task-map) {
         clear: left;
         clear: inline-start;
         margin-block-start: var(--space-1);
     }
-    .chat-live-card[data-task-map="fork"]:not(.subagent) > :not(.chat-live-summary-button) { clear: both; }
+    .chat-live-card[data-task-map="fork"]:not([data-portal="1"]) > :not(.chat-live-summary-button) { clear: both; }
 }
 /* The root's band while its map is open (A2), its model shown: the facts stand as a column (the model over its telemetry
    line) and the commands, `Team N` first while the map is the card's own (task_map.js teamDoor), at the band's end,
@@ -4286,7 +4765,7 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
 }
 @container livecard (min-width: 561px) {
     .chat-live-card[data-task-map="fork"] > .chat-live-foot:has(> .chat-live-model:not([hidden])) { padding-bottom: var(--space-4); }
-    .chat-live-card[data-task-map="fork"][data-band="beside"]:not(.subagent) > .chat-live-foot {
+    .chat-live-card[data-task-map="fork"][data-band="beside"]:not([data-portal="1"]) > .chat-live-foot {
         clear: none;
         display: flex;
         flex-flow: column nowrap;
@@ -4295,13 +4774,16 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
         padding-inline-end: 0;
     }
     [data-band="beside"] > .chat-live-foot > :is(.chat-live-swarm-receipt, .remote-session-line) { align-self: stretch; }
+    /* A helper's model is short, so its commands end that very row while they fit it. */
+    .chat-live-card.subagent[data-task-map="fork"][data-band="beside"]:not([data-portal="1"]) > .chat-live-foot { flex-flow: row wrap; align-items: center; gap: var(--space-3) var(--space-4); }
+    .chat-live-card.subagent[data-band="beside"]:not([data-portal="1"]) > .chat-live-foot > .chat-live-foot-end { margin-block-start: 0; }
     /* Its model fits the column as it wraps (a long waiting choice under it), whatever its one-line width would be. */
     [data-band="beside"] > .chat-live-foot > .chat-live-model { inline-size: auto; }
     /* A column has no row gap (the model over its line): the band's lines and its commands keep its air. */
     [data-band="beside"] > .chat-live-foot > :is(.chat-live-swarm-receipt, .remote-session-line):has(~ .remote-session-line, ~ .chat-live-model:not([hidden]), ~ .chat-live-meta > *) { margin-block-end: var(--space-3); }
     [data-band="beside"] > .chat-live-foot > .chat-live-foot-end { margin-block-start: var(--space-3); }
-    .chat-live-card[data-band="beside"]:not(.subagent) > .chat-live-foot > .chat-live-foot-end,
-    .chat-live-card[data-band="beside"]:not(.subagent) > .chat-live-foot > .chat-live-foot-end > .chat-live-actions {
+    .chat-live-card[data-band="beside"]:not([data-portal="1"]) > .chat-live-foot > .chat-live-foot-end,
+    .chat-live-card[data-band="beside"]:not([data-portal="1"]) > .chat-live-foot > .chat-live-foot-end > .chat-live-actions {
         justify-content: flex-start;
         margin-inline-start: 0;
     }
@@ -4326,17 +4808,6 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
         .chat-live-card[data-task-map] > .chat-live-foot:has(> .chat-live-model:not([hidden])) { row-gap: var(--space-2); }
     }
 }
-/* Beside an open map the compact Details door counts its notes (`Details 36`, task_phase_chip.js), the number its
-   accessible name already says. */
-.chat-live-notes { display: none; }
-.chat-live-card[data-task-map] > .chat-live-summary-button .chat-live-notes:not(:empty) {
-    display: inline;
-    margin-inline-start: calc(var(--space-1) * -1);
-    color: var(--text-meta);
-    font-size: var(--type-meta);   /* its door's size, never the title's */
-    line-height: var(--line-meta);
-    font-variant-numeric: tabular-nums;
-}
 
 .task-map {
     --task-map-under: var(--voice-ouroboros-card);
@@ -4349,15 +4820,32 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
 .task-map-page { display: flex; flex-direction: column; gap: var(--space-2); min-width: 0; }
 /* The team's door, first of the root's commands: `Team N`, its count the one tonal word of the row. */
 .task-map-door > b { font-weight: 600; color: var(--tone-crimson-word); font-variant-numeric: tabular-nums; }
-/* Away from the root's own fork, the way up: Back, the root, the picked member's parent (whose name gives way first);
-   a lead picked names itself over its own fork. */
+/* Away from home over an earlier episode's fork, the way up: Back, the root, the picked member's parent (whose name gives
+   way first). In its root's card a lead names its own team over its fork; the name opens its card. */
 .task-map-head { display: flex; align-items: center; gap: var(--space-1); min-width: 0; }
 .task-map-head > .shell-back { margin-inline-end: var(--space-1); }
 .task-map-up { flex: 0 1 auto; gap: var(--task-map-tight-gap); min-width: 0; max-width: 100%; }
 .task-map-up > svg { flex: none; }
 .task-map-up > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 :root[dir="rtl"] .task-map-up > svg { scale: -1 1; }
-.task-map-lead { margin: 0; overflow-wrap: anywhere; font-size: var(--type-body); font-weight: 600; line-height: var(--line-title); }
+.task-map-lead {
+    align-self: flex-start;
+    max-width: 100%;
+    margin: 0;
+    padding: 0;
+    border: 0;
+    border-radius: var(--radius-inner);
+    background: none;
+    color: inherit;
+    font: inherit;
+    font-size: var(--type-body);
+    font-weight: 600;
+    line-height: var(--line-title);
+    overflow-wrap: anywhere;
+    text-align: start;
+    cursor: pointer;
+}
+.task-map-lead:focus-visible { outline: 2px solid var(--focus-accent-border); outline-offset: 2px; }
 
 /* The fork: the team's centre token, its rows, and a curve from the one to each row's token under them all. */
 .task-map-fork {
@@ -4418,21 +4906,49 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
     --tk: 28px;
 }
 .task-map-words { display: flex; flex: 1 1 auto; flex-direction: column; gap: var(--task-map-tight-gap); min-width: 0; }
-/* A member's name is its card's in two lines at most (its accessible name says it whole); under it its state, executor
-   and model, each part whole on a line while it fits. */
-.task-map-name {
-    display: -webkit-box;
-    -webkit-box-orient: vertical;
-    -webkit-line-clamp: 2;
-    line-clamp: 2;
-    overflow: hidden;
-    overflow-wrap: anywhere;
+/* A member's name is its card's in two lines at most (its accessible name says it whole). A row keeps the end that tells
+   namesakes apart (a short id, a number) out of that cut. */
+.task-map-name,
+.task-map-tail {
     font-size: var(--type-body);
     font-weight: 500;
     line-height: var(--line-title);
     color: var(--text-primary);
     transition: var(--motion-tone);
 }
+.task-map-name {
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
+    min-width: 0;
+    overflow: hidden;
+    overflow-wrap: anywhere;
+}
+.task-map-named { display: flex; align-items: flex-end; min-width: 0; }
+.task-map-tail { flex: none; white-space: pre; }
+/* Under a row's name, one line (task_map_rows.js): what the member said last, cut where the line ends, and its model at
+   that end. It is one line high whatever it says, words or none, so no row moves while its member talks, stands or ends.
+   The words have 12.5em of it before the model has any, or at the window's usual size a row would say two words of what
+   its member does; a model that does not fit whole beside them goes to a second line, which is never seen. */
+.task-map-line {
+    display: flex;
+    flex-flow: row wrap;
+    align-content: flex-start;
+    column-gap: var(--space-3);
+    block-size: calc(1em * var(--line-meta));
+    overflow: hidden;
+    overflow: clip;   /* a word found in that second line (the browser's own search) scrolls no box */
+    color: var(--text-meta);
+    font-size: var(--type-meta);
+    line-height: var(--line-meta);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+}
+.task-map-said { flex: 1 1 12.5em; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.task-map-model { flex: none; }
+.task-map-model:empty { display: none; }
+/* In the list under it its state, executor and model, each part whole on a line while it fits. */
 .task-map-meta,
 .task-map-from {
     color: var(--text-meta);
@@ -4452,8 +4968,9 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
 /* The rows' lines stand on whole pixels, so a row arriving above the reader moves the feed by whole pixels, which every
    engine's scroll keeps exactly (a WebKit scroll offset is whole). */
 @supports (line-height: round(1em, 1px)) {
-    .task-map-name { line-height: round(1em * var(--line-title), 1px); }
-    :is(.task-map-meta, .task-map-from) { line-height: round(1em * var(--line-meta), 1px); }
+    :is(.task-map-name, .task-map-tail) { line-height: round(1em * var(--line-title), 1px); }
+    :is(.task-map-line, .task-map-meta, .task-map-from) { line-height: round(1em * var(--line-meta), 1px); }
+    .task-map-line { block-size: round(1em * var(--line-meta), 1px); }
 }
 /* A row's buds: the first members of its own team by their marks' colours and shapes (status_mark.js paints them),
    then how many it leads. */
@@ -4471,6 +4988,7 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
     line-height: var(--line-meta);
     font-variant-numeric: tabular-nums;
 }
+.task-map-buds:empty { display: none; }
 .task-map-buds > span {
     display: flex;
     flex-wrap: wrap;
@@ -4504,6 +5022,18 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
     transition: var(--motion-tone);
 }
 .task-map-mark { width: 50%; height: 50%; fill: currentColor; }
+/* `+N`: everyone a larger team's fork does not name. Three digits make it a pill about the token's place, so the name
+   beside it keeps its column. */
+.task-map-rest { font-size: var(--type-meta); font-weight: 600; line-height: var(--line-meta); font-variant-numeric: tabular-nums; }
+.task-map-rest > :first-child {
+    display: grid;
+    place-items: center;
+    min-width: 100%;
+    height: 100%;
+    padding-inline: var(--task-map-tight-gap);
+    border-radius: 999px;
+    background: inherit;
+}
 .task-map-ring { position: absolute; inset: 0; display: none; width: 100%; height: 100%; pointer-events: none; }
 .task-map-ring circle { fill: none; stroke: currentColor; stroke-width: 1.5; stroke-dasharray: 3.4 3.1; }
 /* Only the request names this executor's model, or nothing does yet: an unlit token, its words say which. */
@@ -4555,7 +5085,7 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
 :is(.task-map-row[aria-pressed="true"], .task-map-member[aria-pressed="true"], .task-map-hub[data-current]) > .task-map-token > .task-map-ring {
     display: none;
 }
-:is(.task-map-row, .task-map-member)[aria-pressed="true"] .task-map-name { color: var(--tone-crimson-word); }
+:is(.task-map-row, .task-map-member)[aria-pressed="true"] :is(.task-map-name, .task-map-tail) { color: var(--tone-crimson-word); }
 :is(.task-map-row, .task-map-hub):focus-visible { outline: 2px solid var(--focus-accent-border); outline-offset: 2px; }
 .task-map-member:focus-visible { outline: 2px solid var(--focus-accent-border); outline-offset: -2px; }
 
@@ -4622,9 +5152,11 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
 }
 .task-map-member > .ui-door-sign { color: var(--text-meta); }
 
-/* A narrow card: the centre heads its rows at their start edge, its token in line with the words above. */
+/* A narrow card: the centre heads its rows at their start edge, its token in line with the words above, and a row's line
+   is all its member's words: the model stands on the card a press opens. */
 @container livecard (max-width: 560px) {
     .task-map-hub { align-self: start; margin-inline-start: var(--task-map-hub-narrow-shift); }
+    .task-map-model { display: none; }
 }
 /* System colours drop fills: the member read and the centre stand in the highlight, a bud in the text colour, and the
    member read underlines its name. */
@@ -4636,10 +5168,10 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
         background: Highlight;
         color: HighlightText;
     }
-    :is(.task-map-row, .task-map-member)[aria-pressed="true"] .task-map-name { text-decoration: underline; }
+    :is(.task-map-row, .task-map-member)[aria-pressed="true"] :is(.task-map-name, .task-map-tail) { text-decoration: underline; }
 }
 @media (prefers-reduced-motion: reduce) {
-    .task-map-token, .task-map-name, .task-map-row, .task-map-member, .task-map-wires path { transition: none; }
+    .task-map-token, .task-map-name, .task-map-tail, .task-map-row, .task-map-member, .task-map-wires path { transition: none; }
 }
 
 /* The one narrow-column rule: any chat column of 620px or less (a phone, a
@@ -4738,22 +5270,22 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
        the controls (a 320px phone): then the controls alone move under the role,
        never past the card's edge. Higher specificity than the .chat-live-title
        rules around it, so the cascade decides, not source order. */
-    .chat-live-card.subagent:not([data-expanded="1"]) > .chat-live-summary-button > .chat-live-summary {
+    .chat-live-card.subagent:where(:not([data-task-map])):not([data-expanded="1"]) > .chat-live-summary-button > .chat-live-summary {
         flex-wrap: wrap;
     }
 
-    .chat-live-card.subagent:not([data-expanded="1"]) > .chat-live-summary-button .chat-live-summary-main {
+    .chat-live-card.subagent:where(:not([data-task-map])):not([data-expanded="1"]) > .chat-live-summary-button .chat-live-summary-main {
         flex: 1 1 0;
         min-width: min-content;
         max-width: max-content;
     }
 
-    .chat-live-card.subagent:not([data-expanded="1"]) > .chat-live-summary-button .chat-live-phase {
+    .chat-live-card.subagent:where(:not([data-task-map])):not([data-expanded="1"]) > .chat-live-summary-button .chat-live-phase {
         min-width: min-content;
         white-space: normal;
     }
 
-    .chat-live-card.subagent:not([data-expanded="1"]) > .chat-live-summary-button > .chat-live-summary > .chat-live-title {
+    .chat-live-card.subagent:where(:not([data-task-map])):not([data-expanded="1"]) > .chat-live-summary-button > .chat-live-summary > .chat-live-title {
         order: 0;
         flex: 1 1 0;
         min-width: 4em;
@@ -4765,7 +5297,7 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
         white-space: normal;
     }
 
-    .chat-live-card.subagent:not([data-expanded="1"]) > .chat-live-summary-button .chat-live-summary-side {
+    .chat-live-card.subagent:where(:not([data-task-map])):not([data-expanded="1"]) > .chat-live-summary-button .chat-live-summary-side {
         flex: none;
         flex-wrap: nowrap;
         margin-inline-start: auto;
@@ -4779,17 +5311,17 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
 
 /* An opaque secondary surface prevents translucent tints accumulating at depth.
    Nested frames and parent-child rails remain the hierarchy cue. */
-.chat-live-card.subagent > .chat-live-foot {
+.chat-live-card.subagent:where(:not([data-task-map])) > .chat-live-foot {
     padding-block: var(--space-1) var(--space-2);
 }
 
 /* A child with nothing for its foot (no meta, no count, no control) closes on its summary. Its meta line and its
    actions hold only elements, asked for as at a root's foot (`> *`): never `:empty` inside `:has()` (WebKit misses it later). */
-.chat-live-card.subagent > .chat-live-foot:not(:has(> .chat-live-meta > *, > .chat-live-foot-end > .chat-live-review-summary:not([hidden]), > .chat-live-foot-end > .chat-live-actions > *)) {
+.chat-live-card.subagent:where(:not([data-task-map])) > .chat-live-foot:not(:has(> .chat-live-meta > *, > .chat-live-foot-end > .chat-live-review-summary:not([hidden]), > .chat-live-foot-end > .chat-live-actions > *)) {
     display: none;
 }
 
-.chat-live-card.subagent > .chat-live-summary-button:not(:has(~ .chat-live-foot > .chat-live-meta > *, ~ .chat-live-foot > .chat-live-foot-end > .chat-live-review-summary:not([hidden]), ~ .chat-live-foot > .chat-live-foot-end > .chat-live-actions > *)) {
+.chat-live-card.subagent:where(:not([data-task-map])) > .chat-live-summary-button:not(:has(~ .chat-live-foot > .chat-live-meta > *, ~ .chat-live-foot > .chat-live-foot-end > .chat-live-review-summary:not([hidden]), ~ .chat-live-foot > .chat-live-foot-end > .chat-live-actions > *)) {
     padding-bottom: var(--space-2);
 }
 
@@ -4799,12 +5331,12 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
    expansion. The title stays on one line and stays IN the identity row at every
    width (in the narrow regime above it ellipsizes before the side controls
    would leave the row). Activity now stays visible beneath it. */
-.chat-live-card.subagent .chat-live-title {
+.chat-live-card.subagent:where(:not([data-task-map])) > .chat-live-summary-button .chat-live-title {
     font-weight: 400;
     color: var(--text-secondary);
 }
 
-.chat-live-card.subagent .chat-live-activity {
+.chat-live-card.subagent:where(:not([data-task-map])) > .chat-live-summary-button .chat-live-activity {
     color: var(--text-secondary);
 }
 
@@ -4816,7 +5348,7 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
     font-weight: 600;
 }
 
-.chat-live-card.subagent:not([data-expanded="1"]) > .chat-live-summary-button .chat-live-title {
+.chat-live-card.subagent:where(:not([data-task-map])):not([data-expanded="1"]) > .chat-live-summary-button .chat-live-title {
     display: block;
     min-height: 0;
     white-space: nowrap;
@@ -4824,15 +5356,15 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
     text-overflow: ellipsis;
 }
 
-.chat-live-card.subagent:not([data-expanded="1"]) > .chat-live-summary-button .chat-live-activity {
+.chat-live-card.subagent:where(:not([data-task-map])):not([data-expanded="1"]) > .chat-live-summary-button .chat-live-activity {
     -webkit-line-clamp: 1;
     line-clamp: 1;
 }
-.chat-live-card.subagent .chat-live-meta:empty {
+.chat-live-card.subagent:where(:not([data-task-map])) > .chat-live-foot > .chat-live-meta:empty {
     display: none;
 }
 
-.chat-live-card.subagent:not([data-expanded="1"]) > .chat-live-foot > .chat-live-meta {
+.chat-live-card.subagent:where(:not([data-task-map])):not([data-expanded="1"]) > .chat-live-foot > .chat-live-meta {
     min-height: 0;
 }
 
@@ -4843,6 +5375,8 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
     flex-direction: column;
     gap: 6px;
 }
+
+.chat-live-line > [data-live-line-read] { align-self: flex-start; }
 
 .chat-live-line:first-child {
     border-top: none;
@@ -5635,16 +6169,9 @@ html[data-layout="stack"] body .room-veil.dragging {
     html[data-layout="stack"] :is(#primary-sidebar, #primary-sidebar.open, .nav-drawer-backdrop, #content,
         .project-panel, .room-veil) { transition: none; }
 }
-/* A place chosen in the open drawer changes inside the card (shell_motion.js; owner 20.10, 4A). The page that leaves
-   stays displayed for the beat, out of the flow, while its words fade; a Project room that leaves lies over the
-   arriving one inside the panel. The Project panel is the card whether arriving or leaving while the drawer is painted
+/* A room chosen in the open drawer changes inside the card (shell_motion.js; owner 20.10, 4A): a Project room that
+   leaves lies over the arriving one inside the panel while its words fade. The Project panel is the card whether arriving or leaving while the drawer is painted
    open (above), so it never rises over the drawer. */
-#content > .page[data-leaving] {
-    display: flex;
-    position: absolute;
-    inset: 0;
-    pointer-events: none;
-}
 .chat-instance-panel[data-leaving] {
     position: absolute;
     inset: 0;
@@ -5690,13 +6217,10 @@ html[data-layout="stack"] #content {
         box-shadow var(--drawer-settle, var(--motion-close)) ease;
 }
 html[data-layout="stack"] { --page-header-padding-x: var(--space-3); }
-html[data-layout="stack"] #content > .page:not(#page-chat) {
-    padding-bottom: var(--inset-bottom);
-}
-/* The stack layout's header is one row of at most 56px at normal scale: `☰ · title · status … chip · Panic`
+/* The stack layout's header is one row of at most 56px at normal scale: `title · status … chip · Panic`
    (owner Q4=A; no separate ⋯, owner 25.10). Nothing wraps: the title ellipsizes, Restart and the budget are rows of the
-   room status's Shade (page_header.js places them), and the status that took them ends in ⋯ instead of its caret
-   (room_work.js, owner 27.11.2026). */
+   room status's Shade (page_header.js places them), and under a finger the status shows its mark alone
+   (room_work.js fitWord). */
 html[data-layout="stack"] .page-header,
 html[data-layout="stack"] .app-page-header {
     min-height: 56px;
@@ -5710,7 +6234,7 @@ html[data-layout] :is(.chat-page-header, .project-panel-bar) { padding-inline: v
 /* A page's row, and the drawer's rail (its ×) and head, stand at the bands' one inset, as on a desk (DESIGN "Page
    header"): 18px below a browser's top, or just under the system's band where the screen has one. A room keeps its
    own top, Telegram its row, a macOS window the traffic lights' line. */
-:where(html[data-layout="stack"]:not([data-window-chrome="integrated"])) :is(#content > .page:not(#page-chat) > .app-page-header, .nav-rail, .sidebar-head) {
+:where(html[data-layout="stack"]:not([data-window-chrome="integrated"])) :is(.nav-rail, .sidebar-head) {
     padding-top: max(calc((var(--page-header-row-h) - var(--control-h-float)) / 2), calc(var(--chrome-inset) + var(--inset-top)));
 }
 html[data-layout="stack"] .chat-page-header {
@@ -5913,8 +6437,8 @@ textarea:not(:placeholder-shown) + .chat-drop-hint,
    scrim: while Main's field receives, the scrim lifts. */
 :root[data-file-drop] :is(#primary-sidebar, .chat-panel-statusbar, #chat-messages, .chat-messages, .chat-toolbar-row,
     .chat-attachment-preview, #toast-stack),
-:root[data-file-drop] :is(.chat-page-header, .project-panel-bar) > :is(.app-page-leading, .app-page-title-block,
-    .app-page-toolbar, .app-page-trailing, .rw-shade-anchor),
+:root[data-file-drop] :is(.chat-page-header, .project-panel-bar) > :is(.app-page-title-block, .app-page-toolbar,
+    .app-page-trailing, .rw-shade-anchor),
 :root[data-file-drop] :is(.model-sheet, .chat-plus-menu, .chat-find, .rw-back, .voice-offer) > *,
 :root[data-file-drop] :is(#chat-input-area, .chat-input-area):not(.drag-active) .chat-field {
     opacity: var(--control-disabled-opacity);
@@ -6179,6 +6703,12 @@ textarea:not(:placeholder-shown) + .chat-drop-hint,
 .chat-composer-chip[data-tone="bad"] .chat-chip-dot { background: var(--status-error-fg); }
 /* "+N" is the narrowest capsule, so it still fits the room a 320 px phone's capsules leave. */
 .chat-chip-more { padding: 0 var(--space-2); }
+/* Where Linux WebKitGTK puts a pasted screenshot for one task (composer_paste.js): it takes the focus, so it is
+   rendered, but never seen, pressed or given room in the field. Keys that reach it keep their spaces. */
+.composer-native-paste {
+    position: fixed; inset: 0 auto auto 0; width: 1px; height: 1px; overflow: hidden;
+    opacity: 0; pointer-events: none; white-space: pre-wrap;
+}
 
 .chat-attachment-preview {
     display: none;
@@ -6277,10 +6807,6 @@ textarea.chat-input::placeholder { color: var(--text-meta); opacity: 1; }
     height: var(--composer-control-height);
 }
 
-.chat-send-group[data-busy="1"] {
-    opacity: 0.72;
-}
-
 .chat-send-inline {
     --press: var(--press-solid);
     border: 1px solid transparent;
@@ -6304,7 +6830,18 @@ textarea.chat-input::placeholder { color: var(--text-meta); opacity: 1; }
 .chat-send-inline svg { display: block; }
 .chat-send-inline:not(:disabled):hover { background: var(--tone-crimson-hover); }
 .chat-send-inline:not(:disabled):active { filter: var(--press); }
-.chat-send-inline:disabled { box-shadow: none; }
+/* While Send is held a press falls to its group and selects no word there: let go once Send is free, it is no click on
+   the Send or Talk the button became. */
+.chat-send-inline:disabled { box-shadow: none; pointer-events: none; }
+.chat-send-group[data-busy="1"] { -webkit-user-select: none; user-select: none; }
+.chat-send-group[data-busy="1"]:not([data-pasting="1"]) { opacity: 0.72; }
+/* `Pasting` lasts a moment: it stands in the width the button had (composer.js), a longer word cut by an ellipsis.
+   Only the button itself: a conversation feature measures its own face in a copy after it. */
+.chat-send-group[data-pasting="1"] > .chat-send-inline:first-child {
+    background: var(--status-neutral-bg); color: var(--status-neutral-fg); transition: none;
+    display: block; width: var(--chat-send-held); padding-inline: 0;
+    overflow: hidden; text-overflow: ellipsis; text-align: center; white-space: nowrap;
+}
 
 /* Owner capsules (DESIGN "Composer owner controls"): Model, Subagents, Context and Effort, each a glass
    capsule of the pills' height (glyph · name · value) that opens inline into its strip. Siblings of the
@@ -6408,6 +6945,8 @@ textarea.chat-input::placeholder { color: var(--text-meta); opacity: 1; }
 }
 .chat-capsule .chat-capsule-name { font-weight: 500; }
 .chat-capsule[data-known="false"] .chat-capsule-value { color: var(--text-secondary); }
+/* Model rules that wait for the owner's answer (composer_model.js): the owner's attention, in amber's word ink. */
+.chat-capsule[data-attention="true"] .chat-capsule-value { color: var(--status-warn-fg); }
 .chat-capsule[data-known="false"] :is(.chat-effort-glyph-band, .chat-effort-glyph-dot) { visibility: hidden; }
 .chat-subagents-mode[data-mode="off"]:not([data-open="true"]) :is(.chat-capsule-name, .chat-capsule-value) { color: var(--text-meta); }
 .chat-effort-glyph-rail,
@@ -6928,6 +7467,9 @@ html[data-layout="stack"] .chat-toolbar-row[data-owner-tight-words]:has(> .chat-
 /* Its field is the one search capsule (ui.css .ui-search); the help under it says that a model ID can be typed. */
 .model-sheet > .chat-model-search { flex: 0 0 auto; }
 .model-sheet > .ui-field-help { flex: 0 0 auto; margin: var(--space-1) 0; padding-inline: var(--space-3); }
+/* Above the composer's field: what a model on a server means for this chat, then its media sharing. */
+.model-sheet-server { display: flex; flex: 0 0 auto; flex-direction: column; align-items: flex-start; gap: var(--space-2); padding: var(--space-2) var(--space-3) var(--space-3); }
+.model-sheet-note { margin: 0; color: var(--text-meta); font-size: var(--type-meta); line-height: var(--line-meta); overflow-wrap: anywhere; }
 .model-sheet-list { display: flex; flex: 1 1 auto; flex-direction: column; min-height: 0; }
 /* Under a finger the list keeps at least one row of a finger's height; where the sheet is shorter than its parts (a
    phone held sideways, a help said in two lines in another language) the sheet scrolls, so a model brought into view
@@ -7049,6 +7591,21 @@ body.keyboard-open .model-sheet[data-sheet="bottom"] {
     .chat-model-pin { width: var(--touch-target-min); opacity: 1; }
 }
 .chat-model-pin:focus-visible { outline: 2px solid var(--focus-accent-border); outline-offset: -2px; opacity: 1; }
+/* The rules row's Edit, in the Pin's place: a quiet word that acts, always shown, a finger's width under a finger. */
+.chat-model-edit {
+    min-height: 32px;
+    padding: 0 var(--space-2);
+    border: 0;
+    border-radius: var(--radius-inner);
+    background: transparent;
+    color: var(--text-primary);
+    font: 600 var(--type-meta) / var(--line-meta) var(--font-sans);
+    cursor: pointer;
+}
+.chat-model-row[aria-selected="true"] .chat-model-edit { color: inherit; }
+.chat-model-row[data-active-cell="1"] .chat-model-edit, .chat-model-edit:focus-visible { outline: 2px solid var(--focus-accent-border); outline-offset: -2px; }
+@media (hover: hover) { .chat-model-edit:hover { background: var(--tone-quiet-hover); } }
+@media (pointer: coarse) { .chat-model-edit { min-width: var(--touch-target-min); min-height: var(--touch-target-min); } }
 .chat-model-section, .chat-model-note, .chat-model-lead {
     margin: 0;
     padding: var(--space-2) var(--space-3) 2px;
@@ -7219,7 +7776,7 @@ button.card-model-fact {
 }
 .card-model-refusal-words { flex: 1 1 16ch; min-width: 0; overflow-wrap: anywhere; }
 .card-model-acts { display: flex; flex: 0 0 auto; flex-direction: column; }
-.card-model-act {
+:is(.card-model-act, .waiting-row) {
     display: flex;
     flex-wrap: wrap;
     align-items: baseline;
@@ -7237,15 +7794,24 @@ button.card-model-fact {
     cursor: pointer;
 }
 @media (hover: hover) {
-    .card-model-act:hover { background: var(--menu-item-hover); }
+    :is(.card-model-act, .waiting-row):hover { background: var(--menu-item-hover); }
 }
 @media (pointer: coarse) {
-    .card-model-act { min-height: var(--touch-target-min); align-content: center; }
+    :is(.card-model-act, .waiting-row) { min-height: var(--touch-target-min); align-content: center; }
 }
-.card-model-act:focus-visible { outline: 2px solid var(--focus-accent-border); outline-offset: -2px; }
+:is(.card-model-act, .waiting-row):focus-visible { outline: 2px solid var(--focus-accent-border); outline-offset: -2px; }
 .card-model-act-label { flex: 0 0 auto; font-weight: 500; }
 /* What the act does goes under its name where the line cannot hold both. */
 .card-model-act-sub { flex: 1 1 14ch; min-width: 0; color: var(--text-meta); font-size: var(--type-meta); line-height: inherit; overflow-wrap: anywhere; }
+/* What waits for the owner (main_waiting.js), in the same sheet: wider, since a row is a title that wraps, and an
+   action's quiet line under it says what it needs. */
+.waiting-sheet:not([data-sheet]) { width: min(560px, var(--ui-popup-max-width)); max-height: min(580px, var(--ui-popup-max-height)); }
+.waiting-sheet > .ui-popup-body { grid-auto-rows: max-content; }  /* a list taller than the sheet scrolls; its rows never shrink */
+.waiting-sheet .chat-model-section { padding-bottom: var(--space-1); }
+.waiting-row { align-content: center; }
+.waiting-title, .waiting-need { flex: 1 1 100%; min-width: 0; overflow-wrap: anywhere; text-wrap: pretty; }
+.waiting-title { font-weight: 500; }
+.waiting-need { color: var(--text-meta); font-size: var(--type-meta); line-height: var(--line-meta); }
 
 
 /* Trays (DESIGN.md design bible; an object is ui.css .ui-card, which every card takes in its markup). Inside an object
@@ -7314,6 +7880,7 @@ button.card-model-fact {
 .logs-filters { display: flex; align-items: center; flex: 1; min-width: 0; gap: var(--space-2); }
 .logs-filters[hidden] { display: none; }
 .logs-kinds { flex: 1; }
+.logs-actions { display: flex; gap: var(--space-2); align-items: center; }
 .logs-clear-list { flex: none; color: var(--text-secondary); }
 /* Both actions keep their capsule widths; only the filter rail yields and scrolls. Feedback is outside this band. */
 .logs-local-report { flex: none; white-space: nowrap; }
@@ -7333,7 +7900,7 @@ html[data-layout="stack"] #page-dashboard .logs-kinds { margin-block: calc(-1 * 
     /* The rail runs to the page's edges and keeps the column's inset inside, so a chip it hides fades at the edge. */
     html[data-layout="stack"] #page-dashboard .logs-kinds { grid-area: 2 / 1 / auto / -1; padding: var(--space-2) var(--page-header-padding-x);
         margin: 0 calc(-1 * var(--page-header-padding-x)); max-width: none; scroll-padding-inline: var(--page-header-padding-x); }
-    html[data-layout="stack"] #page-dashboard :is(.logs-clear-list, .costs-refresh) { grid-area: 1 / 3; }
+    html[data-layout="stack"] #page-dashboard :is(.logs-actions, .costs-refresh) { grid-area: 1 / 3; }
     html[data-layout="stack"] #page-dashboard .logs-local-report { grid-area: 3 / 1 / auto / -1; }
     html[data-layout="stack"] #page-dashboard[data-section-view="page"] > .app-page-header { grid-template-columns: minmax(0, 1fr); grid-template-areas: "lead"; }
     html[data-layout="stack"] #page-dashboard[data-section-view="page"] > .app-page-header .app-page-lead { grid-area: lead; }
@@ -7442,6 +8009,16 @@ html[data-layout="stack"] .logs-card { padding: 0; background: none; box-shadow:
 /* A scrollbar is the room's furniture: neutral, never the accent (DESIGN.md design bible). */
 ::-webkit-scrollbar-thumb { background: rgba(var(--neutral-rgb), 0.16); border-radius: var(--pill-radius); }
 ::-webkit-scrollbar-thumb:hover { background: rgba(var(--neutral-rgb), 0.28); }
+/* In the window of an open place a page's bar runs along the straight of the edge, two pixels in from it: never into the
+   round corners, nor under the × where Settings scrolls beneath its head. */
+html[data-layout="docked"] .place-window :is(.dashboard-body, .settings-page, .skills-scroll, .widgets-scroll, .files-preview-content)::-webkit-scrollbar-track {
+    margin-block: 6px 22px;
+}
+html[data-layout="docked"] .place-window .settings-page::-webkit-scrollbar-track { margin-block-start: 64px; }
+html[data-layout="docked"] .place-window :is(.dashboard-body, .settings-page, .skills-scroll, .widgets-scroll, .files-preview-content)::-webkit-scrollbar-thumb {
+    border-inline-end: 2px solid transparent;
+    background-clip: padding-box;
+}
 
 .cost-table {
     width: 100%;
@@ -7698,6 +8275,9 @@ html[data-layout="stack"] .logs-card { padding: 0; background: none; box-shadow:
 .costs-spend-bar[data-reached="1"] > i { background: var(--amber); }
 .costs-budget, .costs-table-card { display: flex; flex-direction: column; gap: var(--space-3); min-width: 0; }
 /* A table's one-line scope note under its title: what it groups by (costs.js TABLES). */
+/* A card's word of reading stands in its head beside the title, where its coming and going moves nothing under it. */
+.costs-card-head { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); }
+.costs-card-head > .ui-status { flex: none; margin: 0; line-height: 1; }
 .costs-table-note { margin: calc(-1 * var(--space-2)) 0 0; color: var(--text-meta); font-size: var(--type-meta); line-height: var(--line-meta); }
 .costs-copy { margin: 0; max-width: 72ch; color: var(--text-meta); font-size: var(--type-meta); line-height: var(--line-meta); }
 /* The consciousness allowance under its field (costs.js allowancePresentation): the clock's own spend in its words, what
@@ -7713,6 +8293,189 @@ html[data-layout="stack"] .logs-card { padding: 0; background: none; box-shadow:
         padding-block-end: max(0px, calc((var(--touch-target-min) - var(--type-meta) * var(--line-meta)) / 2));
     }
 }
+/* Costs while a monthly limit rules has two levels in its one body: the month's calendar and Full breakdown (costs.js). */
+.costs-level { display: flex; flex-direction: column; gap: var(--space-4); min-width: 0; }
+.costs-level:focus { outline: none; }
+.costs-set-month { align-self: flex-start; }
+/* The month (cost_month.js): what is left in the largest size of the product, with the limit as a number to press; one row
+   of Consciousness on the tray; then the days, each filled from below by its share of the month's dearest day, today in the
+   crimson, the day the money runs out in the owner's amber, days to come standing white and empty. A press on a day dims
+   the others while its sheet is open. Below 30rem a day keeps its number and fill, and the last days are listed under them
+   with their sums. */
+.costs-month {
+    --sum-words: calc(var(--sum-size) * 5 / 12);  /* the words on the sum's line */
+    max-width: 48rem;
+    padding-top: var(--space-2);
+}
+.costs-month :is(p, h3) { margin: 0; }
+.costs-month-head { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; column-gap: var(--space-4); padding-inline: var(--space-1); }
+.costs-month-sum { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-1) var(--space-3); min-height: calc(var(--sum-size) * 1.125); min-width: 0; }
+.costs-month-figure { color: var(--text-primary); font-size: var(--sum-size); line-height: 1.1; font-weight: 600; letter-spacing: -0.022em; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.costs-month:not([data-lead="available"]):not([data-elsewhere]) .costs-month-figure { font-size: var(--type-page); letter-spacing: 0; }
+.costs-month-of { color: var(--text-meta); font-size: var(--sum-words); font-weight: 600; }
+.costs-month[data-elsewhere] .costs-month-sum > .costs-number { display: none; }  /* another month's limit is not changed here */
+.costs-month-turns { display: flex; grid-area: 1 / 2; align-items: center; gap: var(--space-2); justify-self: end; }
+.costs-month-turn { --control-pad-x: 0; width: var(--control-h); }
+.costs-month-name { min-width: 5.75rem; color: var(--text-primary); font-size: var(--type-section); line-height: var(--line-title); font-weight: 600; text-align: center; }
+/* Its lines keep their room from the start: a receipt, a refusal or a longer sentence moves nothing under them. In the markup Remove
+   comes first, for the keyboard finds it right after the field, then the answer, which can stand for the forecast behind it. */
+.costs-month-line { display: grid; grid-area: 2 / 1 / auto / -1; grid-template-columns: auto 1fr auto; align-content: start; align-items: baseline;
+    min-height: calc(var(--type-section) * var(--line-title) + var(--type-body) * var(--line-body) + 1px); color: var(--text-meta); font-size: var(--type-section); line-height: var(--line-title); }  /* the pixel: two sizes on one baseline */
+.costs-month-line > .ui-status { grid-area: 1 / 1 / auto / 3; font-size: inherit; line-height: inherit; }
+.costs-month-side { grid-area: 1 / 3; padding-inline-start: var(--space-4); font-size: var(--type-body); line-height: var(--line-body); font-variant-numeric: tabular-nums; }
+.costs-month-line > .costs-number-result { grid-area: 2 / 1 / auto / -1; }
+[data-editing] > .costs-month-line > .costs-number-result { grid-column-end: 2; padding-inline-end: var(--space-3); }
+.costs-month-line > [data-costs-lift] { grid-area: 2 / 2 / auto / -1; font-size: var(--type-body); line-height: var(--line-body); white-space: nowrap; }
+/* A limit in the text: the capsule of its number, and the field in the same place and of the same height. */
+.costs-number { display: inline-flex; }
+.costs-number-now { --control-h: 38px; --control-pad-x: var(--space-4); --button-font-size: var(--sum-words); font-variant-numeric: tabular-nums; }
+.costs-number-field { display: inline-flex; align-items: center; gap: 1px; box-sizing: border-box; height: 38px; padding-inline: var(--space-4) var(--space-3); border-radius: var(--pill-radius); background: var(--surface-capsule);
+    box-shadow: 0 0 0 1px var(--focus-accent-border), 0 0 0 4px var(--focus-accent-ring); color: var(--text-primary); font-size: var(--sum-words); font-weight: 600; }
+.costs-number-field > input { width: 5.5em; min-width: 0; padding: 0; border: 0; outline: 0; background: none; color: inherit; font: inherit; font-variant-numeric: tabular-nums; }
+.costs-number-result { font-size: var(--type-body); line-height: var(--line-body); }
+.costs-number-result:empty { display: none; }
+.costs-mind { display: grid; grid-template-columns: 20px minmax(0, 1fr) auto; column-gap: var(--space-3); row-gap: 2px; align-items: center; padding: var(--space-3) var(--space-3) var(--space-3) var(--space-4);
+    border-radius: var(--radius-object); background: var(--surface-tray); }
+.costs-mind-glyph { display: grid; grid-row: 1 / 3; color: var(--text-secondary); }
+.costs-mind-name { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 var(--space-3); color: var(--text-primary); font-size: var(--type-section); line-height: var(--line-title); }
+.costs-mind-name > b { font-weight: 600; }
+.costs-mind-name > .ui-status { font-size: var(--type-body); font-weight: 500; }
+.costs-month :is(.costs-mind-name, .costs-month-line) > .ui-status[data-tone]:not(:empty)::before { content: none; }  /* the words are the state here; the number beside them is its subject */
+.costs-mind-sum { display: flex; grid-column: 3; grid-row: 1 / 3; align-items: center; gap: var(--space-2); color: var(--text-meta); font-size: var(--type-section); font-weight: 600; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.costs-mind :is(.costs-number-now, .costs-number-field) { --control-h: 34px; --control-pad-x: 14px; --button-font-size: var(--type-section); height: 34px; font-size: var(--type-section); }
+/* The answer to a changed sum stands in the place of its share of a month, so nothing under the row moves; in a narrow row a long one
+   takes a second line. The field takes the place of the words after it while it is typed in, and the line beside it keeps its width. */
+.costs-mind-line { display: grid; grid-column: 2; color: var(--text-meta); font-size: var(--type-body); line-height: var(--line-title); font-variant-numeric: tabular-nums; }
+.costs-mind-line > * { grid-area: 1 / 1; }
+.costs-mind-line > p:has(+ [data-tone]:not([hidden])) { visibility: hidden; }
+.costs-mind-line > .costs-number-result { line-height: inherit; }
+.costs-mind .costs-number-field > input { width: 3.8em; }
+.costs-mind[data-editing] > .costs-mind-sum > :last-child { display: none; }
+.costs-calendar { display: grid; gap: var(--space-2); min-width: 0; }
+.costs-week, .costs-days { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: var(--space-2); }
+.costs-week { color: var(--text-secondary); font-size: var(--type-meta); line-height: var(--line-meta); font-weight: 600; text-align: center; }
+.costs-day { position: relative; box-sizing: border-box; display: flex; flex-direction: column; justify-content: space-between; height: clamp(66px, calc((min(900px, 100dvh - 96px) - 402px) / 5), 92px); min-width: 0;
+    padding: 10px var(--space-3); border: 0; border-radius: var(--radius-object); background: none; color: var(--text-primary); font: inherit; font-size: var(--type-body); line-height: 1.2; text-align: start; overflow: hidden; transition: opacity var(--motion-fade) ease; }
+.costs-day:first-child { grid-column-start: var(--day-start, 1); }
+.costs-day > :is(b, span) { position: relative; }
+.costs-day > b { font-weight: 600; }
+.costs-day > span { font-weight: 600; font-variant-numeric: tabular-nums; }
+button.costs-day { cursor: pointer; }
+.costs-day[data-kind="none"] { color: var(--text-disabled); }
+.costs-day[data-kind="none"] > b { font-weight: 400; }
+.costs-day[data-kind="spent"] {
+    --fill: calc(5px + var(--share) * (100% - 30px));
+    background: var(--surface-tray);
+}
+.costs-day[data-kind="spent"] > b { color: var(--text-meta); font-weight: 500; }
+.costs-day[data-kind="spent"] > i { position: absolute; inset: auto 0 0; height: var(--fill); background: var(--tone-crimson-soft); }
+.costs-day[data-kind="spent"] > span { position: absolute; inset: auto auto 6px var(--space-3); white-space: nowrap; }
+.costs-day[data-kind="spent"][data-low] > span { bottom: calc(var(--fill) + 3px); }  /* a low fill carries its sum on its back */
+.costs-day[data-kind="open"] { background: var(--surface-object); box-shadow: var(--elev-rest); }
+.costs-day[data-kind="today"] { background: var(--tone-crimson); color: var(--tone-crimson-ink); box-shadow: var(--elev-rest); }
+.costs-day:is([data-kind="ends"], [data-kind="out"]) { background: var(--tone-amber); color: var(--status-warn-fg); box-shadow: var(--elev-rest); }
+.costs-day[data-kind="dry"] { background: var(--surface-tray); color: var(--text-secondary); }
+.costs-day[data-kind="dry"] > b { font-weight: 500; }
+button.costs-day:focus-visible, .costs-last-day:focus-visible, .costs-day-row:focus-visible, .costs-full:focus-visible { outline: 2px solid var(--focus-accent-border); outline-offset: 2px; }
+button.costs-day:active { filter: var(--press); }
+.costs-day[aria-expanded="true"] { outline: 2px solid var(--focus-accent-border); outline-offset: 0; }
+.costs-month[data-day-open] .costs-day:not([aria-expanded="true"]) { opacity: 0.35; }
+.costs-key { display: none; flex-wrap: wrap; gap: var(--space-1) 14px; padding-top: var(--space-1); color: var(--text-meta); font-size: var(--type-meta); line-height: var(--line-meta); }
+.costs-key > span { display: inline-flex; align-items: center; gap: 6px; }
+.costs-key > span::before { content: ''; width: 10px; height: 10px; border-radius: 3px; background: var(--tone-crimson-soft); }
+.costs-key > [data-key="today"]::before { background: var(--tone-crimson); }
+.costs-key > [data-key="covered"]::before { background: var(--surface-tray); }
+.costs-key > :is([data-key="ends"], [data-key="out"])::before { background: color-mix(in srgb, var(--amber) 32%, transparent); }  /* in the dark a day says its amber by its words */
+.costs-key > [hidden] { display: none; }
+.costs-last { display: none; padding: var(--space-2); }
+.costs-last-head { display: flex; align-items: baseline; justify-content: space-between; gap: var(--space-3); padding: var(--space-3) var(--space-2) var(--space-1); color: var(--text-meta); font-size: var(--type-section); font-weight: 500; font-variant-numeric: tabular-nums; }
+.costs-last-head > h3 { color: var(--text-primary); font-size: inherit; line-height: var(--line-title); font-weight: 600; }
+.costs-last-day { display: grid; grid-template-columns: 4rem minmax(0, 1fr) auto; align-items: center; gap: var(--space-3); box-sizing: border-box; width: 100%; min-height: var(--touch-target-min); padding: 0 var(--space-2); border: 0; border-radius: var(--radius-inner);
+    background: none; color: var(--text-primary); font: inherit; font-size: var(--type-body); font-variant-numeric: tabular-nums; text-align: start; cursor: pointer; }
+.costs-last-date { color: var(--text-meta); }
+.costs-last-date > b { color: var(--text-primary); font-weight: 600; }
+.costs-last-bar > i { display: block; width: calc(var(--share) * 100%); min-width: min(4px, calc(var(--share) * 1000px)); height: 8px; border-radius: var(--pill-radius); background: var(--tone-crimson-soft); }
+.costs-last-sum { min-width: 3.5rem; font-weight: 600; text-align: end; }
+/* Read again or for the first time, the month keeps its place: the word of reading lies in the air above the calendar. */
+.costs-month-status[data-reading] { height: 0; margin-top: calc(-1 * var(--space-4)); white-space: nowrap; }
+.costs-mind[data-unread] > .costs-mind-line { min-height: calc(var(--type-body) * var(--line-title)); }
+.costs-month-status { padding-inline: var(--space-1); color: var(--text-meta); font-size: var(--type-meta); line-height: var(--line-meta); }
+.costs-month-foot { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-2) var(--space-4); padding-inline: var(--space-1); color: var(--text-meta); font-size: var(--type-body); line-height: var(--line-body); }
+.costs-month-foot > p { margin-inline-start: auto; text-align: end; }
+.costs-full { display: inline-flex; align-items: center; gap: 2px; min-height: var(--control-h); padding: 0; border: 0; border-radius: var(--radius-inner); background: none; color: var(--text-primary); font: inherit; font-weight: 600; cursor: pointer; }
+/* A pressed day, on the one sheet of the window (model_sheet.js): its date and sum, then its works, the largest first. */
+.ui-popup.costs-day-sheet:not([data-sheet]) { width: min(22rem, var(--ui-popup-max-width)); padding: var(--space-4); }
+.costs-day-sheet { overflow-y: auto; }
+.costs-day-sheet[data-sheet] { padding-inline: var(--space-4); padding-bottom: var(--space-4); }
+.costs-day-head { display: flex; align-items: baseline; justify-content: space-between; gap: var(--space-3); margin-bottom: var(--space-2); color: var(--text-primary); font-size: var(--type-section); line-height: var(--line-title); font-variant-numeric: tabular-nums; }
+.costs-day-head:focus-visible { outline: 2px solid var(--focus-accent-border); outline-offset: 4px; border-radius: var(--radius-inner); }
+.costs-day-sheet[data-pointer-focus], [data-pointer-focus] > .costs-day-head { outline: none; }
+.costs-day-head > h3 { margin: 0; font-size: inherit; font-weight: 600; }
+.costs-day-head > b { font-weight: 600; }
+.costs-day-rows { margin: 0; padding: 0; list-style: none; }
+.costs-day-row { display: grid; grid-template-columns: 20px minmax(0, 1fr) auto; align-items: start; gap: var(--space-3); box-sizing: border-box; width: calc(100% + 2 * var(--space-2)); margin-inline: calc(-1 * var(--space-2)); padding: var(--space-2); border: 0; border-radius: var(--radius-inner);
+    background: none; color: var(--text-primary); font: inherit; font-size: var(--type-body); line-height: var(--line-body); text-align: start; }
+button.costs-day-row { cursor: pointer; }
+.costs-day-row > b { font-weight: 600; font-variant-numeric: tabular-nums; }
+.costs-day-name { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; overflow-wrap: anywhere; }
+.costs-day-glyph { padding-top: 1px; color: var(--text-secondary); }
+.costs-day-glyph > svg { display: block; }
+.costs-day-row[data-more], .costs-day-row[data-more] > b { color: var(--text-meta); font-weight: 400; }
+.costs-day-note { margin: var(--space-2) 0 0; color: var(--text-meta); font-size: var(--type-meta); line-height: var(--line-meta); }
+@media (hover: hover) {
+    button.costs-day[data-kind="spent"]:hover > i { filter: var(--press); }
+    :is(button.costs-day-row, .costs-last-day):hover { background: var(--tone-quiet-hover); }
+    .costs-full:hover { color: var(--tone-crimson-word); }
+}
+@media (pointer: coarse) {
+    .costs-full, button.costs-day-row { min-height: var(--touch-target-min); }
+    .costs-month-turn { --control-h: var(--touch-target-min); }
+    /* Its reach is its own, its line and the free room under it: a finger on the words beside it never lifts the limit. */
+    .costs-month .costs-month-line > [data-costs-lift] > button { display: inline-flex; z-index: 1; align-items: flex-start; min-height: var(--touch-target-min); margin-bottom: calc(1lh - var(--touch-target-min)); }
+}
+@container dashboard (max-width: 38rem) {
+    .costs-month { --sum-words: calc(var(--sum-size) * 17 / 48); }
+    .costs-month-sum { column-gap: var(--space-2); }
+    .costs-month-figure { font-size: calc(var(--sum-size) * 5 / 6); }
+    .costs-month-line { font-size: var(--type-body); }
+    .costs-month-head .costs-number-now, .costs-month-head .costs-number-field { --control-h: 34px; --control-pad-x: var(--space-3); height: 34px; }
+    .costs-number-field > input { width: 4.5em; }
+    .costs-week, .costs-days { gap: 6px; }
+    .costs-day[data-kind="ends"] > span { font-size: var(--type-meta); line-height: var(--line-meta); }
+    .costs-day { padding-inline: var(--space-2); }
+    .costs-day[data-kind="spent"] > span { inset-inline-start: var(--space-2); }
+}
+@container dashboard (max-width: 30rem) {
+    .costs-month { gap: var(--space-3); padding-top: 0; }
+    .costs-month-head { grid-template-columns: minmax(0, 1fr); row-gap: var(--space-1); }
+    .costs-month-head > * { grid-area: auto; }
+    .costs-month-turns { order: -1; justify-self: stretch; justify-content: space-between; margin-bottom: var(--space-1); }
+    .costs-month-name { font-size: var(--type-page); }
+    .costs-month-line { min-height: calc(3 * var(--type-body) * var(--line-body) + var(--space-1)); line-height: var(--line-body); }
+    .costs-month[data-elsewhere="past"] .costs-month-line { min-height: 0; }  /* a month that is over says nothing of a limit */
+    .costs-month-line > .ui-status { grid-column: 1 / -1; padding-bottom: var(--space-1); }
+    .costs-month-side { grid-area: 2 / 1 / auto / 3; padding-inline: 0 var(--space-3); }
+    .costs-month-line > [data-costs-lift] { grid-area: 2 / 3; }
+    .costs-month-line > .costs-number-result { grid-area: 3 / 1 / auto / -1; }
+    /* While the field is open its answer stands in the forecast's place: the two lines under it are Remove's, for a finger. */
+    [data-editing] > .costs-month-line > .costs-number-result { grid-area: 1 / 1 / auto / -1; padding: 0; }
+    [data-editing] > .costs-month-line > .costs-number-result:not(:empty) ~ .ui-status { visibility: hidden; }
+    .costs-mind { grid-template-columns: 20px minmax(0, 1fr); row-gap: 6px; padding-block: 14px; }
+    .costs-mind-glyph { grid-row: 1; align-self: start; }
+    .costs-mind-sum { flex-wrap: wrap; grid-column: 2; grid-row: 2; }
+    .costs-week > span { font-size: 0; }
+    .costs-week > span::before { content: attr(data-letter); font-size: var(--type-meta); line-height: var(--line-meta); }
+    .costs-day { height: 46px; padding: 6px var(--space-2); border-radius: var(--radius-inner); }
+    .costs-day > span { display: none; }
+    .costs-day[data-kind="spent"] { --fill: calc(4px + var(--share) * (100% - 4px)); }
+    .costs-day[data-kind="spent"] > b { color: var(--text-primary); }
+    .costs-key { display: flex; }
+    .costs-last { display: block; }
+    .costs-month-foot > p { margin-inline-start: 0; text-align: start; }
+}
+@container dashboard (max-width: 20rem) {
+    .costs-month-figure { font-size: calc(var(--sum-size) * 5 / 8); }
+}
 /* Costs "By period" (cost_period.js): a period's cost per model as one thin bar of four classes (and a fifth part
    outside them: by tokens the input in no class, by money the cost not split) with their amounts
    listed under it (identity is never colour alone), then the cache writes by what they followed. Neither the
@@ -7720,7 +8483,7 @@ html[data-layout="stack"] .logs-card { padding: 0; background: none; box-shadow:
    was written in full, what was read in its tint), output the green one, uncached input the neutral ink. */
 .costs-period { display: flex; flex-direction: column; gap: var(--space-3); min-width: 0; }
 .costs-period-choice { display: flex; flex-wrap: wrap; gap: var(--space-2); }
-.costs-period-status:empty, .costs-period-models:empty, .costs-period-writes-host:empty, .costs-period-note:empty { display: none; }
+.costs-period-models:empty, .costs-period-writes-host:empty, .costs-period-note:empty { display: none; }
 .costs-period-models { display: grid; gap: var(--space-5); }
 .costs-period-model { display: grid; gap: var(--space-2); min-width: 0; }
 .costs-period-head { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: var(--space-1) var(--space-3); }
@@ -7802,7 +8565,7 @@ html[data-layout="stack"] .logs-card { padding: 0; background: none; box-shadow:
 .costs-rooms-pick { display: grid; gap: var(--space-1); flex: 1 1 16rem; min-width: 0; max-width: 28rem; }
 .costs-rooms-pick-label { color: var(--text-meta); font-size: var(--type-meta); line-height: var(--line-meta); }
 .costs-rooms-pick > select { width: 100%; min-width: 0; }
-.costs-rooms-status:empty, .costs-rooms-note:empty, .costs-rooms-days:empty { display: none; }
+.costs-rooms-note:empty, .costs-rooms-days:empty { display: none; }
 .costs-rooms-total { margin: 0; display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 var(--space-2); font-variant-numeric: tabular-nums; }
 .costs-rooms-total[hidden] { display: none; }
 .costs-rooms-total > b { color: var(--text-primary); font-size: var(--type-section); line-height: var(--line-title); font-weight: 600; }
@@ -7909,7 +8672,7 @@ html[data-layout="stack"] .logs-card { padding: 0; background: none; box-shadow:
 }
 .storage-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: var(--space-2); }
 /* A busy action keeps its focus (aria-disabled, not disabled) but stops looking pressable. */
-:is(.storage-actions, .storage-summary-actions, .storage-free-picks) > .btn[aria-disabled="true"] { box-shadow: none; color: var(--text-meta); cursor: default; }
+:is(.storage-actions, .storage-summary-actions, .storage-free-picks, .chat-live-line, .ui-row-actions, .settings-page-lead) > .btn[aria-disabled="true"] { box-shadow: none; color: var(--text-meta); cursor: default; }
 .storage-progress {
     display: flex;
     align-items: baseline;
@@ -8101,6 +8864,7 @@ html[data-layout="stack"] .logs-card { padding: 0; background: none; box-shadow:
    ring follows the tray. The disclosure brings the caret, the focus ring and, under a finger, its height (the folder's
    own minimum is the weaker rule); the cells keep their own type. The two halves part as the folders do when stacked. */
 .storage-folders { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:var(--space-1) var(--space-5); margin-top:var(--space-2); }
+.storage-folders > ul:only-child { grid-column:1 / -1; }
 .storage-folders > ul { display:grid; align-content:start; gap:var(--space-1); padding:0; margin:0; list-style:none; }
 .storage-folder { border:1px solid transparent; border-radius:var(--radius-inner); background:var(--surface-tray); }
 .storage-folder-fold > summary { min-height:32px; }
@@ -8111,6 +8875,7 @@ details.storage-folder-fold > summary { display:grid; grid-template-columns:var(
 .storage-folder-fold > summary > .storage-place-delta { grid-column:5; }
 .storage-folder-open { display:grid; gap:2px; padding-block-end:var(--space-2); padding-inline:calc(var(--space-3) + 8px + 3 * var(--space-2)) var(--space-2); }
 .storage-folder-open > * { grid-column:1 / -1; }
+.storage-folder-open > .btn { justify-self:start; margin-top:var(--space-1); }
 .storage-disk { margin-top:var(--space-3); }
 .storage-cleanup .storage-tray { margin-top:var(--space-3); padding-top:0; border:0; }
 .storage-cleanup-figures { display:grid; grid-template-columns:minmax(0,1.2fr) minmax(0,1fr) auto; align-items:center; gap:var(--space-2) var(--space-5); }
@@ -8161,7 +8926,7 @@ details.storage-folder-fold > summary { display:grid; grid-template-columns:var(
     /* The chosen list row names its pane; the heading remains available to readers. */
     .section-lead-page > [data-dashboard-lead-name],
     #page-settings[data-settings-depth="1"] .section-lead-page > [data-settings-lead-name],
-    #page-skills[data-extensions-depth="1"] .section-lead-page > [data-extensions-lead-name] {
+    html[data-host-back][data-layout="docked"] .section-place > .app-page-header[data-return-named] .app-page-title {  /* Telegram's Back leads there; the page's name stands alone */
         position: absolute;
         width: 1px;
         height: 1px;
@@ -8170,15 +8935,15 @@ details.storage-folder-fold > summary { display:grid; grid-template-columns:var(
         clip-path: inset(50%);
     }
     /* After a return that names another place, the page says its own name beside it: `‹ Settings  Costs`. */
-    html[data-layout="docked"] #content .app-page-header[data-return-named] .section-lead-page > .app-page-lead-title {
+    html[data-layout="docked"] #place-window .app-page-header[data-return-named] .section-lead-page > .app-page-lead-title {
         position: static;
         width: auto;
         height: auto;
         margin: 0;
         clip-path: none;
     }
-    /* A touch window's list keeps ☰ alone in its row while no page control or return stands in the band. On a desk
-       the band always holds the Dashboard's name over its list, so it stays in flow on every page. */
+    /* A touch window's band says the place's name while no page control or return stands in it. On a desk it always
+       holds the Dashboard's name over its list, so it stays in flow on every page. */
     html[data-layout="stack"] #page-dashboard > .app-page-header:not([data-controls]):not([data-return]) { grid-template-areas: "leading title toolbar"; }
     html[data-layout="stack"] #page-dashboard > .app-page-header:not([data-controls]):not([data-return]) .app-page-lead {
         position: absolute;
@@ -8189,11 +8954,18 @@ details.storage-folder-fold > summary { display:grid; grid-template-columns:var(
         overflow: hidden;
         clip-path: inset(50%);
     }
+    html[data-layout="stack"] :is(#page-dashboard, #page-settings) > .app-page-header:not([data-controls]):not([data-return]) .app-page-title-row {
+        grid-area: title;
+        position: static;
+        width: auto;
+        height: auto;
+        overflow: visible;
+        clip-path: none;
+    }
 }
-/* A phone: the list's screen keeps `☰ Dashboard`, with nothing under it; a page's screen is one row, Back (to the
-   list, or to Settings) and the page's name in the header's title style, where ☰ and the place's name stood. Only a
-   page that REPLACED the list gives ☰ up: a drawer-width window that still holds the list beside its page (40rem up
-   to the shell's switch) has no Back, so there ☰ stays the way to every other destination. */
+/* A phone: the list's screen says `Dashboard`, with nothing under it; a page's screen is one row, Back (to the list, or
+   to Settings) and the page's name in the header's title style, where the place's name stood. A drawer-width window that
+   still holds the list beside its page (40rem up to the shell's switch) has no Back. */
 html[data-layout="stack"] #page-settings > .app-page-header:not([data-return]):not([data-controls]) .app-page-lead {
     position: absolute;
     width: 1px;
@@ -8205,59 +8977,10 @@ html[data-layout="stack"] #page-settings > .app-page-header:not([data-return]):n
 }
 @container sectionplace (max-width: calc(40rem - 0.02px)) {
     html[data-layout="stack"] #page-dashboard[data-section-view="auto"] > .app-page-header .app-page-lead { display: none; }
-    html[data-layout="stack"] #page-dashboard[data-section-view="page"] > .app-page-header > .app-page-leading,
     html[data-layout="stack"] #page-dashboard[data-section-view="page"] > .app-page-header .app-page-title-row { display: none; }
     html[data-layout="stack"] #page-dashboard[data-section-view="page"] > .app-page-header { grid-template-columns: minmax(0, 1fr); grid-template-areas: "lead"; }
     html[data-layout="stack"] #page-dashboard[data-section-view="page"] > .app-page-header .app-page-lead { grid-area: lead; }
 }
-
-/* Extensions is a place with pages (extensions.js), drawn as the Dashboard is: the section list (Skills, MCP servers,
-   then the skill catalog's Browse and Sources) beside the open page from a 40rem box, the list or the page alone below
-   it. MCP servers, a server's page and a skill's own form are pages of the page registry (settings.css); the three
-   skill views are one block in the page's column, each view's search row over their one scroller. The band ends with
-   the open skill view's actions (Update all, Refresh); a page without them hides that end. */
-.extensions-mark[hidden] { display: none; }
-.extensions-toolbar { margin-inline-start: auto; }
-.extensions-toolbar[hidden] { display: none; }
-html[data-layout="stack"] #page-skills > .app-page-header .app-page-title-block { display: contents; }
-html[data-layout="stack"] #page-skills > .app-page-header .app-page-lead { grid-area: lead; min-height: var(--touch-target-min); }
-/* A return lives in the page column even when the list still fits beside it. */
-html[data-layout="stack"] #page-skills > .app-page-header[data-return] { grid-template-columns: minmax(0, 1fr); grid-template-areas: "lead"; }
-@container sectionplace (max-width: calc(40rem - 0.02px)) {
-    html[data-layout="stack"] #page-skills[data-section-view="home"] > .app-page-header:not([data-return]) .app-page-lead { display: none; }
-    #page-skills[data-section-view="home"] > .app-page-header[data-return] .section-lead-page { display: flex; }
-    #page-skills[data-section-view="home"] > .app-page-header[data-return] .section-lead-rail { display: none; }
-    html[data-layout="stack"] #page-skills > .app-page-header[data-return] .app-page-title-row,
-    html[data-layout="stack"] #page-skills[data-section-view="page"] > .app-page-header > .app-page-leading,
-    html[data-layout="stack"] #page-skills[data-section-view="page"] > .app-page-header .app-page-title-row { display: none; }
-    html[data-layout="stack"] #page-skills[data-section-view="page"] > .app-page-header { grid-template-columns: minmax(0, 1fr); grid-template-areas: "lead"; }
-}
-.extensions-shell > .settings-levels > .extensions-views {
-    grid-area: 1 / 1;
-    display: flex;
-    flex-direction: column;
-    min-width: 0;
-    min-height: 0;
-    overflow: hidden;
-}
-.extensions-shell > .settings-levels > .extensions-views[hidden] { display: none; }
-.extensions-views:focus { outline: none; }
-.extensions-views > .skills-search-chrome { margin-top: var(--space-2); }
-@container sectionplace (min-width: 40rem) {
-    /* With Places hidden, the lead spans the whole header and accounts for the full rail. */
-    html[data-layout="stack"] #page-skills > .app-page-header[data-return] .section-lead {
-        grid-template-columns: calc(var(--section-rail-w) - var(--page-header-padding-x) - var(--section-rail-end)) minmax(0, 1fr);
-    }
-    .extensions-shell[data-section-view="page"] .extensions-views > :is(.skills-search-chrome, .skills-scroll) { padding-inline-start: var(--space-4); }
-}
-/* A view arrives as a registry page does (settings.css): opacity and 8 px on --motion-fade. */
-.extensions-views[data-settings-arrive="wait"] { opacity: 0; }
-.extensions-views[data-settings-arrive="in"] { animation: settings-page-in var(--motion-fade) var(--ease-sheet); }
-@media (prefers-reduced-motion: reduce) {
-    .extensions-views[data-settings-arrive="in"] { animation-name: settings-page-fade; }
-}
-/* The Sources page is named by the band over it; its card keeps its status and Add source, its heading for readers. */
-.extensions-views .skills-sources-id > h3 { position: absolute; width: 1px; height: 1px; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 
 .dashboard-panels,
 .dashboard-panel {
@@ -8534,8 +9257,6 @@ html[data-layout="stack"] .dashboard-shell { padding-inline: 0; }
     overflow: hidden;
 }
 
-/* Extensions (the skill views' place) and Widgets. */
-#page-skills,
 #page-widgets {
     flex-direction: column;
     min-height: 0;
@@ -8547,32 +9268,28 @@ html[data-layout="stack"] .dashboard-shell { padding-inline: 0; }
     flex: 1;
     min-height: 0;
     overflow-y: auto;
-    padding: var(--space-4) var(--space-5) var(--space-5);
+}
+/* A skill page of Settings (skills.js): its search row, then its scroller, both on the page's own inset, beside the list
+   the inset of every page there (settings.css). On a phone Browse's category strip cancels exactly that inset: it runs to
+   the page's edges without leaving the pane. */
+.skills-scroll { padding: 0 var(--page-header-padding-x) var(--space-5); }
+@container sectionplace (min-width: 40rem) {
+    .settings-shell[data-section-view="page"] :is(.skills-scroll, .skills-search-chrome) { padding-inline-start: var(--space-4); }
 }
 /* The board's width never waits on its own height: its scroll bar's room is kept whether it scrolls or not, so a new
    width comes only from the page and is laid out before it paints (masonry.js `followWidthOf`). Where the page draws
    that bar itself (`::-webkit-scrollbar`: 6 px on a clear track) `scroll` keeps it, as on .dashboard-body: WebKit on
    macOS keeps no scrollbar-gutter for it, and it shows nothing where nothing scrolls. */
-.widgets-scroll { scrollbar-gutter: stable; }
+.widgets-scroll { padding: var(--space-4) var(--space-5) var(--space-5); scrollbar-gutter: stable; }
 @supports selector(::-webkit-scrollbar) {
     .widgets-scroll { overflow-y: scroll; }
 }
 
-/* Extensions keeps the sectionplace container; its skill views own only their search and scrolling content.
-   The chrome row keeps the page's inline inset as the scroller does, so on a phone the filter strip's
-   edge-to-edge bleed cancels exactly that inset: it runs to the page's edges without leaving the pane. */
-#page-skills .skills-scroll { padding-top: 0; }
-#page-skills :is(.skills-scroll, .skills-search-chrome) { padding-inline: var(--page-header-padding-x); }
-
 .skills-search-chrome {
     flex: 0 0 auto;
-    margin: 2px 0 12px;
-    padding: 0;
+    margin: var(--space-2) 0 12px;
+    padding: 0 var(--page-header-padding-x);
     container: skillschrome / inline-size;
-}
-
-.skills-search-chrome[hidden] {
-    display: none !important;
 }
 
 /* Storage's folds (largest parts and items, the paths a Free goes over): their own quiet line, with the shared caret
@@ -8624,7 +9341,7 @@ html[data-layout="stack"] .dashboard-shell { padding-inline: 0; }
 }
 
 .toast-stack {
-    --toast-top: calc(76px + var(--inset-top));
+    --toast-top: calc(76px + var(--inset-top));  /* while no bar is measured (toast.js placeStack) */
     position: fixed;
     inset-inline-end: 18px;
     top: var(--toast-top);
@@ -8699,6 +9416,26 @@ html[data-layout="stack"] .dashboard-shell { padding-inline: 0; }
     overscroll-behavior: contain;
 }
 .chat-file-dialog > .toast-stack--room { position: fixed; }
+/* A notice with a way back on a page of Settings (a removed skill, a chat switched off; the section's shell is its host)
+   stands in the middle of that page's foot, in a row of its own: it covers no control, the page ends above it with its own
+   fade. Its words, its Undo and its × share one line, and only words that do not fit wrap; the row stays until it has faded. */
+.section-shell:has(> .toast-stack--room) { grid-template-rows: minmax(0, 1fr) auto; }
+.section-shell > .toast-stack--room {
+    position: relative;
+    inset: auto;
+    box-sizing: border-box;
+    min-height: calc(var(--control-h-sm) + 2 * var(--space-2) + var(--space-3) + var(--space-4));
+    padding: var(--space-3) var(--space-4) var(--space-4);
+}
+.section-shell > .toast-stack--room:empty { display: none; }
+.section-shell > .toast-stack--room > .toast { grid-template-columns: minmax(0, 1fr) auto auto; align-items: center; column-gap: var(--space-4); }
+.section-shell > .toast-stack--room .toast-action { grid-area: 1 / 2; margin: 0; }
+.section-shell > .toast-stack--room .toast-dismiss { grid-area: 1 / 3; }
+@media (pointer: coarse) { .section-shell > .toast-stack--room > .toast { column-gap: var(--space-5); } }
+@container sectionplace (min-width: 40rem) {
+    .section-shell[data-section-view="page"] > .section-rail:has(~ .toast-stack--room) { grid-row: 1 / -1; }
+    .section-shell[data-section-view="page"] > .toast-stack--room { grid-column: 2; }
+}
 /* The words are only words (owner 26.11, A): read and selected, a press on them does nothing. Their padding centres a
    first line on the close. */
 .toast > .toast-words { grid-column: 1; min-width: 0; padding: var(--space-1) 0; -webkit-user-select: text; user-select: text; cursor: text; }
@@ -8748,6 +9485,13 @@ html[data-layout="docked"] #toast-stack {
    carry it into its shadow's room. */
 #toast-stack[tabindex] { pointer-events: auto; }
 #toast-stack:not([tabindex]) { overflow-y: hidden; }
+/* Over an open place the column stands in its window: under the head, inside its right edge and above its foot. */
+html[data-place-open][data-layout="docked"]:not([data-telegram-fullscreen]) #toast-stack {
+    inset-inline-end: calc((100% - var(--place-width)) / 2);
+    max-inline-size: var(--place-width);
+    --toast-room: calc(var(--vvh) - var(--toast-top) - var(--place-air) - 18px - var(--toast-lift, 0px));
+}
+html[data-place-open][data-telegram-fullscreen] #toast-stack { max-inline-size: 100%; }
 /* A notice taller than the column shows keeps its close button on screen, at the nearer edge; under a finger as far
    from it as the close's reach runs past it (ui.css touch reach), so the column clips none of that reach. */
 #toast-stack .toast-dismiss { position: sticky; top: 0; bottom: 0; }
@@ -8800,11 +9544,6 @@ html[data-layout="docked"] #toast-stack {
    switch is the run state; a chip beside it says only a state the switch cannot show; what needs the owner is an
    attention tray (one sentence and its actions), visible on touch.
    Work shows only as the three-dot loop. Values are ui.css tokens (docs/DESIGN.md "Airy dopamine", §8). */
-.skills-list {
-    display: flex;
-    flex-direction: column;
-    gap: var(--space-3);
-}
 .skills-card {
     container: skillcard / inline-size;
     display: flex;
@@ -8817,17 +9556,18 @@ html[data-layout="docked"] #toast-stack {
 .skills-card-menu-dialog .ui-menu-note { contain: inline-size; }
 .skills-card[hidden] { display: none; }
 .skills-card-title { min-width: 0; display: grid; gap: var(--space-1); }
-/* An installed skill's first line is a row as in Agents at every width (DESIGN §6): the name and marks, the chip that
-   says what the switch cannot, then the switch and ⋯ at its end; the name wraps rather than push them off. A narrow card
-   gives the chip its own line under it. The purpose, the who line and the facts run the card's width below. Its parts
-   stand on the name's first line: the switch and ⋯, a small control taller than that line, are centred on it, so a name
-   or marks that wrap (under a finger their lines part further) never take them down between the lines. */
+/* An installed skill's first line is a row at every width (DESIGN §6): the name and marks, the chip that says what the
+   switch cannot, then its controls, the switch at the very end, where a folded row holds it; the name wraps rather than
+   push them off. A narrow card gives the chip its own line under it. The purpose, the who line and the facts run the
+   card's width below. Its parts stand on the name's first line, --head-line tall, and the controls are centred on it, so
+   a name or marks that wrap (under a finger their lines part further) never take them down between the lines. */
 .skills-card-head-row { display: flex; align-items: flex-start; gap: var(--space-1) var(--space-2); }
-.skills-card-head-row > .skills-head-title { flex: 1 1 0; min-width: 0; margin-inline-end: var(--space-2); }
+.skills-card-words { display: contents; }
+.skills-card-words > .skills-head-title { flex: 1 1 0; min-width: 0; margin-inline-end: var(--space-2); }
 .skills-card-status:empty,
-.skills-card-toggle:empty { display: none; }
-.skills-card-toggle { display: flex; flex: 0 0 auto; align-items: center; gap: var(--space-2);
-    margin-block-start: min(0px, (var(--type-section) * var(--line-title) - var(--control-h-sm)) / 2); }
+.skills-card-toggle:empty,
+.skills-card-row { display: none; }
+.skills-card-toggle { display: flex; flex: 0 0 auto; align-items: center; gap: var(--space-2); height: var(--head-line); }
 .skills-head-title { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--space-1) var(--space-2); min-width: 0; }
 /* A head that wraps (a long name, its marks on the next line) parts its lines under a finger by the two reaches between
    them (a name's and a mark's overshoot, together less than the touch minimum less --space-4), so neither covers the
@@ -8980,7 +9720,7 @@ button.skills-mark { cursor: pointer; min-height: 0; }
 .skills-detail-row[data-contribution-row] .skills-detail-value { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-1) var(--space-2); }
 .skills-detail-row[data-skill-standing-row] .skills-detail-value { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
 .skills-detail-row[data-skill-standing-row] .skills-detail-note { color: var(--text-meta); font-size: var(--type-meta); line-height: var(--line-meta); }
-.skills-detail-row code { padding: 1px 6px; border-radius: var(--radius-inner); background: rgba(var(--neutral-rgb), 0.05); font-size: var(--type-meta); line-height: inherit; }
+.skills-detail-row code, .updates-hint code { padding: 1px 6px; border-radius: var(--radius-inner); background: rgba(var(--neutral-rgb), 0.05); font-size: var(--type-meta); line-height: inherit; }
 .skills-review-block { display: grid; gap: var(--space-1); color: var(--text-meta); font-size: var(--type-meta); line-height: var(--line-meta); }
 .skills-review-block:empty { display: none; }
 .skills-review-current { color: var(--text-meta); font-size: var(--type-meta); line-height: var(--line-meta); }
@@ -8989,15 +9729,84 @@ button.skills-mark { cursor: pointer; min-height: 0; }
 .skills-card-warnings ul { margin: var(--space-1) 0 0; padding-left: 18px; color: var(--text-meta); font-size: var(--type-meta); line-height: var(--line-meta); }
 .skills-review-reason { color: var(--text-meta); font-size: var(--type-meta); line-height: var(--line-meta); overflow-wrap: anywhere; white-space: pre-wrap; }
 
-/* Page chrome: the Installed search and quiet filters; Browse search, Source, Sort and Official only. */
+/* The installed skills (skill_columns.js): `On` and `Switched off` side by side while the page holds both, one under the
+   other below that; a phone shows the one its strip chooses, and the strip says its name and number. Each is one object
+   of rows, its name on the rows' own inset. */
+.skills-list { display: grid; grid-template-columns: minmax(0, 1fr); align-items: start; gap: var(--space-5) var(--space-4); }
+.skills-list[hidden],
+.skills-sides { display: none; }
+.skills-column { min-width: 0; scroll-margin-block-start: var(--space-2); }
+.skills-column > :is(.section-group-title, .ui-empty) { padding-inline: calc(var(--space-2) + var(--space-3) + 1px); }
+.skills-column-count { margin-inline-start: 2px; color: var(--text-meta); font-weight: 400; }
+.skills-sides .skills-column-count { margin-inline-start: 0; color: inherit; }
+.skills-rows { --card-pad: var(--space-2); }
+.skills-side-mark { margin-inline-start: var(--space-2); }
+@container skillspane (min-width: 540px) {
+    .skills-list { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@container skillschrome (max-width: 539.98px) {
+    html[data-layout="stack"] .skills-sides:not([hidden]) { display: flex; width: 100%; margin-block-start: var(--space-3); }
+}
+@container skillspane (max-width: 539.98px) {
+    html[data-layout="stack"] .skills-list[data-side="on"] > [data-skills-column="off"],
+    html[data-layout="stack"] .skills-list[data-side="off"] > [data-skills-column="on"],
+    html[data-layout="stack"] .skills-column > .section-group-title { display: none; }
+}
+
+/* A card in its column has the row's inset and no surface of its own: the column is the object. Folded it is one row, its
+   name and one fact, and the whole of it is the name's press, the switch above that. A source gives way to the name, cut at
+   its end; what does not fit beside the name even so stands under it. The name does not move as the card opens. */
+.skills-installed-card {
+    --head-line: 24px;
+    position: relative;
+    padding: var(--space-2) var(--space-3);
+    border-radius: var(--radius-inner);
+    scroll-margin-block: var(--edge-length);
+}
+.skills-installed-card .skills-card-name { font-size: var(--type-body); }
+.skills-installed-card .skills-head-title,
+.skills-installed-card[data-folded] .skills-card-words { padding-block-start: calc((var(--head-line) - var(--type-body) * var(--line-title)) / 2); }
+.skills-installed-card:not([data-folded]) { padding-block-end: var(--space-4); }
+.skills-installed-card[data-folded] > :not(.skills-card-head),
+.skills-installed-card[data-folded] .skills-card-title > :not(.skills-card-head-row),
+.skills-installed-card[data-folded] :is(.skills-card-icon, .skills-card-marks, .skills-card-menu, .ui-door-sign) { display: none; }
+.skills-installed-card[data-folded] .skills-card-words { display: flex; flex: 1 1 0; flex-wrap: wrap; align-items: baseline; gap: 2px var(--space-2); min-width: 0; }
+.skills-installed-card[data-folded] :is(.skills-head-title, .skills-card-row, .skills-card-status) { display: contents; }
+.skills-installed-card[data-folded] .skills-chip { flex: none; margin-block: -3px; }
+:is(.skills-card-source, .skills-card-waits) { color: var(--text-meta); font-size: var(--type-meta); line-height: var(--line-meta); white-space: nowrap; }
+.skills-card-source { flex: 1 1 0; min-width: 4rem; overflow: hidden; text-overflow: ellipsis; }
+.skills-card-waits { flex: none; }
+.skills-installed-card[data-folded] .skills-card-name { position: static; outline: none; }
+.skills-installed-card[data-folded] .skills-card-name::after { content: ""; position: absolute; inset: 0; border-radius: var(--radius-inner); }
+.skills-installed-card[data-folded] .skills-card-name:focus-visible::after { outline: 2px solid var(--focus-accent-border); outline-offset: -2px; }
+.skills-installed-card[data-folded] .skills-card-name:active::after { background: var(--tone-quiet-hover); }
+.skills-installed-card[data-folded] .skills-card-toggle { position: relative; z-index: 1; }
+@media (hover: hover) { .skills-installed-card[data-folded]:hover { background: var(--tone-quiet-hover); } }
+/* Show less ends the line of Details, as quiet as its word; what Details opens runs under both. */
+.skills-card-details { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: start; }
+.skills-card-details > .skills-details { grid-area: 1 / 1 / 2 / -1; }
+.skills-card-fold {
+    --fold-line: calc(var(--type-meta) * var(--line-meta));
+    grid-area: 1 / 2;
+    z-index: 1;
+    margin-block-start: calc((var(--fold-line) - var(--control-h-sm)) / 2);
+    margin-inline-end: calc(-1 * var(--space-2));
+    color: var(--text-secondary);
+    font-weight: 500;
+}
+@media (pointer: coarse) {
+    .skills-installed-card { --head-line: 30px; }
+    .skills-card-toggle { gap: var(--space-3); }  /* the reach of ⋯ ends where the switch's begins */
+    .skills-card-fold { --fold-line: var(--touch-target-min); }
+}
+
+/* Page chrome: the Installed search; Browse search, Source, Sort, Official only and the door to Sources. */
 .skills-search-chrome .skills-search { flex: 1 1 260px; min-width: min(200px, 100%); }
-.skills-search-chrome[data-chrome-pane="installed"]:not([hidden]) { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
-.skills-filter-strip,
 .skills-category-strip { display: flex; flex-wrap: wrap; gap: 2px var(--space-1); min-width: 0; }
-/* On a phone the filters and the categories are one line that scrolls sideways ([data-scroll-x]: the drawer's swipe
-   leaves it to the strip), never a lone chip wrapped onto a second row. As Logs' rail, it runs to the page's edges with
-   the column's inset inside and fades on each side that still hides chips (scroll_fade.js sets the edges). */
-html[data-layout="stack"] :is(.skills-filter-strip, .skills-category-strip) {
+/* On a phone the categories are one line that scrolls sideways ([data-scroll-x]: the drawer's swipe leaves it to the
+   strip), never a lone chip wrapped onto a second row. As Logs' rail, it runs to the page's edges with the column's inset
+   inside and fades on each side that still hides chips (scroll_fade.js sets the edges). */
+html[data-layout="stack"] .skills-category-strip {
     flex-wrap: nowrap;
     overflow-x: auto;
     margin-inline: calc(-1 * var(--page-header-padding-x));
@@ -9006,49 +9815,30 @@ html[data-layout="stack"] :is(.skills-filter-strip, .skills-category-strip) {
     overscroll-behavior-x: contain;
     scrollbar-width: none;
 }
-html[data-layout="stack"] :is(.skills-filter-strip, .skills-category-strip)::-webkit-scrollbar { display: none; }
+html[data-layout="stack"] .skills-category-strip::-webkit-scrollbar { display: none; }
 @media (pointer: coarse) {
     /* The scrolling strip clips reach, and the wrapping strip has neighbours above and below (DESIGN "Touch and containment"). */
-    :is(.skills-filter-strip, .skills-category-strip) { --control-h: var(--touch-target-min); }
-    /* A short room can scroll the search and filters together even without keyboard-open. Move some of the existing
-       air inside the scroll box so it does not clip focus rings at ordinary height. */
-    html[data-layout="docked"] .skills-search-chrome[data-chrome-pane="installed"] {
-        flex-shrink: 1;
-        min-height: calc(var(--touch-target-min) + 2 * var(--space-1));
-        margin-block: var(--space-1) var(--space-2);
-        padding-block: var(--space-1);
-        overflow: hidden auto;
-    }
-    /* Give the search and the results room for one touch row each. If even those rows don't both fit,
-       the containing view scrolls as needed; the results still keep their own scroller and end gap. */
-    html[data-layout="docked"] .extensions-views:has(> .skills-search-chrome[data-chrome-pane="installed"]:not([hidden])) {
+    .skills-category-strip { --control-h: var(--touch-target-min); }
+    /* In a short room (a tablet's keyboard is up) the results keep one row's room: the page scrolls past its search then,
+       and the results keep their own scroller and end gap. */
+    html[data-layout="docked"] .settings-live-page:has(> .skills-search-chrome[data-chrome-pane="installed"]) {
         overflow-y: auto;
     }
-    html[data-layout="docked"] .skills-search-chrome[data-chrome-pane="installed"]:not([hidden]) ~ .skills-scroll {
+    html[data-layout="docked"] .skills-search-chrome[data-chrome-pane="installed"] ~ .skills-scroll {
         min-height: calc(var(--touch-target-min) + 2 * var(--space-1));
         padding-bottom: 0;
     }
     html[data-layout="docked"] #skills-pane-installed { padding-bottom: var(--space-5); }
 }
-/* With the keyboard up, keep Installed's filters on a single sideways strip. Browse's categories already scroll
-   with the results. */
-html[data-layout="docked"][data-pointer="coarse"] body.keyboard-open .skills-filter-strip {
-    flex-wrap: nowrap;
-    overflow-x: auto;
-    overscroll-behavior-x: contain;
-    scrollbar-width: none;
-}
-html[data-layout="docked"][data-pointer="coarse"] body.keyboard-open .skills-filter-strip::-webkit-scrollbar { display: none; }
-.skills-filter-strip { flex-basis: 100%; }
-html[data-layout="stack"] .skills-filter-strip { flex-basis: calc(100% + 2 * var(--page-header-padding-x)); }
 .skills-category-strip { margin-bottom: var(--space-3); }
 .skills-category-strip[hidden] { display: none; }
 .skills-browse-controls { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2) var(--space-3); }
 .skills-browse-filter { display: inline-flex; align-items: center; gap: var(--space-2); flex: 0 0 auto; }
 .skills-browse-filter > span { color: var(--text-meta); font-size: var(--type-meta); line-height: inherit; }
 .skills-browse-filter > select.ui-control { width: auto; min-width: 0; }
-.skills-list-status:empty { display: none; }
-.skills-list-status { margin-bottom: var(--space-2); }
+.skills-browse-sources { margin-inline-start: auto; }
+.skills-list-state { display: flex; flex-wrap: wrap; align-items: center; column-gap: var(--space-3); }
+.skills-list-state > :is(.ui-status:not(:empty), .btn) { margin-block-end: var(--space-3); }
 /* The organization's required extensions that are not running: one tray above the list, a missing one included. */
 /* The card that starts Skills: one row per page module that stopped or is held here (skill_card_renderer.js
    paintPageModuleCases), the owner's dot before its words. */
@@ -9066,6 +9856,12 @@ html[data-layout="stack"] .skills-filter-strip { flex-basis: calc(100% + 2 * var
     .skills-browse-filter { flex: 1 1 auto; }
     .skills-browse-filter > select.ui-control { flex: 1 1 auto; }
     .skills-search-chrome .skills-search { flex-basis: 100%; }
+}
+/* On a phone the door to Sources ends the line of the Source filter, which gives way to it, rather than take one of its own. */
+@container skillschrome (max-width: 539.98px) {
+    .skills-search + .skills-browse-filter { flex-basis: 160px; }
+    .skills-browse-sources { align-self: flex-end; margin-block-end: calc((var(--touch-target-min) - var(--control-h-sm)) / 2); }  /* level with the filter, whose name may stand over it */
+    .skills-browse-filter ~ :not(.skills-browse-sources) { order: 1; }
 }
 
 /* Browse: groups and the masonry board (masonry.js writes only custom properties; these rules apply them). */
@@ -9106,7 +9902,8 @@ html[data-layout="stack"] .skills-filter-strip { flex-basis: calc(100% + 2 * var
 .skills-sources-card { gap: var(--space-3); }
 .skills-sources-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: var(--space-3); }
 .skills-sources-id { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--space-2); }
-.skills-sources-id h3 { margin: 0; color: var(--text-primary); font-size: var(--type-section); line-height: var(--line-title); font-weight: 600; }
+/* The page is named by the band over it; the card keeps its status and Add source, its heading for readers. */
+.skills-sources-id h3 { position: absolute; width: 1px; height: 1px; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 .skills-sources-copy { margin: 0; color: var(--text-meta); font-size: var(--type-body); line-height: var(--line-body); }
 .skills-source-rows { display: grid; gap: var(--space-2); }
 .skills-source-row {
@@ -9250,7 +10047,7 @@ dialog .confirm-dialog.is-simple {
 .confirm-dialog-content {
     max-height: min(42vh, 380px);
     overflow-y: auto;
-    padding: 2px 12px 2px 0;
+    padding: 2px var(--space-3) var(--space-3) 0;
 }
 .confirm-dialog-content-frame { border-bottom: 1px solid var(--divider); }
 
@@ -9273,6 +10070,31 @@ dialog .confirm-dialog.is-simple {
     font-size: var(--type-body);
     line-height: var(--line-body);
     color: var(--text-primary);
+}
+
+/* A second press in place must never answer the question an alternative opens. Both dialogs
+   are centred; keep the alternative at the start and its confirmation at the opposite end.
+   Let translated labels grow downwards within their share of the row. */
+.ui-modal-actions.is-choice {
+    --control-h: auto;
+    --control-pad-y: var(--space-2);
+    overflow-wrap: anywhere;
+}
+.ui-modal-actions.is-choice > :is([data-confirm-cancel], [data-confirm-ok]) {
+    --control-pad-x: var(--space-2);
+}
+.ui-modal-actions > [data-confirm-alternative] {
+    margin-inline-end: auto;
+    max-inline-size: calc(50% - var(--space-5));
+}
+.ui-modal-actions.is-choice > [data-confirm-cancel]:first-child + [data-confirm-ok] {
+    max-inline-size: calc(50% + var(--space-4));
+}
+@media (pointer: coarse) {
+    .ui-modal-actions.is-choice {
+        --control-pad-y: calc((var(--touch-target-min) - 1lh - 2px) / 2);
+        --control-pad-x: var(--space-2);
+    }
 }
 
 /* The facts behind a dialog's one line open from the one disclosure (ui.css details.ui-disclosure). */
@@ -9515,10 +10337,16 @@ dialog .confirm-dialog.is-simple {
 }
 
 /* A host-drawn card under an owner height scrolls in its body (the one scroller the host gives it); a frame scrolls
-   its own document, and the line under the card says how much an owner height keeps out of view. */
+   its own document, and the line under the card says how much an owner height keeps out of view. The bar's room is kept as
+   the board keeps its own (.widgets-scroll): a bar that came with an opened disclosure left WebKit's content at its old
+   width, and the second bar that made hid 6 px, which that line went on counting after the disclosure was closed. */
 .widgets-card-body[data-widget-bounded] {
     height: var(--widget-body-height);
     overflow-y: auto;
+    scrollbar-gutter: stable;
+}
+@supports selector(::-webkit-scrollbar) {
+    .widgets-card-body[data-widget-bounded] { overflow-y: scroll; }
 }
 
 .widgets-card-more {
@@ -11843,9 +12671,8 @@ html[data-layout="stack"] .project-panel {
 :root[data-theme="light"] .harness-account-row.harness-exhausted { background: var(--status-warn-bg); }
 /* "Checking…" keeps the inspect button's width, so a press resizes nothing (DESIGN principle 6). */
 .harness-maintenance-actions [data-maintenance-action="inspect"] { min-width: 7.5em; }
-/* The login card frames itself: .panel-card is an onboarding.css class the
-   settings pages never load, so leaning on it rendered a bare, frameless
-   card (finding #4). Same ui-card tokens as every other panel surface. */
+/* The login card frames itself: setup's own sheet (onboarding.css) is never loaded by the Settings pages. Same ui-card
+   tokens as every other panel surface. */
 .harness-login-card {
     margin-top: 8px;
     display: flex;
@@ -12086,6 +12913,31 @@ html[data-layout="stack"] .project-panel {
     font-weight: 600;
     color: var(--text-primary);
 }
+.updates-conflicts {
+    display: grid;
+    gap: var(--space-2);
+    font-size: var(--type-body);
+    line-height: var(--line-body);
+    color: var(--text-primary);
+    overflow-wrap: anywhere;
+}
+.updates-conflicts-preview { display: contents; }
+.updates-conflicts-preview:has(+ details[open]) { display: none; }
+.updates-conflicts ul {
+    list-style: none;
+    padding: 0;
+    margin: var(--space-1) 0 0;
+    color: var(--text-secondary);
+}
+.updates-conflicts li { display: flex; gap: var(--space-2); }
+.updates-conflicts li > bdi {
+    flex: none;
+    font-family: var(--font-mono);
+    color: var(--text-meta);
+}
+/* The conflict summary and the choices it informs scroll together, even on a small phone. */
+.confirm-dialog-content:has(> .updates-conflicts) { max-height: none; overflow: visible; }
+.updates-conflicts + .updates-letter-label { margin-top: var(--space-4); }
 /* The real writing time stays quiet; detailed range provenance is disclosed below. */
 .updates-letter-meta {
     font-size: var(--type-meta);
@@ -12500,6 +13352,10 @@ html[data-layout="stack"] .project-panel {
     overflow: hidden;
     /* Opaque: the conversation must not show through the text being read. */
     background: var(--bg-primary);
+}
+/* A sheet opened from a place stands in its window, whose edge stays in sight above it and below. */
+html[data-place-open][data-layout="docked"]:not([data-telegram-fullscreen]) .document-reader:not(.library-full) {
+    height: min(var(--document-reader-size), calc(var(--vvh) - 2 * var(--place-air) - 48px));
 }
 
 .document-reader-panel {
@@ -13853,6 +14709,7 @@ html[data-layout="stack"] .project-panel {
     line-height: var(--line-meta);
 }
 .chat-relay-from { min-width: 0; overflow-wrap: anywhere; color: var(--text-primary); font-weight: 600; }
+.chat-relay-opener { min-width: 0; overflow-wrap: anywhere; }
 .chat-relay-rooms[hidden] { display: none; }
 /* The sender's Project reference at the address line's size (the voice line's 28px, meta); a long name ellipsizes at its cap. */
 .chat-relay-card-head > .chat-quiz-project.chat-live-project-card-btn {
@@ -13883,110 +14740,45 @@ html[data-layout="stack"] .project-panel {
 .chat-relay-note .chat-relay-more:hover { background: none; box-shadow: none; }
 .chat-relay-note .chat-relay-more:focus-visible { outline: 2px solid var(--focus-accent-border); outline-offset: 2px; }
 
-/* Clean completed background root cards stacked in Main (chat_relay_deck.js; DESIGN "Replies"):
-   reuses the relay deck's exact face, bottom ledges, native card surface, and reduced-motion rules
-   without shrinking text or overriding open-card reading/selection behavior. */
-.chat-live-card.chat-bg-deck-card[data-deck] {
-    --relay-reserve: 0px;
-    position: relative;
-    isolation: isolate;
-    overflow: visible;
-    padding: 0 0 var(--relay-reserve) 0;
-    border: 0;
-    background: transparent;
-    box-shadow: none;
-}
-.chat-live-card.chat-bg-deck-card[data-deck-edges="1"] { --relay-reserve: 8px; }
-.chat-live-card.chat-bg-deck-card[data-deck-edges="2"] { --relay-reserve: 16px; }
-.chat-live-card.chat-bg-deck-card[data-deck-tucked="1"] { display: none !important; }
-.chat-live-card.chat-bg-deck-card[data-deck="open"]:not([data-deck-first="1"]) { margin-top: -6px; }
-.chat-live-card.chat-bg-deck-card[data-deck][data-deck-span="1"] [data-live-when] { display: none; }
-.chat-live-card.chat-bg-deck-card[data-deck]:not(.subagent):not([data-portal="1"]):is([data-deck-edges], [data-deck-first="1"]:not([data-deck-join])) > .chat-live-foot,
-.chat-live-card.chat-bg-deck-card[data-deck]:not(.subagent):not([data-portal="1"]):is([data-deck-edges], [data-deck-first="1"]:not([data-deck-join])) > .chat-live-foot > .chat-live-foot-end { display: flex; }
-.chat-live-card.chat-bg-deck-card[data-deck]:not(.subagent):not([data-portal="1"]):is([data-deck-edges], [data-deck-first="1"]:not([data-deck-join])) > .chat-live-summary-button { padding-bottom: var(--space-3); }
-.chat-live-card.chat-bg-deck-card > .chat-relay-words-inside { margin: 0 20px var(--space-3); }
-.chat-live-card.chat-bg-deck-card:not([data-deck]) > :is(.chat-relay-face, .chat-relay-ledge) { display: none; }
-.chat-live-card.chat-bg-deck-card[data-deck] > :is(.chat-relay-face, .chat-relay-ledge) {
-    position: absolute;
-    border-radius: var(--radius-object);
-    background: var(--voice-ouroboros-card);
-    box-shadow: var(--elev-rest);
-    pointer-events: none;
-}
-.chat-live-card.chat-bg-deck-card[data-deck] > .chat-relay-face { inset: 0 0 var(--relay-reserve) 0; z-index: -1; transition: var(--motion-tone); }
-.chat-live-card.chat-bg-deck-card[data-deck] > .chat-relay-ledge {
-    display: none;
-    left: 12px;
-    right: 12px;
-    top: 24px;
-    bottom: calc(var(--relay-reserve) - 8px);
-    z-index: -2;
-    background: var(--relay-ledge-1);
-    transform-origin: 50% 0;
-}
-.chat-live-card.chat-bg-deck-card[data-deck] > .chat-relay-ledge[data-level="2"] {
-    left: 24px;
-    right: 24px;
-    top: 48px;
-    bottom: 0;
-    z-index: -3;
-    background: var(--relay-ledge-2);
-}
-.chat-live-card.chat-bg-deck-card[data-deck-edges="1"] > .chat-relay-ledge[data-level="1"],
-.chat-live-card.chat-bg-deck-card[data-deck-edges="2"] > .chat-relay-ledge { display: block; }
-@media (hover: hover) {
-    .chat-live-card.chat-bg-deck-card[data-deck="closed"] { cursor: pointer; }
-    .chat-live-card.chat-bg-deck-card[data-deck="closed"]:hover > .chat-relay-face { filter: brightness(1.06); }
-    html[data-theme="light"] .chat-live-card.chat-bg-deck-card[data-deck="closed"]:hover > .chat-relay-face { filter: none; background: var(--voice-ouroboros); }
-}
-.chat-live-card.chat-bg-deck-card[data-deck="closed"]:active > .chat-relay-face:not(:has(button:active)) { filter: var(--press); }
-.chat-live-card.chat-bg-deck-card[data-deck].is-quote-target { animation: none; }
-.chat-live-card.chat-bg-deck-card[data-deck].is-quote-target > .chat-relay-face { animation: chat-relay-target 1.4s ease-out; }
-@media (prefers-reduced-motion: reduce) {
-    .chat-live-card.chat-bg-deck-card[data-deck].is-quote-target > .chat-relay-face { animation: none; box-shadow: var(--elev-rest), 0 0 0 3px var(--accent-25); }
-}
-.chat-live-card.chat-bg-deck-card[data-deck][data-row-press] { box-shadow: none; }
-.chat-live-card.chat-bg-deck-card[data-deck][data-row-press] > .chat-relay-face { box-shadow: var(--elev-rest), 0 0 0 100vmax transparent; transition: box-shadow 0.24s ease-out; }
-.chat-live-card.chat-bg-deck-card[data-deck][data-row-press="lift"] > .chat-relay-face { box-shadow: var(--elev-float), 0 0 0 100vmax var(--scrim); }
-
 /* Main's open group: a quiet head says the group (count, range and the shared caret,
    which folds it) in a strip the group's first card keeps above its face, and the cards lie joined, a space step apart
-   with their inner corners at the inner radius. */
+   with their inner corners at the inner radius. The head lies on the room's paper, as a work's earlier message does as a
+   line: both keep the room's inks, which the Ouroboros voice around them restates (ui.css). */
 :is(#page-chat, .chat-instance-panel) {
-    --deck-head-ink: var(--text-meta);
-    --deck-head-range-ink: var(--text-secondary);
-    --deck-head-hover: var(--tone-quiet-hover);
-    --deck-head-focus: var(--focus-accent-border);
+    --room-ink: var(--text-meta);
+    --room-ink-quiet: var(--text-secondary);
+    --room-hover: var(--tone-quiet-hover);
+    --room-focus: var(--focus-accent-border);
+    --room-project: var(--project);
 }
-:is(.chat-bubble.chat-relay-note, .chat-live-card.chat-bg-deck-card)[data-deck-join="first"] {
+.chat-bubble.chat-relay-note[data-deck-join="first"] {
     --deck-head-room: calc(var(--control-h-sm) + var(--space-1));
 }
 .chat-deck-head.btn {
-    --tone-quiet-hover: var(--deck-head-hover);
-    --focus-accent-border: var(--deck-head-focus);
+    --tone-quiet-hover: var(--room-hover);
+    --focus-accent-border: var(--room-focus);
     position: absolute;
     top: 0;
     inset-inline-start: var(--space-1);
     max-width: calc(100% - var(--space-2));
-    color: var(--deck-head-range-ink);
+    color: var(--room-ink-quiet);
     font-weight: 400;
     font-variant-numeric: tabular-nums;
     user-select: none;
     -webkit-user-select: none;
 }
-.chat-deck-head-count { flex: none; color: var(--deck-head-ink); font-weight: 600; }
+.chat-deck-head-count { flex: none; color: var(--room-ink); font-weight: 600; }
 .chat-deck-head-span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .chat-bubble.assistant.chat-relay-note[data-deck-join="first"] { padding-top: calc(var(--space-3) + var(--deck-head-room)); }
-.chat-live-card.chat-bg-deck-card[data-deck][data-deck-join="first"] { padding-top: var(--deck-head-room); }
-:is(.chat-bubble.chat-relay-note, .chat-live-card.chat-bg-deck-card)[data-deck-join="first"] > .chat-relay-face { top: var(--deck-head-room); }
-:is(.chat-bubble.chat-relay-note, .chat-live-card.chat-bg-deck-card)[data-deck-join]:not([data-deck-join="first"]) {
+.chat-bubble.chat-relay-note[data-deck-join="first"] > .chat-relay-face { top: var(--deck-head-room); }
+.chat-bubble.chat-relay-note[data-deck-join]:not([data-deck-join="first"]) {
     margin-top: calc(var(--space-1) - var(--chat-feed-gap));
 }
-:is(.chat-bubble.chat-relay-note, .chat-live-card.chat-bg-deck-card)[data-deck-join="first"] > .chat-relay-face {
+.chat-bubble.chat-relay-note[data-deck-join="first"] > .chat-relay-face {
     border-radius: var(--radius-object) var(--radius-object) var(--radius-inner) var(--radius-inner);
 }
-:is(.chat-bubble.chat-relay-note, .chat-live-card.chat-bg-deck-card)[data-deck-join="mid"] > .chat-relay-face { border-radius: var(--radius-inner); }
-:is(.chat-bubble.chat-relay-note, .chat-live-card.chat-bg-deck-card)[data-deck-join="last"] > .chat-relay-face {
+.chat-bubble.chat-relay-note[data-deck-join="mid"] > .chat-relay-face { border-radius: var(--radius-inner); }
+.chat-bubble.chat-relay-note[data-deck-join="last"] > .chat-relay-face {
     border-radius: var(--radius-inner) var(--radius-inner) var(--radius-object) var(--radius-object);
 }
 /* Pictures leave beneath the rows, outside the transcript and clipped to its viewport; the layer and each copy take the
@@ -14388,16 +15180,11 @@ html[data-telegram-fullscreen][data-layout="docked"] #primary-sidebar { --sideba
    as their reach. */
 html[data-telegram-fullscreen="active"][data-layout="stack"] {
     --tg-row-top: max(env(safe-area-inset-top, 0px), var(--tg-safe-area-inset-top));
-    --tg-row-h: var(--tg-content-safe-area-inset-top);
+    --tg-row-h: max(var(--tg-content-safe-area-inset-top), var(--touch-target-min));  /* a finger's, reported short or late */
     --tg-row-start: 104px;
     --tg-row-end: 102px;
 }
 html[data-telegram-fullscreen="active"][data-layout="stack"][data-telegram-back="close"] { --tg-row-start: 124px; }
-/* In a room there is no second header below Telegram's row. Leave its finger reach clear even if Telegram reports a
-   short row. The drawer and section pages keep the ordinary reserve; toast.js can still place the stack below a sheet. */
-html[data-telegram-fullscreen="active"][data-layout="stack"] body.chat-page-active:not(.nav-drawer-open) > #toast-stack {
-    --toast-top: calc(var(--tg-row-top) + max(var(--tg-row-h), var(--touch-target-min)) + var(--space-2));
-}
 html[data-telegram-fullscreen="active"][data-layout="stack"] :is(.chat-page-header, .project-panel-bar) {
     --control-h-float: 30px;
     box-sizing: border-box;
@@ -14414,22 +15201,30 @@ html[data-telegram-fullscreen="active"][data-layout="stack"] :is(.chat-page-head
     position: absolute;
     inset: var(--ui-hit-inset);
 }
-html[data-telegram-fullscreen="active"][data-layout="stack"] :is(.chat-page-header, .project-panel-bar) > .app-page-leading:empty { display: none; }
-/* The name's capsule is the door to the work list without a caret here: Telegram's own ⌄ (minimise) stands in the same
-   row, and two ⌄ of two meanings side by side read as one. The status keeps its mark. */
-html[data-telegram-fullscreen="active"][data-layout="stack"] :is(.chat-page-header, .project-panel-bar) .app-page-title-row > .rw-trigger {
+/* The name's capsule is the door to the work list here too, its insets closer. */
+html[data-telegram-fullscreen="active"][data-layout="stack"] :is(.chat-page-header, .project-panel-bar) .app-page-title-row > .rw-trigger:not([data-word="cut"]) {
     min-width: 0; padding-inline: 4px 6px; margin-inline-start: 0;
 }
-html[data-telegram-fullscreen="active"][data-layout="stack"] :is(.chat-page-header, .project-panel-bar) .app-page-title-row > .rw-trigger > .rw-caret { display: none; }
 html[data-telegram-fullscreen="active"][data-layout="stack"] :is(.chat-page-header, .project-panel-bar) .app-page-title-row { padding-inline: 11px 2px; }
-html[data-telegram-fullscreen="active"][data-layout="stack"] :is(.chat-page-header, .project-panel-bar) .chat-header-btn { padding-inline: 12px; }
-/* Main's title goes whole or not at all here (room_work.js fitWord). */
-html[data-telegram-fullscreen="active"][data-layout="stack"] .chat-page-header .app-page-title-row[data-title="off"] > .app-page-title { display: none; }
+/* Panic is compact in every state, so it never moves with the status; the row's gap keeps a lone mark's finger reach
+   clear of it. */
+html[data-telegram-fullscreen="active"][data-layout="stack"] :is(.chat-page-header, .project-panel-bar) > :is(.app-page-actions, .app-page-trailing) { padding-inline-start: 0; }
+html[data-telegram-fullscreen="active"][data-layout="stack"] :is(.chat-page-header, .project-panel-bar) > :is(.app-page-actions, .app-page-trailing) .chat-header-btn { padding-inline: var(--space-2); }
+/* A word cut with no mark beside it (Starting…) is all the status shows: its capsule takes the smallest
+   insets, so the word's start reads beside Panic also at 360 px. */
+html[data-telegram-fullscreen="active"][data-layout="stack"] :is(.chat-page-header, .project-panel-bar) .app-page-title-row:has(> .rw-trigger[data-word="cut"]:not([hidden])) { padding-inline: 2px; }
+html[data-telegram-fullscreen="active"][data-layout="stack"] :is(.chat-page-header, .project-panel-bar) .app-page-title-row > .rw-trigger[data-word="cut"] {
+    min-width: min(100%, var(--touch-target-min)); margin-inline-start: 0; padding-inline: 2px;
+}
+/* Main's title goes whole or not at all here, and a Project's name gives way to that word when its start does not fit
+   (room_work.js fitWord). */
+html[data-telegram-fullscreen="active"][data-layout="stack"] .app-page-title-row[data-title="off"] > .app-page-title { display: none; }
 /* Telegram's Back closes the open room and the open drawer (both layers.js layers, so Telegram shows its Back whenever
    either is open), so their own × is not drawn: the drawer's rail starts with its places and its card right under
-   Telegram's row. Keyed on the row itself, not on Back's flag, so nothing jumps while a layer closes. */
-html[data-telegram-fullscreen="active"][data-layout="stack"] .project-panel-close { display: none; }
-html[data-telegram-fullscreen="active"][data-layout="stack"] .nav-drawer-close { display: none; }
+   Telegram's row. Keyed on a Back that works (`data-host-back`), not on whether it shows now, so nothing jumps while a
+   layer closes. */
+html[data-host-back][data-telegram-fullscreen="active"][data-layout="stack"] .project-panel-close { display: none; }
+html[data-host-back][data-telegram-fullscreen="active"][data-layout="stack"] .nav-drawer-close { display: none; }
 /* The work list and the consciousness sheet opened from its row hang under Telegram's row at the page's width, as the
    list hangs under the page's own bar on a phone (consciousness.css would end the sheet under Panic). */
 html[data-telegram-fullscreen="active"][data-layout="stack"] :is(.chat-page-header, .project-panel-bar) .rw-shade-anchor > .rw-surface {
@@ -14444,82 +15239,6 @@ html[data-telegram-fullscreen="active"][data-layout="stack"] .chat-page-header .
     left: calc(var(--space-3) + var(--inset-left));
     right: calc(var(--space-3) + var(--inset-right));
 }
-
-/* A section shares Telegram's row: one drawer control and one title inside the host's safe gap.
-   One action ends that row; rails and further actions keep their nodes below. Rooms keep their placement. */
-html[data-telegram-fullscreen="active"] #content > .page:not(#page-chat) > .app-page-header {
-    position: relative;
-    --telegram-header-start: 108px;
-    --telegram-header-end: 100px;
-    /* The row's one action is as wide as its label, which a translation sets: host_telegram.js measures it as drawn
-       (--telegram-row-action, absent while the row holds none) and the name's track ends a gap before it. */
-    --telegram-title-end: calc(var(--telegram-header-end) + var(--telegram-row-action) + var(--space-2));
-    --touch-target-min: 44px;
-    --control-h-float: var(--touch-target-min);
-    --telegram-row-top: calc(var(--inset-top) - var(--tg-content-safe-area-inset-top));
-    padding: calc(var(--telegram-row-top) + var(--touch-target-min) + var(--space-2)) var(--space-3) var(--space-2);
-    min-height: calc(var(--telegram-row-top) + var(--touch-target-min));
-    grid-template-columns: minmax(0, 1fr) auto;
-    grid-template-areas: "title toolbar";
-    gap: 0 var(--space-2);
-}
-html[data-telegram-fullscreen="active"] #content > .page:not(#page-chat) > .app-page-header > .app-page-leading {
-    display: flex;
-    position: absolute;
-    top: var(--telegram-row-top);
-    left: var(--telegram-header-start);
-    grid-area: auto;
-}
-html[data-telegram-fullscreen="active"] #content > .page:not(#page-chat) > .app-page-header :is(.app-page-title, .app-page-lead-title) {
-    position: absolute;
-    top: var(--telegram-row-top);
-    left: calc(var(--telegram-header-start) + var(--touch-target-min) + var(--space-1));
-    right: var(--telegram-title-end, var(--telegram-header-end));
-    width: auto;
-    height: var(--touch-target-min);
-    margin: 0;
-    /* A block whose line is the row's height: centred, and a long name ends in an ellipsis (a flex box cut it). */
-    display: block;
-    line-height: var(--touch-target-min);
-    clip-path: none;
-    grid-area: auto;
-}
-html[data-telegram-fullscreen="active"] #content > .page:not(#page-chat) > .app-page-header :is(.app-page-toolbar > button:last-child, .logs-clear-list, .costs-refresh) {
-    position: absolute; top: var(--telegram-row-top); right: var(--telegram-header-end); grid-area: auto;
-}
-/* Where the row cannot keep the name its least width beside the action as drawn, host_telegram.js says so
-   (data-telegram-row-full): the action keeps its node below with the others and the name takes the row up to the host's
-   buttons, ellipsizing there. The action stays the box its finger's reach is measured from (ui.css .ui-hit-area):
-   unpositioned, that reach spread over the header and took the presses of the tabs beside it. */
-html[data-telegram-fullscreen="active"] #content > .page:not(#page-chat) > .app-page-header[data-telegram-row-full] :is(.app-page-toolbar > button:last-child, .logs-clear-list, .costs-refresh) { position: relative; inset: auto; }
-html[data-telegram-fullscreen="active"] #content > .page:not(#page-chat) > .app-page-header[data-telegram-row-full] :is(.app-page-title, .app-page-lead-title) { right: var(--telegram-header-end); }
-/* Below the host's row a rail and the actions that left the row share lines in flow: an action that does not fit
-   beside the tabs starts the next line, so no action, the last or another (Skills' Update), stands over a tab. */
-html[data-telegram-fullscreen="active"] #content > .page:not(#page-chat) > .app-page-header:has(> .app-page-toolbar):has(> .app-page-title-block .app-tab-strip) {
-    display: flex; flex-wrap: wrap; align-items: center; row-gap: var(--space-2);
-}
-html[data-telegram-fullscreen="active"] #content > .page:not(#page-chat) > .app-page-header > .app-page-title-block { flex: 1 1 auto; min-width: 0; }
-html[data-telegram-fullscreen="active"] #content > .page:not(#page-chat) > .app-page-header > .app-page-toolbar { margin-inline-start: auto; }
-html[data-telegram-fullscreen="active"] #content > .page:not(#page-chat).section-place[data-section-view="page"] > .app-page-header .app-page-title { display: none; }
-/* Two panes of an automatic view hold a page too: its name, not the place's, stands in the host's row. One column of
-   it is the list alone: the page's name and controls are not shown over it (the row shows the place). */
-@container sectionplace (min-width: 40rem) {
-    html[data-telegram-fullscreen="active"] #content > .page:not(#page-chat).section-place[data-section-view="auto"] > .app-page-header .app-page-title { display: none; }
-}
-@container sectionplace (max-width: calc(40rem - 0.02px)) {
-    html[data-telegram-fullscreen="active"] #content > .page:not(#page-chat).section-place[data-section-view="auto"] > .app-page-header .app-page-lead { display: none; }
-    html[data-telegram-fullscreen="active"] #content > .page:not(#page-chat).section-place[data-section-view="auto"] > .app-page-header { --telegram-title-end: var(--telegram-header-end); }
-}
-html[data-telegram-fullscreen="active"] #content > .page:not(#page-chat) > .app-page-header > .app-page-title-block { display: block; grid-area: title; }
-html[data-telegram-fullscreen="active"] #content > .page:not(#page-chat) > .app-page-header .app-page-title-row { display: contents; }
-html[data-telegram-fullscreen="active"] #content > .page:not(#page-chat) > .app-page-header .app-page-lead {
-    display: flex; position: static; width: auto; height: auto; min-height: 0; margin: 0; overflow: visible; clip-path: none;
-}
-html[data-telegram-fullscreen="active"] #content > .page:not(#page-chat) > .app-page-header .app-tab-strip { padding: 0; margin: 0; }
-html[data-telegram-fullscreen="active"] #content > .page:not(#page-chat) > .app-page-header .app-tab { --control-pad-x: var(--space-2); --button-font-size: var(--type-meta); }
-html[data-telegram-fullscreen="active"][data-layout="stack"] #page-dashboard .app-page-header[data-controls] .section-lead-page { display: flex; }
-html[data-telegram-fullscreen="active"] #page-dashboard .logs-filters:not([hidden]) { display: flex; }
-html[data-telegram-fullscreen="active"] #page-dashboard .logs-kinds { margin: 0; padding: 0; max-width: 100%; }
 
 /* A return always restores focus. Its input determines whether that cursor is visible. */
 :root [data-return-focus="keyboard"]:focus { outline: 2px solid var(--focus-accent-border); outline-offset: 2px; }

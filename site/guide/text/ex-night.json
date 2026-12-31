@@ -1,0 +1,103 @@
+{
+  "id": "ex-night",
+  "example": true,
+  "name": ["Ночная проверка сервера", "Nightly server check"],
+  "sub": [
+    "Ежедневная ночная проверка бэкапа с исправлением сбоев и утренним отчётом.",
+    "Daily overnight backup check with automatic fixes and a morning report."
+  ],
+  "min": 3,
+  "what": [
+    "Ночная проверка сервера — это задача по расписанию, которая запускается каждый день. Если резервная копия создана без ошибок, Ouroboros ничего не пишет. При сбое Ouroboros находит причину, исправляет её и присылает отчёт утром.",
+    "A nightly server check is a scheduled task that runs every day. If the backup succeeded, Ouroboros writes nothing. If it failed, Ouroboros finds the cause, fixes it and sends you a report in the morning."
+  ],
+  "need": [
+    [
+      "Удалённый доступ к серверу (SSH) с компьютера, где запущен Ouroboros.",
+      "SSH access to the server from the computer running Ouroboros."
+    ],
+    [
+      "Компьютер должен быть включён ночью и не уходить в сон.",
+      "The computer must stay powered on and awake overnight."
+    ]
+  ],
+  "when": [
+    [
+      "Нужна автоматическая проверка бэкапа каждую ночь без ручного запуска.",
+      "You want an automatic nightly backup check with no manual trigger."
+    ],
+    [
+      "Нужно исправлять простые сбои вроде нехватки места до утра.",
+      "You want routine failures such as a full disk fixed before morning."
+    ],
+    [
+      "Вы хотите получать утренний отчёт только тогда, когда случился сбой.",
+      "You want a morning message only when something needed fixing."
+    ]
+  ],
+  "steps": [
+    {
+      "t": ["Поставьте ночную задачу в чате", "Ask for the nightly check"],
+      "p": [
+        "Напишите в Main (главном чате) или проекте время и условие ответа: «Каждую ночь в 3:00 проверяй бэкап домашнего сервера. Если он не прошёл, разберись, почини и напиши мне утром.»",
+        "Write the time and reply rule in Main or a project: “Every night at 3:00, check the backup of my home server. If it failed, find out why, fix it and write to me in the morning.”"
+      ]
+    },
+    {
+      "t": ["Найдите расписание в Activity", "See the schedule in Activity"],
+      "p": [
+        "Откройте `Dashboard` → `Activity` и проверьте блок `Scheduled` (запланированные). Там появится строка с ежедневным запуском в 3:00, а часовой пояс виден в её `Details`.",
+        "Open `Dashboard` → `Activity` and scroll to `Scheduled`. Check for a daily 03:00 row, and open its `Details` to confirm the time zone."
+      ]
+    },
+    {
+      "t": ["Не давайте компьютеру уйти в сон", "Keep the computer and app awake"],
+      "p": [
+        "Отключите ночной сон в настройках системы. Затем в `Settings` → `Host computer` включите `Keep running when the window is closed`, чтобы задача сработала с закрытым окном.",
+        "Turn off overnight sleep in your computer’s settings. In `Settings` → `Host computer`, turn on `Keep running when the window is closed` so the check runs even if the window is shut."
+      ]
+    },
+    {
+      "t": ["Прочитайте утреннее сообщение", "Read the morning message"],
+      "p": [
+        "Если ночью пришлось исправлять сбой, утром в чате или в [[phone|Telegram]] будет отчёт. Если копия создалась без ошибок, Ouroboros промолчит, но сохранит отметку о запуске.",
+        "If Ouroboros fixed a failure overnight, a report waits in chat or [[phone|Telegram]] by morning. If the backup passed, it stays quiet and logs the run."
+      ]
+    }
+  ],
+  "know": [
+    [
+      "Пока компьютер спит или выключен, ночные проверки пропускаются и не накапливаются в очереди.",
+      "While the computer sleeps or is off, nightly checks are skipped without piling up."
+    ],
+    [
+      "Если компьютер проснулся позже 3:00, Ouroboros выполнит пропущенную проверку один раз.",
+      "If the computer wakes after 03:00, Ouroboros runs the missed check at most once."
+    ],
+    [
+      "Запланированные вами задачи работают, даже если выключена `Consciousness` (фоновая работа).",
+      "Schedules you created still run even when `Consciousness` is turned off."
+    ]
+  ],
+  "fix": [
+    {
+      "q": ["Ночная проверка не запускалась", "The nightly check did not run"],
+      "a": [
+        "Компьютер заснул или программа закрылась вместе с окном. Отключите сон и включите `Keep running when the window is closed` в `Settings` → `Host computer`.",
+        "The computer slept or the app closed with the window. Disable sleep and turn on `Keep running when the window is closed` in `Settings` → `Host computer`."
+      ]
+    },
+    {
+      "q": ["Проверка прошла, но утром ничего не пришло", "The check ran, but there was no morning message"],
+      "a": [
+        "Ночью всё прошло без ошибок, а при успехе Ouroboros не пишет. Откройте `Dashboard` → `Activity` и проверьте последний запуск в списке `Scheduled`.",
+        "Ouroboros writes only when something failed. Open `Dashboard` → `Activity` and check the last run in `Scheduled` to confirm it finished quietly."
+      ]
+    }
+  ],
+  "rel": ["schedule", "consciousness", "phone", "ex-digest"],
+  "keys": [
+    "крон, администрирование, мониторинг, ночной запуск, автопроверка, крышка ноутбука, резервирование",
+    "cron, monitoring, sysadmin, midnight, lid closed, remote host, server health"
+  ]
+}

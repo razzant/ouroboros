@@ -39,7 +39,7 @@ def _provision(target, snaps, data, snapshot_id="snap1", task_id="t1"):
 
 
 def _record_lock_path(path, data) -> pathlib.Path:
-    return wt._record_file(path, data).with_suffix(".lock")
+    return wt._records_dir(data) / "locks" / wt._record_file(path, data).with_suffix(".lock").name
 
 
 def _lock_held(path, data) -> bool:
@@ -475,20 +475,31 @@ def test_populate_matches_worktree_add_and_runs_no_target_hook(tmp_path, monkeyp
 
 def test_snapshot_facts_ride_the_start_receipt_as_disclosure_only(tmp_path):
     from ouroboros.tools.delegate import _snapshot_facts
+    from ouroboros.tools.delegate_integration import _record_baseline_manifest
 
     target = _seed_target(tmp_path)
     (target / "blob.bin").write_bytes(b"\x7fELF\x00" * 10)
     handle = _provision(target, tmp_path / "snaps", tmp_path / "data")
     facts = _snapshot_facts(handle)
-    assert set(facts) == {"entries", "provisioning_sec"}
+    assert set(facts) == {"entries", "provisioning_sec", "untracked_files"}
     # tracked.txt, staged.txt and the untracked untracked.txt, .env and blob.bin
     assert facts["entries"] == handle.entry_count == 5 and facts["provisioning_sec"] == handle.provisioning_sec
+    # Those three went into the project's own Git store too (#6854).
+    assert facts["untracked_files"] == handle.untracked_files and facts["untracked_files"]["count"] == 3
+    _record_baseline_manifest(tmp_path / "drive", "t1", "snap1", handle)
+    [manifest] = (tmp_path / "drive").rglob("baseline_manifest.json")
+    assert json.loads(manifest.read_text(encoding="utf-8"))["untracked_files"] == handle.untracked_files
+    _git(target, "add", "-A")  # nothing untracked, nothing to say
+    assert set(_snapshot_facts(_provision(target, tmp_path / "snaps", tmp_path / "data", "snap2"))) == {
+        "entries", "provisioning_sec"}
     assert _snapshot_facts(None) == {}
-    # Facts, not a threshold: no runtime module consumes them to refuse or truncate.
+    # Facts, not a threshold: no runtime module consumes them to refuse or truncate (``workspace_copies`` carries a
+    # helper copy's time into its task row as it stands).
     consumers = sorted(
         path.relative_to(REPO).as_posix() for path in (REPO / "ouroboros").rglob("*.py")
         if "provisioning_sec" in path.read_text(encoding="utf-8"))
-    assert consumers == ["ouroboros/subagent_worktrees.py", "ouroboros/tools/delegate_integration.py"]
+    assert consumers == ["ouroboros/subagent_worktrees.py", "ouroboros/tools/delegate_integration.py",
+                         "ouroboros/workspace_copies.py"]
 
 
 def test_an_empty_snapshot_names_the_nested_repository_it_left_out(tmp_path):

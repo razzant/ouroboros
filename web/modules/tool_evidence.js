@@ -284,6 +284,16 @@ function retiredWaits(fold) {
     return n;
 }
 
+/** A wait that ended before its result has no settlement here yet, and no read sent since `order` has looked for one. The
+ * waits the ending counted answer for it, none included. An ending without that list (an older count, or metrics that
+ * failed) leaves the calls whose wait the journal says ended. This only asks for a read; retiredWaits retires errors. */
+export function awaitsNamedWait(fold, order) {
+    if (!fold || fold.coverageOrder >= order) return false;
+    const named = fold.host?.waits;
+    return named ? [...named].some(key => !fold.calls.get(key)?.settlement)
+        : [...fold.calls.values()].some(call => call.waitEnded && !call.settlement);
+}
+
 /** The compact line's errors: the selected attempt's host count less exactly the waits it named that later settled ok
  * (#5776; a count without wait ids, an old host's, loses none), and never fewer than the work's whole count already
  * folded (`record.toolErrors`: earlier attempts and unnumbered calls included). A lagging or zero count of this

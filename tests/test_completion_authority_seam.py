@@ -81,7 +81,7 @@ def test_actual_authority_fallback_reaches_phone_as_failure_not_money_or_review(
     assert record == before
     print("\nCASE", case, "PHASE", summary["outcome_phase"], "NOTICE", summary["completion_notice"],
           "\nREASON_DETAIL", summary.get("reason_detail"))
-    assert summary["outcome_phase"] == "error"
+    assert summary["outcome_phase"] == "cancelled"
     notice = summary["completion_notice"]
     assert notice["neutral"] is False
     assert dialogue.TASK_CAUSE_PHRASES[code] in notice["detail"]  # human phrase, not the raw code
@@ -102,7 +102,7 @@ def test_actual_authority_fallback_reaches_phone_as_failure_not_money_or_review(
     assert len(_Rec.sent) == 1
     message = _Rec.sent[0][1]
     print("PHONE", repr(message))
-    assert message.startswith("❌") and "failed" in message
+    assert message.startswith("🚫") and "stopped" in message  # the icon follows the word
     assert "Review and verification details are in the app" not in message  # not the neutral template
     assert "budget exhaustion was not established" in message
     assert "Budget:" not in message and "ran out of budget" not in message.lower()

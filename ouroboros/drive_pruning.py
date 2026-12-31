@@ -5,7 +5,6 @@ of one subagent drive; ``task_custody.settle_child_drive`` decides each drive, t
 from __future__ import annotations
 
 import contextlib
-import itertools
 import json
 import logging
 import os
@@ -46,6 +45,41 @@ def layout_basis(parent: pathlib.Path, base: pathlib.Path, days: int) -> Dict[st
         terminal, startup, arrivals = txn.meta(TERMINAL_WRITES), txn.meta(STARTUP), txn.meta(DRIVE_ARRIVALS)
     return json.loads(json.dumps({"directory": directory, "terminal": terminal, "startup": startup,
                                   "arrivals": arrivals, "days": int(days), "release": str(__version__)}, default=str))
+
+
+def _rests(rest: Dict[str, Any], basis: Dict[str, Any], cutoff: float) -> bool:
+    """What the last whole pass of a layout saw still stands: its inputs did not move, nothing it left waits for an
+    address, and no drive it left young has come of age."""
+    youngest = rest.get("youngest")
+    return rest.get("basis") == basis and not rest.get("waiting") and not (youngest is not None and float(youngest) <= cutoff)
+
+
+_LOOKED: Dict[str, Tuple[Dict[str, Any], int]] = {}  # {layout: (its recorded basis, the terminal counter looked up to since)}
+
+
+def layout_at_rest(parent: pathlib.Path, base: pathlib.Path, rest: Dict[str, Any]) -> bool:
+    """Whether a pass over this layout would find nothing to do, from its inputs alone (no listing): rows written terminal
+    elsewhere (every answered message is one) cost one indexed read, not a pass, until so many of them have gathered
+    that a pass should record how far it looked. Each of them is read by one look of this process, not by every look."""
+    from ouroboros.retention import age_cutoff
+    from ouroboros.task_store import DRIVE_RETENTION_BATCH
+
+    if not base.is_dir():
+        return True
+    days = _resolve_retention_days(None)
+    basis, cutoff = layout_basis(parent, base, days), age_cutoff(days, None)
+    if _rests(rest, basis, cutoff):
+        return True
+    if _moved_inputs(rest.get("basis"), basis) != {"terminal"} or not _rests(rest, rest["basis"], cutoff):
+        return False
+    recorded, terminal = rest["basis"], int(basis["terminal"] or 0)
+    known, looked = _LOOKED.get(str(base), (None, 0))
+    since = looked if known == recorded else recorded["terminal"]
+    if (not since <= terminal <= recorded["terminal"] + DRIVE_RETENTION_BATCH
+            or terminal > since and _changed_drives(base, parent, since)):
+        return False
+    _LOOKED[str(base)] = (recorded, terminal)
+    return True
 
 
 def record_drive_arrival(canonical: pathlib.Path, base: pathlib.Path, task_id: str) -> bool:
@@ -109,6 +143,9 @@ def _effective_task_result(parent: pathlib.Path, task_id: str) -> Dict[str, Any]
 # install created helper drives three to four times faster than the passes released them (a lap of
 # ~10k drives took days, and a transient hold waited the whole lap for its retry).
 DRIVE_SETTLEMENTS_PER_PASS = 64
+# ... or once this long at it, after one attempt at least: only a pass's end records the place it reached, so one that
+# spent hours on slow attempts began again from the same drive after each restart.
+DRIVE_PASS_SEC = 600.0
 
 
 def _prompt_settlement(result: Dict[str, Any]) -> bool:
@@ -173,6 +210,24 @@ def _drive_names(base: pathlib.Path) -> List[str]:
         return sorted(entry.name for entry in entries if entry.is_dir())
 
 
+def _walk_place(row: Tuple[str, str, Optional[float], bool, Dict[str, Any]]) -> Tuple[str, str]:
+    """Where a candidate stands in a lap: the drives of one work together, by its root's id, then by their own. The row's
+    root only orders the walk: a drive without one stands alone, and each drive's family is read from its signed rows."""
+    return str(row[4].get("root_task_id") or row[0]), row[0]
+
+
+def _cursor(place: Tuple[str, str]) -> str:
+    """A place as the job row keeps it: ``<root>/<task>``, or the id alone where they are one."""
+    root, task_id = place
+    return task_id if root == task_id else f"{root}/{task_id}"
+
+
+def _cursor_place(cursor: str) -> Tuple[str, str]:
+    """The place a cursor names; the id alone an older body left names a root's own (``""``: before every drive)."""
+    root, _, task_id = cursor.rpartition("/")
+    return root or task_id, task_id
+
+
 def _earliest(known: Optional[float], instant: float) -> float:
     return float(instant) if known is None else min(float(known), float(instant))
 
@@ -235,8 +290,9 @@ def _prune_drives(base: pathlib.Path, parent: pathlib.Path, *, drive_of: Any, no
                   only: Optional[Any] = None, progress: Any = None, rest: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """The prune both layouts share: cheap per-name facts select possible work;
     fresh strict canonical status/date and existing checks still decide eligibility.
-    Settlement through ``task_custody.settle_child_drive`` runs in name order after ``after`` (wrapping), at
-    most ``budget`` attempts per call; ``cursor`` is the last drive that walk attempted and never moves back;
+    Settlement through ``task_custody.settle_child_drive`` runs family by family (``_walk_place``) after ``after``
+    (wrapping), at most ``budget`` attempts and ``DRIVE_PASS_SEC`` per call; ``cursor`` is the place of the last drive
+    that walk attempted and never moves back;
     ``deferred`` the unreached rest (no verdict is read and no row decoded for it). A pass's adoption allowance
     (``_ADOPT_PER_PASS_LIMIT`` adoptions, none later than the gate's clock allows after the first one begun:
     ``workspace_residual.try_adopt_unadopted_drive``) can be spent before a drive's turn. A drive retained with
@@ -284,7 +340,7 @@ def _prune_drives(base: pathlib.Path, parent: pathlib.Path, *, drive_of: Any, no
     basis = layout_basis(parent, base, days) if rest is not None and chosen is None else None
     waiting = set(rest.get("waiting", ())) if basis is not None else set()
     young_due = basis is not None and rest.get("youngest") is not None and float(rest["youngest"]) <= cutoff
-    if basis is not None and rest.get("basis") == basis and not young_due and not waiting:
+    if basis is not None and _rests(rest, basis, cutoff):
         report["rested"] = True
         return report  # nothing listed, decoded, copied or hashed: what the last whole pass saw still stands
     names = None
@@ -327,11 +383,16 @@ def _prune_drives(base: pathlib.Path, parent: pathlib.Path, *, drive_of: Any, no
         if task_id in ahead:
             carry.append(task_id)
 
-    # The carried drives in one selection, in the order they were met; then the walk over the others from the cursor.
-    walk = [name for name in names if name not in ahead]
-    for task_id, status, retention_at, inside_wait, fact in stages.rows("select", itertools.chain(
-            drive_candidates(base, parent, cutoff, stop, names=carried),
-            drive_candidates(base, parent, cutoff, stop, after=after, names=walk))):
+    def candidates() -> Iterator[Any]:
+        """The carried drives in one selection, in the order they were met; then the walk over the others from the cursor,
+        family by family: a drive's proof reads its whole family, and what a pass read of one serves all its drives."""
+        yield from drive_candidates(base, parent, cutoff, stop, names=carried)
+        others, cut = [name for name in names if name not in ahead], _cursor_place(after)
+        yield from sorted(drive_candidates(base, parent, cutoff, stop, names=others),
+                          key=lambda row: ((place := _walk_place(row)) <= cut, place))  # those past the cursor, then the wrapped
+
+    for row in stages.rows("select", candidates()):
+        task_id, status, retention_at, inside_wait, fact = row
         task_dir = base / task_id
         report["scanned"] += 1
         try:
@@ -346,7 +407,8 @@ def _prune_drives(base: pathlib.Path, parent: pathlib.Path, *, drive_of: Any, no
                     youngest = _earliest(youngest, retention_at if retention_at is not None else task_dir.stat().st_mtime)
                     report["skipped"].append({"task_id": task_id, "reason": "younger_than_retention"})
                     continue
-            if ((stop is not None and stop()) or (budget is not None and attempts >= budget)
+            if ((stop is not None and stop())
+                    or (budget is not None and (attempts >= budget or attempts and time.monotonic() - began > DRIVE_PASS_SEC))
                     or (spent and task_id in ahead)):  # ... or a carried drive behind one that found the allowance spent
                 defer(task_id)
                 continue
@@ -402,7 +464,7 @@ def _prune_drives(base: pathlib.Path, parent: pathlib.Path, *, drive_of: Any, no
             attempts += 1
             adoptions = adopt_budget["attempts"]
             if task_id not in ahead:
-                report["cursor"] = task_id  # the walk's last attempt: a carried drive never moves it
+                report["cursor"] = _cursor(_walk_place(row))  # the walk's last attempt: a carried drive never moves it
             with stages.spent("settle"):
                 outcome = settle_child_drive(parent, task_id, drive_of(task_dir), live=live, guard=guard, stop=stop,
                                              report=report, owed=owed, adopt_budget=adopt_budget, use=use,

@@ -1,4 +1,6 @@
-"""Separate result adoption from bulk retention using the existing custody ledger.
+"""Separates what of a helper's work is taken over at once from the history that follows later.
+
+Separate result adoption from bulk retention using the existing custody ledger.
 
 The answer, output files, raw QA and verification receipts are completion work.
 Historical call/source closure belongs to the off-loop child-ref retry owner. Its
@@ -418,6 +420,25 @@ def raw_evidence_custodied(parent: Path, child: Path, task_id: str, current: dic
 
     write_task_result(parent, task_id, current["status"], _field_projector=owe_gap, strict_existing_dict=True)
     return None
+
+
+def record_failed_copy(promotion: dict, item: dict, exc: OSError, *, source: Path, dest: Path, canonical: Path,
+                       mismatch: bool) -> None:
+    """The fact a file's failed copy-back leaves in PROMOTION: owed while a later walk may carry it. A file that was
+    carried and is gone from the canonical store, while the child's holds no copy of those bytes, is lost: no walk of
+    that folder brings it back, so it is recorded as unavailable."""
+    from ouroboros.artifacts import ArtifactIdentityError
+
+    fact = {"path": str(source), "kind": "task_artifact", "reason": item["copy_error"]}
+    if (source == canonical and isinstance(exc, (FileNotFoundError, ArtifactIdentityError))
+            and not os.path.lexists(canonical)):  # any other failure (a release that is moving it, the disk) is owed
+        promotion["unavailable_refs"].append(fact)
+        return
+    if mismatch:
+        fact.update(failure_kind="immutable_identity_mismatch", source_path=str(source), destination_path=str(dest),
+                    canonical_path=str(canonical), sha256=item.get("sha256"), size=item.get("size"),
+                    failed_path=str(exc.source_path), failed_stamp=list(exc.source_stamp))
+    promotion["pending_refs"].append(fact)
 
 
 def raw_evidence_notice(result: Any, *, limit: int = 5) -> str:

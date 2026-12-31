@@ -10,6 +10,7 @@ import {
     renderInstalledSkillCard, reviewSentence,
 } from '../modules/skill_card_renderer.js';
 import { blockingGrantItems, grantBlocks } from '../modules/utils.js';
+import { RUSSIAN, overlayPage, speak } from './helpers/overlay_page.js';
 import { drawn, moreTriggerFaults } from './helpers/shared_parts.js';
 import { FLUENT } from '../modules/fluent_glyphs.js';
 
@@ -36,7 +37,7 @@ test('one head: the name opens the detail sheet, marks stay beside it, the who l
     const html = renderInstalledSkillCard(row('weather'));
     assert.match(html, /<button type="button" class="skills-card-name ui-hit-area" data-skill="weather" data-skill-action="open_detail"><span data-i18n-authored>weathe<\/span><span class="ui-door-end"><span data-i18n-authored>r<\/span><span class="ui-door-sign" aria-hidden="true"><svg [^>]*>[^]*?<\/svg><\/span><\/span><\/button>/);
     assert.match(html, /data-official-mark[^>]*>[\s\S]*?Official<\/button>/, 'Official comes from the install record');
-    assert.match(installedWhoHtml(row('weather')), /^Ouroboros · v0\.3\.1 · installed .* by Ouroboros$/);
+    assert.match(installedWhoHtml(row('weather')), /^<span data-i18n-authored>Ouroboros<\/span> · v0\.3\.1 · installed .* by Ouroboros$/);
     assert.match(installedWhoHtml(row('telegram')), /^Built in · v1\.3\.0 · came with Ouroboros /);
     assert.match(installedWhoHtml(row('zoom_meeting')), /^Made here · v0\.1\.0 · made here /);
     assert.equal((renderInstalledSkillCard(row('telegram')).match(/data-official-mark/g) || []).length, 1, 'built-in release carries one Official mark');
@@ -236,7 +237,7 @@ test('updates: one click for an unmodified skill, «Update…» asks what to kee
     assert.match(traysOf(modified), />Update…</);
     assert.match(modified, /Modified · edited by you/, 'the host recorded the owner’s edit of these bytes');
     assert.equal(installedWhoHtml(row('anime_studio')).split(' · ').slice(-1)[0], 'edited by you here (now v3.3.0)');
-    assert.match(installedWhoHtml(row('anime_studio')), /^Ouroboros Community · installed v2\.12\.0 /);
+    assert.match(installedWhoHtml(row('anime_studio')), /^<span data-i18n-authored>Ouroboros Community<\/span> · installed v2\.12\.0 /);
     const unrecorded = row('claudexor_quotas');
     assert.match(renderInstalledSkillCard(unrecorded), /data-tone="neutral">Modified</, 'nobody recorded who changed it');
     assert.equal(installedWhoHtml(unrecorded).split(' · ').slice(-1)[0], 'changed here');
@@ -418,11 +419,11 @@ test('Publish follows the host verdict: task_start_allowed decides, a missing to
     assert.doesNotMatch(renderInstalledSkillCard(skill({ source: 'native' })), /skills-submit-hub/);
 });
 
-test('the head\'s first line holds the name, the chip and then the switch and ⋯; purpose and who run under it', () => {
+test('the head\'s first line holds the name, the chip, then ⋯ and the switch at the very end; purpose and who run under it, Show less beside Details', () => {
     const html = renderInstalledSkillCard(skill({ enabled: true, description: 'Reads the forecast.', lifecycle_pending: true, lifecycle_kind: 'disable' }));
-    const row = /<div class="skills-card-head-row">(.*?)<\/div>\s*<p class="skills-card-purpose">/s.exec(html)?.[1] || '';
+    const row = /<div class="skills-card-head-row">(.*?)<\/div>\s*<p class="skills-card-purpose" data-i18n-authored>/s.exec(html)?.[1] || '';
     assert.ok(row, 'the purpose follows the first line, outside it');
-    const order = ['skills-head-title', 'skills-card-status', 'ui-switch', 'skills-card-menu-trigger'].map((name) => row.indexOf(name));
+    const order = ['skills-head-title', 'skills-card-status', 'skills-card-menu-trigger', 'ui-switch'].map((name) => row.indexOf(name));
     assert.ok(order.every((at, i) => at >= 0 && (i === 0 || at > order[i - 1])), `one line in reading order: ${order}`);
     // Its More is the shell's one ⋯, its name also its tooltip (owner decision 27.11.2026), read from the drawn button.
     const card = drawn(html);
@@ -430,10 +431,35 @@ test('the head\'s first line holds the name, the chip and then the switch and �
     // It opens a menu and is drawn shut, before any use.
     assert.deepEqual(card.querySelectorAll('.skills-card-menu-trigger').map((more) => [more.dataset.skillMenuTrigger, more.getAttribute('aria-label'),
         more.getAttribute('aria-haspopup'), more.getAttribute('aria-expanded')]), [['', 'More actions for demo', 'menu', 'false']]);
-    assert.match(html, /<p class="skills-card-purpose">Reads the forecast\.<\/p>\s*<div class="skills-card-who">/);
+    assert.match(html, /<p class="skills-card-purpose" data-i18n-authored>Reads the forecast\.<\/p>\s*<div class="skills-card-who">/);
     // Details opens on a Purpose row, hidden and empty until the two lines on the card are measured to cut the words.
-    assert.match(html, /<div class="skills-details-body">\s*<div class="skills-detail-row" data-skill-detail-purpose hidden><span class="skills-detail-label">Purpose<\/span><span class="skills-detail-value"><\/span><\/div>/);
+    assert.match(html, /<div class="skills-details-body">\s*<div class="skills-detail-row" data-skill-detail-purpose hidden><span class="skills-detail-label">Purpose<\/span><span class="skills-detail-value" data-i18n-authored><\/span><\/div>/);
     assert.equal(html.split('Reads the forecast.').length, 2, 'the words are drawn once');
+});
+
+test('folded to a row, a card says one fact beside its name: its chip, else that it needs you, else tools, an update or why its switch is locked, else where it came from', () => {
+    const said = (extra) => {
+        const html = renderInstalledSkillCard(skill({ enabled: true, ...extra }));
+        return html.match(/<span class="skills-card-row">(.*?)<\/span><span class="skills-card-status">(.*?)<\/span><\/div><div class="skills-card-toggle">/s)
+            .slice(1).map((part) => part.replace(/<[^>]+>/g, ''));
+    };
+    const install = { source: { id: 'hub', name: 'Hub Skills', kind: 'hub' }, release: { version: '1.0.0' } };
+    const update = { ...install, update_available: { version: '2.0.0', digest: 'd' } };
+    assert.deepEqual(said({}), ['Made here', '']);
+    assert.deepEqual(said({ source: 'ouroboroshub', install }), ['Hub Skills', '']);
+    assert.deepEqual(said({ source: 'ouroboroshub', install: update }), ['Update available', '']);
+    // A chip says it already, and stays the only word of it; what needs the owner without a chip of its own says that much.
+    assert.deepEqual(said({ source: 'ouroboroshub', install: update, enabled: false, review_status: 'pending', review_gate: null, executable_review: false }), ['', 'Not reviewed yet']);
+    assert.deepEqual(said({ source: 'ouroboroshub', install: { ...update, withdrawn: { reason: 'broken' } } }), ['Needs you', '']);
+    const server = (facts) => ({ mcp_servers: [{ id: 'mail', configured: true, listed: true, ...facts }] });
+    assert.deepEqual([{}, { configured: false }, { configured: false, bound: true }, { error: 'refused' }].map((facts) => said(server(facts))[0]),
+        ['Made here', 'Tools not connected', 'Tools off', 'Tools unavailable']);
+    assert.deepEqual(said({ deployment: { state: 'met' } }), ['Required by your organization', ''], 'why its switch is locked on');
+    // A record of the queue is never a row.
+    assert.deepEqual(said({ lifecycle_virtual: true, lifecycle_status: 'running', lifecycle_kind: 'install', lifecycle_pending: true }), ['', 'Installing…']);
+    // The control that folds the card stands after Details, a fold that is open now; a record of the queue has none.
+    assert.match(renderInstalledSkillCard(skill()), /<\/details><button type="button" class="btn btn-ghost btn-sm skills-card-fold" data-skill-fold aria-expanded="true">Show less<\/button>/);
+    assert.doesNotMatch(renderInstalledSkillCard(skill({ lifecycle_virtual: true })), /data-skill-fold/);
 });
 
 test('a purpose folds on the shared edge only when its words overflow, and Details shows it whole only then', () => {
@@ -481,7 +507,7 @@ test('a locked Publish says why under itself; Open Settings stands only where th
     const legacy = renderInstalledSkillCard(skill(), new Set(), new Set(), {}, { githubTokenConfigured: false });
     assert.match(legacy, /data-submit-note>Publishing needs a GitHub token: Settings › Accounts and keys › GitHub\.<\/p><button[^>]*data-keys="GITHUB_TOKEN" data-submit-remedy/);
     const unknown = renderInstalledSkillCard(skill(), new Set(), new Set(), {}, { githubTokenConfigured: null });
-    assert.match(unknown, /data-submit-note>GitHub token status unavailable\. Refresh to retry\.<\/p>/);
+    assert.match(unknown, /data-submit-note>GitHub token status unavailable\. Try again at the top of the page\.<\/p>/);
     assert.doesNotMatch(unknown, /data-submit-remedy/);
     // Each card's reason has its own id: two skills' menus never point at one note.
     const ids = [skill({ submit_hub: missing }), skill({ name: 'other', submit_hub: missing })]
@@ -495,7 +521,7 @@ test('Details keep the record: review sentence and verdict, what it can use, the
     assert.doesNotMatch(weather, /data-tone="ok">pending</, 'no «pending» verdict beside a skill that runs on its install basis');
     assert.match(weather, /Internet · A widget and a settings section · Its own pages inside Ouroboros/);
     // Ouroboros installed it: the host's listing carries the task and the reason from the install record (B8).
-    assert.match(weather, /v0\.3\.1 · <code>0305fd55a4c7786753043df9<\/code> · installed without review — you trusted Ouroboros · by Ouroboros · in task t-weather · because: the owner asked for the forecast</);
+    assert.match(weather, /v0\.3\.1 · <code data-i18n-authored>0305fd55a4c7786753043df9<\/code> · installed without review — you trusted <span data-i18n-authored>Ouroboros<\/span> · by Ouroboros · in task <span data-i18n-authored>t-weather<\/span> · because: <span data-i18n-authored>the owner asked for the forecast</);
     assert.match(weather, />Loaded</);
     // The host's acceptance basis for these exact bytes decides the sentence, not the install basis alone.
     const install = { source: { id: 'ouroboros', name: 'Ouroboros' }, basis: 'trusted', installed_at: '2026-10-12T10:00:00Z', release: { version: '1.0.0' } };
@@ -694,6 +720,10 @@ test('access the host says stops nothing stays a voluntary grant: Connect tools 
     assert.match(traysOf(html), /LATER_KEY is saved in Settings but not granted to this skill\./);
     assert.notDeepEqual((chipOf(html) || []).slice(2), ['Needs access']);
     assert.equal(installedSkillModel(pending).needs, false);
+    // A setting whose name does not say that keys sit inside it says so where the grant is asked.
+    const servers = traysOf(renderInstalledSkillCard(skill({ ...pending, grants: { ...pending.grants, missing_keys: ['MCP_SERVERS'], pending_keys: ['MCP_SERVERS'] } })));
+    assert.match(servers, /Wants to use your MCP servers and any tokens or sign-in headers saved with them \(MCP_SERVERS\)\./);
+    assert.match(servers, /data-skill-action="grant" data-keys="MCP_SERVERS"/);
     const blocked = renderInstalledSkillCard(skill({ ...pending, grants: { ...pending.grants, blocked: true, pending_keys: [] } }));
     assert.doesNotMatch(blocked, /connect_tools|saved in Settings/);
     assert.deepEqual(chipOf(blocked).slice(1), ['warn', 'Needs access']);
@@ -721,11 +751,11 @@ test('declared MCP servers: Connect tools once the skill is ready, then the conf
     assert.match(failed, /data-tone="danger"/);
     assert.match(failed, /Its tools are configured but can’t be used now\.<div class="skills-tray-note">Details say why\.<\/div>/);
     assert.doesNotMatch(failed, /MCP_SKILL_UNAVAILABLE|review_stale|chrome_browser/);
-    assert.match(failedCard, /<span class="skills-detail-label">Why unavailable<\/span><span class="skills-detail-value">MCP_SKILL_UNAVAILABLE: server &#39;chrome_browser&#39;[^<]*\(review_stale\)\. &lt;b&gt;x&lt;\/b&gt;<\/span>/);
+    assert.match(failedCard, /<span class="skills-detail-label">Why unavailable<\/span><span class="skills-detail-value"><span data-i18n-authored>MCP_SKILL_UNAVAILABLE: server &#39;chrome_browser&#39;[^<]*\(review_stale\)\. &lt;b&gt;x&lt;\/b&gt;<\/span>/);
     const pair = renderInstalledSkillCard(skill({ type: 'script', enabled: true, mcp_servers: [{ ...server, configured: true, listed: true, tool_count: 25, error: 'x' },
         { ...server, id: 'second', title: 'Second', configured: true, listed: true, tool_count: 2 }] }));
     assert.match(pair, /Chrome \(shared tab\): configured · unavailable now; Second: configured · 2 tools listed\./);
-    assert.match(pair, /Why unavailable<\/span><span class="skills-detail-value">Chrome \(shared tab\): x<\/span>/);
+    assert.match(pair, /Why unavailable<\/span><span class="skills-detail-value"><span data-i18n-authored>Chrome \(shared tab\)<\/span>: <span data-i18n-authored>x<\/span><\/span>/);
     const longReason = 'diagnostic '.repeat(100) + 'last detail';
     assert.ok(renderInstalledSkillCard(skill({ type: 'script', enabled: true,
         mcp_servers: [{ ...server, configured: true, error: longReason }] })).includes(longReason));
@@ -795,8 +825,26 @@ test('an unavailable reviewer connection points to its settings only for the sam
     assert.doesNotMatch(traysOf(renderInstalledSkillCard(s)), />Open Accounts and keys</);
 });
 
+test('a skill too large for a reviewer without tools says why it stays off and offers both ways out', () => {
+    const s = skill({ content_hash: 'v2', review_status: 'pending', executable_review: false,
+        review_gate: { executable_review: false }, skill_review: { current: {
+            lifecycle_status: 'failed', content_hash: 'v2', dispatch_refusal_code: 'payload_too_large', dispatch_refusal_settings: 'agents',
+        } } });
+    const html = renderInstalledSkillCard(s);
+    assert.deepEqual(chipOf(html).slice(1), ['warn', 'Too large for the reviewer']);
+    assert.match(traysOf(html), /don’t fit in one request, and a reviewer set to “Packet” can’t open them itself/);
+    assert.match(traysOf(html), /Use only reviewers that read the work themselves/, 'one more reader beside a Packet one is no quorum');
+    for (const [action, label] of [['open_reviewers', 'Open Agents'], ['review', 'Try again'], ['attest_review', '.*Skip review']]) {
+        assert.match(traysOf(html), new RegExp(`data-skill-action="${action}"[^>]*>${label}<`));
+    }
+    assert.match(html, /class="skills-toggle"[^>]* disabled/);
+    s.skill_review.current.content_hash = 'v1';
+    assert.doesNotMatch(traysOf(renderInstalledSkillCard(s)), /Packet|Open Agents/, 'other files may fit');
+});
+
 test('an owner action in flight keeps its moving chip over a reviewer refusal for the same files', () => {
-    for (const [code, idle] of [['missing_credential', 'Reviewer needs access'], ['connection_unavailable', 'Reviewer connection unavailable']]) {
+    for (const [code, idle] of [['missing_credential', 'Reviewer needs access'], ['connection_unavailable', 'Reviewer connection unavailable'],
+        ['payload_too_large', 'Too large for the reviewer']]) {
         const s = skill({ content_hash: 'v2', review_status: 'pending', executable_review: false,
             review_gate: { executable_review: false }, skill_review: { current: {
                 lifecycle_status: 'failed', content_hash: 'v2', dispatch_refusal_code: code } } });
@@ -825,4 +873,49 @@ test('a live worker with a missed heartbeat still polls and opens Details', () =
     assert.equal(installedSkillModel(s).reviewing, true);
     current.content_hash = 'v1';
     assert.equal(installedSkillModel(s).reviewingEarlier, true);
+});
+
+test('a card keeps every name, key, error and hash as written and asks for none of them; its own words are asked for', (t) => {
+    const page = overlayPage(t);
+    const source = { id: 'q', name: 'Settings', kind: 'git' };
+    const install = { source, release: { version: '1.0.0', digest: 'quill0123456789abcdef0123' }, basis: 'trusted', installed_at: '2026-10-12T10:00:00Z',
+        task_id: 'quill-task', reason: 'quill asked', check: { notes: 'quill notes' } };
+    const draw = (overrides, options) => page.draw(renderInstalledSkillCard(skill({ name: 'quill_skill', title: 'Settings', description: 'Quill’s own words', ...overrides }),
+        new Set(), new Set(), {}, options));
+    const card = draw({ install, enabled: true, review_status: 'pending', review_gate: { executable_review: true, blocking_reason: 'trusted_source' },
+        grants: { all_granted: true, requested_keys: ['QUILL_TOKEN'], granted_keys: ['QUILL_TOKEN'] },
+        mcp_servers: [{ id: 'quill_srv', title: 'Quill server', configured: true, error: 'quill refused' }] });
+    assert.equal(card.querySelector('.skills-card-name').textContent, 'Settings', 'a skill may be called Settings');
+    assert.match(card.querySelector('.skills-card-who').textContent, /^Settings · v1\.0\.0 · installed /, 'and so may its source');
+    assert.equal(card.querySelector('.skills-toggle').getAttribute('aria-label'), 'quill_skill');
+    assert.equal(card.querySelector('[data-skill-menu-trigger]').getAttribute('title'), 'More actions for quill_skill');
+    draw({ load_error: 'quill broke', enabled: true, left_running: { 812: 'Quill Browser', 813: '' } });
+    draw({ review_status: 'blockers', review_gate: { executable_review: false }, review_findings: [{ verdict: 'FAIL', severity: 'critical', reason: 'quill is wrong.' }] });
+    draw({ conflict: { code: 'skill_conflict', skills: ['quill_a'] } });
+    const wants = draw({ enabled: true, grants: { all_granted: false, missing_keys: ['QUILL_TOKEN'], missing_permissions: ['inject_chat'] } });
+    draw({ content_hash: 'quillhash1234', review_status: 'pending', review_gate: { executable_review: false },
+        skill_review: { current: { lifecycle_status: 'failed', content_hash: 'quillhash1234', terminal_reason: 'quill timed out' } } });
+    draw({ health_regressed: true, last_known_good: { version: '7.1', sha: 'quillabcdef0' }, lifecycle_status: 'failed', lifecycle_kind: 'enable', lifecycle_error: 'quill failed' });
+    const asked = page.asked();
+    assert.deepEqual(asked.filter((key) => /quill/i.test(key)), []);
+    for (const key of ['Installed without review on {when} because you trust {source}.', 'Asks for {asked} · granted {granted}. Access granted.', 'More actions for {name}',
+        'installed {n} months ago', 'installed without review — you trusted', '{servers}. The skill’s own instructions say what else its tools need.',
+        '{problems} First: “{finding}”', 'Uses the same tool names as {skills}. Turn one of them off to use the other.', 'Wants to use {keys}. Wants your permission to {permissions}.',
+        'Left running: {programs}.', '{program} (process {pid})', 'a program',
+        'write into your chat', 'The review didn’t finish: {reason}', 'Skill review round {round} — snapshot {snapshot} (attempt {attempt})', 'Reason: {reason}',
+        'Regression: was live at {version} ({sha}); broken after a code update.', 'Read findings']) assert.ok(asked.includes(key), `${key} is asked for`);
+    speak({ ...RUSSIAN, revision: 2, entries: { 'write into your chat': { text: 'писать в ваш чат' } } });
+    assert.match(page.read(wants).textContent, /Wants your permission to писать в ваш чат\./, 'one permission alone follows its translation too');
+});
+
+test('what the app or a hub publishes of a skill translates, and so does the app’s own name for its source; a purpose written here stands', (t) => {
+    const page = overlayPage(t, { entries: { 'Built in': { text: 'Встроенный' } } });
+    const shown = (name) => page.draw(renderInstalledSkillCard(row(name)));
+    shown('weather');
+    assert.match(shown('telegram').querySelector('.skills-details').textContent, /Встроенный/);
+    shown('zoom_meeting');
+    const asked = page.asked();
+    assert.ok(asked.includes(row('weather').description) && asked.includes(row('telegram').description));
+    assert.equal(asked.includes(row('zoom_meeting').description), false, 'made on this computer');
+    assert.ok(asked.includes('came with Ouroboros {n} months ago'));
 });

@@ -7,7 +7,6 @@ import { readFileSync } from 'node:fs';
 import { allowedOptions, applyPolicyToRows, checkerFieldsNote, checkerReads, checkerUses, deploymentNote, deploymentOf,
     policyValueLabel, safetyExitsNote } from '../modules/settings_policy.js';
 import { rowById } from '../modules/settings_rows.js';
-import { connectionRowFacts } from '../modules/settings_connections.js';
 import { createModelRolesEditor } from '../modules/model_roles.js';
 
 const { contract } = JSON.parse(readFileSync(new URL('./fixtures/onboarding_bootstrap.json', import.meta.url)));
@@ -68,10 +67,6 @@ test('a built-in checker fixes only the flat fields it reads, and says so beside
     assert.equal(checkerFieldsNote(['Base URL', 'API key']),
         'Base URL and API key: set by your organization, its Safety Supervisor uses them.');
     assert.equal(checkerFieldsNote([]), '');
-    const shared = { enabled: true, configured: true, usedBy: ['Main'], legacyAddress: 'https://organization.invalid/v1' };
-    assert.match(connectionRowFacts(shared).meta, /change the address in Settings → Accounts and keys/);
-    assert.doesNotMatch(connectionRowFacts({ ...shared, fixed: true }).meta, /change the address/,
-        'a fixed row never points at a change its fields refuse');
 });
 
 const POLICY_ROWS = ['OUROBOROS_RUNTIME_MODE', 'OUROBOROS_SAFETY_MODE', 'OUROBOROS_CONSCIOUSNESS_SAFETY_MODE'];

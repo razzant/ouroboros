@@ -1,7 +1,6 @@
 """``transport``: the API provider double over a fresh data root and its usage scope.
 
-Its ``LLMClient`` reaches an SDK (sync and async) and the native ``requests`` lane that record each physical send and
-answer it "ok", so a module drives the real send ladder without importing another test module. Yields
+Its ``LLMClient`` reaches an SDK and the native ``requests`` lane that record each physical send and answer it "ok", so a module drives the real send ladder without importing another test module. Yields
 ``(root, client, sent)``."""
 
 import copy
@@ -57,14 +56,9 @@ def transport(tmp_path, monkeypatch):
         sent.append(copy.deepcopy(candidate))
         return Response(candidate)
 
-    async def create_async(**candidate):
-        return create(**candidate)
-
     client = LLMClient(api_key="test-key")
     monkeypatch.setattr(client, "_get_remote_client", lambda target: SimpleNamespace(
         chat=SimpleNamespace(completions=SimpleNamespace(create=create))))
-    monkeypatch.setattr(client, "_get_async_remote_client", lambda target: SimpleNamespace(
-        chat=SimpleNamespace(completions=SimpleNamespace(create=create_async))))
 
     def post(url, *, headers, json, **kwargs):
         sent.append({"payload": copy.deepcopy(json), "headers": copy.deepcopy(headers)})

@@ -14,6 +14,7 @@ import concurrent.futures
 import contextvars
 import logging
 import threading
+import uuid
 import weakref
 from typing import Any, Callable
 
@@ -40,11 +41,12 @@ class PresenceTurnExecution:
     at whichever comes first; the turn stays live until its terminal.
     """
 
-    __slots__ = ("turn_id", "identity", "result", "initial", "admission", "_capacity", "_returned", "_lock")
+    __slots__ = ("turn_id", "identity", "carrier_id", "result", "initial", "admission", "_capacity", "_returned", "_lock")
 
     def __init__(self, turn_id: str, identity: str = "") -> None:
         self.turn_id = turn_id
         self.identity = identity
+        self.carrier_id = ""
         self.result: concurrent.futures.Future = concurrent.futures.Future()
         self.initial: concurrent.futures.Future = concurrent.futures.Future()
         # RUNNING from birth: a cancelled waiter's wrapper calls Future.cancel(), which a running
@@ -55,6 +57,12 @@ class PresenceTurnExecution:
         self._capacity: Callable[[], None] | None = None
         self._returned = False
         self._lock = threading.Lock()
+
+    def bind_carrier(self) -> str:
+        """Address the frames of this Host registration, even if the event's turn id is reused."""
+        if not self.carrier_id:  # the one dispatcher assigns this before publishing its seed
+            self.carrier_id = uuid.uuid4().hex
+        return self.carrier_id
 
     def return_capacity(self, fallback: Callable[[], None] | None = None) -> None:
         with self._lock:
@@ -117,6 +125,18 @@ class PresenceTurnExecutions:
         with self._lock:
             return self._live.get(turn_id)
 
+    def join(self, turn_id: str, identity: str) -> PresenceTurnExecution | None:
+        """The live turn of this event, None when there is none; its futures answer even when it ends next."""
+        with self._lock:
+            return self._same_event(turn_id, identity)
+
+    def _same_event(self, turn_id: str, identity: str) -> PresenceTurnExecution | None:
+        """Under the lock: the live turn of this id, refused when the caller's event is another one."""
+        live = self._live.get(turn_id)
+        if live is not None and identity and live.identity and identity != live.identity:
+            raise PresenceTurnError("presence_event_identity_conflict", "source_event_id", turn_ref=turn_id)
+        return live
+
     def start_or_dispatch(
         self,
         turn_id: str,
@@ -133,10 +153,7 @@ class PresenceTurnExecutions:
         execution with its error and re-raises. A live turn is joined before capacity is consulted.
         """
         with self._lock:
-            live = self._live.get(turn_id)
-            if live is not None:
-                if identity and live.identity and identity != live.identity:
-                    raise PresenceTurnError("presence_event_identity_conflict", "source_event_id", turn_ref=turn_id)
+            if (live := self._same_event(turn_id, identity)) is not None:
                 return live, False
             if not reserve():
                 return None, False
@@ -169,10 +186,7 @@ class PresenceTurnExecutions:
         Call from the event loop; ``admit`` is a coroutine function returning the lease.
         """
         with self._lock:
-            live = self._live.get(turn_id)
-            if live is not None:
-                if identity and live.identity and identity != live.identity:
-                    raise PresenceTurnError("presence_event_identity_conflict", "source_event_id", turn_ref=turn_id)
+            if (live := self._same_event(turn_id, identity)) is not None:
                 return live, False
             if not reserve():
                 return None, False
@@ -193,10 +207,7 @@ class PresenceTurnExecutions:
                      context: contextvars.Context) -> tuple[PresenceTurnExecution, bool]:
         """The proactive form of ``start_or_join``: admission waits on the turn's own thread."""
         with self._lock:
-            live = self._live.get(turn_id)
-            if live is not None:
-                if identity and live.identity and identity != live.identity:
-                    raise PresenceTurnError("presence_event_identity_conflict", "source_event_id", turn_ref=turn_id)
+            if (live := self._same_event(turn_id, identity)) is not None:
                 return live, False
             execution = self._live[turn_id] = PresenceTurnExecution(turn_id, identity)
 
@@ -300,10 +311,12 @@ _EXECUTION_REGISTRIES: "weakref.WeakSet[PresenceTurnExecutions]" = weakref.WeakS
 PROACTIVE_TURNS = PresenceTurnExecutions()
 
 
-def _find_execution(turn_id: str) -> tuple[PresenceTurnExecutions | None, PresenceTurnExecution | None]:
+def _find_execution(
+    turn_id: str, carrier_id: str | None = None,
+) -> tuple[PresenceTurnExecutions | None, PresenceTurnExecution | None]:
     for registry in list(_EXECUTION_REGISTRIES):
         execution = registry.find(turn_id)
-        if execution is not None:
+        if execution is not None and (carrier_id is None or execution.carrier_id == carrier_id):
             return registry, execution
     return None, None
 

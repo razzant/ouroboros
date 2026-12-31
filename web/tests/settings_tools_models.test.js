@@ -1,4 +1,4 @@
-// Extensions › MCP servers and Settings › Models (docs/DESIGN.md "Settings"), against a fake settings server that answers
+// Settings › Extensions › MCP servers and Settings › Models (docs/DESIGN.md "Settings"), against a fake settings server that answers
 // like the real one (`changes` with a token per key, `_meta.effects`, `_meta.tokens`, a 409 for a stale list).
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -6,22 +6,23 @@ import test from 'node:test';
 
 import '../modules/settings.js';
 import { SAFETY_MODEL_KEYS } from '../modules/consciousness_api.js';
-import { applyMcpSettings, collectMcpSettings, refreshStatus } from '../modules/mcp_settings.js';
+import { applyMcpSettings, collectMcpSettings, mcpStatusSeen, refreshStatus } from '../modules/mcp_settings.js';
 import { MODEL_ACCOUNTS_KEY, MODEL_CONTEXT_KEY, fallbackBody, fallbackEntries, roleBody, routeWords,
     writeModelKeys } from '../modules/model_roles.js';
 import { FALLBACK_KEYS, fallbackEntryOnly, fallbackState } from '../modules/model_role_values.js';
 import { GENERIC_HARNESS_MARK, HARNESS_MARKS } from '../modules/harness_presentation.js';
 import { modelCatalog } from '../modules/model_catalog_store.js';
-import { MODEL_PROCESSING_PREFERENCES_KEY } from '../modules/route_editor_primitives.js';
-import { STALE_DISCARD, forgetSettingRows, modelNeedsRead, outcomeLine, readSettings, settingsReadSnapshot, settingsSnapshot } from '../modules/settings_controls.js';
+import { MODEL_PROCESSING_PREFERENCES_KEY, apiConnections } from '../modules/route_editor_primitives.js';
+import { STALE_DISCARD, forgetSettingRows, modelNeedsRead, modelWritePending, outcomeLine, readSettings, settingsReadSnapshot, settingsSnapshot } from '../modules/settings_controls.js';
 import { showToast } from '../modules/toast.js';
 import { launchGpuLayers, launchPort } from '../modules/settings_local_model.js';
 import { localModelDiagnostic, localModelRefusal, localModelStatusWords } from '../modules/local_model_status.js';
 import { applyPayload, EXCLUDE_SELECTOR, flushMisses, pendingMisses } from '../modules/i18n.js';
 import { settingsPageFor } from '../modules/settings_pages.js';
 import { HAND_WRITTEN, ROWS, rowById, rowsOf } from '../modules/settings_rows.js';
-import { NodeStub, setup } from './dashboard_dom_fixture.js';
+import { NodeStub, orderedText, setup } from './dashboard_dom_fixture.js';
 import { toneOf } from './helpers/button_html.js';
+import { overlayPage } from './helpers/overlay_page.js';
 
 const { contract } = JSON.parse(readFileSync(new URL('./fixtures/onboarding_bootstrap.json', import.meta.url), 'utf8'));
 const response = (data, status = 200) => ({ ok: status < 400, status, json: async () => structuredClone(data) });
@@ -29,7 +30,7 @@ const settle = async (rounds = 12) => { for (let i = 0; i < rounds; i += 1) awai
 const deferred = () => { let resolve; const promise = new Promise((done) => { resolve = done; }); return { promise, resolve }; };
 
 const SERVERS = [
-    { id: 'slack', name: 'Slack', enabled: true, transport: 'streamable_http', url: 'https://mcp.example.com/slack', auth_header: 'Authorization', auth_token: 'sk-...', auth_configured: true },
+    { id: 'journalbox', name: 'Journalbox', enabled: true, transport: 'streamable_http', url: 'https://mcp.example.com/journalbox', auth_header: 'Authorization', auth_token: 'sk-...', auth_configured: true },
     { id: 'files', name: 'Files', enabled: false, transport: 'stdio', command: 'npx', args: ['-y', 'files'] },
 ];
 const VALUES = {
@@ -45,6 +46,8 @@ const VALUES = {
 };
 // The local-only Fallback choice (model_role_values.LOCAL_FALLBACK_ONLY_KEY) has its word before any save writes it.
 const LOCAL_ONLY = '_local_fallback_only';
+const apiKey = (id, stamp = 'a') => ({ id, kind: id.split('@')[0], name: id.split('@')[1] || '',
+    configured: true, revision: id + '#' + stamp.repeat(24) });
 const EFFECT_OF = (key) => (key.startsWith('LOCAL_MODEL_') ? 'local_model' : key.startsWith('MCP_') ? 'now'
     : key === MODEL_CONTEXT_KEY ? 'next_task' : key === LOCAL_ONLY || /MODEL|USE_LOCAL|WEBSEARCH|PROCESSING/.test(key) ? 'next_call' : 'next_task');
 
@@ -58,10 +61,12 @@ function fakeServer(routes, values = {}) {
         effects: Object.fromEntries([...Object.keys(server.values), LOCAL_ONLY].map((key) => [key, EFFECT_OF(key)])),
         tokens: Object.fromEntries(Object.keys(server.values).map((key) => [key, token(key)])),
         role_options_saved: Object.fromEntries(maps.map(key => [key, Object.keys(server.values[key] || {})])),
+        role_models_authored: contract.modelSlots.map(slot => slot.settingKey),
         setup_contract: { scopedModelCatalogs: true, modelSlots: contract.modelSlots } } });
     const write = (settings, precondition = {}, role) => {
         // A connection's revision is compared with that connection as it is now (owner_settings.connection_revision).
-        const stale = Object.entries(precondition || {}).find(([key, held]) => key !== 'ultrafast' && held !== (key === 'connection' ? server.revision : token(key)));
+        const stale = Object.entries(precondition || {}).find(([key, held]) => key !== 'ultrafast' && (key === 'connection'
+            ? !server.document()._meta.connections?.some(row => row.revision === held) : held !== token(key)));
         if (stale) return response({ saved: false, code: 'settings_changed_elsewhere', error: `${stale[0]} changed` }, 409);
         const changes = {};
         for (const [key, value] of Object.entries(settings)) {
@@ -82,8 +87,8 @@ function fakeServer(routes, values = {}) {
         if (init.method !== 'POST') { server.reads += 1; return response(server.document()); }
         const body = JSON.parse(init.body);
         server.wire.push(body);
-        const { if_unchanged: precondition, role_options: role, ...settings } = body;
-        server.posts.push({ settings, precondition });
+        const { if_unchanged: precondition, role_options: role, role_fast: _fast, fallback_from: _from, websearch_confirmation_token: confirmation, processing_recovery_token: _recovery, ...settings } = body;
+        server.posts.push({ settings, precondition, ...(confirmation ? { confirmation } : {}) });
         const answer = server.answers.shift();
         return answer ? answer(settings) : write(settings, precondition, role);
     });
@@ -94,16 +99,18 @@ function fakeServer(routes, values = {}) {
         return write(body.settings, body.if_unchanged, body.role_options);
     });
     routes.set('/api/mcp/status', async () => response({ sdk_available: true, enabled: server.values.MCP_ENABLED, weights: { map_tokens: 420, schema_tokens_from_task_start: 0 },
-        servers: [{ id: 'slack', tool_count: 3, listed_at: new Date().toISOString(), schema_tokens: 9200, map_tokens: 210, tools: [], sign_in: { state: 'not_signed_in', reason: 'expired' } },
+        servers: [{ id: 'journalbox', tool_count: 3, listed_at: new Date().toISOString(), schema_tokens: 9200, map_tokens: 210, tools: [], sign_in: { state: 'sign_in_required', reason: 'expired' } },
             { id: 'files', tool_count: 0, listed_at: '', schema_tokens: null, tools: [] }] }));
     routes.set('/api/model-catalog', async () => response({ items: [], errors: [], model_sources: [] }));
     return server;
 }
 
-async function open(t, path, { values = {}, meta = {}, onScreen = null } = {}) {
+async function open(t, path, { values = {}, meta = {}, onScreen = null, routes = [], status = null } = {}) {
     forgetSettingRows();
     const env = setup(t);
     const server = fakeServer(env.routes, values);
+    if (status) env.routes.set('/api/mcp/status', status);
+    for (const [url, route] of routes) env.routes.set(url, route);
     const document = server.document;
     server.document = () => { const read = document(); Object.assign(read._meta, meta); return read; };
     applyMcpSettings({ MCP_SERVERS: [] });
@@ -142,32 +149,34 @@ test('the MCP servers list: the client switch is a plain row, each server is a h
     // The sizes are said as the status gives them; no sentence advises switching a server off.
     const lead = () => page.container.querySelector('[data-mcp-global]').textContent;
     assert.equal(lead(), '2 servers configured, 3 tools discovered. Main Low/Max estimate (tokens): map ≈420; schemas ≈0 at start, others on demand.');
+    assert.equal(inside(head(page.container, 'journalbox'), '[data-entry-sign-in]').textContent, 'Sign in again', 'the status asks for it');
+    assert.equal(inside(head(page.container, 'journalbox'), '[data-mcp-state]').textContent, 'Stopped · the sign-in expired', 'and says why');
     assert.doesNotMatch(readFileSync(new URL('../modules/mcp_settings.js', import.meta.url), 'utf8'), /fewer tools|shorter requests|to save tokens|adds .* to every request/i);
     input.checked = false;
     await page.change(input);
     assert.deepEqual(page.server.posts.map((post) => post.settings), [{ MCP_ENABLED: false }], 'the switch writes its one key, never the servers');
     assert.equal(inside(row, '[data-setting-result]').textContent, '', 'a switch that acts now is its own confirmation');
     // Heads: the name, the status's own words, Sign in only where the status asks, the switch.
-    assert.deepEqual(page.container.querySelectorAll('[data-entry-id]').map((node) => node.dataset.entryId), ['slack', 'files']);
-    const slack = head(page.container, 'slack');
-    assert.match(slack.textContent, /Slack/);
-    assert.match(slack.textContent, /3 tools · listed/);
-    assert.match(slack.textContent, /HTTP/);
-    assert.equal(inside(slack, '[data-entry-sign-in]').textContent, 'Sign in');
+    assert.deepEqual(page.container.querySelectorAll('[data-entry-id]').map((node) => node.dataset.entryId), ['journalbox', 'files']);
+    const journalbox = head(page.container, 'journalbox');
+    assert.match(journalbox.textContent, /Journalbox/);
+    assert.match(journalbox.textContent, /3 tools · listed/);
+    assert.match(journalbox.textContent, /HTTP/);
+    assert.equal(inside(journalbox, '[data-entry-sign-in]'), null, 'with every server off a sign-in waits, so the head offers none');
     assert.equal(inside(head(page.container, 'files'), '[data-entry-sign-in]'), null);
-    assert.equal(inside(slack, '[data-entry-switch]').hasAttribute('checked'), true);
+    assert.equal(inside(journalbox, '[data-entry-switch]').hasAttribute('checked'), true);
     // Where its press leads is said right after the name; Sign in, when asked for, then the switch end the row, the
     // switch alone at the very end (#4373 item 10).
-    for (const id of ['slack', 'files']) {
+    for (const id of ['journalbox', 'files']) {
         const server = head(page.container, id);
         assert.deepEqual([Boolean(inside(inside(server, '.ui-row-title'), '.ui-door-sign')), inside(inside(server, '.ui-row-actions'), '.ui-door-sign'),
             inside(server, '.ui-row-actions').children.at(-1).className], [true, null, 'ui-switch'], id);
     }
     assert.equal(lead(), 'All MCP servers are off. Their settings are kept.', 'the client\'s switch changes what the status says');
     // Pressing a head opens that server's page; Add opens the unsaved one.
-    await page.press(inside(slack, '[data-entry-open]'));
+    await page.press(inside(journalbox, '[data-entry-open]'));
     await page.press(page.container.querySelector('[data-tools-add]'));
-    assert.deepEqual(page.opened, ['tools/slack', 'tools/new']);
+    assert.deepEqual(page.opened, ['tools/journalbox', 'tools/+new'], 'Add\'s form has an address no server ID can take');
 });
 
 test('an MCP entry that cannot be read keeps its Remove, in the danger tone every Remove of a saved thing wears', async (t) => {
@@ -175,7 +184,7 @@ test('an MCP entry that cannot be read keeps its Remove, in the danger tone ever
     const invalid = page.container.querySelector('[data-mcp-invalid="2"]');
     assert.match(invalid.textContent, /Entry 3 cannot be read/);
     assert.equal(toneOf(inside(invalid, '[data-mcp-invalid-remove]')), 'btn-danger');
-    assert.deepEqual(page.container.querySelectorAll('[data-entry-id]').map((node) => node.dataset.entryId), ['slack', 'files'],
+    assert.deepEqual(page.container.querySelectorAll('[data-entry-id]').map((node) => node.dataset.entryId), ['journalbox', 'files'],
         'the readable servers keep their heads');
 });
 
@@ -188,7 +197,7 @@ test('a server\'s switch writes one entry from a fresh read with its token, and 
     assert.equal(page.server.posts.length, 1);
     const [post] = page.server.posts;
     assert.deepEqual(Object.keys(post.settings), ['MCP_SERVERS'], 'one key');
-    assert.deepEqual(serversPosted(post), [['slack', true], ['files', true]], 'one entry changed, the other as the read gave it');
+    assert.deepEqual(serversPosted(post), [['journalbox', true], ['files', true]], 'one entry changed, the other as the read gave it');
     assert.deepEqual(post.settings.MCP_SERVERS[0], SERVERS[0], 'the untouched entry is the fresh one, mask and all');
     assert.deepEqual(post.precondition, { MCP_SERVERS: 'MCP_SERVERS@0' }, 'the token of the read it changed');
     assert.ok(page.server.reads > reads, 'a fresh read came first');
@@ -200,12 +209,12 @@ test('a server\'s switch writes one entry from a fresh read with its token, and 
         page.server.values.MCP_SERVERS = [{ ...SERVERS[0], enabled: false }, { ...SERVERS[1], enabled: true }];
         return response({ saved: false, code: 'settings_changed_elsewhere', error: 'MCP_SERVERS changed' }, 409);
     });
-    const slack = inside(head(page.container, 'slack'), '[data-entry-switch]');
-    slack.checked = false;
-    await page.change(slack);
+    const journalbox = inside(head(page.container, 'journalbox'), '[data-entry-switch]');
+    journalbox.checked = false;
+    await page.change(journalbox);
     assert.equal(page.server.posts.length, 2, 'one attempt, no silent retry');
     assert.equal(page.container.querySelector('[data-entry-result]').textContent, 'Changed on another device. This is the current value.');
-    assert.equal(inside(head(page.container, 'slack'), '[data-entry-switch]').hasAttribute('checked'), false, 'the list is drawn from the fresh read');
+    assert.equal(inside(head(page.container, 'journalbox'), '[data-entry-switch]').hasAttribute('checked'), false, 'the list is drawn from the fresh read');
 });
 
 test('a server with an empty id writes by its slug or name without touching the other entry', async (t) => {
@@ -225,7 +234,7 @@ test('a server\'s page saves its one entry and keeps the switch out of the form;
     const page = await open(t, 'tools/files');
     const card = page.container.querySelector('[data-mcp-card]');
     assert.equal(card.dataset.entryId, 'files');
-    for (const hook of ['[data-editor-save]', '[data-mcp-test]', '[data-editor-remove]', '[data-editor-result]', '[data-entry-switch]']) assert.ok(inside(card, hook), hook);
+    for (const hook of ['[data-editor-save]', '[data-mcp-test]', '[data-editor-remove]', '[data-mcp-to-list]', '[data-editor-result]', '[data-entry-switch]']) assert.ok(inside(card, hook), hook);
     const command = card.querySelectorAll('[data-mcp-field]').find((node) => node.dataset.mcpField === 'command');
     command.value = 'node';
     await command.fire('input');
@@ -234,7 +243,7 @@ test('a server\'s page saves its one entry and keeps the switch out of the form;
     await page.container.querySelector('[data-editor-save]').fire('click');
     await settle();
     const [post] = page.server.posts;
-    assert.deepEqual(serversPosted(post), [['slack', true], ['files', true]]);
+    assert.deepEqual(serversPosted(post), [['journalbox', true], ['files', true]]);
     assert.equal(post.settings.MCP_SERVERS[1].command, 'node');
     assert.deepEqual(post.settings.MCP_SERVERS[0], SERVERS[0]);
     assert.deepEqual(post.precondition, { MCP_SERVERS: 'MCP_SERVERS@0' });
@@ -244,7 +253,7 @@ test('a server\'s page saves its one entry and keeps the switch out of the form;
     await settle();
     assert.equal(page.asked.length, 1);
     assert.match(page.asked[0].title, /Remove Files\?/);
-    assert.deepEqual(page.server.posts.at(-1).settings.MCP_SERVERS.map((entry) => entry.id), ['slack']);
+    assert.deepEqual(page.server.posts.at(-1).settings.MCP_SERVERS.map((entry) => entry.id), ['journalbox']);
     assert.deepEqual(page.opened, ['tools']);
 });
 
@@ -276,13 +285,13 @@ for (const [flag, on, kept = on] of [[true, true], [undefined, false], [false, f
 }
 
 test('a server\'s page is drawn again only while it is the page on screen: a read that lands after it was left or covered draws nothing', async (t) => {
-    let top = 'tools/files';  // the page Extensions shows on top, '' while another place is shown
+    let top = 'tools/files';  // the page Settings shows on top, '' while another place is shown
     const page = await open(t, 'tools/files', { onScreen: (path) => top === path });
     const card = () => page.container.querySelector('[data-mcp-card]');
     const name = () => card().querySelectorAll('[data-mcp-field]').find((node) => node.dataset.mcpField === 'name').getAttribute('value');
     assert.equal(name(), 'Files');
     const real = page.routes.get('/api/settings');
-    const shown = async () => { page.window.dispatchEvent(new CustomEvent('ouro:settings-page-shown', { detail: { path: 'tools/files', place: 'skills' } })); await settle(); };
+    const shown = async () => { page.window.dispatchEvent(new CustomEvent('ouro:settings-page-shown', { detail: { path: 'tools/files' } })); await settle(); };
     const late = async (away) => {
         const held = deferred();
         page.routes.set('/api/settings', async (url, init = {}) => { if (!init.method) await held.promise; return real(url, init); });
@@ -313,19 +322,19 @@ test('a server\'s page is drawn again only while it is the page on screen: a rea
 });
 
 test('an open MCP editor keeps its live client ID control across a neighbouring edit and status refreshes', async t => {
-    const path = 'tools/slack';
+    const path = 'tools/journalbox';
     let top = path;
     const page = await open(t, path, { onScreen: (candidate) => candidate === top });
     const markShown = async () => {
-        page.window.dispatchEvent(new CustomEvent('ouro:settings-page-shown', { detail: { path, place: 'skills' } }));
+        page.window.dispatchEvent(new CustomEvent('ouro:settings-page-shown', { detail: { path } }));
         await settle();
     };
     const list = new NodeStub();
     const handle = settingsPageFor('tools').mount(list, { path: 'tools', ctx: page.ctx });
     t.after(() => handle.unmount());
     await settle();
-    const listState = () => head(list, 'slack').querySelector('[data-mcp-state]').textContent;
-    const listSignIn = () => head(list, 'slack').querySelector('[data-entry-sign-in]');
+    const listState = () => head(list, 'journalbox').querySelector('[data-mcp-state]').textContent;
+    const listSignIn = () => head(list, 'journalbox').querySelector('[data-entry-sign-in]');
     const lead = () => list.querySelector('[data-mcp-global]').textContent;
     const clientId = (container = page.container) => container.querySelector('[data-mcp-sign-in-client-id]');
     const card = page.container.querySelector('[data-mcp-card]');
@@ -341,7 +350,7 @@ test('an open MCP editor keeps its live client ID control across a neighbouring 
         assert.equal(input.closest('details').open, true);
     };
 
-    assert.match(listState(), /^3 tools · listed/);
+    assert.equal(listState(), 'Stopped · the sign-in expired');
     assert.ok(listSignIn());
     await markShown();  // an ordinary equivalent settings/status read while actively typing
     retained();
@@ -366,12 +375,12 @@ test('an open MCP editor keeps its live client ID control across a neighbouring 
     await markShown();
     retained();
 
-    const status = (signIn) => response({ enabled: true, sdk_available: true, servers: [{ id: 'slack', enabled: true,
+    const status = (signIn) => response({ enabled: true, sdk_available: true, servers: [{ id: 'journalbox', enabled: true,
         tool_count: 5, listed_at: '2026-11-18T00:00:00Z', sign_in: signIn }] });
-    page.routes.set('/api/mcp/status', () => status({ state: 'not_signed_in', reason: 'expired' }));
+    page.routes.set('/api/mcp/status', () => status({ state: 'sign_in_required', reason: 'expired' }));
     await refreshStatus();
     assert.match(lead(), /^1 server configured, 5 tools discovered/);
-    assert.match(listState(), /^5 tools · listed/);
+    assert.equal(listState(), 'Stopped · the sign-in expired');
     assert.ok(listSignIn());
     retained();
 
@@ -380,23 +389,25 @@ test('an open MCP editor keeps its live client ID control across a neighbouring 
     Object.defineProperty(page.container, 'isConnected', { get: () => connected });
     page.routes.set('/api/mcp/status', () => status({ state: 'signed_in' }));
     await refreshStatus();
+    assert.match(listState(), /^5 tools · listed/);
     assert.equal(listSignIn(), null);
     retained();
     connected = true;
     await markShown();
-    assert.equal(clientId(), null, 'a changed sign-in shape is drawn when the editor is shown again');
+    assert.equal(page.container.querySelector('[data-mcp-sign-in-fact]').textContent, 'Signed in', 'a changed sign-in shape is drawn when the editor is shown again');
+    assert.equal(clientId().value, 'fixture-app-id', 'what the owner typed into the slot is carried into its new drawing');
 
     // Changing this server's saved address starts a new form, even with the same sign-in status.
-    page.routes.set('/api/mcp/status', () => status({ state: 'not_signed_in', reason: 'expired' }));
+    page.routes.set('/api/mcp/status', () => status({ state: 'sign_in_required', reason: 'expired' }));
     await refreshStatus();
     const beforeAddressChange = clientId();
     beforeAddressChange.value = 'different-fixture-id';
-    page.server.values.MCP_SERVERS[0].url = 'https://services.example.test/slack';
+    page.server.values.MCP_SERVERS[0].url = 'https://services.example.test/journalbox';
     page.server.tokens.MCP_SERVERS += 1;
     await markShown();
     assert.ok(clientId() !== beforeAddressChange);
     assert.equal(clientId().value || '', '');
-    assert.equal(page.container.querySelector('[data-mcp-field="url"]').getAttribute('value'), 'https://services.example.test/slack');
+    assert.equal(page.container.querySelector('[data-mcp-field="url"]').getAttribute('value'), 'https://services.example.test/journalbox');
 
     await typeInto(page.container.querySelector('[data-mcp-field="url"]'), 'https://example.test/edit');
     const discarded = clientId();
@@ -421,7 +432,7 @@ test('removing a neighbouring MCP row keeps the open server’s public client ID
         transport: 'streamable_http', url: `https://${id}.example.test/mcp` }));
     const page = await open(t, path, { values: { MCP_SERVERS: [archive, notes] } });
     page.routes.set('/api/mcp/status', () => response({ sdk_available: true, enabled: true, servers: [
-        { id: 'notes', enabled: true, tool_count: 0, sign_in: { state: 'not_signed_in', reason: 'not_signed_in' } },
+        { id: 'notes', enabled: true, tool_count: 0, sign_in: { state: 'sign_in_required', reason: 'not_signed_in' } },
     ] }));
     await refreshStatus();
     const card = () => page.container.querySelector('[data-mcp-card]');
@@ -433,7 +444,7 @@ test('removing a neighbouring MCP row keeps the open server’s public client ID
 
     page.server.values.MCP_SERVERS.shift();
     page.server.tokens.MCP_SERVERS = 1;
-    page.window.dispatchEvent(new CustomEvent('ouro:settings-page-shown', { detail: { path, place: 'skills' } }));
+    page.window.dispatchEvent(new CustomEvent('ouro:settings-page-shown', { detail: { path } }));
     await settle();
     assert.equal(card().dataset.mcpIndex, '0', 'the editor is rendered and bound at its current slot');
     assert.equal(card().dataset.entryId, 'notes');
@@ -446,28 +457,51 @@ test('removing a neighbouring MCP row keeps the open server’s public client ID
 });
 
 test('a new server is saved as one more entry with an ID, and a taken ID is refused before anything is sent', async (t) => {
-    const page = await open(t, 'tools/new');
+    const page = await open(t, 'tools/+new');
     const card = page.container.querySelector('[data-mcp-card]');
     const field = (name) => card.querySelectorAll('[data-mcp-field]').find((node) => node.dataset.mcpField === name);
     assert.equal(inside(card, '[data-entry-switch]'), null, 'its on/off is a field of the form');
     const type = async (name, value) => { const input = field(name); input.value = value; await input.fire('input'); };
-    await type('name', 'Slack');
+    await type('name', 'Journalbox');
     await type('url', 'https://example.com/mcp');
     await page.container.querySelector('[data-editor-save]').fire('click');
     await settle();
     assert.equal(page.server.posts.length, 0);
-    assert.match(page.container.querySelector('[data-editor-result]').textContent, /Another server already uses the ID slack\./);
+    assert.match(page.container.querySelector('[data-editor-result]').textContent, /Another server already uses the ID journalbox\./);
     await type('name', 'Git Hub');
     await page.container.querySelector('[data-editor-save]').fire('click');
     await settle();
     const [post] = page.server.posts;
-    assert.deepEqual(post.settings.MCP_SERVERS.map((entry) => [entry.id, entry.enabled]), [['slack', true], ['files', false], ['git_hub', false]]);
+    assert.deepEqual(post.settings.MCP_SERVERS.map((entry) => [entry.id, entry.enabled]), [['journalbox', true], ['files', false], ['git_hub', false]]);
     assert.deepEqual(page.opened, ['tools'], 'the list shows the new head');
     assert.equal(collectMcpSettings().MCP_SERVERS.length, 3);
 });
 
+// `lists`: the list of servers stands under the form. Without it the form lies over the page of its service, or the sheet of them.
+for (const lists of [true, false]) for (const act of ['Remove', 'Save a new one', 'Discard a new one']) {
+    test(`${act} on a form ${lists ? 'the list opened goes back to the list' : 'its service opened ends at the services, which say what was done'}`, async (t) => {
+        const page = await open(t, act === 'Remove' ? 'tools/files' : 'tools/+new');
+        const went = [], told = [];
+        page.window.addEventListener('ouro:connection-told', ({ detail }) => told.push(detail.words));
+        Object.assign(page.ctx, { pageHandle: (path) => (path === 'tools' && lists ? {} : undefined), openSettings: (to, options = {}) => { went.push([to, Boolean(options.instead)]); return true; } });
+        const press = (selector) => { const target = page.container.querySelector(selector); return target.fire('click', { target }); };
+        if (act === 'Save a new one') {
+            for (const [name, value] of [['name', 'Git Hub'], ['url', 'https://example.com/mcp']]) {
+                const input = page.container.querySelectorAll('[data-mcp-field]').find((node) => node.dataset.mcpField === name);
+                input.value = value;
+                await input.fire('input');
+            }
+        }
+        await press(act === 'Save a new one' ? '[data-editor-save]' : '[data-editor-remove]');
+        await settle();
+        if (lists) return void assert.deepEqual([went, told], [[['tools', false]], []]);
+        assert.deepEqual([went, told], act === 'Remove' ? [[['extensions', false]], ['Removed Files.']]
+            : act === 'Save a new one' ? [[['extensions/server/git_hub', true]], ['Added Git Hub. It is off until you switch it on.']] : [[['extensions', false]], ['']]);
+    });
+}
+
 for (const action of ['save', 'add', 'remove']) test(`late MCP ${action} leaves the current entry and its focus alone`, async t => {
-    let path = action === 'add' ? 'tools/new' : 'tools/files';
+    let path = action === 'add' ? 'tools/+new' : 'tools/files';
     const page = await open(t, path, { onScreen: candidate => candidate === path });
     if (action === 'save') {
         const name = page.container.querySelector('[data-mcp-field="name"]');
@@ -489,7 +523,7 @@ for (const action of ['save', 'add', 'remove']) test(`late MCP ${action} leaves 
     const button = page.container.querySelector(action === 'remove' ? '[data-editor-remove]' : '[data-editor-save]');
     const pending = button.fire('click', { target: button });
     await settle();
-    path = 'tools/slack';
+    path = 'tools/journalbox';
     const next = new NodeStub();
     const handle = await settingsPageFor(path).mount(next, { path, ctx: page.ctx });
     t.after(() => handle.unmount());
@@ -512,7 +546,7 @@ for (const action of ['save', 'add', 'remove']) test(`late MCP ${action} leaves 
     // The owner's own Discard releases this page's draft, so no typed form outlives the test.
     await next.querySelector('[data-editor-discard]').fire('click');
     await settle();
-    assert.equal(next.querySelector('[data-mcp-field="name"]').getAttribute('value'), 'Slack');
+    assert.equal(next.querySelector('[data-mcp-field="name"]').getAttribute('value'), 'Journalbox');
 });
 
 // Two windows over one settings server: this page's Save can be held on its way, and its reads answer as the backend's
@@ -657,7 +691,7 @@ for (const newer of [true, false]) {
 }
 
 test('Discard waits for the same Save after returning to the server and then loads the stored address', async t => {
-    let path = 'tools/slack';
+    let path = 'tools/journalbox';
     const page = await open(t, path, { onScreen: candidate => path === candidate });
     const gate = sharedSettings(page);
     const first = 'https://docs.example.test/first';
@@ -669,7 +703,7 @@ test('Discard waits for the same Save after returning to the server and then loa
     path = 'tools/files';
     const away = await settingsPageFor(path).mount(new NodeStub(), { path, ctx: page.ctx });
     t.after(() => away.unmount());
-    path = 'tools/slack';
+    path = 'tools/journalbox';
     page.window.dispatchEvent(new CustomEvent('ouro:settings-page-shown', { detail: { path } }));
     await settle();
     const field = () => page.container.querySelector('[data-mcp-field="url"]');
@@ -691,7 +725,7 @@ test('Discard waits for the same Save after returning to the server and then loa
 });
 
 for (const body of ['invalid JSON', 'missing receipt']) test(`an address save with ${body} stays unknown through a failed Discard`, async t => {
-    const page = await open(t, 'tools/slack');
+    const page = await open(t, 'tools/journalbox');
     const endpoint = page.routes.get('/api/settings');
     const save = () => page.container.querySelector('[data-editor-save]').fire('click');
     const discard = () => page.container.querySelector('[data-editor-discard]').fire('click');
@@ -780,7 +814,7 @@ for (const typedMeanwhile of [false, true]) {
         await typeInto(name, 'Local files');
         // Another window writes the list between this page's read and its write; this entry still reads the same.
         page.server.answers.push(() => {
-            page.server.values.MCP_SERVERS[0].name = 'Slack (other window)';
+            page.server.values.MCP_SERVERS[0].name = 'Journalbox (other window)';
             page.server.tokens.MCP_SERVERS = 1;
             return response({ saved: false, code: 'settings_changed_elsewhere', error: 'MCP_SERVERS changed' }, 409);
         });
@@ -828,7 +862,7 @@ for (const typedMeanwhile of [false, true]) {
 }
 
 test('a new server refused with a 409 keeps its form and its Discard; the page of its ID shows the server saved there', async (t) => {
-    const page = await open(t, 'tools/new');
+    const page = await open(t, 'tools/+new');
     const field = (name) => page.container.querySelector(`[data-mcp-field="${name}"]`);
     const result = () => page.container.querySelector('[data-editor-result]').textContent;
     await typeInto(field('name'), 'Inbox');
@@ -878,7 +912,7 @@ test('a form kept for a server removed elsewhere stays reachable from the list a
         await settle();
         return container;
     };
-    const fresh = await mount('tools/new');
+    const fresh = await mount('tools/+new');
     const newDiscard = fresh.querySelector('[data-editor-remove]');
     try {
         // The list offers one opener for the kept form: its typed name, no switch, and it opens that server's page.
@@ -909,6 +943,26 @@ const routed = (server) => ({ checker: server.checker.flatMap((post) => Object.k
     generic: server.posts.flatMap((post) => Object.keys(post.settings)).sort() });
 const slotOf = (name) => contract.modelSlots.find((slot) => slot.slot === name);
 const entryOf = (slot, changes = {}) => ({ slot: slotOf(slot), value: `openai::new-${slot}`, account: 'acct-new', context: 32000, processing: 'fast', local: true, ...changes });
+
+test('a Models save held back for an unfinished update asks only while its own press stands', async (t) => {
+    const env = setup(t);
+    const server = fakeServer(env.routes);
+    const held = () => response({ saved: false, code: 'processing_recovery_confirmation_required', error: 'x', message: 'x',
+        processing_recovery_token: 'token-1' }, 409);
+    for (const stands of [false, true]) {
+        forgetSettingRows();
+        server.wire.length = 0;
+        server.answers.push(held);
+        const fresh = await readSettings();
+        const body = roleBody(fresh, entryOf('fallback'), 0, fallbackState(fresh));
+        let questions = 0;
+        const outcome = await writeModelKeys('models:fallback', body, fresh,
+            { current: () => stands, ask: async () => { questions += 1; return true; } });
+        assert.deepEqual([questions, server.wire.length], stands ? [1, 2] : [0, 1]);
+        assert.equal(outcome.state, stands ? 'saved' : 'refused');
+        if (stands) assert.deepEqual(server.wire[1], { ...server.wire[0], processing_recovery_token: 'token-1' });
+    }
+});
 
 test('a role\'s Save sends one guarded request through its owner or generic writer', async (t) => {
     const options = [MODEL_ACCOUNTS_KEY, MODEL_CONTEXT_KEY, MODEL_PROCESSING_PREFERENCES_KEY];
@@ -1438,6 +1492,30 @@ test('Web search opened cold follows the first read that lands, whoever made it,
     assert.deepEqual(facts(), ['openai', 'gpt-6', false, false, false], 'a read landing elsewhere does not rewrite the form being edited');
 });
 
+test('Retry keeps its place and the focus while it reads, and the page it brings takes that focus', async (t) => {
+    forgetSettingRows();
+    const env = setup(t);
+    fakeServer(env.routes, { OUROBOROS_WEBSEARCH_BACKEND: 'openai', OUROBOROS_WEBSEARCH_MODEL: 'gpt-5.2' });
+    const reads = gatedReads(env.routes), container = new NodeStub(), path = 'models/role/websearch';
+    const handle = settingsPageFor(path).mount(container, { path, row: '', ctx: { readSettings, openSettings() {}, state: { activePage: 'settings', settingsPath: path } } });
+    t.after(() => handle.unmount());
+    await settle();
+    await reads.answer(0, false);
+    const row = container.querySelector('[data-models-reading]'), [line, retry] = row.children;
+    const facts = () => [line.textContent, retry.hidden, env.document.activeElement === retry, reads.count()];
+    const press = () => retry.fire('click', { target: retry });
+    retry.focus();
+    await press();
+    await press();
+    assert.deepEqual(facts(), ['Reading…', false, true, 2], 'a second press while that read is out sends nothing');
+    await reads.answer(1, false);
+    assert.deepEqual(facts(), ['Could not be read', false, true, 2]);
+    await press();
+    await reads.answer(2);
+    assert.equal(row.hidden, true);
+    assert.ok(row.nextElementSibling.contains(env.document.activeElement), 'the first control of the form, not a hidden press');
+});
+
 test('Web search ends on the document the reader accepted when its own read answers late with an older one', async (t) => {
     forgetSettingRows();
     const env = setup(t);
@@ -1727,7 +1805,8 @@ test('the Models list shows each role\'s route in the picture\'s order, and the 
     assert.deepEqual(['light', 'safety', 'vision', 'consciousness', 'websearch'].map((slot) => value(`models:${slot}`)),
         ['gpt-light', 'gpt-light · 64K window · as Light', 'Main model', 'Main model · Flex', 'Auto'],
         'empty roles surface inherited tier and window inline');
-    assert.deepEqual(rowsOf('models', { fold: false }).map((row) => row.id), ['OUROBOROS_IMAGE_INPUT_MODE', 'models:context', 'models:local', 'models:catalogue']);
+    assert.deepEqual(rowsOf('models', { fold: false }).map((row) => row.id), ['OUROBOROS_IMAGE_INPUT_MODE', 'models:context', 'models:local',
+        'models:claude-source', 'models:catalogue']);
     assert.deepEqual(rowsOf('models', { fold: true }).map((row) => row.id), ['OUROBOROS_PROMPT_CACHE_TTL', 'OUROBOROS_MODEL_MAX_CONCURRENCY', 'OUROBOROS_STANDING_TOOLS']);
     // A request over the limit waits in line and is never sent elsewhere for waiting: the queue names no clock of its own.
     const limit = page.container.querySelector('[data-setting-row="OUROBOROS_MODEL_MAX_CONCURRENCY"]').textContent;
@@ -1817,6 +1896,43 @@ test('the fallbacks\' order and windows are written together once; Remove asks b
     assert.equal(page.server.values.OUROBOROS_MODEL_FALLBACKS, 'moonshotai/kimi, anthropic::claude-a');
     assert.deepEqual(page.server.values[MODEL_CONTEXT_KEY], { light: 64000, fallback: [128000, 0, 0] }, 'the stored map stays as read');
     assert.match(page.container.querySelector('[data-entry-result]').textContent, /^Removed/);
+});
+
+test('reordering different fallback sources sends their equal pins and windows deliberately', async (t) => {
+    const chain = 'OUROBOROS_MODEL_FALLBACKS', pins = MODEL_ACCOUNTS_KEY, windows = MODEL_CONTEXT_KEY;
+    const page = await open(t, 'models', { values: { [chain]: 'claudexor::codex=one, claudexor::claude=two',
+        [pins]: { fallback: ['fixture', 'fixture'] }, [windows]: { fallback: [64000, 64000] } } });
+    await page.press(inside(head(page.container, 'fallback/2'), '[data-fallback-move]'));
+    assert.equal(page.server.wire.length, 1);
+    assert.equal(page.server.wire[0].role_options, 'fallback');
+    assert.deepEqual(page.server.posts[0].settings, { [chain]: 'claudexor::claude=two, claudexor::codex=one',
+        [pins]: { fallback: ['fixture', 'fixture'] }, [windows]: { fallback: [64000, 64000] } });
+});
+
+test('moving two Fast fallbacks across keys sends the same tiers alongside the new order', async (t) => {
+    const chain = 'OUROBOROS_MODEL_FALLBACKS', key = MODEL_PROCESSING_PREFERENCES_KEY;
+    const tiers = { fallback: ['fast', 'fast'] };
+    const connections = [apiKey('openai@one'), apiKey('openai@two')];
+    const page = await open(t, 'models', { meta: { connections }, values: { [chain]: 'openai@one::a, openai@two::b',
+        [key]: { main: 'standard', ...tiers }, [MODEL_CONTEXT_KEY]: {} } });
+    await page.press(inside(head(page.container, 'fallback/2'), '[data-fallback-move]'));
+    assert.deepEqual(page.server.posts.map(post => post.settings), [{ [chain]: 'openai@two::b, openai@one::a', [key]: tiers }]);
+    assert.equal(page.server.wire[0].role_options, 'fallback');
+    assert.deepEqual(page.server.posts[0].precondition, { connection: connections[1].revision,
+        ...Object.fromEntries(FALLBACK_KEYS.map(name => [name, `${name}@0`])) });
+    assert.equal(page.server.values[key].main, 'standard');
+});
+
+test('moving Fast fallbacks checks the other API key too, even with identical tiers and setting tokens', async (t) => {
+    const one = apiKey('openai@one'), two = apiKey('openai@two'), missing = { ...one, revision: '' };
+    for (const [shown, fresh] of [[one, apiKey(one.id, 'b')], [missing, missing]]) {
+        const meta = { connections: [shown, two] };
+        const page = await open(t, 'models', { meta, values: { OUROBOROS_MODEL_FALLBACKS: 'openai@one::a, openai@two::b',
+            [MODEL_PROCESSING_PREFERENCES_KEY]: { fallback: ['fast', 'fast'] }, [MODEL_CONTEXT_KEY]: {} } });
+        meta.connections = [fresh, two];
+        await page.press(inside(head(page.container, 'fallback/2'), '[data-fallback-move]'));
+        assert.deepEqual(page.server.wire, []);
+    }
 });
 
 test('a lone fallback keeps its chevron and Remove; the order arrows come with a second and go with it', async (t) => {
@@ -1960,6 +2076,15 @@ test('a route is said in the owner\'s words', () => {
     assert.deepEqual(routeWords('claudexor::codex=gpt-x'), { name: 'gpt-x', mark: 'codex', label: 'Codex',
         source: 'Codex subscription · your accounts in turn' });
     assert.equal(routeWords('anthropic@work::claude-opus').source, 'Anthropic (work) · by API key');
+    // A saved Hopscotch key goes by its label; the manual and unavailable cases keep their previous wording.
+    const main = 'openai-compatible@hopscotch-ab12cd::z-ai/glm-5.3';
+    const source = (row) => routeWords(main, { connections: apiConnections({ OUROBOROS_CONNECTIONS: row ? [{ kind: 'openai-compatible', name: 'hopscotch-ab12cd', ...row }] : [] }) }).source;
+    assert.equal(source({ label: 'Hopscotch', profile: 'hopscotch' }), 'Hopscotch · by API key');
+    assert.equal(source({ label: 'Team', profile: 'hopscotch' }), 'Hopscotch · Team · by API key');
+    assert.equal(source({ label: 'Hopscotch · Team', profile: 'hopscotch' }), 'Hopscotch · Hopscotch · Team · by API key');
+    assert.match(source({ label: 'Team' }), /^OpenAI.* \(hopscotch-ab12cd\) · by API key$/, 'a key typed by hand retains the previous wording');
+    assert.equal(source(), source({ label: 'Team' }));
+    assert.equal(routeWords('anthropic@::claude-opus').source, 'Anthropic () · by API key');
     assert.equal(routeWords('google/gemini-pro').name, 'gemini-pro');
     assert.deepEqual(routeWords('', { follows: 'Light' }), { name: 'Light model', source: '', mark: '', label: '', follows: true });
     assert.equal(routeWords('openai::x', { local: true }).name, 'Local model');
@@ -2618,10 +2743,11 @@ test('empty roles follow Main for ordinary tier and manual window (never Ultrafa
 
 /* Two windows on Main's page (or another role's, `path`): this one typed a new model; the other saved something meanwhile.
    `meta`: more of `_meta` as the server words it now (`server.meta`). */
-async function mainPage(t, values = {}, { revision = '', path = 'models/role/main', meta = null } = {}) {
+async function mainPage(t, values = {}, { revision = '', path = 'models/role/main', meta = null, routes = [] } = {}) {
     forgetSettingRows();
     const env = setup(t);
     const server = fakeServer(env.routes, values);
+    for (const [url, route] of routes) env.routes.set(url, route);
     server.revision = revision;  // the named key's revision, as the server words it now
     server.meta = meta;
     const read = server.document;
@@ -2694,6 +2820,230 @@ test('Main’s guarded POST goes immediately, then merges a compatible sibling e
     await reads.answer(1);
 });
 
+test('a source change refuses a newly saved follower pin and preserves choices on an independent source', async (t) => {
+    const main = 'OUROBOROS_MODEL', path = '/api/owner/safety-model', pins = MODEL_ACCOUNTS_KEY, windows = MODEL_CONTEXT_KEY;
+    for (const role of ['light', 'vision']) {
+        const page = await mainPage(t, { OUROBOROS_MODEL_LIGHT: '', OUROBOROS_MODEL_VISION: 'claudexor::codex=own',
+            [pins]: { light: 'old-light', vision: 'old-vision' }, [windows]: { light: 64000, vision: 48000 } });
+        const write = page.routes.get(path);
+        page.routes.set(path, async (url, init) => {
+            const responseBeforeReset = await write(url, init);
+            if (!responseBeforeReset.ok) return responseBeforeReset;
+            const answer = await responseBeforeReset.json();
+            for (const key of [pins, windows]) {
+                const { light: _light, ...remaining } = page.server.values[key];
+                page.elsewhere(key, remaining);
+                answer.changes[key] = { withheld: 'structure', token: page.server.document()._meta.tokens[key] };
+            }
+            return response(answer);
+        });
+        await page.type('claudexor::claude=next');
+        page.elsewhere(pins, { ...page.server.values[pins], [role]: 'new-pin' });
+        await readSettings();  // this read may inform Save, but cannot rebase the open, dirty form
+        await page.save();
+        if (role === 'light') {
+            assert.equal(page.server.wire.length, 0);
+            assert.equal(page.server.values[main], VALUES[main]);
+            assert.equal(page.server.values[pins].light, 'new-pin');
+            assert.match(page.result(), /choice|another device/);
+        } else {
+            assert.equal(page.server.wire.length, 1);
+            assert.deepEqual(page.server.checker[0].settings, { [main]: 'claudexor::claude=next' });
+            assert.equal(page.server.checker[0].precondition[pins], `${pins}@1`);
+            assert.equal(settingsReadSnapshot()[main], 'claudexor::claude=next');
+            assert.deepEqual(settingsReadSnapshot()[pins], { vision: 'new-pin' });
+            assert.deepEqual(settingsReadSnapshot()[windows], { vision: 48000 });
+            assert.match(page.result(), /Cleared account and manual window choices for the previous source/);
+        }
+    }
+});
+
+test('a proposed Light window keeps its original guard, while an authored independent Light can merge', async (t) => {
+    const main = 'OUROBOROS_MODEL', light = 'OUROBOROS_MODEL_LIGHT', win = MODEL_CONTEXT_KEY;
+    for (const origin of ['proposed', 'older-server', 'authored']) {
+        const page = await mainPage(t, { [main]: 'openai/gpt-main', [light]: 'openai/gpt-light', [win]: { light: 64000 } },
+            { meta: { role_models_authored: origin === 'older-server' ? undefined : ['OUROBOROS_MODEL_FALLBACKS', main,
+                ...(origin === 'authored' ? [light] : [])] } });
+        await page.type('claudexor::claude=next');
+        const endpoint = '/api/owner/safety-model', write = page.routes.get(endpoint);
+        page.routes.set(endpoint, (url, init) => {
+            if (!page.server.wire.length) page.elsewhere(win, { light: 96000 });
+            return write(url, init);
+        });
+        await page.save();
+        assert.deepEqual(page.server.values[win], { light: 96000 }, origin);
+        assert.equal(page.server.wire.length, origin === 'authored' ? 2 : 1, origin);
+        assert.equal(page.server.values[main], origin === 'authored' ? 'claudexor::claude=next' : 'openai/gpt-main', origin);
+    }
+});
+
+test('a Light pick under Local Main protects windows on the saved network binding', async (t) => {
+    const main = 'OUROBOROS_MODEL', light = 'OUROBOROS_MODEL_LIGHT', safety = 'OUROBOROS_MODEL_SAFETY';
+    const vision = 'OUROBOROS_MODEL_VISION', win = MODEL_CONTEXT_KEY, route = 'openrouter::fixture/own-light';
+    for (const { role, independent, choose } of [{ role: 'light' }, { role: 'safety' },
+        { role: 'safety', independent: true }, { role: 'vision', independent: true, choose: true }]) {
+        const ownSafety = independent && role === 'safety';
+        const page = await mainPage(t, { USE_LOCAL_MAIN: true, LOCAL_MODEL_SOURCE: 'fixture/local',
+            [light]: 'openrouter::fixture/proposed-light', [safety]: ownSafety ? 'openai::fixture/checker' : '',
+            [vision]: 'openai::fixture/vision', [win]: { [role]: 64000 } }, { path: 'models/role/light',
+            meta: { role_models_authored: [main, vision, ...(ownSafety ? [safety] : [])] } });
+        await page.type(route);
+        if (choose) {
+            const window = page.container.querySelector('[data-model-role-context]');
+            window.value = '48000';
+            await window.fire('input', { target: window });
+        }
+        page.elsewhere(win, { [role]: 96000 });
+        await readSettings(); // The second tab's save is visible to the shared reader while this draft is still dirty.
+        await page.save();
+        assert.deepEqual(page.server.values[win], { [role]: 96000, ...(choose && { light: 48000 }) }, role);
+        if (!independent) {
+            assert.equal(page.server.wire.length, 0, role);
+            assert.match(page.result(), /manual window this source change would clear/);
+        } else {
+            assert.equal(page.server.wire.length, 1, role);
+            const sent = page.server.wire[0];
+            assert.equal(sent.if_unchanged[win], `${win}@1`);
+            assert.equal(sent.if_unchanged[main], `${main}@0`);
+            if (choose) {
+                assert.equal(sent.role_options, 'light');
+                assert.deepEqual(sent.settings[win], { light: 48000 });
+            }
+            assert.equal(page.server.values[light], route);
+            assert.match(page.result(), /^Saved/);
+        }
+    }
+});
+
+test('a window typed beside a source move the form does not show goes out as chosen, also where another tab saved it', async (t) => {
+    // Under Local Main an unsaved Light still follows Main's network Codex: any model saved here moves its source.
+    const light = 'OUROBOROS_MODEL_LIGHT', win = MODEL_CONTEXT_KEY, route = 'openrouter::fixture/own-light';
+    const page = await mainPage(t, { USE_LOCAL_MAIN: true, LOCAL_MODEL_SOURCE: 'fixture/local',
+        [light]: 'openrouter::fixture/proposed-light', [win]: { light: 64000 } },
+    { path: 'models/role/light', meta: { role_models_authored: ['OUROBOROS_MODEL'] } });
+    await page.type(route);
+    const window = page.container.querySelector('[data-model-role-context]');
+    window.value = '96000';
+    await window.fire('input', { target: window });
+    page.elsewhere(win, { light: 96000 });
+    await readSettings();
+    await page.save();
+    assert.equal(page.server.wire.length, 1, page.result());
+    const [sent] = page.server.wire;
+    assert.equal(sent.role_options, 'light');
+    assert.deepEqual(sent.settings, { [light]: route, [win]: { light: 96000 } });
+    assert.match(page.result(), /^Saved/);
+});
+
+test('a window typed again with its old number goes out as chosen on a source move the form does not show', async (t) => {
+    const light = 'OUROBOROS_MODEL_LIGHT', win = MODEL_CONTEXT_KEY, route = 'openrouter::fixture/own-light';
+    for (const typed of [true, false]) {
+        const page = await mainPage(t, { USE_LOCAL_MAIN: true, LOCAL_MODEL_SOURCE: 'fixture/local',
+            [light]: 'openrouter::fixture/proposed-light', [win]: { light: 64000 } },
+        { path: 'models/role/light', meta: { role_models_authored: ['OUROBOROS_MODEL'] } });
+        await page.type(route);
+        const window = page.container.querySelector('[data-model-role-context]');
+        for (const value of typed ? ['6400', '64000'] : []) {
+            window.value = value;
+            await window.fire('input', { target: window });
+        }
+        await page.save();
+        assert.equal(page.server.wire.length, 1, page.result());
+        const [sent] = page.server.wire;
+        // A window nobody touched stays unsaid, and the writer clears it with the source it was saved for.
+        assert.equal(sent.role_options, typed ? 'light' : undefined);
+        assert.deepEqual(sent.settings, { [light]: route, ...(typed && { [win]: { light: 64000 } }) });
+    }
+});
+
+test('a window typed on one source, moved to another and back keeps windowChosen on Save', async (t) => {
+    const light = 'OUROBOROS_MODEL_LIGHT', win = MODEL_CONTEXT_KEY;
+    const openrouter = 'openrouter::fixture/own-light', openai = 'openai::fixture/other-light';
+    const page = await mainPage(t, { USE_LOCAL_MAIN: true, LOCAL_MODEL_SOURCE: 'fixture/local',
+        [light]: 'openrouter::fixture/proposed-light', [win]: { light: 64000 } },
+    { path: 'models/role/light', meta: { role_models_authored: ['OUROBOROS_MODEL'] } });
+    await page.type(openrouter);
+    const window = page.container.querySelector('[data-model-role-context]');
+    window.value = '64000';
+    await window.fire('input', { target: window });
+    await page.type(openai);
+    window.value = '96000';
+    await window.fire('input', { target: window });
+    await page.type(openrouter);
+    assert.equal(window.value, '64000');
+    await page.save();
+    assert.equal(page.server.wire.length, 1, page.result());
+    const [sent] = page.server.wire;
+    assert.equal(sent.role_options, 'light');
+    assert.deepEqual(sent.settings, { [light]: openrouter, [win]: { light: 64000 } });
+});
+
+test('mixing the source dropdown and model field keeps the latest typed window and never restores a stale one', async (t) => {
+    const light = 'OUROBOROS_MODEL_LIGHT', win = MODEL_CONTEXT_KEY;
+    const openrouter = 'openrouter::fixture/own-light', openai = 'openai::fixture/other-light';
+    const page = await mainPage(t, { USE_LOCAL_MAIN: true, LOCAL_MODEL_SOURCE: 'fixture/local',
+        [light]: 'openrouter::fixture/proposed-light', [win]: { light: 64000 } },
+    { path: 'models/role/light', meta: { role_models_authored: ['OUROBOROS_MODEL'] } });
+    await page.type(openai);
+    await page.type(openrouter);
+    const window = page.container.querySelector('[data-model-role-context]');
+    window.value = '82000';
+    await window.fire('input', { target: window });
+    const sourceSelect = page.container.querySelector('[data-model-role-source]');
+    sourceSelect.value = 'openai';
+    await sourceSelect.fire('change', { target: sourceSelect });
+    await settle();
+    const modelAfter = page.container.querySelector('[data-model-role-model]');
+    modelAfter.disabled = true;
+    modelAfter.value = openrouter;
+    await modelAfter.fire('input', { target: modelAfter });
+    await settle();
+    const windowAfter = page.container.querySelector('[data-model-role-context]');
+    assert.equal(windowAfter.value, '82000');
+    await page.save();
+    assert.equal(page.server.wire.length, 1, page.result());
+    const [sent] = page.server.wire;
+    assert.equal(sent.role_options, 'light');
+    assert.deepEqual(sent.settings, { [light]: openrouter, [win]: { light: 82000 } });
+});
+
+test('a same-named pin selected on the new source still travels with a later Local save', async (t) => {
+    const main = 'OUROBOROS_MODEL', pins = MODEL_ACCOUNTS_KEY;
+    const page = await mainPage(t, { [pins]: { main: 'work' }, LOCAL_MODEL_SOURCE: 'fixture/local' });
+    await page.type('claudexor::claude=next');
+    const account = page.container.querySelector('[data-model-role-account]');
+    assert.equal(account.value || '', '');
+    account.value = 'work';
+    await account.fire('change', { target: account });
+    const local = page.container.querySelector('[data-model-local]');
+    local.checked = true;
+    await local.fire('change', { target: local });
+    await page.save();
+    assert.equal(page.server.wire.length, 1);
+    assert.equal(page.server.wire[0].role_options, 'main');
+    assert.deepEqual(page.server.wire[0].settings, { [main]: 'claudexor::claude=next', USE_LOCAL_MAIN: true, [pins]: { main: 'work' } });
+});
+
+test('a deliberately reselected pin and window with the same values travel in one scoped source write', async (t) => {
+    const main = 'OUROBOROS_MODEL', pins = MODEL_ACCOUNTS_KEY, windows = MODEL_CONTEXT_KEY;
+    const page = await mainPage(t, { [pins]: { main: 'work' }, [windows]: { main: 64000 } });
+    await page.type('claudexor::claude=next');
+    const account = page.container.querySelector('[data-model-role-account]');
+    assert.equal(account.value || '', '');
+    account.value = 'work';
+    await account.fire('change', { target: account });
+    const window = page.container.querySelector('[data-model-role-context]');
+    assert.equal(window.value || '', '');
+    window.value = '64000';
+    await window.fire('input', { target: window });
+    await page.save();
+    assert.equal(page.server.wire.length, 1);
+    assert.equal(page.server.wire[0].role_options, 'main');
+    assert.deepEqual(page.server.wire[0].settings, { [main]: 'claudexor::claude=next', [pins]: { main: 'work' }, [windows]: { main: 64000 } });
+    assert.deepEqual(settingsReadSnapshot()[pins], { main: 'work' });
+    assert.deepEqual(settingsReadSnapshot()[windows], { main: 64000 });
+});
+
 test('Main can reverse a choice its comparison found already saved before the display reads back', async (t) => {
     const main = 'OUROBOROS_MODEL';
     const page = await mainPage(t);
@@ -2733,6 +3083,214 @@ const pickTier = async (page, tier) => {
     await settle();
 };
 const lightPost = (page) => [...page.server.checker, ...page.server.posts].find((post) => 'OUROBOROS_MODEL_LIGHT' in post.settings);
+
+test('Light keeps Fast across models on one key and clears only its own on another', async (t) => {
+    const key = MODEL_PROCESSING_PREFERENCES_KEY, light = 'OUROBOROS_MODEL_LIGHT';
+    const connections = [apiKey('openai@one'), apiKey('openai@two')];
+    for (const connection of ['one', 'two']) {
+        const page = await mainPage(t, { [light]: 'openai@one::vendor::a', [MODEL_CONTEXT_KEY]: {},
+            [key]: { main: 'fast', light: 'fast' } }, { path: 'models/role/light', meta: { connections } });
+        const next = `openai@${connection}::vendor::b`, moved = connection === 'two';
+        await page.type(moved ? next : 'vendor::b');
+        await page.save();
+        assert.deepEqual(lightPost(page).settings, { [light]: next, ...(moved && { [key]: { light: '' } }) });
+        assert.equal(lightPost(page).precondition.connection, moved ? undefined : connections[0].revision);
+        assert.deepEqual(page.server.values[key], { main: 'fast', light: moved ? '' : 'fast' });
+    }
+});
+
+test('a refresh or a guarded retry cannot replace the API revision shown for Main with Fast', async (t) => {
+    const original = apiKey('openai@one');
+    for (const refresh of [false, true]) {
+        const page = await mainPage(t, { OUROBOROS_MODEL: 'openai@one::a', [MODEL_ACCOUNTS_KEY]: {},
+            [MODEL_PROCESSING_PREFERENCES_KEY]: { main: 'fast' } }, { meta: { connections: [original] } });
+        await page.type('b');
+        page.server.meta.connections = [apiKey(original.id, 'b')];
+        if (refresh) await readSettings();
+        await page.save();
+        assert.deepEqual(page.server.wire.map(post => post.if_unchanged.connection), refresh ? [] : [original.revision]);
+        assert.match(page.result(), /API key changed/);
+        assert.ok(page.handle.unsaved());
+        assert.equal(page.server.values.OUROBOROS_MODEL, 'openai@one::a');
+    }
+});
+
+test('Fast on blank Safety uses the displayed Light key and refuses an incomplete connection list', async (t) => {
+    const key = apiKey('openai');
+    for (const [shown, fresh, saved] of [[[key], [key], true], [[], [key], false], [[key], [{ ...key, revision: undefined }], false],
+        [undefined, [key], false], [[key], undefined, false], [undefined, undefined, false]]) {
+        const page = await mainPage(t, {}, { path: 'models/role/safety', meta: { connections: shown, role_fast_withheld: [] } });
+        await pickTier(page, 'fast');
+        page.server.meta.connections = fresh;
+        await page.save();
+        assert.deepEqual(page.server.wire.map(post => post.if_unchanged.connection), saved ? [shown?.[0].revision] : []);
+        if (saved) assert.equal(page.server.wire[0].role_fast, 'safety');
+        assert.equal(page.handle.unsaved(), !saved);
+    }
+});
+
+test('a replacement fallback drops Fast unless picked again, even when the final array compares equal', async (t) => {
+    const chain = 'OUROBOROS_MODEL_FALLBACKS', key = MODEL_PROCESSING_PREFERENCES_KEY;
+    const connections = [apiKey('openai@one'), apiKey('openai@two'), apiKey('openai@three')];
+    for (const again of [false, true]) {
+        const page = await mainPage(t, { [chain]: 'openai@one::a, openai@two::b',
+            [key]: { main: 'economy', fallback: ['fast', 'fast'] }, [MODEL_CONTEXT_KEY]: {} },
+            { path: 'models/role/fallback/1', meta: { connections, role_fast_withheld: [] } });
+        await page.type('openai@three::a');
+        assert.equal(shownTier(page)[0], '');
+        if (again) await pickTier(page, 'fast');
+        await page.save();
+        assert.deepEqual(page.server.posts.map(post => post.settings), [{ [chain]: 'openai@three::a, openai@two::b',
+            [key]: { fallback: [again ? 'fast' : '', 'fast'] } }]);
+        assert.equal(page.server.wire[0].role_options, 'fallback');
+        assert.deepEqual(page.server.wire[0].fallback_from, [0, 1]);
+        assert.equal(page.server.wire[0].role_fast, again ? 'fallback:0' : undefined);
+        assert.equal(page.server.posts[0].precondition.connection, connections[again ? 2 : 1].revision);
+        assert.equal(page.server.values[key].main, 'economy');
+    }
+});
+
+test('replacing one fallback with its neighbour on the same key preserves both positions', async t => {
+    const chain = 'OUROBOROS_MODEL_FALLBACKS', key = MODEL_PROCESSING_PREFERENCES_KEY;
+    const page = await mainPage(t, { [chain]: 'openai::a, openai::b', [key]: { fallback: ['fast', 'fast'] }, [MODEL_CONTEXT_KEY]: {} },
+        { path: 'models/role/fallback/1', meta: { connections: [apiKey('openai')], role_fast_withheld: ['fallback:0'] } });
+    await page.type('b');
+    await page.save();
+    assert.deepEqual(page.server.posts.map(post => post.settings), [{ [chain]: 'openai::b, openai::b' }]);
+    assert.deepEqual(page.server.wire[0].fallback_from, [0, 1]);
+    assert.equal(page.server.wire[0].role_fast, undefined);
+    assert.equal(page.handle.unsaved(), false, page.result());
+});
+
+test('Fast picked on a new key during an earlier Fast Save is a new scoped choice', async (t) => {
+    const key = MODEL_PROCESSING_PREFERENCES_KEY;
+    const connections = [apiKey('openai@one'), apiKey('openai@two'), apiKey('openai@three')];
+    for (const slot of ['main', 'fallback']) {
+        const chain = slot === 'fallback', route = chain ? 'OUROBOROS_MODEL_FALLBACKS' : 'OUROBOROS_MODEL';
+        const page = await mainPage(t, { [route]: chain ? 'openai@one::a, openai@three::c' : 'openai@one::a',
+            [key]: { light: 'fast', ...(chain && { fallback: ['', 'fast'] }) }, [MODEL_ACCOUNTS_KEY]: {}, [MODEL_CONTEXT_KEY]: {} },
+            { path: chain ? 'models/role/fallback/1' : 'models/role/main', meta: { connections, role_fast_withheld: [] } });
+        const reply = holdNext(page, 'POST', chain ? '/api/settings' : '/api/owner/safety-model');
+        t.after(reply.resolve);
+        await pickTier(page, 'fast');
+        await page.save();
+        await page.type('openai@two::a');
+        assert.equal(shownTier(page)[0], '');
+        await pickTier(page, 'fast');
+        reply.resolve();
+        await settle();
+        assert.ok(page.handle.unsaved());
+        await page.save();
+        const sent = chain ? page.server.posts : page.server.checker;
+        assert.deepEqual(sent.map(post => post.precondition.connection), connections.slice(0, 2).map(row => row.revision));
+        assert.equal(page.server.wire[1].role_options, slot);
+        assert.deepEqual(sent[1].settings, { [route]: chain ? 'openai@two::a, openai@three::c' : 'openai@two::a',
+            [key]: { [slot]: chain ? ['fast', 'fast'] : 'fast' } });
+        assert.equal(page.server.values[key].light, 'fast');
+        assert.equal(sent[1].precondition[key], `${key}@1`);
+    }
+});
+
+test('a retained fallback draft keeps its original destination revision after the first Save lands', async (t) => {
+    const one = apiKey('openai@one'), two = apiKey('openai@two');
+    const page = await mainPage(t, { OUROBOROS_MODEL_FALLBACKS: 'openai@one::a', [MODEL_CONTEXT_KEY]: {} },
+        { path: 'models/role/fallback/1', meta: { connections: [one, two], role_fast_withheld: [] } });
+    const reply = holdNext(page, 'POST');
+    t.after(reply.resolve);
+    await pickTier(page, 'fast');
+    await page.save();
+    await page.type('openai@two::b');
+    await pickTier(page, 'fast');
+    page.server.meta.connections = [one, apiKey(two.id, 'b')];
+    reply.resolve();
+    await settle();
+    await readSettings();
+    await page.save();
+    assert.deepEqual(page.server.wire.map(post => post.if_unchanged.connection), [one.revision]);
+    assert.match(page.result(), /API key changed/);
+    assert.ok(page.handle.unsaved());
+});
+
+test('a fallback Local change resets Fast across the chain while preserving Flex', async (t) => {
+    const key = MODEL_PROCESSING_PREFERENCES_KEY;
+    const page = await mainPage(t, { [key]: { fallback: ['fast', 'economy', 'fast'] } }, { path: 'models/role/fallback/2' });
+    const local = page.container.querySelector('[data-model-local]');
+    local.checked = true;
+    await local.fire('change', { target: local });
+    assert.equal(page.container.querySelector('[data-fast-reset]').hidden, false);
+    await readSettings();
+    assert.match(page.container.querySelector('[data-fast-reset]').textContent, /Fast.*other models/);
+    await page.save();
+    assert.deepEqual(page.server.posts.map(post => post.settings), [{ USE_LOCAL_FALLBACK: true,
+        [key]: { fallback: ['', 'economy', ''] } }]);
+    assert.deepEqual(page.server.posts[0].precondition, Object.fromEntries(FALLBACK_KEYS.map(name => [name, `${name}@0`])));
+});
+
+test('an old fallback Local switch cannot clear a newer Fast on a different row', async (t) => {
+    const key = MODEL_PROCESSING_PREFERENCES_KEY;
+    const page = await mainPage(t, { [key]: { fallback: ['fast', ''] } }, { path: 'models/role/fallback/1' });
+    const local = page.container.querySelector('[data-model-local]');
+    local.checked = true;
+    await local.fire('change', { target: local });
+    page.elsewhere(key, { fallback: ['fast', 'fast'] });
+    await page.save();
+    assert.deepEqual(page.server.wire, []);
+    assert.match(page.result(), /fallbacks changed/);
+    assert.ok(page.handle.unsaved());
+});
+
+test('a stale Fast pick on a blank role cannot follow a new payer, even through Light', async (t) => {
+    const page = await mainPage(t, { OUROBOROS_MODEL_LIGHT: '' }, { path: 'models/role/safety' });
+    await pickTier(page, 'fast');
+    page.elsewhere('OUROBOROS_MODEL', 'openai::changed');
+    await page.save();
+    assert.deepEqual(page.server.wire, []);
+    assert.match(page.result(), /another source/);
+    assert.ok(page.handle.unsaved());
+});
+
+test('a stale Main change cannot erase Fast just chosen for an empty follower', async (t) => {
+    const page = await mainPage(t);
+    await page.type('openai::next');
+    page.elsewhere(MODEL_PROCESSING_PREFERENCES_KEY, { vision: 'fast' });
+    await readSettings();
+    await page.save();
+    assert.deepEqual(page.server.wire, []);
+    assert.match(page.result(), /Fast.*reset/);
+    assert.ok(page.handle.unsaved());
+});
+
+test('an older reset cannot clear Fast chosen in another window on the same new route', async (t) => {
+    const key = MODEL_PROCESSING_PREFERENCES_KEY;
+    const page = await mainPage(t, { OUROBOROS_MODEL: 'openai@one::a', [MODEL_ACCOUNTS_KEY]: {}, [key]: { main: 'fast' } });
+    await page.type('openai@two::b');
+    page.elsewhere('OUROBOROS_MODEL', 'openai@two::b');
+    await page.save();
+    assert.deepEqual(page.server.wire, []);
+    assert.match(page.result(), /another source/);
+    assert.ok(page.handle.unsaved());
+});
+
+test('typing past a Main save cannot clear Fast picked again for Vision after that save reset it', async (t) => {
+    const key = MODEL_PROCESSING_PREFERENCES_KEY;
+    const page = await mainPage(t, { OUROBOROS_MODEL: 'openai@one::a', [MODEL_ACCOUNTS_KEY]: {}, [key]: { vision: 'fast' } });
+    const reply = holdNext(page, 'POST', '/api/owner/safety-model');
+    t.after(reply.resolve);
+    await page.type('openai@two::b');
+    await page.save();
+    await page.type('openai@three::c');
+    reply.resolve();
+    await settle();
+    assert.equal(page.server.values.OUROBOROS_MODEL, 'openai@two::b');
+    assert.equal(page.server.checker[0].precondition.OUROBOROS_MODEL_VISION, 'OUROBOROS_MODEL_VISION@0');
+    // Model the writer's implicit reset and the other window choosing Fast again before this window saves.
+    page.elsewhere(key, {});
+    page.elsewhere(key, { vision: 'fast' });
+    await readSettings();
+    await page.save();
+    assert.equal(page.server.wire.length, 1);
+    assert.match(page.result(), /Fast.*reset/);
+});
 
 test('typing during Light Save follows the retained-tier write receipt, never another tab’s GET (#3345)', async (t) => {
     const tiers = MODEL_PROCESSING_PREFERENCES_KEY, light = 'OUROBOROS_MODEL_LIGHT';
@@ -3136,6 +3694,133 @@ test('a kept old tier: a cleared Safety that showed Standard through Light is no
     }
 });
 
+const remoteMainModel = 'claudexor@orchard::nimbus=nimbus-large';
+const remoteMainValues = (pin) => ({ OUROBOROS_MODEL: remoteMainModel, OUROBOROS_MODEL_LIGHT: '',
+    [MODEL_ACCOUNTS_KEY]: { main: pin }, [MODEL_PROCESSING_PREFERENCES_KEY]: { main: 'ultrafast' } });
+const heldMain = (t, pin = '', meta = {}) => mainPage(t, remoteMainValues(pin), {
+    meta: { role_fast_withheld: [], main_ultrafast_withheld: true, ...meta },
+    routes: [
+        ['/api/engine-connections', async () => response({ connections: [{ name: 'orchard', label: 'Garden',
+            observation: { state: 'connected' }, trusted: true, trusted_store: 'store' }] })],
+        ['/api/engine-connections/orchard/catalog', async () => response({ store_id: 'store', sources: [{
+            id: 'nimbus', label: 'Nimbus', credentialHarness: 'nimbus', processingPreferences: ['standard', 'fast', 'ultrafast'],
+            account_tiers: [{ profile_id: 'chosen', fingerprint: 'profile', modes: { 'nimbus-large': ['ultrafast'] } }],
+        }] })],
+    ],
+});
+
+test('remote Main Ultrafast stays off in Models and inherited Safety until confirmed', async t => {
+    const meta = { role_fast_withheld: [], main_ultrafast_withheld: true };
+    const page = await open(t, 'models', { values: remoteMainValues('chosen'), meta });
+    const safety = () => inside(page.container.querySelector('[data-setting-row="models:safety"]'), '[data-row-value]').textContent;
+    assert.match(page.container.querySelector('.models-main-meta').textContent, /Route default · Ultrafast needs confirmation/);
+    assert.doesNotMatch(safety(), /Ultrafast/);
+    meta.main_ultrafast_withheld = false;
+    await readSettings();
+    assert.match(safety(), /Ultrafast/);
+});
+
+for (const pin of ['', 'chosen']) test(`remote Main Ultrafast can be confirmed in place for ${pin || 'Auto'}`, async t => {
+    const page = await heldMain(t, pin), key = MODEL_PROCESSING_PREFERENCES_KEY;
+    const note = page.container.querySelector('[data-fast-reset]');
+    assert.deepEqual(shownTier(page), ['withheld', 'Ultrafast · inactive']);
+    assert.match(note.textContent, /Ultrafast needs confirmation.*choose Ultrafast again.*Route default/);
+    page.ctx.ask = async () => false;
+    await pickTier(page, 'ultrafast');
+    await page.save();
+    assert.deepEqual(shownTier(page), ['withheld', 'Ultrafast · inactive']);
+    assert.deepEqual(page.server.wire, []);
+    page.ctx.ask = async question => { page.asked.push(question); return true; };
+    await pickTier(page, 'ultrafast');
+    const endpoint = '/api/owner/safety-model', write = page.routes.get(endpoint);
+    page.routes.set(endpoint, async (url, init) => {
+        const result = await write(url, init);
+        page.server.meta.main_ultrafast_withheld = false;
+        return result;
+    });
+    await page.save();
+    assert.deepEqual(page.asked.map(q => q.title), ['Ultrafast for Main']);
+    assert.equal(page.server.wire.length, 1, page.result());
+    const { role_options, role_fast, settings, if_unchanged: conditions } = page.server.wire[0];
+    assert.deepEqual([role_options, role_fast, settings], ['main', undefined, { [key]: { main: 'ultrafast' } }]);
+    assert.deepEqual(JSON.parse(conditions.ultrafast), [remoteMainModel, false, pin, ...(pin ? ['store', 'profile', 'listed'] : ['', ''])]);
+    for (const field of ['OUROBOROS_MODEL', 'USE_LOCAL_MAIN', MODEL_ACCOUNTS_KEY, key]) assert.equal(conditions[field], field + '@0');
+    assert.equal(page.handle.unsaved(), false, page.result());
+    assert.equal(note.hidden, true);
+    assert.equal(shownTier(page)[0], 'ultrafast');
+});
+
+test('a retained Main tier, a window edit and a reset never confirm the old remote choice', async t => {
+    const key = MODEL_PROCESSING_PREFERENCES_KEY;
+    const page = await heldMain(t, '', { retained_tier: { tier: 'standard', launch: { main: 'ultrafast' }, chosen: ['main'] } });
+    await typeWindow(page, '64000');
+    await page.save();
+    assert.deepEqual(page.server.wire[0].settings, { [MODEL_CONTEXT_KEY]: { main: 64000 } });
+    assert.equal(shownTier(page)[0], 'withheld');
+    await pickTier(page, '');
+    await page.save();
+    assert.deepEqual(page.asked, []);
+    assert.equal(page.server.wire[1].settings[key].main, '');
+    for (const sent of page.server.wire) assert.equal(sent.if_unchanged.ultrafast, undefined);
+});
+
+test('a stale recipient or a lost reply cannot confirm an unchanged remote Main declaration', async t => {
+    const key = MODEL_PROCESSING_PREFERENCES_KEY;
+    const stale = await heldMain(t);
+    await pickTier(stale, 'ultrafast');
+    stale.elsewhere(key, { main: 'ultrafast' });  // the tier token covers a change behind the same engine name
+    await stale.save();
+    assert.deepEqual(stale.server.wire, []);
+    assert.equal(stale.handle.unsaved(), true);
+    const lost = await heldMain(t);
+    await pickTier(lost, 'ultrafast');
+    lost.routes.set('/api/owner/safety-model', async () => response({ error: 'reply lost' }, 502));
+    await lost.save();
+    assert.match(lost.result(), /^Save not confirmed/);
+    lost.elsewhere(key, { main: 'ultrafast' });
+    await readSettings();
+    assert.equal(modelWritePending('models/role/main'), true);
+    assert.equal(lost.handle.unsaved(), true);
+});
+
+for (const late of [false, true]) test(`remote Main Ultrafast confirmed elsewhere after a lost reply (${late ? 'late' : 'immediate'} GET)`, async t => {
+    const page = await heldMain(t);
+    const confirmElsewhere = () => {
+        page.elsewhere(MODEL_PROCESSING_PREFERENCES_KEY, { main: 'ultrafast' });
+        page.server.meta.main_ultrafast_withheld = false;
+    };
+    await pickTier(page, 'ultrafast');
+    page.routes.set('/api/owner/safety-model', async () => {
+        if (!late) confirmElsewhere();
+        return response({ error: 'reply lost' }, 502);
+    });
+    await page.save();
+    if (late) {
+        assert.match(page.result(), /^Save not confirmed/);
+        confirmElsewhere();
+        await readSettings();
+    }
+    assert.equal(page.result(), 'Current choice confirmed. The Save reply was lost.');
+    assert.equal(modelWritePending('models/role/main'), false);
+    assert.equal(page.handle.unsaved(), false);
+});
+
+test('a remote Main receipt cannot confirm Ultrafast if the following read still withholds it', async t => {
+    const page = await heldMain(t);
+    await pickTier(page, 'ultrafast');
+    await page.save();  // the map token advanced, but its proof did not land
+    assert.match(page.result(), /Ultrafast was not confirmed/);
+    assert.equal(page.handle.unsaved(), true);
+    await page.press(page.container.querySelector('[data-editor-discard]'));
+    assert.equal(shownTier(page)[0], 'withheld');
+    await pickTier(page, 'fast');
+    await page.save();
+    const sent = page.server.wire[1];
+    assert.equal(sent.if_unchanged.ultrafast, undefined);
+    assert.equal(sent.role_fast, 'main');
+    assert.equal(sent.settings[MODEL_PROCESSING_PREFERENCES_KEY].main, 'fast');
+});
+
 test('carrying stored Ultrafast to an unlisted model asks before the write', async (t) => {
     const page = await mainPage(t, { [MODEL_ACCOUNTS_KEY]: {}, [MODEL_PROCESSING_PREFERENCES_KEY]: { main: 'ultrafast' } });
     await page.type('gpt-next');
@@ -3276,7 +3961,9 @@ test('removing the only local fallback clears its box; a box an earlier removal 
     const network = await added();
     await network.type('moonshotai/kimi');
     await network.save();
-    assert.deepEqual(network.server.posts.map((post) => post.settings), [{ [key]: 'moonshotai/kimi', USE_LOCAL_FALLBACK: false }]);
+    // The fixture still holds a window at the removed second position. Retire that stale entry in the same save.
+    assert.deepEqual(network.server.posts.map((post) => post.settings), [{ [key]: 'moonshotai/kimi',
+        USE_LOCAL_FALLBACK: false, [MODEL_CONTEXT_KEY]: { fallback: [0] } }]);
 });
 
 test('a marker-only Save is confirmed by its actual receipt even when the follow-up GET fails', async (t) => {
@@ -4057,7 +4744,8 @@ test('a successful local-only Save rebases later typing against the observed cha
     release.resolve(); await settle();
     assert.equal(page.handle.unsaved(), true);
     await page.save();
-    assert.deepEqual(page.server.posts.map(post => post.settings), [{ [lane]: true, [LOCAL_ONLY]: true }, { [chain]: 'openai::gpt-replacement' }]);
+    assert.deepEqual(page.server.posts.map(post => post.settings), [{ [lane]: true, [LOCAL_ONLY]: true },
+        { [chain]: 'openai::gpt-replacement', [MODEL_CONTEXT_KEY]: { fallback: [0] } }]);
     assert.equal(page.server.posts[1].precondition[chain], `${chain}@1`);
 });
 
@@ -4434,7 +5122,8 @@ test('a compound model and window receipt draws on Models before reread; reversi
 
 test('a Vision option applies on a compatible comparison model without projecting it onto the old model', async t => {
     const role = 'OUROBOROS_MODEL_VISION', tiers = MODEL_PROCESSING_PREFERENCES_KEY, path = 'models/role/vision';
-    const page = await mainPage(t, { [role]: 'openai::vision-before', [tiers]: { vision: 'standard' } }, { path });
+    const page = await mainPage(t, { [role]: 'openai::vision-before', [tiers]: { vision: 'standard' } },
+        { path, meta: { connections: [apiKey('openai')], role_fast_withheld: [] } });
     await pickTier(page, 'fast');
     page.elsewhere(role, 'openai::vision-after');  // the comparison GET is the first to see it
     const endpoint = '/api/owner/safety-model', write = page.routes.get(endpoint);
@@ -5139,18 +5828,21 @@ test('an MCP no-send, a failed Test and a listing error keep their path, host an
     const words = 'Sign-in stopped before anything changed at the provider: the certificate presented for the provider comes from an authority this computer doesn’t trust. If you trust that authority, add its certificate under Extra certificate bundle in Settings → Host computer → Advanced, then try again.';
     const detail = 'connecting to broker.synthetic.test: certificate verify failed: unable to get local issuer certificate';
     const unusable = 'OUROBOROS_EXTRA_CA_BUNDLE is not readable: /Users/synthetic-owner/bank-root.pem ([Errno 2] No such file or directory)';
-    const path = 'tools/slack';
-    const page = await open(t, path, { onScreen: (candidate) => candidate === path });
-    page.routes.set('/api/mcp/sign-in', async () => response({ ok: false, server: 'slack', code: 'MCP_UNAVAILABLE', reason: 'not_sent', error: words, detail }));
+    const path = 'tools/journalbox';
+    let visible = path;
+    const page = await open(t, path, { onScreen: (candidate) => candidate === visible });
+    page.routes.set('/api/mcp/sign-in', async () => response({ ok: false, server: 'journalbox', code: 'MCP_UNAVAILABLE', reason: 'not_sent', error: words, detail }));
     page.routes.set('/api/mcp/test', async () => response({ ok: false, error: unusable }));
     const message = () => page.container.querySelector('[data-mcp-message]');
+    const step = () => page.container.querySelector('[data-mcp-sign-in-result="begin"]');  // beside the sign-in pressed
     const raw = (node) => node.querySelector('.ui-result-details')?.textContent;
 
     const card = page.container.querySelector('[data-mcp-card]');
     const begin = card.querySelectorAll('[data-mcp-sign-in-action]').find((node) => node.dataset.mcpSignInAction === 'begin');
     await card.querySelector('[data-mcp-sign-in]').fire('click', { target: begin });
     await settle();
-    assert.deepEqual([message()._text, message().dataset.tone, raw(message())], [words, 'warn', detail]);
+    assert.deepEqual([step()._text, step().dataset.tone, raw(step())], [words, 'warn', detail]);
+    assert.equal(message()._text || '', '', 'the line beside Save stays for Save and Test');
     assert.deepEqual(exposed(page.container), []);
 
     const transport = page.container.querySelector('[data-mcp-field="transport"]');
@@ -5158,7 +5850,7 @@ test('an MCP no-send, a failed Test and a listing error keep their path, host an
     await transport.fire('input');  // the form is drawn again
     await settle();
     assert.ok(page.container.querySelector('[data-mcp-card]') !== card, 'a real redraw');
-    assert.deepEqual([message()._text, raw(message())], [words, detail], 'the redraw keeps the words and their Details');
+    assert.deepEqual([step()._text, raw(step())], [words, detail], 'the redraw keeps the words and their Details');
     assert.deepEqual(exposed(page.container), []);
 
     await page.container.querySelector('[data-mcp-test]').fire('click');
@@ -5166,9 +5858,9 @@ test('an MCP no-send, a failed Test and a listing error keep their path, host an
     assert.deepEqual([message()._text, message().dataset.tone, raw(message())], ['Test failed.', 'danger', unusable]);
     assert.deepEqual(exposed(page.container), []);
 
-    page.routes.set('/api/mcp/status', () => response({ enabled: true, sdk_available: true, servers: [{ id: 'slack', enabled: true, tool_count: 0,
+    page.routes.set('/api/mcp/status', () => response({ enabled: true, sdk_available: true, servers: [{ id: 'journalbox', enabled: true, tool_count: 0,
         listed_at: '', last_error: unusable, latest_attempt: { ok: false, at: '2026-11-26T00:00:00Z', error: unusable },
-        sign_in: { state: 'not_signed_in', reason: 'expired' } }] }));
+        sign_in: { state: 'sign_in_required', reason: 'expired' } }] }));
     await refreshStatus();
     const facts = page.container.querySelector('[data-mcp-facts]');
     const listingDetails = facts.querySelector('details');
@@ -5178,16 +5870,2848 @@ test('an MCP no-send, a failed Test and a listing error keep their path, host an
     assert.ok(!listingDetails.hasAttribute('open'), 'the diagnosis starts collapsed');
     assert.deepEqual(exposed(page.container), []);
 
+    visible = 'tools';
     const list = new NodeStub();
     const handle = settingsPageFor('tools').mount(list, { path: 'tools', ctx: page.ctx });
     t.after(() => handle.unmount());
     await settle();
-    await list.fire('click', { target: head(list, 'slack').querySelector('[data-entry-sign-in]') });
+    // A sign-in starts from the saved settings: with the typed transport still unsaved the head's press is refused.
+    const signIn = () => list.fire('click', { target: head(list, 'journalbox').querySelector('[data-entry-sign-in]') });
+    await signIn();
     await settle();
     const result = list.querySelector('[data-entry-result]');
+    assert.deepEqual([result._text, result.dataset.tone], ['Save or discard changes first. Account actions use the saved settings.', 'warn']);
+    visible = path;
+    await page.container.querySelector('[data-editor-discard]').fire('click');
+    await settle();
+    visible = 'tools';
+    await signIn();
+    await settle();
     assert.deepEqual([result._text, raw(result)], [words, detail]);
     assert.deepEqual(exposed(list), []);
     await refreshStatus();  // the list paints its heads again
     assert.deepEqual(exposed(list), []);
     assert.ok(!page.calls.includes('/api/ui/i18n/missing'));
+});
+
+// One server's way back (mcp_recovery.js): the page a room's message opens, its status after a failed read, its sign-in,
+// and what a finished sign-in or a Refresh confirms. Fictional servers and addresses only; nothing reaches a provider.
+const NOTES = { id: 'new', name: 'Notes', enabled: true, transport: 'streamable_http', url: 'https://mcp.example.test/notes' };
+const openArchive = (t) => open(t, 'tools/archive', { values: { MCP_SERVERS: [{ ...NOTES, id: 'archive' }] },
+    status: statusOfArchive({ sign_in: { state: 'sign_in_required', reason: 'expired' } }) });
+const statusOfArchive = (row) => () => response({ enabled: true, sdk_available: true, servers: [{ id: 'archive', enabled: true, tool_count: 3,
+    listed_at: new Date().toISOString(), transport: 'streamable_http', sign_in_supported: true, ...row }] });
+// A step of a server's sign-in stands in its slot; the one the server waits for is the button of the page's lead (mcp_mend.js).
+const action = (root, name) => (root.closest('[data-mcp-card]') || root).querySelectorAll('[data-mcp-sign-in-action]')
+    .find((node) => node.dataset.mcpSignInAction === name) || null;
+const pressStep = (slot, name) => { const target = action(slot, name); return (target.closest('[data-mcp-lead]') ? target : slot).fire('click', { target }); };
+
+test('a server whose ID is new keeps its own page, Add has an address no ID can take, and a page without its server leads to the list', async (t) => {
+    const page = await open(t, 'tools/new', { values: { MCP_SERVERS: [{ ...NOTES, id: 'archive' }, NOTES] },
+        status: statusOfArchive({ sign_in: { state: 'sign_in_required', reason: 'expired' } }) });
+    const card = page.container.querySelector('[data-mcp-card]');
+    assert.equal(card.dataset.entryId, 'new', 'the saved server, not Add\'s empty form');
+    assert.equal(card.querySelector('[data-mcp-field="name"]').getAttribute('value'), 'Notes');
+    assert.equal(settingsPageFor('tools/new').title('tools/new'), 'Notes');
+    assert.equal(settingsPageFor('tools/+new').title('tools/+new'), 'New server');
+
+    const list = new NodeStub();
+    const handle = settingsPageFor('tools').mount(list, { path: 'tools', ctx: page.ctx });
+    t.after(() => handle.unmount());
+    await settle();
+    await list.fire('click', { target: head(list, 'new').querySelector('[data-entry-open]') });
+    await list.fire('click', { target: list.querySelector('[data-tools-add]') });
+    assert.deepEqual(page.opened, ['tools/new', 'tools/+new']);
+
+    // Add's form: a typed ID that a saved server holds takes none of that server's status or sign-in.
+    const add = new NodeStub();
+    const adding = await settingsPageFor('tools/+new').mount(add, { path: 'tools/+new', row: '', ctx: page.ctx });
+    t.after(() => adding.unmount());
+    await settle();
+    const form = add.querySelector('[data-mcp-card]');
+    assert.equal(form.dataset.entryId, undefined, 'no saved server');
+    await typeInto(form.querySelector('[data-mcp-field="id"]'), 'archive');
+    await refreshStatus();
+    assert.equal(add.querySelector('[data-mcp-state]'), null);
+    assert.equal(add.querySelector('[data-mcp-sign-in]').hidden, true);
+    assert.equal(add.querySelector('[data-mcp-sign-in-action]'), null);
+
+    const gone = new NodeStub();
+    const missing = await settingsPageFor('tools/local_files').mount(gone, { path: 'tools/local_files', row: '', ctx: page.ctx });
+    t.after(() => missing.unmount());
+    await settle();
+    assert.equal(gone.querySelector('.settings-page-lead').textContent, 'This server is no longer on the list.');
+    await gone.fire('click', { target: gone.querySelector('[data-mcp-to-list]') });
+    assert.equal(page.opened.at(-1), 'tools');
+    assert.deepEqual(page.server.posts, []);
+});
+
+test('while the MCP status cannot be read the page and the list say so with Retry, offer no step an old read made, and Retry reads afresh', async (t) => {
+    const path = 'tools/archive';
+    const page = await openArchive(t);
+    const good = page.routes.get('/api/mcp/status');
+    const statusReads = () => page.calls.filter((url) => url === '/api/mcp/status').length;
+    const state = () => page.container.querySelector('[data-mcp-state]');
+    const retry = () => page.container.querySelector('[data-mcp-status-retry]');
+    const slot = () => page.container.querySelector('[data-mcp-sign-in]');
+    const waits = 'Stopped · the sign-in expired';
+    assert.equal(state().textContent, waits);
+    assert.deepEqual([retry().hidden, slot().hidden, action(slot(), 'begin').textContent], [true, false, 'Sign in again']);
+
+    page.routes.set('/api/mcp/status', () => response({ error: 'unavailable' }, 503));
+    await refreshStatus();
+    assert.deepEqual([state().textContent, state().dataset.tone, retry().hidden], ['MCP status unavailable', 'warn', false]);
+    assert.deepEqual([slot().hidden, action(slot(), 'begin').hidden], [true, true], 'no Sign in drawn from the read before');
+
+    const list = new NodeStub();
+    const handle = settingsPageFor('tools').mount(list, { path: 'tools', ctx: page.ctx });
+    t.after(() => handle.unmount());
+    await settle();
+    const listRetry = () => list.querySelector('[data-mcp-status-retry]');
+    assert.equal(list.querySelector('[data-mcp-global]').textContent, 'MCP status unavailable');
+    assert.deepEqual([listRetry().hidden, head(list, 'archive').querySelector('[data-entry-sign-in]')], [false, null]);
+
+    // A read already on its way is not joined: Retry asks again, and the older answer lands on nothing.
+    const late = deferred();
+    page.routes.set('/api/mcp/status', () => late.promise);
+    void refreshStatus({ join: true });
+    await settle();
+    const before = statusReads();
+    page.routes.set('/api/mcp/status', good);
+    await page.press(retry());
+    assert.equal(statusReads(), before + 1, 'Retry starts its own read');
+    assert.equal(state().textContent, waits);
+    assert.deepEqual([retry().hidden, slot().hidden, action(slot(), 'begin').textContent, action(slot(), 'begin').hidden], [true, false, 'Sign in again', false]);
+    assert.deepEqual([listRetry().hidden, head(list, 'archive').querySelector('[data-entry-sign-in]').textContent], [true, 'Sign in again']);
+    late.resolve(response({}, 503));
+    await settle();
+    assert.equal(state().textContent, waits, 'the read Retry replaced draws nothing');
+
+    // The list's Retry reads afresh too; a page mounted while the status cannot be read draws no sign-in at all.
+    page.routes.set('/api/mcp/status', () => response({}, 503));
+    await refreshStatus();
+    const failedAgain = statusReads();
+    page.routes.set('/api/mcp/status', good);
+    await list.fire('click', { target: listRetry() });
+    await settle();
+    assert.equal(statusReads(), failedAgain + 1);
+    assert.equal(listRetry().hidden, true);
+    page.routes.set('/api/mcp/status', () => response({}, 503));
+    await refreshStatus();
+    page.handle.unmount();
+    const fresh = new NodeStub();
+    const reopened = await settingsPageFor(path).mount(fresh, { path, row: '', ctx: page.ctx });
+    t.after(() => reopened.unmount());
+    await settle();
+    assert.equal(fresh.querySelector('[data-mcp-state]').textContent, 'MCP status unavailable');
+    assert.deepEqual([fresh.querySelector('[data-mcp-sign-in]').hidden, fresh.querySelector('[data-mcp-sign-in-action]')], [true, null]);
+    assert.equal(fresh.querySelector('[data-mcp-status-retry]').hidden, false);
+    assert.deepEqual(page.server.posts, []);
+});
+
+for (const endpoint of ['/api/settings', '/api/mcp/status']) test(`503 from ${endpoint} holds sign-in, keeps the open form, and retries afresh`, async (t) => {
+    const path = 'tools/notes';
+    const page = await open(t, path, { values: { MCP_SERVERS: [{ ...NOTES, id: 'notes' }] } });
+    page.routes.set('/api/mcp/status', () => response({ enabled: true, sdk_available: true, servers: [{ id: 'notes', enabled: true,
+        tool_count: 0, sign_in_supported: true, sign_in: { state: 'sign_in_required', reason: 'expired' } }] }));
+    await refreshStatus();
+    const healthy = page.routes.get(endpoint);
+    const slot = page.container.querySelector('[data-mcp-sign-in]');
+    const details = slot.querySelector('details');
+    const pasted = slot.querySelector('[data-mcp-sign-in-returned]');
+    const finish = action(slot, 'complete');
+    details.setAttribute('open', '');
+    pasted.value = 'https://example.test/provider-return?state=fixture&code=fixture';
+    const state = page.container.querySelector('[data-mcp-state]');
+    const retry = page.container.querySelector('[data-mcp-status-retry]');
+
+    page.routes.set(endpoint, () => response({}, 503));
+    page.window.dispatchEvent(new CustomEvent('ouro:settings-page-shown', { detail: { path } }));
+    await settle();
+    const issue = endpoint === '/api/settings' ? 'The MCP server settings could not be read.' : 'MCP status unavailable';
+    assert.deepEqual([state.textContent, retry.hidden, finish.hidden], [issue, false, true]);
+    assert.equal(action(slot, 'begin').hidden, true);
+    assert.equal(slot.hidden, false, 'the open Sign-in options and pasted text remain mounted');
+    await slot.fire('click', { target: finish });
+    assert.ok(!page.calls.includes('/api/mcp/sign-in'), 'even a press queued before the repaint is refused');
+
+    const count = () => page.calls.filter((url) => url === endpoint).length;
+    const before = count();
+    page.routes.set(endpoint, healthy);
+    await page.press(retry);
+    assert.equal(count(), before + 1);
+    assert.deepEqual([retry.hidden, finish.hidden], [true, false]);
+    assert.equal(slot.querySelector('[data-mcp-sign-in-returned]'), pasted, 'the same field keeps the one-time address');
+    assert.match(pasted.value, /code=fixture$/);
+    assert.equal(slot.querySelector('details'), details);
+    assert.deepEqual(page.server.posts, []);
+});
+
+test('a server\'s sign-in says its state: signed in keeps Sign in again beside Sign out, one the server waits for is the lead\'s, signing out is no need, a server that is off waits', async (t) => {
+    const path = 'tools/archive';
+    const page = await openArchive(t);
+    const slot = () => page.container.querySelector('[data-mcp-sign-in]');
+    const lead = () => ['[data-mcp-state]', '[data-mcp-lead-act]'].map((part) => page.container.querySelector(part)).map((node) => (node.hidden ? '' : node.textContent));
+    assert.deepEqual([lead(), slot().querySelector('[data-mcp-sign-in-fact]')], [['Stopped · the sign-in expired', 'Sign in again'], null], 'said once, with its one button');
+    const view = () => ({ fact: slot().querySelector('[data-mcp-sign-in-fact]')?.textContent ?? null,
+        actions: slot().querySelectorAll('[data-mcp-sign-in-action]').map((node) => [node.dataset.mcpSignInAction, node.textContent]),
+        details: Boolean(slot().querySelector('details')), blocked: slot().querySelector('[data-mcp-sign-in-blocked]')?.textContent || '' });
+    const list = new NodeStub();
+    const handle = settingsPageFor('tools').mount(list, { path: 'tools', ctx: page.ctx });
+    t.after(() => handle.unmount());
+    await settle();
+    const headSignIn = () => head(list, 'archive').querySelector('[data-entry-sign-in]')?.textContent || '';
+    const show = async (row) => { page.routes.set('/api/mcp/status', statusOfArchive(row)); await refreshStatus(); };
+
+    await show({ sign_in: { state: 'signed_in' } });
+    assert.deepEqual(view(), { fact: 'Signed in', actions: [['begin', 'Sign in again'], ['sign_out', 'Sign out'], ['complete', 'Finish sign-in']],
+        details: true, blocked: '' }, 'its Sign-in options stay: a provider that registers no apps needs the client ID there');
+    assert.equal(headSignIn(), '', 'nothing waits for the owner');
+    await show({ sign_in: { state: 'signed_in', reason: 'insufficient_scope', required_scope: 'notes.write' } });
+    assert.deepEqual([lead(), view()], [['Signed in; a call needs more access', 'Sign in again'],
+        { fact: null, actions: [['sign_out', 'Sign out'], ['complete', 'Finish sign-in']], details: true, blocked: '' }]);
+    assert.equal(slot().querySelector('details').querySelector('code').textContent, 'notes.write');
+    assert.equal(headSignIn(), 'Sign in again');
+    await show({ sign_in: { state: 'sign_in_required', reason: 'signed_out' } });
+    assert.deepEqual(view(), { fact: 'Signed out', actions: [['begin', 'Sign in'], ['complete', 'Finish sign-in']], details: true, blocked: '' });
+    assert.deepEqual([lead()[1], headSignIn()], ['', ''], 'signing out on purpose is the owner\'s choice, not a need');
+    await show({ sign_in: { state: 'sign_in_required', reason: 'not_signed_in' } });
+    assert.deepEqual([lead(), headSignIn()], [['Sign-in needed: not signed in yet', 'Sign in'], 'Sign in'], 'a first one is no "again"');
+
+    // Its headers carry its key: no sign-in row, where to mend it instead. A call that got no answer is a fact with its why.
+    await show({ sign_in_supported: false, sign_in: { state: 'sign_in_required', reason: 'expired' }, auth_configured: true,
+        latest_call: { ok: false, code: 'MCP_AUTH_REQUIRED', method: 'search_notes', at: '2026-12-20T10:05:00Z', since: '2026-12-20T10:00:00Z' } });
+    assert.equal(view().fact, null);
+    assert.match(slot().querySelector('[data-mcp-fix]').textContent, /goes in its address or in a header under More: add or replace it, Save, then press Test\.$/);
+    assert.equal(headSignIn(), '');
+    assert.deepEqual(lead(), ['Stopped · the server asked for a sign-in', 'Reconnect']);
+    const facts = page.container.querySelector('[data-mcp-facts]');
+    assert.match(facts.textContent, /not answered since .* · the server asked for a sign-in/);
+    assert.equal(facts.querySelector('pre[data-i18n-skip]')._text, 'MCP_AUTH_REQUIRED', 'the code stays under Details');
+
+    // Switched off, its sign-in waits and says why; nothing to press.
+    page.server.values.MCP_SERVERS[0].enabled = false;
+    page.server.tokens.MCP_SERVERS = (page.server.tokens.MCP_SERVERS || 0) + 1;
+    page.window.dispatchEvent(new CustomEvent('ouro:settings-page-shown', { detail: { path } }));
+    await settle();
+    await show({ enabled: false, sign_in: { state: 'sign_in_required', reason: 'expired' } });
+    assert.deepEqual(view(), { fact: 'Sign-in needed: the sign-in expired', actions: [['complete', 'Finish sign-in']], details: true,
+        blocked: 'This server is off. Switch it on to sign in.' });
+    assert.equal(action(slot(), 'complete').disabled, true, 'Finish sign-in waits with it');
+    assert.equal(headSignIn(), '');
+    assert.ok(!page.calls.includes('/api/mcp/sign-in'));
+    // A sign-in begun before it was switched off still finishes by hand, as its browser's return would; none begins.
+    await show({ enabled: false, sign_in: { state: 'sign_in_required', reason: 'expired', pending: true } });
+    assert.deepEqual([view().actions, action(slot(), 'complete').disabled], [[['complete', 'Finish sign-in']], false]);
+    const sent = [];
+    page.routes.set('/api/mcp/sign-in', async (_url, init) => {
+        sent.push(JSON.parse(init.body).action);
+        page.routes.set('/api/mcp/status', statusOfArchive({ enabled: false, sign_in: { state: 'signed_in' } }));
+        return response({ ok: true, listing: { ok: true, complete: true, published: true, tool_count: 4, listed_at: '2026-12-20T10:00:00Z' } });
+    });
+    slot().querySelector('[data-mcp-sign-in-returned]').value = 'https://ouroboros.example.test/mcp/return?state=fixture-state&code=fixture-code';
+    await slot().fire('click', { target: action(slot(), 'complete') });
+    await settle();
+    assert.deepEqual([sent, slot().querySelector('[data-mcp-sign-in-result="complete"]')._text], [['complete'], 'Signed in. 4 tools discovered.']);
+});
+
+test('a pasted return finishes the sign-in with its server and list revision beside it, and its receipt beside Finish sign-in says what the status after it agrees with', async (t) => {
+    const page = await openArchive(t);
+    const sent = [];
+    const answers = [];
+    page.routes.set('/api/mcp/sign-in', async (_url, init) => { sent.push(JSON.parse(init.body)); return response(answers.shift()); });
+    const returned = 'https://ouroboros.example.test/mcp/return?state=fixture-state&code=fixture-code';
+    const receipt = () => page.container.querySelector('[data-mcp-sign-in-result="complete"]');
+    const signIn = (sign_in) => page.routes.set('/api/mcp/status', statusOfArchive({ sign_in }));
+    const finish = async () => {
+        const slot = page.container.querySelector('[data-mcp-sign-in]');
+        slot.querySelector('[data-mcp-sign-in-returned]').value = returned;
+        await slot.fire('click', { target: action(slot, 'complete') });
+        await settle();
+        return [receipt()._text, receipt().dataset.tone, receipt().querySelector('.ui-result-details')?.textContent || ''];
+    };
+    const listed = { ok: true, complete: true, published: true, tool_count: 4, listed_at: '2026-12-20T10:00:00Z' };
+    // The status read after it still says the sign-in expired: the exchange finished, and the server is not called signed in.
+    answers.push({ ok: true, listing: listed });
+    assert.deepEqual(await finish(), ['The sign-in finished, but this server is not signed in now. 4 tools discovered. Press Sign in again above.', 'warn', '']);
+    assert.deepEqual(sent[0], { action: 'complete', server_id: 'archive', returned_url: returned, if_unchanged: { MCP_SERVERS: 'MCP_SERVERS@0' } });
+    assert.equal(page.container.querySelector('[data-mcp-message]')._text || '', '', 'the line beside Save stays for Save and Test');
+    signIn({ state: 'signed_in' });
+    answers.push({ ok: true, listing: listed });
+    assert.deepEqual(await finish(), ['Signed in. 4 tools discovered.', 'ok', '']);
+    // `published` with ok and complete false records the attempt; its list failed.
+    answers.push({ ok: true, listing: { ok: false, complete: false, published: true, error: 'HTTP 502 from mcp.example.test' } });
+    assert.deepEqual(await finish(), ['Signed in. Listing failed. Press Refresh to list its tools again.', 'warn', 'HTTP 502 from mcp.example.test']);
+    answers.push({ ok: true });  // an older host says nothing of the list
+    assert.deepEqual(await finish(), ['Signed in. The tool list was not confirmed. Press Refresh to list its tools again.', 'warn', '']);
+    // A sign-in that stands but needs more access is signed in, with the step that gives it; one the server refused is not.
+    signIn({ state: 'signed_in', reason: 'insufficient_scope', required_scope: 'notes.write' });
+    answers.push({ ok: true, listing: { ok: false, code: 'MCP_AUTH_REQUIRED', reason: 'insufficient_scope', signed_in: true, error: 'HTTP 403 insufficient_scope' } });
+    assert.deepEqual(await finish(), ['Signed in. The server needs more access before it lists its tools. Press Sign in again above.', 'warn',
+        'HTTP 403 insufficient_scope']);
+    signIn({ state: 'sign_in_required', reason: 'token_rejected' });
+    answers.push({ ok: true, listing: { ok: false, code: 'MCP_AUTH_REQUIRED', reason: 'token_rejected', signed_in: false, error: 'HTTP 401 from mcp.example.test' } });
+    assert.deepEqual(await finish(), ['The server did not accept the sign-in, so it listed no tools. Press Sign in again above.', 'warn', 'HTTP 401 from mcp.example.test']);
+    // An older host's ask again, or settings that changed meanwhile: neither is called signed in, and the step is the one its
+    // page offers now, never Refresh. A list set aside for changed settings has them read again.
+    answers.push({ ok: true, listing: { ok: false, code: 'MCP_AUTH_REQUIRED', retained_previous: true, tool_count: 3, error: 'HTTP 401 from mcp.example.test' } });
+    assert.match((await finish())[0], /^The server asked for a sign-in or more access before listing its tools\. Press Sign in again above\.$/);
+    // That receipt, about the connection the sign-in was begun on, stands on the sign-in's own line, outside Sign-in options
+    // (closed or not), and nothing is left beside Finish sign-in to contradict it.
+    const said = () => page.container.querySelector('[data-mcp-sign-in-result="begin"]');
+    const reads = page.server.reads;
+    answers.push({ ok: true, listing: { ok: false, not_started: true, code: 'MCP_REFRESH_STALE' } });
+    await finish();
+    assert.deepEqual([said()._text, said().dataset.tone, said().closest('.mcp-sign-in-details'), receipt()._text],
+        ['The connection or its access changed before its tools could be listed. The sign-in is not confirmed for its '
+        + 'current settings: check them here, and sign in again if it asks.', 'warn', null, '']);
+    assert.ok(page.server.reads > reads, 'the settings are read again');
+    assert.equal(page.container.querySelector('[data-mcp-sign-in-returned]').value, '', 'its one-time address is spent');
+    // The step itself refused as the connection or its access changed: the step's refusal, never a list's words, and its
+    // address is spent too (an exchange may already have happened).
+    page.routes.set('/api/mcp/sign-in', async (_url, init) => {
+        sent.push(JSON.parse(init.body));
+        return response({ ok: false, code: 'MCP_REFRESH_STALE', error: 'the access it used changed' }, 409);
+    });
+    await finish();
+    assert.deepEqual([said()._text, said().dataset.tone, receipt()._text],
+        ['The connection or its access changed during this step. Check the current settings before trying again.', 'warn', '']);
+    assert.equal(page.container.querySelector('[data-mcp-sign-in-returned]').value, '');
+    // Unsaved edits: the sign-in uses the saved settings, so it waits and nothing is sent; the slot says so before a press.
+    const unsaved = () => page.container.querySelector('[data-mcp-sign-in-unsaved]');
+    assert.equal(unsaved().hidden, true);
+    await typeInto(page.container.querySelector('[data-mcp-field="name"]'), 'Archive (edited)');
+    assert.deepEqual([unsaved().hidden, unsaved().textContent], [false, 'Save or discard changes first. Account actions use the saved settings.']);
+    assert.deepEqual(await finish(), ['Save or discard changes first. Account actions use the saved settings.', 'warn', '']);
+    assert.equal(sent.length, 9);
+    await page.container.querySelector('[data-editor-discard]').fire('click');
+    await settle();
+    assert.equal(page.handle.unsaved(), false);
+    assert.equal(unsaved().hidden, true);
+});
+
+test('a stale sign-in step does not claim a listing; a current grant can still be signed out without the SDK', async (t) => {
+    const page = await openArchive(t);
+    const sent = [];
+    page.routes.set('/api/mcp/sign-in', async (_url, init) => {
+        sent.push(JSON.parse(init.body).action);
+        return response({ ok: false, code: 'MCP_REFRESH_STALE', error: 'Fixture changed' }, 409);
+    });
+    const press = async (key) => {
+        const slot = page.container.querySelector('[data-mcp-sign-in]');
+        const button = action(slot, key);
+        assert.ok(button && !button.disabled && !button.hidden);
+        await pressStep(slot, key);
+        await settle();
+        const said = page.container.querySelector('[data-mcp-sign-in-result="begin"]');
+        assert.match(said._text, /changed during this step/);
+        assert.doesNotMatch(said._text, /listing|nothing was done/i);
+    };
+    await press('begin');
+    page.routes.set('/api/mcp/status', () => response({ enabled: true, sdk_available: false, servers: [
+        { id: 'archive', enabled: true, tool_count: 2, transport: 'streamable_http', sign_in_supported: false, sign_in: { state: 'signed_in' } }] }));
+    await refreshStatus();
+    assert.equal(action(page.container, 'begin'), null);
+    assert.ok(action(page.container, 'complete').disabled);
+    await press('sign_out');
+    assert.deepEqual(sent, ['begin', 'sign_out']);
+});
+
+test('a status for the previous connection cannot put its sign-in on a new program with that ID', async (t) => {
+    const page = await openArchive(t);
+    page.server.values.MCP_SERVERS = [{ id: 'archive', name: 'Shelf', transport: 'stdio', command: 'fixture-shelf', enabled: true }];
+    page.server.tokens.MCP_SERVERS = 1;
+    applyMcpSettings(page.server.document());
+    let reads = 0;
+    page.routes.set('/api/mcp/status', () => {
+        ++reads;
+        const old = reads === 1;
+        return response({ enabled: true, sdk_available: true, server_list_token: `MCP_SERVERS@${old ? 0 : 1}`,
+            servers: [{ id: 'archive', enabled: true, tool_count: 0, ...(old
+                ? { transport: 'streamable_http', sign_in: { state: 'signed_in' } } : { transport: 'stdio' }) }] });
+    });
+    await refreshStatus();
+    assert.equal(reads, 2);
+    assert.equal(action(page.container, 'begin'), null);
+    assert.equal(action(page.container, 'sign_out'), null);
+    assert.match(page.container.querySelector('[data-mcp-fix]').textContent, /program/);
+    assert.deepEqual(page.server.posts, []);
+});
+
+for (const { what, meanwhile, command = '', lead = '' } of [
+    // Saved elsewhere while the exchange ran: its ID now names a local program, which signs in nowhere.
+    { what: 'its ID names a local program meanwhile', command: 'archive-server', lead: 'Earlier request: ', meanwhile: (page) => {
+        saveElsewhere(page, [{ id: 'archive', name: 'Archive', enabled: true, transport: 'stdio', command: 'archive-server' }]);
+        page.routes.set('/api/mcp/status', () => response({ enabled: true, sdk_available: true,
+            servers: [{ id: 'archive', enabled: true, tool_count: 0, transport: 'stdio' }] }));
+    } },
+    { what: 'the status after it cannot be read', meanwhile: (page) => page.routes.set('/api/mcp/status', () => response({ error: 'unavailable' }, 503)) },
+]) {
+    test(`a list set aside after a finished sign-in is said in the sign-in slot, never by Refresh, when ${what}`, async (t) => {
+        const page = await openArchive(t);
+        page.routes.set('/api/mcp/sign-in', () => {
+            meanwhile(page);
+            return response({ ok: true, listing: { ok: false, not_started: true, code: 'MCP_REFRESH_STALE' } });
+        });
+        const slot = page.container.querySelector('[data-mcp-sign-in]');
+        slot.querySelector('[data-mcp-sign-in-returned]').value = 'https://ouroboros.example.test/mcp/return?state=fixture-state&code=fixture-code';
+        await slot.fire('click', { target: action(slot, 'complete') });
+        await settle();
+        assert.equal(page.container.querySelector('[data-mcp-field="command"]')?.getAttribute('value') || '', command, 'what its page shows');
+        const line = page.container.querySelector('[data-mcp-sign-in-result="begin"]');
+        assert.deepEqual([line._text, line.dataset.tone, line.hidden, line.closest('[data-mcp-sign-in]').hidden],
+            [`${lead}The connection or its access changed before its tools could be listed.`, 'warn', false, false]);
+        assert.equal(page.container.querySelector('[data-mcp-refresh-result]')._text || '', '');
+        assert.deepEqual(page.server.posts, []);
+    });
+}
+
+test('what a sign-in step answered stays in its slot this visit when the status after it offers no sign-in, cannot be read or names another server', async (t) => {
+    const page = await openArchive(t);
+    const slot = () => page.container.querySelector('[data-mcp-sign-in]');
+    const line = () => slot().querySelector('[data-mcp-sign-in-result="begin"]');
+    const seen = () => [line()._text || '', line().dataset.tone, line().hidden, slot().hidden];
+    const press = async (key) => { await pressStep(slot(), key); await settle(); };
+    const expired = statusOfArchive({ sign_in: { state: 'sign_in_required', reason: 'expired' } });
+    // Signed out, and the status after it offers no sign-in (the MCP client cannot run here): its words stay, with no step.
+    const away = () => response({ enabled: true, sdk_available: false, servers: [{ id: 'archive', enabled: true, tool_count: 0,
+        transport: 'streamable_http', sign_in_supported: false, sign_in: { state: 'sign_in_required', reason: 'signed_out' } }] });
+    for (const [revoked, words] of [[true, 'Signed out; the provider confirmed the revocation.'],
+        [false, 'Signed out here; the provider did not confirm the revocation.'], [null, 'Signed out here.'], [undefined, 'Signed out here.']]) {
+        page.routes.set('/api/mcp/status', statusOfArchive({ sign_in: { state: 'signed_in' } }));
+        await refreshStatus();
+        page.routes.set('/api/mcp/sign-in', async () => { page.routes.set('/api/mcp/status', away); return response({ ok: true, revoked }); });
+        await press('sign_out');
+        assert.deepEqual(seen(), [words, 'ok', false, false], `revoked: ${revoked}`);
+        assert.equal(slot().querySelector('[data-mcp-sign-in-action]'), null);
+    }
+    assert.match(slot().querySelector('[data-mcp-fix]').textContent, /^MCP servers cannot run here/);
+
+    page.routes.set('/api/mcp/status', statusOfArchive({ sign_in: { state: 'signed_in' } }));
+    await refreshStatus();
+    page.routes.set('/api/mcp/sign-in', () => response({ ok: true, revoked: false }));
+    await press('sign_out');
+    assert.deepEqual(seen(), ['Signed out here; the provider did not confirm the revocation. This server is signed in again.', 'warn', false, false]);
+
+    // A step that failed, then a status that cannot be read: its words and error stay; the old read's Sign in does not.
+    page.routes.set('/api/mcp/status', expired);
+    await refreshStatus();
+    page.routes.set('/api/mcp/sign-in', async () => {
+        page.routes.set('/api/mcp/status', () => response({ error: 'unavailable' }, 503));
+        return response({ error: 'internal error' }, 500);
+    });
+    await press('begin');
+    assert.deepEqual(seen(), ['Sign-in failed.', 'danger', false, false]);
+    assert.deepEqual([line().querySelector('.ui-result-details').textContent, action(slot(), 'begin').hidden], ['internal error', true]);
+    page.routes.set('/api/mcp/status', expired);
+    await refreshStatus();
+    assert.deepEqual(seen(), ['Sign-in failed.', 'danger', false, false], 'a status read again takes none of it back');
+
+    // Finished while another window made this ID a local program: the page shows the program and, in its slot, what the
+    // step did, with no step that either status offers.
+    page.routes.set('/api/mcp/sign-in', async () => {
+        page.server.values.MCP_SERVERS = [{ id: 'archive', name: 'Shelf', enabled: true, transport: 'stdio', command: 'fixture-shelf' }];
+        page.server.tokens.MCP_SERVERS = 1;
+        page.routes.set('/api/mcp/status', () => response({ enabled: true, sdk_available: true, server_list_token: 'MCP_SERVERS@1',
+            servers: [{ id: 'archive', enabled: true, tool_count: 0, transport: 'stdio' }] }));
+        return response({ ok: true, listing: { ok: false, retained_previous: true, tool_count: 3, error: 'HTTP 502' } });
+    });
+    slot().querySelector('[data-mcp-sign-in-returned]').value = 'https://ouroboros.example.test/mcp/return?state=fixture-state&code=fixture-code';
+    await press('complete');
+    assert.equal(page.container.querySelector('[data-mcp-field="command"]')?.getAttribute('value'), 'fixture-shelf');
+    assert.deepEqual(seen(), ['Earlier request: The sign-in finished. Listing failed. The previous tool list was kept.', 'warn', false, false]);
+    // The next visit starts without it.
+    page.window.dispatchEvent(new CustomEvent('ouro:settings-page-shown', { detail: { path: 'tools/archive' } }));
+    await settle();
+    assert.deepEqual([line()._text || '', line().hidden], ['', true]);
+    assert.deepEqual(page.server.posts, []);
+});
+
+test('a Refresh whose page now shows another server of its ID says there what it did, with no step that server\'s status offers', async (t) => {
+    const page = await openArchive(t);
+    page.routes.set('/api/mcp/refresh', async () => {
+        page.server.values.MCP_SERVERS = [{ ...NOTES, id: 'archive', url: 'https://mcp.example.test/notes-moved' }];
+        page.server.tokens.MCP_SERVERS = 1;
+        page.routes.set('/api/mcp/status', () => response({ enabled: true, sdk_available: true, server_list_token: 'MCP_SERVERS@1', servers: [{ id: 'archive',
+            enabled: true, tool_count: 0, transport: 'streamable_http', sign_in_supported: true, sign_in: { state: 'sign_in_required', reason: 'not_signed_in' } }] }));
+        return response({ server_id: 'archive', ok: false, code: 'MCP_AUTH_REQUIRED', retained_previous: true, tool_count: 3, error: 'HTTP 401' });
+    });
+    await page.container.querySelector('[data-mcp-refresh]').fire('click');
+    await settle();
+    assert.equal(page.container.querySelector('[data-mcp-field="url"]').getAttribute('value'), 'https://mcp.example.test/notes-moved');
+    const said = page.container.querySelector('[data-mcp-refresh-result]');
+    assert.deepEqual([said._text, said.dataset.tone], ['Earlier request: The server asked for a sign-in or more access before listing its tools.', 'warn']);
+});
+
+for (const duplicates of [false, true]) {
+    test(`sign-out and Refresh keep only their facts when ${duplicates ? 'a duplicate ID replaces' : 'another window removes'} the form`, async (t) => {
+        const page = await openArchive(t);
+        page.routes.set('/api/mcp/status', statusOfArchive({ sign_in: { state: 'signed_in' } }));
+        await refreshStatus();
+        const gate = deferred(), slot = page.container.querySelector('[data-mcp-sign-in]');
+        page.routes.set('/api/mcp/sign-in', async () => { await gate.promise; return response({ ok: true, revoked: false }); });
+        page.routes.set('/api/mcp/refresh', async () => { await gate.promise; return response({ ok: false, code: 'MCP_REFRESH_STALE' }); });
+        const signOut = slot.fire('click', { target: action(slot, 'sign_out') });
+        const refresh = page.container.querySelector('[data-mcp-refresh]').fire('click');
+        try {
+            await settle();
+            const original = { ...NOTES, id: 'archive' };
+            page.server.values.MCP_SERVERS = duplicates ? [original, { ...original, url: 'https://other.example.test/mcp' }] : [];
+            page.server.tokens.MCP_SERVERS = 1;
+            page.routes.set('/api/mcp/status', () => response({ enabled: true, sdk_available: true, server_list_token: 'MCP_SERVERS@1',
+                servers: duplicates ? [{ id: 'archive', code: 'MCP_ID_AMBIGUOUS', configured_count: 2 }] : [] }));
+            applyMcpSettings(page.server.document());
+            assert.equal(page.container.querySelector('[data-mcp-card]'), null);
+        } finally { gate.resolve(); await Promise.all([signOut, refresh]); await settle(); }
+
+        const lines = () => ['[data-mcp-sign-in-result="begin"]', '[data-mcp-refresh-result]'].map(selector => page.container.querySelector(selector));
+        assert.deepEqual(lines().map(node => [node._text, node.hidden]), [
+            ['Earlier request: Signed out here; the provider did not confirm the revocation.', false],
+            ['Earlier request: The connection or its access changed while it was listing, so that list was set aside.', false],
+        ]);
+        assert.ok(page.container.querySelector('[data-mcp-to-list]'));
+        page.window.dispatchEvent(new CustomEvent('ouro:settings-page-shown', { detail: { path: 'tools/archive' } }));
+        await settle();
+        assert.deepEqual(lines().map(node => [node._text || '', node.hidden]), [['', true], ['', true]]);
+    });
+}
+
+for (const moved of [false, true]) {
+    test(`a registration refusal loses the old registration instructions when ${moved ? 'the ID names another server' : 'status cannot be read'}`, async (t) => {
+        const page = await openArchive(t);
+        const redirect = 'https://old.example.test/return';
+        page.routes.set('/api/mcp/sign-in', () => {
+            if (moved) {
+                page.server.values.MCP_SERVERS = [{ id: 'archive', name: 'Shelf', transport: 'stdio', command: 'fixture-shelf' }];
+                page.server.tokens.MCP_SERVERS = 1;
+                page.routes.set('/api/mcp/status', () => response({ enabled: true, sdk_available: true, server_list_token: 'MCP_SERVERS@1',
+                    servers: [{ id: 'archive', transport: 'stdio', tool_count: 0 }] }));
+            } else page.routes.set('/api/mcp/status', () => response({ error: 'unavailable' }, 503));
+            return response({ ok: false, reason: 'no_self_registration', redirect_uri: redirect, error: `Register at ${redirect}` });
+        });
+        const slot = page.container.querySelector('[data-mcp-sign-in]');
+        await pressStep(slot, 'begin'); await settle();
+        const line = page.container.querySelector('[data-mcp-sign-in-result="begin"]');
+        assert.equal(line._text, `${moved ? 'Earlier request: ' : ''}The provider did not register an app for this sign-in.`);
+        assert.equal(line.hidden, false);
+        assert.equal(page.container.textContent.includes(redirect), false);
+        assert.ok(![...page.container.querySelectorAll('[data-mcp-sign-in-action="begin"]')].some(node => !node.hidden));
+    });
+}
+
+// One result line per visit and place (mcp_receipts.js), on the list one for all its servers: the newest press owns it, its
+// answer is not lost with a page read again or a hidden tab, and what it advised goes once its server or status is another.
+const LISTED_AT = '2026-12-20T09:00:00Z';
+const ARCHIVE = { ...NOTES, id: 'archive' };
+const MOVED = { ...ARCHIVE, url: 'https://mcp.example.test/notes-moved' };
+const SHELF = { ...NOTES, id: 'shelf', name: 'Shelf', url: 'https://mcp.example.test/shelf' };
+const PROVIDER = 'https://provider.example.test/authorize';
+const needed = (more) => statusOfArchive({ listed_at: LISTED_AT, sign_in: { state: 'sign_in_required', reason: 'expired', ...more } });
+/** Another window saves this list; the page learns of it with its next read. */
+function saveElsewhere(page, servers) {
+    page.server.values.MCP_SERVERS = servers;
+    page.server.tokens.MCP_SERVERS = (page.server.tokens.MCP_SERVERS || 0) + 1;
+}
+/** The shell around a mounted page (section_levels.js): which page is on top, whether the window is visible, and the signal
+ *  that the page on top is seen again (`passive`: the same visit; otherwise a new one). */
+function shellOf(page) {
+    const shell = { top: page.ctx.state.settingsPath, hidden: false };
+    page.ctx.ownsRoute = (path) => path === shell.top;
+    page.ctx.onScreen = (path) => path === shell.top && !shell.hidden;
+    shell.show = async (passive = true) => {
+        shell.hidden = false;
+        page.window.dispatchEvent(new CustomEvent('ouro:settings-page-shown', { detail: { path: shell.top, passive } }));
+        await settle();
+    };
+    return shell;
+}
+const NOT_SENT = { ok: false, reason: 'not_sent', error: 'Fixture: nothing was sent.' };
+const pressListSignIn = (root, id = 'archive') => root.fire('click', { target: head(root, id).querySelector('[data-entry-sign-in]') });
+// `older`: what the first press is answered with, late; `answer` and `words`: the newer press's answer and what its line says.
+const PRESSES = [
+    { name: 'Refresh', url: '/api/mcp/refresh', line: '[data-mcp-refresh-result]', press: (root) => root.querySelector('[data-mcp-refresh]').fire('click'),
+        older: { ok: false, code: 'MCP_REFRESH_STALE' }, answer: { ok: true, complete: true, published: true, tool_count: 2 },
+        words: 'Listed again. 2 tools discovered. No tool was called.' },
+    { name: 'Test', url: '/api/mcp/test', line: '[data-mcp-message]', press: (root) => root.querySelector('[data-mcp-test]').fire('click'),
+        older: { ok: false, error: 'HTTP 502' }, answer: { ok: true, tool_count: 2 },
+        words: 'The connection works. 2 tools discovered. No tool was called.' },
+    { name: 'Sign in', url: '/api/mcp/sign-in', line: '[data-mcp-sign-in-result="begin"]',
+        press: (root) => { const slot = root.querySelector('[data-mcp-sign-in]'); return pressStep(slot, 'begin'); },
+        older: { ok: false, reason: 'no_self_registration' }, answer: NOT_SENT, words: NOT_SENT.error },
+    { name: 'Sign in on the list', list: true, url: '/api/mcp/sign-in', line: '[data-entry-result]', press: (root) => pressListSignIn(root),
+        older: { ok: false, reason: 'no_self_registration' }, answer: NOT_SENT, words: NOT_SENT.error },
+];
+/** The page where that press is made, signed out by the provider; `said`: what its line shows. */
+async function placeOf(t, { list = false, line }) {
+    const page = await openArchive(t), shell = shellOf(page);
+    page.routes.set('/api/mcp/status', needed());
+    await refreshStatus();
+    let root = page.container;
+    if (list) {
+        shell.top = 'tools';
+        root = new NodeStub();
+        const mounted = settingsPageFor('tools').mount(root, { path: 'tools', row: '', ctx: page.ctx });
+        t.after(() => mounted.unmount());
+        await settle();
+    }
+    return { page, shell, root, said: () => root.querySelector(line)._text || '' };
+}
+
+for (const place of PRESSES) {
+    test(`${place.name}: a late answer never takes the line from the press made after it for the server now saved there`, async (t) => {
+        const { page, root, said } = await placeOf(t, place), late = deferred(), sent = [];
+        page.routes.set(place.url, async () => {
+            sent.push(place.url);
+            if (sent.length > 1) return response(place.answer);
+            await late.promise;
+            return response(place.older);
+        });
+        const first = place.press(root);
+        try {
+            await settle();
+            assert.match(said(), /\.\.\.$/, 'on its way');
+            saveElsewhere(page, [MOVED]);
+            applyMcpSettings(page.server.document());
+            assert.equal(said(), '', 'the server now shown was not asked anything');
+            await place.press(root);
+            await settle();
+            assert.equal(said(), place.words);
+        } finally { late.resolve(); await first; await settle(); }
+        assert.deepEqual([said(), sent.length], [place.words, 2]);
+        assert.deepEqual(page.server.posts, []);
+    });
+
+    test(`${place.name}: the answer of one press survives a read in between and a hidden tab`, async (t) => {
+        const { page, shell, root, said } = await placeOf(t, place), gate = deferred(), sent = [];
+        page.routes.set(place.url, async () => { sent.push(place.url); await gate.promise; return response(place.answer); });
+        const waiting = place.press(root);
+        try {
+            await settle();
+            const progress = said();
+            assert.match(progress, /\.\.\.$/);
+            saveElsewhere(page, [SHELF, ARCHIVE]);  // a server added before it: the read brings its entry as a new object
+            await shell.show();
+            assert.equal(said(), progress, 'a passive read keeps what was pressed');
+            shell.hidden = true;
+        } finally { gate.resolve(); await waiting; await settle(); }
+        assert.match(said(), /\.\.\.$/, 'a hidden page is not painted');
+        await shell.show();
+        assert.deepEqual([said(), sent.length], [place.words, 1]);
+    });
+}
+
+const ON_LIST = PRESSES.at(-1);
+for (const olderFirst of [true, false]) {
+    test(`the list's one line belongs to the server signed in last, ${olderFirst ? 'also while its own answer is still on the way' : 'and the answer to an older press never comes back to it'}`, async (t) => {
+        const { page, root, said } = await placeOf(t, ON_LIST), gates = { archive: deferred(), shelf: deferred() };
+        saveElsewhere(page, [ARCHIVE, SHELF]);
+        applyMcpSettings(page.server.document());
+        page.routes.set('/api/mcp/status', () => response({ enabled: true, sdk_available: true, servers: ['archive', 'shelf'].map((id) => ({ id, enabled: true,
+            tool_count: 0, listed_at: LISTED_AT, transport: 'streamable_http', sign_in_supported: true, sign_in: { state: 'sign_in_required', reason: 'expired' } })) }));
+        await refreshStatus();
+        page.routes.set('/api/mcp/sign-in', async (_url, init) => {
+            const { server_id: id } = JSON.parse(init.body);
+            await gates[id].promise;
+            return response({ ...NOT_SENT, error: `Fixture: nothing was sent for ${id}.` });
+        });
+        await pressListSignIn(root, 'archive');
+        await pressListSignIn(root, 'shelf');
+        await settle();
+        const order = olderFirst ? ['archive', 'shelf'] : ['shelf', 'archive'];
+        const seen = [];
+        for (const id of order) {
+            gates[id].resolve();
+            await settle();
+            seen.push(said());
+        }
+        const last = 'Fixture: nothing was sent for shelf.';
+        assert.deepEqual(seen, [olderFirst ? 'Contacting the provider...' : last, last]);
+    });
+}
+
+const UNREGISTERED = 'The provider did not register an app for this sign-in.';
+for (const { what, change = () => {}, words, tone, address = false } of [
+    { what: 'nothing else changed', tone: 'danger', address: true,
+        words: 'Register an app with this provider, then enter its client ID under Sign-in options on this server’s page and press Sign in again.' },
+    { what: 'its server was replaced', change: (page) => saveElsewhere(page, [MOVED]), words: `Earlier request: ${UNREGISTERED}`, tone: 'warn' },
+    { what: 'its server was removed', change: (page) => saveElsewhere(page, []), words: `Earlier request: ${UNREGISTERED}`, tone: 'warn' },
+    { what: 'the status cannot be read', change: (page) => page.routes.set('/api/mcp/status', () => response({ error: 'unavailable' }, 503)),
+        words: UNREGISTERED, tone: 'danger' },
+]) {
+    test(`the list's Sign in refused behind a hidden tab, then ${what}: its advice and address stay only while they hold`, async (t) => {
+        const { page, shell, root } = await placeOf(t, ON_LIST), gate = deferred(), redirect = 'https://old.example.test/return';
+        page.routes.set('/api/mcp/sign-in', async () => {
+            await gate.promise;
+            return response({ ok: false, reason: 'no_self_registration', redirect_uri: redirect, error: `Register at ${redirect}` });
+        });
+        await pressListSignIn(root);
+        await settle();
+        shell.hidden = true;
+        gate.resolve();
+        await settle();
+        change(page);
+        await shell.show();
+        const line = root.querySelector('[data-entry-result]');
+        assert.deepEqual([line._text, line.dataset.tone, line.textContent.includes(redirect)], [words, tone, address]);
+    });
+}
+
+// The provider's page of a sign-in this window began: opened only by a press still on screen, else kept as the page's link.
+const linkOf = (page) => {
+    const link = page.container.querySelector('[data-mcp-sign-in-link]');
+    return link && !link.hidden ? link.getAttribute('href') : '';
+};
+const beginOn = async (page) => {
+    const slot = page.container.querySelector('[data-mcp-sign-in]');
+    await pressStep(slot, 'begin');
+    await settle();
+};
+
+test('a sign-in the list began, answered behind a hidden tab: no provider page opens or is called open, and the server\'s page has its link', async (t) => {
+    const { page, shell, root, said } = await placeOf(t, ON_LIST), gate = deferred(), opened = [], sent = [];
+    page.window.open = (url) => opened.push(url);
+    page.routes.set('/api/mcp/sign-in', async () => {
+        sent.push('begin');
+        await gate.promise;
+        page.routes.set('/api/mcp/status', needed({ pending: true }));
+        return response({ ok: true, url: PROVIDER });
+    });
+    await pressListSignIn(root);
+    await settle();
+    shell.hidden = true;
+    gate.resolve();
+    await settle();
+    await shell.show();
+    assert.equal(said(), 'Finish signing in with the provider: press Open the sign-in page on this server’s page.');
+    assert.deepEqual(opened, []);
+    shell.top = 'tools/archive';
+    await shell.show(false);
+    assert.equal(linkOf(page), PROVIDER);
+    const slot = page.container.querySelector('[data-mcp-sign-in]');
+    await slot.fire('click', { target: slot.querySelector('[data-mcp-sign-in-link]'), preventDefault() {} });
+    await settle();
+    assert.deepEqual([opened, sent], [[PROVIDER], ['begin']], 'opening it is the owner\'s press; nothing is begun again');
+});
+
+test('a page left before its sign-in was answered opens no provider; the way back to that waiting sign-in has its link until a newer Begin', async (t) => {
+    const page = await openArchive(t), shell = shellOf(page), opened = [], answers = [];
+    page.window.open = (url) => opened.push(url);
+    page.routes.set('/api/mcp/sign-in', async () => {
+        const gate = deferred();
+        answers.push(gate);
+        const url = await gate.promise;
+        page.routes.set('/api/mcp/status', needed({ pending: true }));
+        return response({ ok: true, url });
+    });
+    const line = () => page.container.querySelector('[data-mcp-sign-in-result="begin"]')._text || '';
+    await beginOn(page);
+    assert.equal(line(), 'Contacting the provider...');
+    shell.top = 'tools';  // Back
+    answers[0].resolve(`${PROVIDER}?state=one`);
+    await settle();
+    shell.top = 'tools/archive';
+    await shell.show(false);
+    assert.deepEqual([linkOf(page), line(), opened], [`${PROVIDER}?state=one`, '', []]);
+
+    // A failed read hides it with the other steps the status made; the same waiting sign-in brings it back.
+    page.routes.set('/api/mcp/status', () => response({ error: 'unavailable' }, 503));
+    await refreshStatus();
+    assert.equal(linkOf(page), '');
+    page.routes.set('/api/mcp/status', needed({ pending: true }));
+    await refreshStatus();
+    assert.equal(linkOf(page), `${PROVIDER}?state=one`);
+
+    await beginOn(page);
+    assert.equal(linkOf(page), '', 'a newer Begin leaves the older page at once');
+    answers[1].resolve(`${PROVIDER}?state=two`);
+    await settle();
+    assert.deepEqual([linkOf(page), opened, answers.length], [`${PROVIDER}?state=two`, [`${PROVIDER}?state=two`], 2]);
+    assert.match(line(), /^Finish signing in with the provider\. This page updates/);
+});
+
+for (const [what, end] of [
+    ['a second window began another sign-in at the same address', async (page) => {
+        page.routes.set('/api/mcp/status', needed({ pending: true, pending_id: 'second' }));
+        await refreshStatus();
+    }],
+    ['a different configuration kept that address', async (page) => {
+        saveElsewhere(page, [{ ...ARCHIVE, allowed_tools: ['new_tool'] }]);
+        applyMcpSettings(page.server.document());
+    }],
+    ['it waits no more', async (page) => {
+        for (const more of [{}, { pending: true }]) {  // the second one was begun elsewhere
+            page.routes.set('/api/mcp/status', needed(more));
+            await refreshStatus();
+        }
+    }],
+    ['its address changed, even back', async (page) => {
+        for (const server of [MOVED, ARCHIVE]) {
+            saveElsewhere(page, [server]);
+            applyMcpSettings(page.server.document());
+        }
+    }],
+]) {
+    test(`the provider's page of a begun sign-in is not offered again once ${what}`, async (t) => {
+        const page = await openArchive(t);
+        page.window.open = () => {};
+        page.routes.set('/api/mcp/sign-in', () => {
+            page.routes.set('/api/mcp/status', needed({ pending: true, pending_id: 'first' }));
+            return response({ ok: true, url: PROVIDER, pending_id: 'first' });
+        });
+        await beginOn(page);
+        assert.equal(linkOf(page), PROVIDER);
+        await end(page);
+        assert.equal(linkOf(page), '');
+    });
+}
+
+test('Back to a pending sign-in checks it anew, even with an older status on its way', async t => {
+    const page = await openArchive(t), shell = shellOf(page), old = deferred();
+    page.window.open = () => {};
+    const pending = id => needed({ pending: true, pending_id: id });
+    page.routes.set('/api/mcp/sign-in', () => {
+        page.routes.set('/api/mcp/status', pending('first'));
+        return response({ ok: true, url: PROVIDER, pending_id: 'first' });
+    });
+    await beginOn(page);
+    assert.equal(linkOf(page), PROVIDER);
+    let reads = 0;
+    const current = () => mcpStatusSeen().servers.find(s => s.id === 'archive').sign_in.pending_id;
+    page.routes.set('/api/mcp/status', () => ++reads === 1 ? old.promise : pending('second')());
+    shell.top = 'tools';
+    const earlier = refreshStatus();
+    try {
+        await settle();
+        shell.top = 'tools/archive';
+        await shell.show(false);
+        assert.equal(reads, 2);
+        assert.equal(current(), 'second');
+    } finally { old.resolve(pending('first')()); await earlier; await settle(); }
+    assert.equal(current(), 'second');
+    assert.equal(linkOf(page), '');
+});
+
+test('a superseded Begin response never opens a provider page over the newer sign-in', async t => {
+    const page = await openArchive(t), opened = [];
+    page.window.open = url => opened.push(url);
+    page.routes.set('/api/mcp/sign-in', () => {
+        page.routes.set('/api/mcp/status', needed({ pending: true, pending_id: 'new' }));
+        return response({ ok: true, url: PROVIDER, pending_id: 'old' });
+    });
+    await beginOn(page);
+    assert.deepEqual([opened, linkOf(page)], [[], '']);
+});
+
+const CHANGED_ELSEWHERE = [
+    { code: 'MCP_SETTINGS_CHANGED', fact: 'Nothing was done: the server list changed elsewhere.', advice: 'Check the current settings, then try again.' },
+    { code: 'MCP_REFRESH_STALE', fact: 'The connection or its access changed during this step.', advice: 'Check the current settings before trying again.' },
+];
+for (const { code, fact, advice } of CHANGED_ELSEWHERE) {
+    const http = code === 'MCP_REFRESH_STALE' ? 200 : 409;  // how the host answers a Test with each
+    for (const { what, servers, same = false } of [
+        { what: 'a second server claims its ID', servers: [ARCHIVE, { ...ARCHIVE, url: 'https://other.example.test/mcp' }] },
+        { what: 'another server takes its ID', servers: [MOVED] },
+        { what: 'its server is removed', servers: [] },
+        { what: 'only a neighbour is added', servers: [SHELF, ARCHIVE], same: true },
+    ]) {
+        test(`a Test answered ${http} ${code} is still said when ${what}`, async (t) => {
+            const page = await openArchive(t), sent = [];
+            page.routes.set('/api/mcp/test', () => {
+                sent.push('test');
+                saveElsewhere(page, servers);
+                return response({ ok: false, code, error: 'Fixture changed' }, http);
+            });
+            await page.container.querySelector('[data-mcp-test]').fire('click');
+            await settle();
+            const line = page.container.querySelector('[data-mcp-message]');
+            assert.deepEqual([line._text, line.dataset.tone, line.hidden], [same ? `${fact} ${advice}` : `Earlier request: ${fact}`, 'warn', false]);
+            assert.deepEqual(sent, ['test'], 'nothing is sent again');
+        });
+    }
+
+    for (const [key, sign_in] of [['begin', { state: 'sign_in_required', reason: 'expired' }], ['sign_out', { state: 'signed_in' }]]) {
+        test(`a ${key} refused with 409 ${code} while the status cannot be read is said beside the sign-in, never by Refresh`, async (t) => {
+            const page = await openArchive(t);
+            page.routes.set('/api/mcp/status', statusOfArchive({ sign_in, listed_at: LISTED_AT }));
+            await refreshStatus();
+            page.routes.set('/api/mcp/sign-in', () => {
+                page.routes.set('/api/mcp/status', () => response({ error: 'unavailable' }, 503));
+                return response({ ok: false, code, error: 'Fixture changed' }, 409);
+            });
+            const slot = page.container.querySelector('[data-mcp-sign-in]');
+            await pressStep(slot, key);
+            await settle();
+            const line = page.container.querySelector('[data-mcp-sign-in-result="begin"]');
+            assert.deepEqual([line._text, line.dataset.tone, line.hidden, line.closest('[data-mcp-sign-in]').hidden], [fact, 'warn', false, false]);
+            assert.equal(page.container.querySelector('[data-mcp-refresh-result]')._text || '', '');
+        });
+    }
+}
+
+test('a Test\'s Details stay as the owner left them while the same result is painted again, also on a form drawn anew', async (t) => {
+    const page = await openArchive(t), shell = shellOf(page);
+    page.routes.set('/api/mcp/test', () => response({ ok: false, error: 'HTTP 502' }));
+    const details = () => page.container.querySelector('[data-mcp-message]').querySelector('details');
+    const run = async () => { await page.container.querySelector('[data-mcp-test]').fire('click'); await settle(); };
+    await run();
+    const first = details();
+    assert.equal(first.open, false);
+    first.open = true;
+    await first.fire('toggle');
+    await shell.show();
+    assert.ok(details() === first, 'the same words are not written again');
+    const card = page.container.querySelector('[data-mcp-card]');
+    saveElsewhere(page, [SHELF, ARCHIVE]);
+    await shell.show();
+    assert.ok(page.container.querySelector('[data-mcp-card]') !== card, 'a real redraw');
+    assert.deepEqual([details().open, details().querySelector('.ui-result-details').textContent], [true, 'HTTP 502']);
+    await run();
+    assert.equal(details().open, false, 'a new result starts closed');
+});
+
+for (const [change, masked, fails, unread] of [
+    ['edits in a redrawn form', false], ['a new value under the same mask', true],
+    ['a new masked value after failure', true, true], ['a changed revision seen only in status', true, false, true],
+]) test(`a late Test does not describe ${change}`, async t => {
+    const entry = masked ? { ...ARCHIVE, headers: { 'X-Fixture-Key': MASK } } : ARCHIVE;
+    const page = await open(t, 'tools/archive', { values: { MCP_SERVERS: [entry] }, status: needed() });
+    if (masked) sharedSettings(page);
+    const shell = shellOf(page), gate = deferred(), at = selector => page.container.querySelector(selector);
+    const url = () => at('[data-mcp-field="url"]');
+    const before = url();
+    page.routes.set('/api/mcp/test', () => gate.promise);
+    const testing = at('[data-mcp-test]').fire('click');
+    try {
+        await settle();
+        assert.equal(at('[data-mcp-message]')._text, 'Testing the connection...');
+        saveElsewhere(page, masked ? [{ ...entry, headers: { 'X-Fixture-Key': 'rotated-fixture-value' } }] : [SHELF, ARCHIVE]);
+        if (unread) {
+            page.ctx.readSettings = async () => { throw new Error('Settings unavailable'); };
+            page.routes.set('/api/mcp/status', () => response({ server_list_token: 'MCP_SERVERS@1', servers: [{ id: 'archive' }] }));
+        }
+        await shell.show();
+        if (unread) assert.equal(mcpStatusSeen().server_list_token, 'MCP_SERVERS@1');
+        if (masked) assert.equal(at('[data-mcp-header-field="value"]').getAttribute('value'), MASK);
+        else {
+            assert.notEqual(url(), before, 'the saved entry has a new form');
+            await typeInto(url(), MOVED.url);
+        }
+        gate.resolve(response(fails ? { ok: false, error: 'Synthetic failure' } : { ok: true, tool_count: 2 }));
+        await testing;
+        assert.equal(at('[data-mcp-message]').dataset.tone, 'warn');
+        assert.match(at('[data-mcp-message]')._text, masked ? /^Earlier request:/ : /changed while it was tested/);
+        if (fails) assert.match(at('[data-mcp-message]')._text, /Test failed/);
+    } finally {
+        gate.resolve(response({ ok: true }));
+        await testing;
+        if (page.handle.unsaved()) await at('[data-editor-discard]').fire('click');
+    }
+});
+
+for (const [order, earlier, delayOld, beforeReply] of [
+    ['status names a new list and all rereads fail', true, false, 2],
+    ['Settings names the tested list and status fails', false, false, 1],
+    ['Settings names the tested list before an older status arrives', false, true, 2],
+]) for (const [answer, words, tone] of [
+    [{ ok: true, tool_count: 2 }, 'The connection works. 2 tools discovered. No tool was called.', 'ok'],
+    [{ ok: false, error: 'Synthetic failure' }, 'Test failed.', 'danger'],
+]) test(`masked Test: ${order} (${tone})`, async t => {
+    const t0 = 'MCP_SERVERS@0', t1 = 'MCP_SERVERS@1';
+    const entry = { ...ARCHIVE, headers: { 'X-Fixture-Key': MASK } };
+    const statusAt = token => response({ server_list_token: token, servers: [{ id: 'archive' }] });
+    const unavailable = () => response({ error: 'unavailable' }, 503);
+    const page = await open(t, 'tools/archive', {
+        values: { MCP_SERVERS: [entry] }, status: () => statusAt(t0),
+    });
+    sharedSettings(page);
+    const shell = shellOf(page), at = selector => page.container.querySelector(selector);
+    const status = deferred(), reply = deferred(), sent = [];
+    const settings = page.routes.get('/api/settings');
+    let reads = 0, failures = 0, settingsDown = false, oldRead, testing;
+
+    page.routes.set('/api/settings', (...args) => {
+        if (!settingsDown) return settings(...args);
+        failures += 1;
+        return unavailable();
+    });
+    page.routes.set('/api/mcp/status', async () => {
+        if (++reads !== 1 || (!earlier && !delayOld)) return unavailable();
+        const token = page.server.document()._meta.tokens.MCP_SERVERS;
+        await status.promise;
+        return statusAt(token);
+    });
+    page.routes.set('/api/mcp/test', async (_url, init) => {
+        sent.push(JSON.parse(init.body).if_unchanged.MCP_SERVERS);
+        await reply.promise;
+        return response(answer);
+    });
+    const press = () => at('[data-mcp-test]').fire('click');
+
+    try {
+        if (earlier) testing = press();
+        if (delayOld) oldRead = refreshStatus();
+        await settle();
+        if (earlier) assert.deepEqual(sent, [t0]);
+        if (delayOld) assert.equal(reads, 1);
+        saveElsewhere(page, [{ ...entry, headers: { 'X-Fixture-Key': 'rotated-fixture-value' } }]);
+
+        if (earlier) {
+            settingsDown = true;
+            status.resolve();
+            await refreshStatus();
+        } else {
+            await shell.show();
+            testing = press();
+            await settle();
+            settingsDown = true;
+            status.resolve();
+            await oldRead;
+        }
+        assert.deepEqual(sent, [earlier ? t0 : t1]);
+        assert.equal(at('[data-mcp-header-field="value"]').getAttribute('value'), MASK);
+        assert.deepEqual([reads, failures, mcpStatusSeen()],
+            [beforeReply, beforeReply - 1, null], 'rereading did not pair Settings with status');
+
+        reply.resolve();
+        await testing;
+        assert.equal(reads, beforeReply + 1, 'the Test’s own status GET also failed');
+        const line = at('[data-mcp-message]');
+        assert.deepEqual([line._text, line.dataset.tone, line.hidden],
+            earlier ? [`Earlier request: ${words}`, 'warn', false] : [words, tone, false]);
+    } finally {
+        status.resolve();
+        reply.resolve();
+        await Promise.all([oldRead, testing]);
+    }
+});
+
+for (const changed of [false, true]) test(`a list switch advances another server’s draft only from its own revision (other write: ${changed})`, async t => {
+    const entry = { ...ARCHIVE, headers: { 'X-Fixture-Key': MASK } };
+    const page = await open(t, 'tools/archive', { values: { MCP_SERVERS: [entry, SHELF] }, status: needed() });
+    sharedSettings(page);
+    const shell = shellOf(page), at = selector => page.container.querySelector(selector), sent = [];
+    await typeInto(at('[data-mcp-field="name"]'), 'Edited');
+    if (changed) saveElsewhere(page, [{ ...entry, headers: { 'X-Fixture-Key': 'other-fixture-value' } }, SHELF]);
+
+    page.routes.set('/api/mcp/test', (_url, init) => {
+        sent.push(JSON.parse(init.body));
+        return response({ ok: true, tool_count: 1 });
+    });
+    shell.top = 'tools';
+    const root = new NodeStub();
+    const list = settingsPageFor('tools').mount(root, { path: 'tools', row: '', ctx: page.ctx });
+    t.after(() => list.unmount());
+
+    try {
+        await settle();
+        const toggle = head(root, 'shelf').querySelector('[data-entry-switch]');
+        toggle.checked = false;
+        await root.fire('change', { target: toggle });
+        await settle();
+        assert.equal(page.server.posts.length, 1);
+        assert.equal(page.server.values.MCP_SERVERS.find(row => row.id === 'shelf').enabled, false);
+        assert.equal(page.server.tokens.MCP_SERVERS, changed ? 2 : 1);
+
+        shell.top = 'tools/archive';
+        await shell.show(false);
+        await at('[data-mcp-test]').fire('click');
+        assert.deepEqual(sent.map(({ if_unchanged, server }) => [if_unchanged.MCP_SERVERS, server.name]),
+            [[changed ? 'MCP_SERVERS@0' : 'MCP_SERVERS@1', 'Edited']]);
+    } finally {
+        shell.top = 'tools/archive';
+        if (page.handle.unsaved()) await at('[data-editor-discard]').fire('click');
+        await settle();
+    }
+});
+
+const MCP_TEST_WORKS = 'The connection works. 2 tools discovered. No tool was called.';
+const MCP_TEST_ANSWERS = [
+    [{ ok: true, tool_count: 2 }, MCP_TEST_WORKS, 'ok'],
+    [{ ok: false, error: 'Synthetic failure' }, 'Test failed.', 'danger'],
+];
+const [T0, T1] = ['MCP_SERVERS@0', 'MCP_SERVERS@1'];
+const switchOff = async (target, root = target) => { target.checked = false; await root.fire('change', { target }); await settle(); };
+
+async function maskedPage(t, { beside = [], typed = true, reply = null, receipt = null, answer = { ok: true, tool_count: 2 } }) {
+    const entry = { ...ARCHIVE, headers: { 'X-Fixture-Key': MASK } }, tested = [], drafts = [];
+    const page = await open(t, 'tools/archive', { values: { MCP_SERVERS: [entry, ...beside] }, status: needed() });
+    const at = selector => page.container.querySelector(selector), line = () => at('[data-mcp-message]');
+    const token = () => page.server.document()._meta.tokens.MCP_SERVERS;
+    if (receipt) {
+        const settings = page.routes.get('/api/settings');
+        page.routes.set('/api/settings', async (url, init = {}) => {
+            const saved = await settings(url, init);
+            if (init.method === 'POST') await receipt.promise; // Hold the reply, not the write.
+            return saved;
+        });
+    }
+    page.routes.set('/api/mcp/status', () => response({ servers: [{ id: 'archive' }], server_list_token: token() }));
+    page.routes.set('/api/mcp/test', async (_url, init) => {
+        const { if_unchanged: { MCP_SERVERS: named }, server } = JSON.parse(init.body), now = token();
+        tested.push([named, now]);
+        drafts.push(server);
+        await reply?.promise;
+        return named === now ? response(answer) : response({ ok: false, code: 'MCP_SETTINGS_CHANGED', error: 'Fixture changed' }, 409);
+    });
+    await refreshStatus();
+    if (typed) await typeInto(at('[data-mcp-field="name"]'), 'Edited');
+    return { ...page, at, tested, drafts, said: () => [line()._text, line().dataset.tone, line().hidden] };
+}
+
+for (const own of [false, true]) for (const typed of [true, false]) for (const [answer, ...words] of MCP_TEST_ANSWERS) test(
+    `a masked Test stays current when ${own ? 'its own' : 'a passive'} status precedes the switch receipt (typed: ${typed}, ${words[1]})`, async t => {
+    const receipt = deferred(), reply = deferred(), page = await maskedPage(t, { typed, reply, receipt, answer });
+    const { at } = page, card = at('[data-mcp-card]');
+    const testing = at('[data-mcp-test]').fire('click');
+    try {
+        await settle();
+        await switchOff(at('[data-entry-switch]'));
+        if (own) reply.resolve(); else void refreshStatus();
+        await settle();
+        assert.deepEqual([page.tested, mcpStatusSeen()?.server_list_token, at('[data-mcp-card]') === card],
+            [[['MCP_SERVERS@0', 'MCP_SERVERS@0']], 'MCP_SERVERS@1', typed], 'T1 was read before the switch reply; the clean card was redrawn');
+        receipt.resolve();
+        await settle();
+        reply.resolve();
+        await testing;
+        assert.deepEqual(page.said(), [...words, false]);
+    } finally {
+        receipt.resolve(); reply.resolve();
+        await testing; await settle();
+        if (typed) await at('[data-editor-discard]').fire('click');
+    }
+});
+
+for (const down of ['/api/settings', '/api/mcp/status']) test(`a sibling draft shows its accepted Test as current while ${down} answers 503`, async t => {
+    const page = await maskedPage(t, { beside: [SHELF] }), shell = shellOf(page), root = new NodeStub();
+    const gate = sharedSettings(page), held = gate.held = deferred(), route = page.routes.get(down);
+    shell.top = 'tools';
+    const list = settingsPageFor('tools').mount(root, { path: 'tools', row: '', ctx: page.ctx });
+    t.after(() => list.unmount());
+    try {
+        await settle();
+        await switchOff(head(root, 'shelf').querySelector('[data-entry-switch]'), root);
+        shell.top = 'tools/archive';
+        await shell.show(false); // the editor reads T0 before the pending write lands
+        page.routes.set(down, () => response({ error: 'unavailable' }, 503));
+        held.resolve();
+        await settle();
+        await page.at('[data-mcp-test]').fire('click');
+        assert.deepEqual([page.tested, page.said()], [[['MCP_SERVERS@1', 'MCP_SERVERS@1']], [MCP_TEST_WORKS, 'ok', false]]);
+    } finally {
+        held.resolve();
+        page.routes.set(down, route);
+        await settle();
+        await page.at('[data-editor-discard]').fire('click');
+    }
+});
+
+for (const ownSwitch of [false, true]) for (const [answer, ...words] of MCP_TEST_ANSWERS) test(
+    `a masked Test is an earlier request once ${ownSwitch ? 'its switch' : 'a Settings read begun before it'} finds another window’s write (${words[1]})`, async t => {
+    const gate = deferred(), reply = deferred(), page = await maskedPage(t, { typed: false, reply, answer });
+    const { at } = page, key = 'X-Fixture-Key', rotated = 'rotated-fixture-value';
+    sharedSettings(page);
+    const settings = page.routes.get('/api/settings'), unavailable = () => response({ error: 'unavailable' }, 503);
+    const readTokens = [];
+    let reads = 0, saved = false, testing;
+    page.routes.set('/api/mcp/status', unavailable);
+    page.routes.set('/api/settings', async (url, init = {}) => {
+        const writing = init.method === 'POST';
+        if (!writing) reads += 1;
+        await gate.promise; // The server takes the snapshot only after this gate.
+        if (saved) return unavailable();
+        const result = await settings(url, init);
+        if (writing && result.ok) {
+            saved = true;
+            const row = page.server.values.MCP_SERVERS[0];
+            if (row.headers[key] === MASK) row.headers[key] = rotated; // The settings writer keeps the saved value under a mask.
+        } else if (result.ok) readTokens.push((await result.json())._meta.tokens.MCP_SERVERS);
+        return result;
+    });
+    try {
+        if (!ownSwitch) {
+            await shellOf(page).show();
+            assert.equal(reads, 1, 'Settings GET is already waiting to take its snapshot');
+        }
+        const press = () => at('[data-mcp-test]').fire('click');
+        testing = press();
+        await settle();
+        assert.deepEqual(page.tested, [[T0, T0]]);
+        saveElsewhere(page, [{ ...ARCHIVE, headers: { [key]: rotated } }]);
+        gate.resolve();
+        if (ownSwitch) {
+            await switchOff(at('[data-entry-switch]'));
+            const row = page.server.values.MCP_SERVERS[0];
+            assert.deepEqual([page.server.posts.map(post => post.precondition.MCP_SERVERS), page.server.tokens.MCP_SERVERS,
+                row.enabled, row.headers[key]], [[T1], 2, false, rotated]);
+            assert.ok(reads > 1, 'Settings was read again after the switch');
+        } else await settle();
+        assert.deepEqual(readTokens, [T1]);
+        assert.equal(at('[data-mcp-header-field="value"]').getAttribute('value'), MASK);
+        assert.equal(page.handle.unsaved(), false);
+
+        reply.resolve();
+        await testing;
+        assert.equal(mcpStatusSeen(), null, 'the Test’s own status read also failed');
+        assert.deepEqual(page.said(), [`Earlier request: ${words[0]}`, 'warn', false]);
+        if (!ownSwitch) {
+            await press();
+            assert.deepEqual([page.tested, page.said()], [[[T0, T0], [T1, T1]], [...words, false]]);
+        }
+    } finally {
+        gate.resolve(); reply.resolve();
+        await testing; await settle();
+    }
+});
+
+test('a masked draft Test refused before its switch receipt can be retried with the draft intact', async t => {
+    const receipt = deferred(), page = await maskedPage(t, { receipt }), { at } = page, advice = [];
+    const press = () => at('[data-mcp-test]').fire('click');
+    let refused;
+    try {
+        await switchOff(at('[data-entry-switch]')); // Stored as T1; the POST reply is still held.
+        assert.deepEqual(page.server.posts.map(post => post.precondition.MCP_SERVERS), [T0]);
+        assert.equal(at('[data-mcp-test]').disabled, false);
+        refused = press();
+        await settle();
+        advice.push(page.said()[0]);
+        receipt.resolve();
+        await refused;
+        await settle();
+        advice.push(page.said()[0]);
+        assert.deepEqual(page.said().slice(1), ['warn', false], 'the refusal is still visible');
+        for (const text of advice) assert.match(text, /Not tested: .*press Test again/i);
+        assert.deepEqual(page.tested, [[T0, T1]], 'the refusal did not retry on its own');
+
+        assert.equal(at('[data-mcp-test]').disabled, false);
+        await press();
+        const sent = page.drafts.map(({ name, headers }) => [name, headers['X-Fixture-Key']]);
+        assert.deepEqual([page.tested, sent, page.said(), page.handle.unsaved()],
+            [[[T0, T1], [T1, T1]], [['Edited', MASK], ['Edited', MASK]], [MCP_TEST_WORKS, 'ok', false], true]);
+    } finally {
+        receipt.resolve();
+        await refused; await settle();
+        if (page.handle.unsaved()) await at('[data-editor-discard]').fire('click');
+    }
+});
+
+// A switch's read can retire a Test of the original list. A late answer cannot retire a Test of a newer form.
+const [T2, ROTATED] = ['MCP_SERVERS@2', { 'X-Fixture-Key': 'rotated-fixture-value' }];
+
+for (const [what, switchFirst, elsewhere, posted] of [
+    ['another address stops a switch before writing', false, { ...MOVED, headers: { 'X-Fixture-Key': MASK } }, []],
+    ['an earlier switch reads a changed hidden value but its write is refused', true, { ...ARCHIVE, headers: ROTATED }, [T1]],
+]) for (const [answer, ...words] of MCP_TEST_ANSWERS) test(`masked Test and switch: ${what} (${words[1]})`, async t => {
+    const reply = deferred(), page = await maskedPage(t, { typed: false, reply, answer }), { at } = page, readTokens = [];
+    sharedSettings(page);
+    const settings = page.routes.get('/api/settings'), unavailable = () => response({ error: 'unavailable' }, 503);
+    let testing;
+    page.server.answers.push(() => response({ saved: false, error: 'Fixture refused' }, 400));
+    page.routes.set('/api/mcp/status', unavailable);
+    page.routes.set('/api/settings', async (url, init = {}) => {
+        if (init.method === 'POST') return settings(url, init);
+        if (readTokens.length) return unavailable(); // Only the switch's own GET is answered.
+        const result = await settings(url, init);
+        readTokens.push((await result.json())._meta.tokens.MCP_SERVERS);
+        return result;
+    });
+    const gate = holdRead(page); // The snapshot is taken only after this gate.
+    const press = async () => {
+        testing = at('[data-mcp-test]').fire('click');
+        await settle();
+        assert.deepEqual(page.tested, [[T0, T0]]);
+    };
+    try {
+        if (!switchFirst) await press();
+        await switchOff(at('[data-entry-switch]'));
+        if (switchFirst) await press();
+        saveElsewhere(page, [elsewhere]);
+        gate.resolve();
+        await settle();
+        assert.deepEqual([readTokens, page.server.posts.map(post => post.precondition.MCP_SERVERS), page.server.tokens.MCP_SERVERS],
+            [[T1], posted, 1], 'the switch read T1 and stored nothing');
+        reply.resolve();
+        await testing;
+        assert.equal(mcpStatusSeen(), null, 'no later read succeeded');
+        assert.deepEqual(page.said(), [`Earlier request: ${words[0]}`, 'warn', false]);
+    } finally {
+        gate.resolve(); reply.resolve();
+        await testing; await settle();
+    }
+});
+
+for (const held of ['POST', 'GET']) for (const [answer, ...words] of MCP_TEST_ANSWERS) test(
+    `masked Test and switch: the newer form's result stands after a late ${held} (${words[1]})`, async t => {
+    const late = deferred(), page = await maskedPage(t, { typed: false, answer }), { at } = page;
+    sharedSettings(page);
+    const settings = page.routes.get('/api/settings'), token = () => page.server.tokens.MCP_SERVERS || 0;
+    page.routes.set('/api/settings', async (url, init = {}) => {
+        const result = await settings(url, init); // Read or stored now; only the reply is late.
+        if ((init.method || 'GET') !== held) return result;
+        page.routes.set('/api/settings', settings);
+        await late.promise;
+        return result;
+    });
+    try {
+        await switchOff(at('[data-entry-switch]'));
+        assert.equal(token(), held === 'POST' ? 1 : 0);
+        for (let i = token(); i < 2; ++i) saveElsewhere(page, [{ ...page.server.values.MCP_SERVERS[0], headers: ROTATED }]);
+        await shellOf(page).show();
+        await at('[data-mcp-test]').fire('click');
+        assert.deepEqual([page.tested, page.said()], [[[T2, T2]], [...words, false]]);
+        late.resolve();
+        await settle();
+        assert.deepEqual([page.server.posts.map(post => post.precondition.MCP_SERVERS), token(), page.server.values.MCP_SERVERS[0].enabled],
+            [[T0], 2, held === 'GET']);
+        assert.deepEqual(page.said(), [...words, false]);
+    } finally { late.resolve(); await settle(); }
+});
+
+// The switch was pressed on T0 but its read has not taken a snapshot yet. The Test is of T1, which the page has read since.
+for (const [what, elsewhere, refused, posted, stored] of [
+    ['its write is accepted', { ...ARCHIVE, headers: { 'X-Fixture-Key': 'second-fixture-value' } }, false, [T2], [3, false]],
+    ['its write is refused', { ...ARCHIVE, headers: { 'X-Fixture-Key': 'second-fixture-value' } }, true, [T2], [2, true]],
+    ['another address stops it before writing', { ...MOVED, headers: ROTATED }, false, [], [2, true]],
+]) for (const [answer, ...words] of MCP_TEST_ANSWERS) test(
+    `a masked Test of a reread list is an earlier request once an older switch reads a newer one: ${what} (${words[1]})`, async t => {
+    const reply = deferred(), page = await maskedPage(t, { typed: false, reply, answer }), { at } = page, readTokens = [];
+    const shell = shellOf(page), unavailable = () => response({ error: 'unavailable' }, 503);
+    sharedSettings(page);
+    const settings = page.routes.get('/api/settings');
+    page.routes.set('/api/settings', async (url, init = {}) => {
+        const result = await settings(url, init);
+        if (init.method !== 'POST') readTokens.push((await result.json())._meta.tokens.MCP_SERVERS);
+        return result;
+    });
+    const gate = holdRead(page); // Holds the switch's GET only; its snapshot is taken after this gate.
+    let testing;
+    try {
+        await switchOff(at('[data-entry-switch]'));
+        saveElsewhere(page, [{ ...ARCHIVE, headers: ROTATED }]);
+        await shell.show();
+        testing = at('[data-mcp-test]').fire('click');
+        await settle();
+        assert.deepEqual([page.tested, readTokens, page.server.posts.length], [[[T1, T1]], [T1], 0],
+            'the Test of T1 was accepted while the switch still waited for its read');
+
+        saveElsewhere(page, [elsewhere]);
+        if (refused) page.server.answers.push(() => response({ saved: false, error: 'Fixture refused' }, 400));
+        page.routes.set('/api/mcp/status', unavailable);
+        page.routes.set('/api/settings', (url, init = {}) => (init.method === 'POST' ? settings(url, init) : unavailable()));
+        gate.resolve();
+        await settle();
+        assert.deepEqual([readTokens, page.server.posts.map(post => post.precondition.MCP_SERVERS)], [[T1, T2], posted],
+            'only the switch read T2');
+        assert.deepEqual([page.server.tokens.MCP_SERVERS, page.server.values.MCP_SERVERS[0].enabled], stored);
+
+        reply.resolve();
+        await testing;
+        assert.equal(mcpStatusSeen(), null, 'no later read succeeded');
+        assert.deepEqual(page.said(), [`Earlier request: ${words[0]}`, 'warn', false]);
+    } finally {
+        gate.resolve(); reply.resolve();
+        await testing; await settle();
+    }
+});
+
+// Another page's edit reads T1 or T2. The page opened since tested T2. The edit stores nothing;
+// the list may also change after the edit's read, before its conditional write.
+for (const [what, button, sent, { answer, agreed = true, fresh = false, down = false, conflict = false } = {}] of [
+    ['a Remove refused for the changed list', 'remove', [T1]],
+    ['a Remove refused for the changed list', 'remove', [T1], { down: true }],
+    ['a Remove conflicting after its read', 'remove', [T2], { fresh: true, conflict: true }],
+    ['a Remove conflicting after its read', 'remove', [T2], { fresh: true, conflict: true, down: true }],
+    ['a refused Remove', 'remove', [T1], { answer: [{ saved: false, error: 'Fixture refused' }, 400] }],
+    ['a cancelled Save', 'save', [], { agreed: false }],
+    ['a refused Save', 'save', [T1], { answer: [{ saved: false, error: 'Fixture refused' }, 400] }],
+    ['an unconfirmed Save', 'save', [T1], { answer: [{ error: 'Fixture reply lost' }, 502] }],
+    ['a refused Save of the tested list', 'save', [T2], { answer: [{ saved: false, error: 'Fixture refused' }, 400], fresh: true }],
+]) test(`a masked Test after ${what} on another page${down ? ' while the status is down' : ''}`, async t => {
+    const masked = { ...SHELF, headers: { 'X-Fixture-Key': MASK } }, rotated = { ...ARCHIVE, headers: ROTATED }, late = deferred();
+    const page = await maskedPage(t, { beside: [masked], typed: false }), shell = shellOf(page), form = new NodeStub();
+    sharedSettings(page);
+    page.ctx.ask = async () => agreed;
+    shell.top = 'tools/shelf';
+    const shelf = await settingsPageFor(shell.top).mount(form, { path: shell.top, row: '', ctx: page.ctx });
+    t.after(() => shelf.unmount());
+    const settings = page.routes.get('/api/settings'), status = page.routes.get('/api/mcp/status');
+    let reads = 0, editing;
+    try {
+        await settle();
+        await typeInto(form.querySelector('[data-mcp-header-field="value"]'), 'typed-fixture-value');
+        saveElsewhere(page, [rotated, masked]);
+        page.routes.set('/api/settings', async (...args) => {
+            page.routes.set('/api/settings', settings);
+            const early = fresh ? null : await settings(...args); // Read now, at T1; only the reply is late.
+            await late.promise;
+            const snapshot = early || await settings(...args);
+            if (conflict) saveElsewhere(page, [{ ...ARCHIVE, headers: { 'X-Fixture-Key': 'another-fixture-value' } }, masked]);
+            return snapshot;
+        });
+        const control = form.querySelector(`[data-editor-${button}]`);
+        editing = control.fire('click', { target: control });
+        await settle();
+        saveElsewhere(page, [rotated, masked]);
+        shell.top = 'tools/archive';
+        await shell.show(false);
+        await page.at('[data-mcp-test]').fire('click');
+        assert.deepEqual([page.tested, page.said()], [[[T2, T2]], [MCP_TEST_WORKS, 'ok', false]]);
+
+        page.routes.set('/api/mcp/status', () => { reads += 1; return down ? response({ error: 'unavailable' }, 503) : status(); });
+        if (answer) page.server.answers.push(() => response(...answer));
+        late.resolve();
+        await editing;
+        await settle();
+        assert.deepEqual(page.said(), down || conflict ? [`Earlier request: ${MCP_TEST_WORKS}`, 'warn', false] : [MCP_TEST_WORKS, 'ok', false]);
+        assert.deepEqual([reads, page.tested.length, page.server.posts.map(post => post.precondition.MCP_SERVERS)], [fresh && !conflict ? 0 : 1, 1, sent]);
+        if (conflict) assert.equal(page.server.values.MCP_SERVERS.length, 2);
+    } finally {
+        late.resolve();
+        await editing;
+        await settle();
+        page.routes.set('/api/mcp/status', status);
+        await form.querySelector('[data-editor-discard]').fire('click');
+        await settle();
+    }
+});
+
+test('a Remove conflicting with a new address keeps the draft and pairs the next status with that list', async t => {
+    const page = await maskedPage(t, {}), remove = page.at('[data-editor-remove]');
+    page.ctx.ask = async () => true;
+    try {
+        saveElsewhere(page, [MOVED]);
+        await remove.fire('click', { target: remove });
+        await settle();
+        assert.deepEqual([page.handle.unsaved(), page.server.posts.length, mcpStatusSeen()?.server_list_token], [true, 0, T1]);
+        assert.equal(page.at('[data-mcp-field="name"]').value, 'Edited');
+    } finally { await page.at('[data-editor-discard]').fire('click'); await settle(); }
+});
+
+for (const changed of [false, true]) test(`a draft keeps its masked values through its own switch only from the revision it saw (other write: ${changed})`, async t => {
+    const entry = { ...ARCHIVE, headers: { 'X-Fixture-Key': MASK } };
+    const page = await open(t, 'tools/archive', { values: { MCP_SERVERS: [entry] }, status: needed() });
+    sharedSettings(page);
+    const at = selector => page.container.querySelector(selector), sent = [];
+    page.routes.set('/api/mcp/test', (_url, init) => { sent.push(JSON.parse(init.body)); return response({ ok: true, tool_count: 1 }); });
+    await typeInto(at('[data-mcp-field="name"]'), 'Edited');
+    if (changed) saveElsewhere(page, [{ ...entry, headers: { 'X-Fixture-Key': 'other' } }]);
+    const toggle = at('[data-entry-switch]');
+    toggle.checked = false;
+    await toggle.fire('change', { target: toggle });
+    await settle();
+    await at('[data-mcp-test]').fire('click');
+    assert.equal(page.server.posts.length, 1);
+    assert.equal(sent[0].if_unchanged.MCP_SERVERS, changed ? 'MCP_SERVERS@0' : 'MCP_SERVERS@1');
+    assert.equal(sent[0].server.name, 'Edited');
+    await at('[data-editor-discard]').fire('click');
+    await settle();
+});
+
+for (const [operation, confirmed] of [['save', 'Saved'], ['discard', 'Current settings loaded.']]) {
+    for (const [http, during] of [[200, false], [409, false], [200, true]]) {
+        test(`${operation} owns the result line when Test answers ${http} ${during ? 'during' : 'after'} it`, async t => {
+            const entry = { ...ARCHIVE, headers: { 'X-Fixture-Key': MASK } };
+            const page = await open(t, 'tools/archive', { values: { MCP_SERVERS: [entry] }, status: needed() });
+            const at = selector => page.container.querySelector(selector);
+            const late = deferred(), settingsGate = deferred(), settings = page.routes.get('/api/settings');
+            page.routes.set('/api/mcp/test', async () => {
+                await late.promise;
+                return response(http === 200 ? { ok: true, tool_count: 2 } : { ok: false, code: 'MCP_SETTINGS_CHANGED', error: 'Fixture changed' }, http);
+            });
+            await typeInto(at('[data-mcp-field="name"]'), 'Edited archive');
+            const testing = at('[data-mcp-test]').fire('click');
+            await settle();
+            page.routes.set('/api/settings', async (...args) => { await settingsGate.promise; return settings(...args); });
+            const changing = at(`[data-editor-${operation}]`).fire('click');
+            try {
+                await settle();
+                assert.equal(at(`[data-editor-${operation}]`).disabled, true);
+                if (during) {
+                    late.resolve();
+                    await testing;
+                    assert.equal(at('[data-mcp-test]').disabled, true, `Test waits while only ${operation} is pending`);
+                }
+                settingsGate.resolve();
+                await changing;
+                await settle();
+                assert.equal(at('[data-mcp-message]')._text, confirmed);
+            } finally { settingsGate.resolve(); late.resolve(); await Promise.all([testing, changing]); await settle(); }
+            assert.deepEqual([at('[data-mcp-message]')._text, at('[data-mcp-message]').dataset.tone, at('[data-mcp-test]').disabled], [confirmed, 'ok', false]);
+            assert.equal(page.server.posts.length, operation === 'save' ? 1 : 0);
+        });
+    }
+}
+
+test('a typed form\'s conflict stays before the answer of its Test, and Discard brings none of that answer back', async (t) => {
+    const page = await openArchive(t), gate = deferred();
+    page.routes.set('/api/mcp/test', async () => { await gate.promise; return response({ ok: true, tool_count: 2 }); });
+    const message = () => page.container.querySelector('[data-mcp-message]')._text;
+    await typeInto(page.container.querySelector('[data-mcp-field="name"]'), 'Archive (edited)');
+    const testing = page.container.querySelector('[data-mcp-test]').fire('click');
+    try {
+        await settle();
+        assert.equal(message(), 'Testing the connection...');
+        saveElsewhere(page, [MOVED]);
+        applyMcpSettings(page.server.document());
+        assert.match(message(), HELD);
+    } finally { gate.resolve(); await testing; await settle(); }
+    assert.match(message(), HELD);
+    await page.container.querySelector('[data-editor-discard]').fire('click');
+    await settle();
+    assert.equal(message(), 'Current settings loaded.');
+});
+
+test('returning to the same mounted page retires both progress and late answers, including Test', async (t) => {
+    const page = await openArchive(t);
+    const slot = page.container.querySelector('[data-mcp-sign-in]');
+    const responseGate = deferred(), sent = [];
+    for (const step of ['sign-in', 'refresh', 'test']) page.routes.set(`/api/mcp/${step}`, async () => {
+        sent.push(step);
+        await responseGate.promise;
+        return response(step === 'test' ? { ok: true, tool_count: 1 } : { ok: false, reason: 'no_self_registration', error: 'Previous visit' });
+    });
+    const first = pressStep(slot, 'begin');
+    const second = page.container.querySelector('[data-mcp-refresh]').fire('click');
+    const third = page.container.querySelector('[data-mcp-test]').fire('click');
+    const lines = () => ['[data-mcp-sign-in-result="begin"]', '[data-mcp-refresh-result]', '[data-mcp-message]'].map(selector => page.container.querySelector(selector)._text || '');
+    try {
+        await settle();
+        assert.deepEqual(sent, ['sign-in', 'refresh', 'test']);
+        assert.ok(lines().every(Boolean));
+        page.window.dispatchEvent(new CustomEvent('ouro:settings-page-shown', { detail: { path: 'tools/archive' } }));
+        await settle();
+        assert.deepEqual(lines(), ['', '', '']);
+    } finally { responseGate.resolve(); await Promise.all([first, second, third]); await settle(); }
+    assert.deepEqual(lines(), ['', '', '']);
+    assert.equal(page.container.querySelector('.mcp-sign-in-details').hasAttribute('open'), false);
+});
+
+for (const statusFirst of [false, true]) {
+    test(`a held form whose ID now names another saved server shows none of its status, tools or sign-in until Discard (${statusFirst ? 'status' : 'settings'} read first)`, async (t) => {
+        const page = await openArchive(t);
+        const field = (name) => page.container.querySelector(`[data-mcp-field="${name}"]`);
+        const state = () => page.container.querySelector('[data-mcp-state]');
+        await typeInto(field('name'), 'Archive (edited)');
+        // Another window saves a local program under this ID; the status of that list has its tools and their weight.
+        page.server.values.MCP_SERVERS = [{ id: 'archive', name: 'Shelf', enabled: true, transport: 'stdio', command: 'fixture-shelf' }];
+        page.server.tokens.MCP_SERVERS = 1;
+        page.routes.set('/api/mcp/status', () => response({ enabled: true, sdk_available: true, server_list_token: 'MCP_SERVERS@1',
+            weights: { map_tokens: 40, schema_tokens_from_task_start: 0 }, servers: [{ id: 'archive', enabled: true, transport: 'stdio', tool_count: 1,
+                listed_at: '2026-12-20T09:00:00Z', schema_tokens: 900, map_tokens: 40, tools: [{ name: 'shelf_search', description: 'Searches the shelf.' }] }] }));
+        try {
+            if (!statusFirst) applyMcpSettings(page.server.document());
+            await refreshStatus();  // a status of the newer list reads that list first itself
+            assert.equal(field('name').value, 'Archive (edited)', 'the typed form stays');
+            assert.equal(settingsPageFor('tools/archive').title('tools/archive'), 'Archive (edited)', 'the page is titled by the retained form');
+            assert.deepEqual([state().textContent, state().dataset.tone], ['Unsaved changes · not on the saved list', 'warn']);
+            assert.match(page.container.querySelector('[data-editor-result]').textContent, HELD);
+            assert.deepEqual([page.container.querySelector('[data-mcp-facts]').innerHTML, page.container.querySelector('.mcp-tools-disclosure'),
+                page.container.querySelector('[data-mcp-weight]').hidden, page.container.querySelector('[data-mcp-sign-in]').hidden], ['', null, true, true]);
+            assert.ok(!page.container.textContent.includes('shelf_search'));
+            assert.equal(page.container.querySelector('[data-mcp-refresh]').disabled, true);
+            assert.equal(page.handle.unsaved(), true);
+        } finally {
+            await page.container.querySelector('[data-editor-discard]').fire('click');
+            await settle();
+        }
+        assert.equal(field('command').getAttribute('value'), 'fixture-shelf');
+        assert.match(state().textContent, /^1 tool · listed/);
+        assert.ok(page.container.querySelector('.mcp-tools-disclosure'));
+    });
+}
+
+test('a previously unique server now has two claimants: neither gets the held draft, which survives their repair', async (t) => {
+    const original = { ...NOTES, id: 'archive' };
+    const page = await openArchive(t);
+    await typeInto(page.container.querySelector('[data-mcp-field="name"]'), 'My revised archive');
+    applyMcpSettings({ MCP_SERVERS: [original, { ...original, enabled: false }] });
+    assert.equal(page.container.querySelector('[data-mcp-card]'), null);
+    assert.equal(page.container.querySelectorAll('[data-mcp-twin]').length, 2);
+    assert.deepEqual(collectMcpSettings().MCP_SERVERS.map(row => [row.name, row.enabled]), [['Notes', true], ['Notes', false]]);
+    applyMcpSettings({ MCP_SERVERS: [original] });
+    assert.equal(page.container.querySelector('[data-mcp-field="name"]').getAttribute('value'), 'My revised archive');
+    assert.ok(page.handle.unsaved());
+    await page.container.querySelector('[data-editor-discard]').fire('click');
+    await settle();
+});
+
+test('a pasted return consumes only its own address; a second finish waits for the first status', async (t) => {
+    const page = await openArchive(t);
+    const reply = deferred(), status = deferred(), sent = [];
+    page.routes.set('/api/mcp/sign-in', async (_url, init) => { sent.push(JSON.parse(init.body)); await reply.promise; return response({ ok: true }); });
+    page.routes.set('/api/mcp/status', async () => { await status.promise; return statusOfArchive({ sign_in: { state: 'signed_in' } })(); });
+    const slot = () => page.container.querySelector('[data-mcp-sign-in]');
+    const address = () => slot().querySelector('[data-mcp-sign-in-returned]');
+    const finish = () => slot().fire('click', { target: action(slot(), 'complete') });
+    address().value = 'https://app.example.test/return?code=first';
+    const first = finish();
+    await settle();
+    const second = address().value = 'https://app.example.test/return?code=second';
+    reply.resolve();
+    await settle();
+    assert.equal(address().value, second);
+    const other = finish();
+    await settle();
+    status.resolve();
+    await Promise.all([first, other]);
+    await settle();
+    assert.equal(sent.length, 1);
+    assert.equal(address().value, second);
+});
+
+test('Refresh calls a list confirmed only when it finished, was published and counted; any other answer says what did not happen', async (t) => {
+    const page = await openArchive(t);
+    const sent = [];
+    const answers = [];
+    page.routes.set('/api/mcp/refresh', async (_url, init) => { sent.push(JSON.parse(init.body)); return response(...answers.shift()); });
+    const listed = () => page.container.querySelector('[data-mcp-refresh-result]');  // in the head of the tools it lists
+    const refresh = async (data, status = 200) => {
+        answers.push([data, status]);
+        await page.container.querySelector('[data-mcp-refresh]').fire('click');
+        await settle();
+        return [listed()._text, listed().dataset.tone, listed().querySelector('.ui-result-details')?.textContent || ''];
+    };
+    const listing = { server_id: 'archive', ok: true, complete: true, published: true, listed_at: '2026-12-20T10:00:00Z' };
+    assert.deepEqual(await refresh({ ...listing, tool_count: 0 }), ['Listed again. 0 tools discovered. No tool was called.', 'ok', '']);
+    assert.deepEqual(sent, [{ server_id: 'archive', if_unchanged: { MCP_SERVERS: 'MCP_SERVERS@0' } }]);
+    assert.ok(listed().closest('.settings-card-head').querySelector('[data-mcp-refresh]'), 'beside Refresh');
+    assert.equal(page.container.querySelector('[data-mcp-message]')._text || '', '', 'the line beside Save stays for Save and Test');
+    assert.deepEqual(await refresh(listing), ['The tool list was not confirmed.', 'warn', ''], 'no count is unknown, never zero');
+    assert.deepEqual(await refresh({ server_id: 'archive', ok: true }), ['The tool list was not confirmed.', 'warn', ''], 'an older host');
+    assert.deepEqual(await refresh({ server_id: 'archive', ok: false, complete: false, published: true, retained_previous: true, tool_count: 3,
+        listed_at: '2026-12-19T10:00:00Z', code: 'MCP_REFRESH_ERROR', error: 'HTTP 401 from mcp.example.test' }),
+    ['Listing failed. The previous tool list was kept.', 'danger', 'HTTP 401 from mcp.example.test']);
+    assert.deepEqual(await refresh({ server_id: 'archive', ok: false, code: 'MCP_REFRESH_STALE', error: 'settings changed' }),
+        ['The connection or its access changed while it was listing, so that list was set aside. Check the current settings.', 'warn', 'settings changed']);
+    // Asked for a sign-in or a wider grant before it listed: the step is the sign-in its page offers now, never Refresh again.
+    assert.deepEqual(await refresh({ server_id: 'archive', ok: false, code: 'MCP_AUTH_REQUIRED', retained_previous: true, tool_count: 3,
+        error: 'HTTP 403 insufficient_scope' }),
+    ['The server asked for a sign-in or more access before listing its tools. Press Sign in again above.', 'warn', 'HTTP 403 insufficient_scope']);
+    assert.deepEqual(await refresh({ ...listing, tool_count: 2, published: false, publication_error: 'disk full' }),
+        ['Listed, but the catalog was not published.', 'warn', 'disk full']);
+    // Part of the list arrived and its catalog was not published: both are said, both raw texts under Details.
+    assert.deepEqual(await refresh({ server_id: 'archive', ok: true, complete: false, published: false, tool_count: 1, error: 'stream closed',
+        publication_error: 'disk full' }), ['Only part of its tool list arrived. The catalog was not published.', 'warn', 'stream closed\ndisk full']);
+    assert.deepEqual(await refresh({ error: 'internal error' }, 500), ['Refresh failed.', 'danger', 'internal error']);
+
+    // Every server at once: one that did not confirm its list is counted, its page says why.
+    const list = new NodeStub();
+    const handle = settingsPageFor('tools').mount(list, { path: 'tools', ctx: page.ctx });
+    t.after(() => handle.unmount());
+    await settle();
+    const all = list.querySelector('[data-tools-action="tools:refresh"]');
+    const result = all.closest('[data-setting-row]').querySelector('[data-setting-result]');
+    page.routes.set('/api/mcp/refresh', async () => response({ refreshed: { archive: { ...listing, tool_count: 3 }, files: { ok: false, error: 'exit 1' } } }));
+    await list.fire('click', { target: all });
+    await settle();
+    assert.deepEqual([result._text, result.dataset.tone], ['One server did not confirm a tool list. Check its settings.', 'warn']);
+    page.routes.set('/api/mcp/refresh', async () => response({ ok: true }));
+    await list.fire('click', { target: all });
+    await settle();
+    assert.deepEqual([result._text, result.dataset.tone], ['The tool lists were not confirmed.', 'warn']);
+    page.routes.set('/api/mcp/refresh', async () => response({ refreshed: { archive: { ...listing, tool_count: 3 } } }));
+    await list.fire('click', { target: all });
+    await settle();
+    assert.deepEqual([result._text, result.dataset.tone], ['Listed again. No tool was called.', 'ok']);
+});
+
+// A server that does not work (mcp_recovery.js mcpMove) leads its page and its line of the list with the cause and the one button.
+const DOWN = 'ExceptionGroup: unhandled errors in a TaskGroup (1 sub-exception) [ConnectError: All connection attempts failed]';
+const stoppedRow = { listed_at: LISTED_AT, last_error: DOWN, latest_attempt: { ok: false, at: '2026-12-20T12:00:00Z', error: DOWN, partial: false },
+    latest_call: { ok: false, code: 'MCP_TIMEOUT', at: '2026-12-20T12:00:00Z', since: '2026-12-20T12:00:00Z' } };
+const healthyRow = { tool_count: 4, listed_at: LISTED_AT, latest_attempt: { ok: true, at: LISTED_AT, error: '', partial: false } };
+
+test('a server that stopped leads its page with the cause and Reconnect: one question, then why it did not help with the button kept, and "Answers again" only for a list the server gave', async (t) => {
+    const path = 'tools/archive', sent = [], gates = [];
+    const page = await open(t, path, { values: { MCP_SERVERS: [ARCHIVE] }, status: statusOfArchive(stoppedRow) });
+    page.routes.set('/api/mcp/refresh', (_url, init) => { sent.push(JSON.parse(init.body)); const gate = deferred(); gates.push(gate); return gate.promise; });
+    const lead = page.container.querySelector('[data-mcp-lead]');
+    const [state, button, retry] = ['[data-mcp-state]', '[data-mcp-lead-act]', '[data-mcp-status-retry]'].map((part) => lead.querySelector(part));
+    const says = () => [state.textContent, state.dataset.tone, button.hidden ? '' : button.textContent, retry.hidden ? '' : retry.textContent];
+    const press = async () => { await button.fire('click', { target: button }); await settle(); };
+    const answer = async (body, status = 200) => { gates.at(-1).resolve(response(body, status)); await settle(); };
+    assert.deepEqual(says(), ['Stopped · no answer in time', 'warn', 'Reconnect', '']);
+    assert.deepEqual(sent, [], 'showing the page asks nothing');
+
+    button.focus();
+    await press();
+    await press();
+    assert.deepEqual(sent, [{ server_id: 'archive', if_unchanged: { MCP_SERVERS: 'MCP_SERVERS@0' } }], 'one question, for the list shown here');
+    assert.deepEqual([says(), button.getAttribute('aria-disabled'), page.document.activeElement === button, state.getAttribute('role')],
+        [['Stopped · asking again...', 'warn', 'Reconnect', ''], 'true', true, 'status'], 'held without losing the focus');
+    await answer({ server_id: 'archive', ok: false, published: true, retained_previous: true, tool_count: 3, error: DOWN });
+    assert.deepEqual([says(), button.getAttribute('aria-disabled')], [['Stopped · its tools still could not be listed', 'warn', 'Reconnect', ''], null]);
+    assert.equal(lead.querySelector('.ui-result-details').textContent, DOWN, 'the server\'s raw words behind Details');
+    assert.equal(page.container.querySelector('[data-mcp-refresh-result]')._text || '', '', 'Refresh was not pressed');
+
+    for (const [body, status, words] of [[{ server_id: 'archive', ok: false, not_started: true, error: 'MCP listing NOT STARTED: paused' }, 200, 'Listing did not start.'],
+        [{ ok: false, code: 'MCP_SETTINGS_CHANGED', error: 'changed' }, 409, 'Nothing was done: the server list changed elsewhere. Check the current settings, then try again.']]) {
+        const reads = page.server.reads;
+        await press();
+        await answer(body, status);
+        assert.deepEqual(says(), [`Stopped · ${words}`, 'warn', 'Reconnect', '']);
+        assert.equal(page.server.reads > reads, status === 409, 'a refused question reads the saved list again');
+    }
+
+    // While nothing can be read the way out is Retry, never both.
+    page.routes.set('/api/mcp/status', () => response({ error: 'unavailable' }, 503));
+    await refreshStatus();
+    assert.deepEqual(says(), ['MCP status unavailable', 'warn', '', 'Retry']);
+    page.routes.set('/api/mcp/status', statusOfArchive(stoppedRow));
+    await refreshStatus();
+
+    await press();
+    page.routes.set('/api/mcp/status', statusOfArchive(healthyRow));
+    await answer({ server_id: 'archive', ok: true, complete: true, published: true, tool_count: 4, listed_at: LISTED_AT });
+    assert.deepEqual([says(), lead.querySelector('.ui-result-details')], [['Answers again · 4 tools', 'ok', '', ''], null]);
+    // A call that fails after it is the newer fact; the next visit is told only what stands then.
+    page.routes.set('/api/mcp/status', statusOfArchive({ ...healthyRow, latest_call: { ok: false, code: 'MCP_ERROR', at: '2026-12-20T13:00:00Z' } }));
+    await refreshStatus();
+    assert.deepEqual(says(), ['Stopped · the server could not be reached or refused the call', 'warn', 'Reconnect', '']);
+    page.routes.set('/api/mcp/status', statusOfArchive(healthyRow));
+    page.window.dispatchEvent(new CustomEvent('ouro:settings-page-shown', { detail: { path } }));
+    await settle();
+    assert.match(says()[0], /^4 tools · listed/);
+    assert.deepEqual([says()[2], sent.length, page.server.posts], ['', 4, []]);
+});
+
+test('the words of a Reconnect end with what follows on its page: a Refresh, a Sign out, an edited address, which leaves no Reconnect until it is saved', async (t) => {
+    const path = 'tools/archive', signed = { state: 'signed_in', since: LISTED_AT }, sent = [];
+    const page = await open(t, path, { values: { MCP_SERVERS: [ARCHIVE] }, status: statusOfArchive({ ...stoppedRow, sign_in: signed }) });
+    const find = (selector) => page.container.querySelector(selector), says = () => find('[data-mcp-state]').textContent;
+    const press = async (node) => { await node.fire('click', { target: node }); await settle(); };
+    const answers = (row, answer) => {
+        page.routes.set('/api/mcp/status', statusOfArchive(row));
+        page.routes.set('/api/mcp/refresh', async (_url, init) => { sent.push(JSON.parse(init.body)); return response({ server_id: 'archive', ok: true, complete: true, published: true, ...answer }); });
+    };
+    answers({ ...healthyRow, sign_in: signed }, { tool_count: 4 });
+    await press(find('[data-mcp-lead-act]'));
+    assert.equal(says(), 'Answers again · 4 tools');
+    const NEWER = '2026-12-20T14:00:00Z', eight = { tool_count: 8, listed_at: NEWER, latest_attempt: { ok: true, at: NEWER, error: '', partial: false } };
+    answers({ ...eight, sign_in: signed }, { tool_count: 8 });
+    await press(find('[data-mcp-refresh]'));
+    assert.match(says(), /^8 tools · listed/, 'one count, not two');
+
+    page.routes.set('/api/mcp/status', statusOfArchive({ ...stoppedRow, sign_in: signed }));
+    await refreshStatus();
+    answers({ ...healthyRow, sign_in: signed }, { tool_count: 4 });
+    await press(find('[data-mcp-lead-act]'));
+    assert.equal(says(), 'Answers again · 4 tools');
+    page.routes.set('/api/mcp/status', statusOfArchive({ ...healthyRow, sign_in: { state: 'sign_in_required', reason: 'signed_out' } }));
+    await refreshStatus();
+    assert.match(says(), /^4 tools · listed/, 'signed out: its ordinary state');
+
+    // The usual cure of a stopped server is another address: until it is saved, a press would ask the old one.
+    page.routes.set('/api/mcp/status', statusOfArchive({ ...stoppedRow, sign_in: signed }));
+    await refreshStatus();
+    const button = find('[data-mcp-lead-act]'), asked = sent.length;
+    assert.deepEqual([says(), button.hidden], ['Stopped · no answer in time', false]);
+    await typeInto(find('[data-mcp-field="url"]'), 'https://mcp.example.test/notes-moved');
+    assert.deepEqual([says(), button.hidden], ['Stopped · no answer in time · save your changes first', true]);
+    assert.equal(find('[data-mcp-sign-in-unsaved]').hidden, false);
+    await press(button);
+    assert.equal(sent.length, asked, 'nothing is asked');
+    await press(find('[data-editor-discard]'));
+    assert.deepEqual([says(), find('[data-mcp-lead-act]').hidden], ['Stopped · no answer in time', false]);
+});
+
+test('an answer to Reconnect says nothing of another server saved under that ID meanwhile, nor on the next visit of the page', async (t) => {
+    const path = 'tools/archive', page = await open(t, path, { values: { MCP_SERVERS: [ARCHIVE] }, status: statusOfArchive(stoppedRow) });
+    const listed = { server_id: 'archive', ok: true, complete: true, published: true, tool_count: 4 };
+    const words = () => page.container.querySelector('[data-mcp-state]').textContent;
+    const pressed = async (meanwhile) => {
+        const gate = deferred();
+        page.routes.set('/api/mcp/refresh', () => gate.promise);
+        const button = page.container.querySelector('[data-mcp-mend]');
+        await button.fire('click', { target: button });
+        await settle();
+        assert.equal(words(), 'Stopped · asking again...');
+        await meanwhile();
+        page.routes.set('/api/mcp/status', statusOfArchive(healthyRow));
+        gate.resolve(response(listed));
+        await settle();
+    };
+    await pressed(async () => { saveElsewhere(page, [MOVED]); applyMcpSettings(page.server.document()); });
+    assert.match(words(), /^4 tools · listed/, 'its own state, and no word of an answer it did not give');
+    page.routes.set('/api/mcp/status', statusOfArchive(stoppedRow));
+    await refreshStatus();
+    await pressed(async () => { page.window.dispatchEvent(new CustomEvent('ouro:settings-page-shown', { detail: { path } })); await settle(); });
+    assert.match(words(), /^4 tools · listed/, 'the visit that asked is over');
+});
+
+test('on the list a stopped server says its cause on its own line with the button beside its switch; the press asks there and opens no page, and a correction has no button', async (t) => {
+    const status = (row) => () => response({ enabled: true, sdk_available: true, servers: [{ id: 'archive', enabled: true, transport: 'streamable_http', tool_count: 3, ...row },
+        { id: 'shelf', enabled: true, tool_count: 0, last_error: 'MCP_CONFIG_ERROR: unsupported transport', code: 'MCP_CONFIG_ERROR', sign_in_supported: false }] });
+    const page = await open(t, 'tools', { values: { MCP_SERVERS: [ARCHIVE, SHELF] }, status: status(stoppedRow) });
+    const sent = [], gate = deferred();
+    page.routes.set('/api/mcp/refresh', async (_url, init) => { sent.push(JSON.parse(init.body).server_id); return gate.promise; });
+    const line = (id) => { const one = head(page.container, id), button = one.querySelector('[data-entry-mend]');
+        return [one.querySelector('[data-mcp-state]').textContent, button?.textContent || '', button?.getAttribute('aria-disabled') ?? null]; };
+    assert.deepEqual(line('archive'), ['Stopped · no answer in time', 'Reconnect', null]);
+    assert.deepEqual(line('shelf'), ['Stopped · its saved settings could not be loaded', '', null], 'its page says how it is corrected');
+    await page.press(head(page.container, 'archive').querySelector('[data-entry-mend]'));
+    await page.press(head(page.container, 'archive').querySelector('[data-entry-mend]'));
+    assert.deepEqual([line('archive'), sent, page.opened], [['Stopped · asking again...', 'Reconnect', 'true'], ['archive'], []]);
+    page.routes.set('/api/mcp/status', status(healthyRow));
+    gate.resolve(response({ server_id: 'archive', ok: true, complete: true, published: true, tool_count: 4 }));
+    await settle();
+    assert.deepEqual(line('archive'), ['Answers again · 4 tools', '', null]);
+
+    // The page of what has to be corrected says the same cause and offers no Open: this is the place.
+    const own = new NodeStub();
+    const mounted = await settingsPageFor('tools/shelf').mount(own, { path: 'tools/shelf', row: '', ctx: page.ctx });
+    t.after(() => mounted.unmount());
+    await settle();
+    assert.deepEqual([own.querySelector('[data-mcp-state]').textContent, own.querySelector('[data-mcp-lead-act]').hidden], ['Stopped · its saved settings could not be loaded', true]);
+    assert.equal(own.querySelector('[data-mcp-fix]').textContent, 'Correct its saved settings here, Save, then press Test.', 'the step; the cause is said once');
+});
+
+test('the lead offers a sign-in only from reads made for this visit, and a press begins it there', async (t) => {
+    const page = await openArchive(t), status = deferred(), sent = [];
+    const act = page.container.querySelector('[data-mcp-lead-act]');
+    assert.deepEqual([act.textContent, act.hidden], ['Sign in again', false]);
+    const good = page.routes.get('/api/mcp/status');
+    page.routes.set('/api/mcp/status', async () => { await status.promise; return good(); });
+    page.window.dispatchEvent(new CustomEvent('ouro:settings-page-shown', { detail: { path: 'tools/archive' } }));
+    await settle();
+    assert.equal(act.hidden, true, 'while the page is checked anew no old sign-in is offered');
+    status.resolve();
+    await settle();
+    assert.equal(act.hidden, false);
+    page.routes.set('/api/mcp/sign-in', async (_url, init) => { sent.push(JSON.parse(init.body)); return response(NOT_SENT); });
+    await act.fire('click', { target: act });
+    await settle();
+    assert.deepEqual(sent, [{ action: 'begin', server_id: 'archive', if_unchanged: { MCP_SERVERS: 'MCP_SERVERS@0' } }]);
+    assert.equal(page.container.querySelector('[data-mcp-sign-in-result="begin"]')._text, NOT_SENT.error);
+    assert.equal(page.container.querySelectorAll('[data-mcp-sign-in-action="begin"]').length, 1, 'one button on the page');
+});
+
+test('a local program, a skill\'s server and a duplicated ID say how they are mended and checked, whether or not anything failed', async (t) => {
+    const page = await open(t, 'tools/files');
+    const show = async (row, envelope = {}) => {
+        page.routes.set('/api/mcp/status', () => response({ enabled: true, sdk_available: true, ...envelope,
+            servers: [{ id: 'files', enabled: true, tool_count: 0, transport: 'stdio', ...row }] }));
+        await refreshStatus();
+        return page.container.querySelector('[data-mcp-fix]')?.textContent || '';
+    };
+    const program = 'If its tools report a sign-in or access problem, check the program’s sign-in and command; arguments and environment '
+        + 'are under More. Save, then press Test.';
+    assert.equal(await show({ last_error: 'exit 1' }), program);
+    assert.equal(await show({ latest_call: { ok: false, code: 'MCP_TIMEOUT', at: '2026-12-20T10:00:00Z' } }), program);
+    // A tool that answered with an error is an answer, and says nothing of why: the same words stand beside a healthy status.
+    assert.equal(await show({ tool_count: 2, listed_at: '2026-12-20T09:00:00Z', latest_call: { ok: true, at: '2026-12-20T10:00:00Z' } }), program);
+    assert.equal(await show({}), program);
+    // Its skill sets it up; what the program needs outside Ouroboros is given there, and no Refresh is promised to mend it.
+    for (const row of [{ skill: 'local_files', skill_error: 'disabled' }, { skill: 'local_files', tool_count: 1, listed_at: '2026-12-20T09:00:00Z' }]) {
+        const hint = await show(row);
+        assert.match(hint, /^The skill local_files runs this server and is set up on its card in Extensions › Skills\. .*give it outside Ouroboros\. Then retry what failed\.$/);
+        assert.doesNotMatch(hint, /Refresh/);
+    }
+    assert.equal(await show({}, { sdk_available: false }),
+        'MCP servers cannot run here, so this server can’t be checked now. The MCP servers list says why.', 'no step that cannot run');
+    assert.match(await show({ code: 'MCP_ID_AMBIGUOUS', configured_count: 2 }),
+        /^2 configured servers use this ID, so none of them runs\. This page can’t tell their saved values apart, so none of them is changed here\./);
+    assert.deepEqual(page.server.posts, []);
+});
+
+test('a sign-in\'s or a Refresh\'s words: what its status offered goes with that status; what the step answered stays this visit, bare, through an unreadable status, new facts and a changed address, until the way back', async (t) => {
+    const path = 'tools/archive';
+    const page = await openArchive(t);
+    // A fixed status, so only what this test changes changes it: signed in, as a finished sign-in leaves it.
+    const row = { sign_in: { state: 'signed_in' }, listed_at: '2026-12-20T09:00:00Z' };
+    const expired = { ...row, sign_in: { state: 'sign_in_required', reason: 'expired' } };
+    page.routes.set('/api/mcp/status', statusOfArchive(row));
+    await refreshStatus();
+    page.routes.set('/api/mcp/sign-in', async () => response({ ok: true, listing: { ok: false, retained_previous: true, tool_count: 3, error: 'HTTP 502' } }));
+    page.routes.set('/api/mcp/refresh', async () => response({ server_id: 'archive', ok: false, retained_previous: true, tool_count: 3, error: 'HTTP 502' }));
+    const said = 'Signed in. Listing failed. The previous tool list was kept. Press Refresh to list its tools again.';
+    const bare = 'The sign-in finished. Listing failed. The previous tool list was kept.';  // no claim or step a read made
+    const kept = 'Listing failed. The previous tool list was kept.';
+    const text = (selector) => page.container.querySelector(selector)?._text || '';
+    const receipt = () => text('[data-mcp-sign-in-result="complete"]');
+    const listed = () => text('[data-mcp-refresh-result]');
+    const finish = async () => {
+        const slot = page.container.querySelector('[data-mcp-sign-in]');
+        slot.querySelector('[data-mcp-sign-in-returned]').value = 'https://ouroboros.example.test/mcp/return?state=fixture-state&code=fixture-code';
+        await slot.fire('click', { target: action(slot, 'complete') });
+        await settle();
+    };
+    const refresh = async () => { await page.container.querySelector('[data-mcp-refresh]').fire('click'); await settle(); };
+    const shown = async () => { page.window.dispatchEvent(new CustomEvent('ouro:settings-page-shown', { detail: { path } })); await settle(); };
+
+    await finish();
+    assert.equal(receipt(), said);
+    await refreshStatus();
+    assert.equal(receipt(), said, 'a read with the same facts keeps them');
+
+    // The status cannot be read: Retry is the step; of the words, what the step answered stays, in a slot still seen.
+    page.routes.set('/api/mcp/status', () => response({ error: 'unavailable' }, 503));
+    await refreshStatus();
+    assert.deepEqual([receipt(), page.container.querySelector('[data-mcp-status-retry]').hidden], [bare, false]);
+    assert.equal(page.container.querySelector('[data-mcp-sign-in]').hidden, false);
+
+    // New facts: the sign-in expired since; a newer listing.
+    page.routes.set('/api/mcp/status', statusOfArchive(row));
+    await refreshStatus();
+    assert.equal(receipt(), bare, 'a status read again says nothing of it');
+    await finish();
+    assert.equal(receipt(), said);
+    page.routes.set('/api/mcp/status', statusOfArchive(expired));
+    await refreshStatus();
+    assert.equal(receipt(), bare, 'never "Signed in." beside a fact that says it expired');
+    await refresh();
+    assert.equal(listed(), kept);
+    page.routes.set('/api/mcp/status', statusOfArchive({ ...expired, listed_at: '2026-12-20T11:00:00Z' }));
+    await refreshStatus();
+    assert.equal(listed(), kept, 'a newer listing takes back none of what this one answered');
+
+    // The way back: the owner leaves and returns; the old receipts go, what the form holds stays.
+    page.routes.set('/api/mcp/status', statusOfArchive(row));
+    await refreshStatus();
+    await finish();
+    await refresh();
+    assert.deepEqual([receipt(), listed()], [said, kept]);
+    page.container.querySelector('[data-mcp-sign-in-client-id]').value = 'fixture-own-app';
+    await shown();
+    assert.deepEqual([receipt(), listed()], ['', '']);
+    assert.equal(page.container.querySelector('[data-mcp-sign-in-client-id]').value, 'fixture-own-app');
+
+    // Its saved address changes elsewhere: the answer stays bare beside the sign-in of the server now shown; no receipt
+    // beside Finish sign-in, pasted return or client ID of the old address stays.
+    await finish();
+    assert.equal(receipt(), said);
+    applyMcpSettings({ MCP_SERVERS: [{ ...NOTES, id: 'archive', url: 'https://mcp.example.test/notes-moved' }] });
+    assert.deepEqual([receipt(), text('[data-mcp-sign-in-result="begin"]'), page.container.querySelector('[data-mcp-sign-in-client-id]')?.value || ''],
+        ['', `Earlier request: ${bare}`, '']);
+    assert.deepEqual(page.server.posts, []);
+});
+
+test('Sign in again for a provider that registers no apps opens Sign-in options in place: the return address and client ID go there, nothing typed is lost, nothing signs out, and a begun sign-in spends its pair', async (t) => {
+    const page = await openArchive(t);
+    page.routes.set('/api/mcp/status', statusOfArchive({ sign_in: { state: 'signed_in' }, listed_at: '2026-12-20T09:00:00Z' }));
+    await refreshStatus();
+    const sent = [];
+    const back = 'https://ouroboros.example.test/onboarding/static/provider-return.html';
+    const answers = [{ ok: false, reason: 'no_self_registration', redirect_uri: back, error: `the provider registers no apps itself: register one there for the return address ${back}, `
+        + 'then enter its client ID (and secret) under Sign in on this server’s card in Extensions → MCP servers' },
+    { ok: false, reason: 'not_sent', error: 'Sign-in stopped before anything changed at the provider.' }];
+    let gate = null;
+    page.routes.set('/api/mcp/sign-in', async (_url, init) => { sent.push(JSON.parse(init.body)); await gate?.promise; return response(answers.shift()); });
+    const slot = () => page.container.querySelector('[data-mcp-sign-in]');
+    const said = () => slot().querySelector('[data-mcp-sign-in-result="begin"]');  // beside Sign in again, above Sign-in options
+    const register = () => slot().querySelector('[data-mcp-sign-in-register]');
+    const details = () => slot().querySelector('.mcp-sign-in-details');
+    const field = (name) => slot().querySelector(`[data-mcp-sign-in-${name}]`);
+    const begin = async () => { await pressStep(slot(), 'begin'); await settle(); };
+    assert.deepEqual([details().hasAttribute('open'), action(slot(), 'begin').textContent, register().hidden], [false, 'Sign in again', true]);
+    await begin();
+    assert.deepEqual([said()._text, said().dataset.tone],
+        ['Register an app with this provider, then enter its client ID under Sign-in options and press Sign in again.', 'danger']);
+    assert.equal(details().hasAttribute('open'), true, 'Sign-in options open where the client ID goes');
+    assert.deepEqual([register().hidden, register().querySelector('code[data-i18n-skip]').textContent], [false, back], 'the address to register, beside the client ID');
+    details().removeAttribute('open');
+    await details().fire('toggle');
+    const reads = page.server.reads;
+    await shellOf(page).show();
+    assert.ok(page.server.reads > reads, 'show reads the settings again');
+    assert.deepEqual([details().hasAttribute('open'), register().hidden], [false, false], 'the passive read leaves Sign-in options closed');
+    field('client-id').value = 'fixture-own-app';
+    await begin();
+    assert.deepEqual(sent.map((body) => [body.action, body.client_id]), [['begin', undefined], ['begin', 'fixture-own-app']]);
+    assert.equal(field('client-id').value, 'fixture-own-app', 'a sign-in that was not sent keeps the typed client ID');
+    assert.equal(register().hidden, true, 'the address goes with the refusal that named it');
+    assert.equal(page.container.querySelector('[data-mcp-sign-in-fact]').textContent, 'Signed in', 'nothing signed out');
+
+    // A begun sign-in files the pair it was given: the spent pair leaves the form and its renewal sends none.
+    const revision = { MCP_SERVERS: 'MCP_SERVERS@0' };
+    field('client-secret').value = 'fixture-secret';
+    answers.push({ ok: true, url: 'https://provider.example.test/authorize?state=fixture-one' });
+    await begin();
+    assert.deepEqual(sent.at(-1), { action: 'begin', server_id: 'archive', if_unchanged: revision, client_id: 'fixture-own-app', client_secret: 'fixture-secret' });
+    assert.deepEqual([field('client-id').value, field('client-secret').value], ['', '']);
+    answers.push({ ok: true, url: 'https://provider.example.test/authorize?state=fixture-two' });
+    await begin();
+    assert.deepEqual(sent.at(-1), { action: 'begin', server_id: 'archive', if_unchanged: revision });
+    // Each part sent leaves the form, one typed while it was on its way stays: a client ID changed meanwhile never takes the
+    // secret sent with the one before it.
+    Object.assign(field('client-id'), { value: 'fixture-first-app' });
+    Object.assign(field('client-secret'), { value: 'fixture-first-secret' });
+    gate = deferred();
+    answers.push({ ok: true, url: 'https://provider.example.test/authorize?state=fixture-three' });
+    await begin();
+    field('client-id').value = 'fixture-second-app';
+    gate.resolve();
+    await settle();
+    assert.deepEqual([sent.at(-1).client_id, sent.at(-1).client_secret], ['fixture-first-app', 'fixture-first-secret']);
+    assert.deepEqual([field('client-id').value, field('client-secret').value], ['fixture-second-app', '']);
+    gate = null;
+    answers.push({ ok: true, url: 'https://provider.example.test/authorize?state=fixture-four' });
+    await begin();
+    assert.deepEqual([sent.at(-1).client_id, sent.at(-1).client_secret], ['fixture-second-app', '']);
+});
+
+test('a step on a saved server names the list revision it was drawn from; a list changed elsewhere refuses it, and the page reads it again and repeats nothing', async (t) => {
+    // A kept header value, so Test names the saved server too.
+    const keyed = { ...NOTES, id: 'archive', headers: { 'X-Api-Key': '***set***' } };
+    const page = await open(t, 'tools/archive', { values: { MCP_SERVERS: [keyed] },
+        status: statusOfArchive({ sign_in: { state: 'sign_in_required', reason: 'expired' }, listed_at: '2026-12-20T09:00:00Z' }) });
+    const sent = [];
+    for (const url of ['/api/mcp/refresh', '/api/mcp/sign-in', '/api/mcp/test']) {
+        page.routes.set(url, async (_url, init) => { sent.push([url, JSON.parse(init.body)]);
+            return response({ ok: false, code: 'MCP_SETTINGS_CHANGED', error: 'MCP_SERVERS changed' }, 409); });
+    }
+    const text = (selector) => page.container.querySelector(selector)?._text || '';
+    const reads = page.server.reads;
+    await page.container.querySelector('[data-mcp-refresh]').fire('click');
+    await settle();
+    const slot = page.container.querySelector('[data-mcp-sign-in]');
+    await pressStep(slot, 'begin');
+    await settle();
+    await page.container.querySelector('[data-mcp-test]').fire('click');
+    await settle();
+    const revision = { MCP_SERVERS: 'MCP_SERVERS@0' };
+    assert.deepEqual(sent.map(([url, body]) => [url, body.if_unchanged]),
+        [['/api/mcp/refresh', revision], ['/api/mcp/sign-in', revision], ['/api/mcp/test', revision]], 'each sent once, none again by itself');
+    assert.equal(sent[2][1].server_id, 'archive');
+    for (const place of ['[data-mcp-refresh-result]', '[data-mcp-sign-in-result="begin"]', '[data-mcp-message]']) {
+        assert.match(text(place), /^Nothing was done: the server list changed elsewhere\. Check the current settings, then try again\.$/, place);
+    }
+    assert.ok(page.server.reads >= reads + 3, 'each refusal reads the saved list again');
+    // A read whose answer names no revision: none is sent.
+    applyMcpSettings({ MCP_SERVERS: [keyed] });
+    page.routes.set('/api/mcp/refresh', async (_url, init) => { sent.push(['/api/mcp/refresh', JSON.parse(init.body)]); return response({ server_id: 'archive', ok: true }); });
+    await page.container.querySelector('[data-mcp-refresh]').fire('click');
+    await settle();
+    assert.deepEqual(sent.at(-1), ['/api/mcp/refresh', { server_id: 'archive' }]);
+    assert.deepEqual(page.server.posts, []);
+});
+
+test('Test names the saved server its form shows, unchanged or with hidden values, by the list its fields came from; an edit without hidden values tests itself', async (t) => {
+    const page = await openArchive(t);
+    const tests = [];
+    let answer = () => response({ ok: true, tool_count: 1 });
+    page.routes.set('/api/mcp/test', async (_url, init) => { tests.push(JSON.parse(init.body)); return answer(); });
+    const press = async () => { await page.container.querySelector('[data-mcp-test]').fire('click'); await settle(); return tests.at(-1); };
+    const revision = (n) => ({ MCP_SERVERS: `MCP_SERVERS@${n}` });
+    // The saved entry as shown is tested as saved, by its ID and list revision alone: nothing typed rides with it.
+    assert.deepEqual(await press(), { server_id: 'archive', if_unchanged: revision(0) });
+    const reads = page.server.reads;
+    answer = () => response({ ok: false, code: 'MCP_REFRESH_STALE', error: 'Fixture changed' });
+    await press();
+    assert.deepEqual([tests.length, page.container.querySelector('[data-mcp-message]')._text],
+        [2, 'The connection or its access changed during this step. Check the current settings before trying again.']);
+    assert.ok(page.server.reads > reads);
+    answer = () => response({ ok: true, tool_count: 1 });
+    await typeInto(page.container.querySelector('[data-mcp-field="name"]'), 'Archive (edited)');
+    const edited = await press();
+    assert.deepEqual([Object.keys(edited), edited.server.name], [['server'], 'Archive (edited)']);
+    await page.container.querySelector('[data-editor-discard]').fire('click');
+    await settle();
+    // Its saved header value is hidden here: an edit keeps the list revision of the fields it began from, while newer reads land.
+    page.server.values.MCP_SERVERS = [{ ...NOTES, id: 'archive', headers: { 'X-Api-Key': '***set***' } }];
+    page.server.tokens.MCP_SERVERS = 1;
+    applyMcpSettings(page.server.document());
+    await typeInto(page.container.querySelector('[data-mcp-field="name"]'), 'Archive (edited)');
+    page.server.tokens.MCP_SERVERS = 2;
+    applyMcpSettings(page.server.document());
+    answer = () => response({ ok: false, code: 'MCP_SETTINGS_CHANGED', error: 'MCP_SERVERS changed' }, 409);
+    const kept = await press();
+    assert.deepEqual([Object.keys(kept), kept.server_id, kept.if_unchanged, kept.server.name],
+        [['server_id', 'server', 'if_unchanged'], 'archive', revision(1), 'Archive (edited)']);
+    const message = page.container.querySelector('[data-mcp-message]');
+    assert.deepEqual([message._text, message.dataset.tone], ['Not tested: the server list changed. If you used a switch, wait for it to finish and press Test again. '
+        + 'If the conflict persists, re-enter the hidden values or discard your edits to load the saved settings.', 'warn']);
+    assert.equal(page.handle.unsaved(), true, 'the edit stays');
+    await page.container.querySelector('[data-editor-discard]').fire('click');
+    await settle();
+    // A list read that named no revision: the saved entry is named alone.
+    applyMcpSettings({ MCP_SERVERS: [{ ...NOTES, id: 'archive', headers: { 'X-Api-Key': '***set***' } }] });
+    answer = () => response({ ok: true, tool_count: 1 });
+    assert.deepEqual(await press(), { server_id: 'archive' });
+    assert.deepEqual(page.server.posts, []);
+});
+
+test('saved servers that share one ID: none is chosen, their page tells them apart and names the one place to correct them all', async (t) => {
+    const twins = [{ ...NOTES, id: 'notes', name: 'Notes A', url: 'https://a.example.test/mcp', headers: { 'X-Api-Key': '***set***' } },
+        { ...NOTES, id: 'Notes', name: 'Notes B', url: 'https://b.example.test/mcp', enabled: false }];
+    const archive = { ...NOTES, id: 'archive', name: 'Archive' };
+    const page = await open(t, 'tools/notes', { values: { MCP_SERVERS: [twins[0], archive, twins[1]] },
+        status: () => response({ enabled: true, sdk_available: true, servers: [
+            { id: 'notes', enabled: true, tool_count: 0, configured_count: 2, code: 'MCP_ID_AMBIGUOUS', last_error: 'Duplicate MCP server ID: notes' },
+            { id: 'archive', enabled: true, tool_count: 3, listed_at: '2026-12-20T09:00:00Z', transport: 'streamable_http' }] }) });
+    const panel = page.container.querySelector('[data-mcp-twins]');
+    assert.ok(panel, 'the page of a shared ID');
+    assert.equal(page.container.querySelector('[data-mcp-card]'), null, 'no form takes the first of them');
+    const rows = panel.querySelectorAll('[data-mcp-twin]');
+    assert.deepEqual(rows.map((one) => one.dataset.mcpTwin), ['0', '2']);
+    // The stub groups text ahead of child spans. The browser test checks the order as read on screen.
+    const identifiers = row => row.querySelectorAll('[data-i18n-skip]').map(span => span.textContent.replaceAll('&quot;', '"'));
+    assert.deepEqual(identifiers(rows[0]), ['id "notes"', 'a.example.test/mcp']);
+    assert.deepEqual(identifiers(rows[1]), ['id "Notes"', 'b.example.test/mcp']);
+    assert.match(rows[0].textContent, /Notes A.*Entry 1 of the saved list.*HTTP.* · on · a saved key is hidden here/s);
+    assert.match(rows[1].textContent, /Notes B.*Entry 3 of the saved list.* · off/s);
+    assert.ok(!rows[1].textContent.includes('hidden'), 'each mark belongs to its own entry');
+    assert.match(panel.textContent, /2 saved servers use the ID notes, so none of them runs\./);
+    assert.match(panel.textContent.replaceAll('&quot;', '"'), /give each of these entries its own "id" in MCP_SERVERS of settings\.json/);
+    assert.deepEqual([panel.querySelectorAll('button').length, panel.querySelectorAll('input').length], [0, 0], 'nothing here writes, merges or reveals');
+    await page.press(page.container.querySelector('[data-mcp-to-list]'));
+    assert.equal(page.opened.at(-1), 'tools');
+
+    const list = new NodeStub();
+    const handle = settingsPageFor('tools').mount(list, { path: 'tools', ctx: page.ctx });
+    t.after(() => handle.unmount());
+    await settle();
+    const heads = list.querySelectorAll('[data-entry-id]');
+    assert.deepEqual(heads.map((one) => one.dataset.entryId), ['notes', 'archive', 'notes']);
+    for (const twin of [heads[0], heads[2]]) {
+        assert.equal(twin.querySelector('[data-entry-switch]'), null, 'no switch for an entry that cannot run');
+        assert.equal(twin.querySelector('[data-mcp-state]').textContent, 'Duplicate server ID · not used');
+        assert.equal(twin.querySelector('[data-entry-server-id]').textContent, 'notes');
+    }
+    assert.ok(heads[1].querySelector('[data-entry-switch]'));
+    assert.equal(heads[1].querySelector('[data-entry-server-id]').textContent, 'archive');
+    await list.fire('click', { target: heads[2].querySelector('[data-entry-open]') });
+    assert.equal(page.opened.at(-1), 'tools/notes');
+
+    const own = new NodeStub();
+    const mounted = await settingsPageFor('tools/archive').mount(own, { path: 'tools/archive', row: '', ctx: page.ctx });
+    t.after(() => mounted.unmount());
+    await settle();
+    assert.equal(own.querySelector('[data-mcp-card]').dataset.entryId, 'archive', 'a unique ID keeps its own form');
+    assert.deepEqual(page.server.posts, []);
+    assert.ok(!page.calls.some((url) => /sign-in|refresh|\/test|reveal/.test(url)), 'nothing started or revealed');
+});
+
+// Web search sources installed skills offer (`plugin:<slug>`): the settings read lists them (`websearch_sources`), the
+// same routes preview them (`extension_source`) and the same writer saves them, with a confirmation token.
+const SOURCE_KEY = 'OUROBOROS_WEBSEARCH_BACKEND', MODEL_KEY = 'OUROBOROS_WEBSEARCH_MODEL';
+const GIGA = { id: 'plugin:giga', title: 'GigaSearch', recipient: 'https://search.example.com (path hidden)', status: 'ready', reason: '' };
+const OLD = { id: 'plugin:old', title: 'Old search', recipient: '', status: 'unavailable', reason: 'Turn its skill on in Skills.' };
+const TWIN = { ...GIGA, id: 'plugin:Finder-East' };  // same title and visible recipient, different skill
+const previewUrl = (backend = '') => `/api/settings?websearch_preview=1${backend ? `&backend=${encodeURIComponent(backend)}` : ''}`;
+// The server's preview of one skill source, saved (no `backend`) or drafted; a test changes `found` as the server would.
+const skillRoutes = (found, urls = [previewUrl(), previewUrl(found.id)]) => urls.map((url) => [url,
+    async () => response({ legs: [], unavailable: [], extension_source: { ...found } })]);
+const searchParts = (page) => Object.fromEntries(Object.entries({ source: '#s-websearch-source', model: '#s-websearch-model',
+    key: '#s-websearch-key', unused: '[data-websearch-model-unused]', preview: '[data-websearch-preview]',
+    save: '[data-editor-save]', discard: '[data-editor-discard]', result: '[data-editor-result]' })
+    .map(([name, selector]) => [name, page.container.querySelector(selector)]));
+const chooseSource = async (page, value) => {
+    const { source } = searchParts(page);
+    source.value = value;
+    await source.fire('change', { target: source });
+    await settle();
+};
+
+test('Web search lists skills\' sources after the built-in ones; choosing one asks with its destination, saves the source with the confirmation and keeps the saved model', async (t) => {
+    orderedText(t);
+    const found = { ...GIGA, status: 'needs_confirmation', confirmation_token: 'token-1' };
+    const page = await open(t, 'models/role/websearch', { values: { [SOURCE_KEY]: 'openai', [MODEL_KEY]: 'gpt-search',
+        websearch_sources: [GIGA, OLD] } });
+    for (const [url, route] of skillRoutes(found, [previewUrl(GIGA.id)])) page.routes.set(url, route);
+    const { source, model, unused, preview, save, result } = searchParts(page);
+    assert.deepEqual(source.querySelectorAll('option').map((option) => [option.getAttribute('value'), option.textContent]).slice(-3),
+        [['deepseek', 'DeepSeek'], [GIGA.id, 'GigaSearch'], [OLD.id, 'Old search (not available)']]);
+    assert.equal(source.querySelector('optgroup').getAttribute('label'), 'From skills');
+    assert.deepEqual([source.value, model.hidden, unused.hidden], ['openai', false, true]);
+
+    await chooseSource(page, GIGA.id);
+    assert.deepEqual([model.hidden, unused.hidden, unused.textContent], [true, false, 'This source takes no model. Your saved model is kept.']);
+    assert.equal(preview.textContent, `Save asks you to confirm GigaSearch. Web search queries would then go to ${GIGA.recipient}.`);
+    assert.deepEqual(page.asked, [], 'choosing asks nothing yet');
+    await page.press(save);
+    assert.deepEqual(page.asked.map(({ title, titleParams, bodyParams, confirmLabel }) => [title, titleParams, bodyParams, confirmLabel]),
+        [['Send web search queries to {name}?', { name: 'GigaSearch' }, { recipient: GIGA.recipient }, 'Confirm and save']]);
+    assert.deepEqual(page.server.posts, [{ settings: { [SOURCE_KEY]: GIGA.id }, confirmation: 'token-1',
+        precondition: { [SOURCE_KEY]: `${SOURCE_KEY}@0`, [MODEL_KEY]: `${MODEL_KEY}@0` } }]);
+    assert.deepEqual([page.server.values[MODEL_KEY], source.value, page.handle.unsaved()], ['gpt-search', GIGA.id, false]);
+    assert.match(result.textContent, /^Saved/);
+
+    // Back to a built-in source: the kept model is in its field again and nothing is asked.
+    await chooseSource(page, 'openai');
+    assert.deepEqual([model.hidden, unused.hidden, model.value], [false, true, 'gpt-search']);
+    await page.press(save);
+    assert.deepEqual(page.server.posts.at(-1), { settings: { [SOURCE_KEY]: 'openai' },
+        precondition: { [SOURCE_KEY]: `${SOURCE_KEY}@1`, [MODEL_KEY]: `${MODEL_KEY}@0` } });
+    assert.equal(page.asked.length, 1);
+
+    // Returning to the same approved publication and address reuses that approval, with a fresh guarded Save.
+    Object.assign(found, { status: 'ready', confirmation_token: undefined });
+    await chooseSource(page, GIGA.id);
+    await page.press(save);
+    assert.equal(page.asked.length, 1);
+    assert.deepEqual(page.server.posts.at(-1), { settings: { [SOURCE_KEY]: GIGA.id },
+        precondition: { [SOURCE_KEY]: `${SOURCE_KEY}@2`, [MODEL_KEY]: `${MODEL_KEY}@0` } });
+    assert.deepEqual([page.server.values[SOURCE_KEY], page.server.values[MODEL_KEY]], [GIGA.id, 'gpt-search']);
+});
+
+test('Web search keeps the saved model and its DeepSeek key through a skill source, Discard and switching back; a model typed just before is not saved under it', async (t) => {
+    const found = { ...GIGA, status: 'needs_confirmation', confirmation_token: 'token-1' };
+    const page = await open(t, 'models/role/websearch', { values: { [SOURCE_KEY]: 'deepseek', [MODEL_KEY]: 'deepseek@team::',
+        DEEPSEEK_API_KEY: 'test-key', websearch_sources: [GIGA] }, routes: skillRoutes(found, [previewUrl(GIGA.id)]) });
+    const { source, model, key, unused, save, discard } = searchParts(page);
+    await chooseSource(page, GIGA.id);
+    assert.deepEqual([model.hidden, key.hidden, unused.hidden, model.value], [true, true, false, 'deepseek@team::']);
+    await page.press(discard);
+    assert.deepEqual([source.value, model.hidden, key.hidden, unused.hidden, page.handle.unsaved()], ['deepseek', true, false, true, false]);
+    await chooseSource(page, GIGA.id);
+    await page.press(save);
+    assert.deepEqual(page.server.posts.map((post) => post.settings), [{ [SOURCE_KEY]: GIGA.id }]);
+    assert.equal(page.server.values[MODEL_KEY], 'deepseek@team::');
+    Object.assign(found, { status: 'ready', confirmation_token: undefined });  // the server confirmed it
+    await chooseSource(page, 'deepseek');
+    assert.deepEqual([model.value, key.hidden, unused.hidden], ['deepseek@team::', false, true]);
+
+    // A model typed under a built-in source is not written by a Save under the skill's source: the stored one stays.
+    await chooseSource(page, 'openai');
+    model.value = 'gpt-typed';
+    await model.fire('input', { target: model });
+    await chooseSource(page, GIGA.id);
+    await page.press(save);
+    assert.equal(page.server.posts.length, 1, 'the source is as saved and the typed model is inapplicable');
+    assert.deepEqual([page.server.values[MODEL_KEY], model.value, page.handle.unsaved()], ['deepseek@team::', 'deepseek@team::', false]);
+    assert.equal(page.asked.length, 1, 'a confirmed source that did not change asks nothing');
+});
+
+test('Web search labels two skills with the same title and keeps the case of a whitespace-wrapped saved Source', async t => {
+    orderedText(t);
+    const found = { ...TWIN, status: 'needs_confirmation', confirmation_token: 'east-token' };
+    const page = await open(t, 'models/role/websearch', { values: { [SOURCE_KEY]: ` \t${TWIN.id}  `, [MODEL_KEY]: 'gpt-search',
+        websearch_sources: [GIGA, TWIN] }, routes: skillRoutes(found) });
+    const { source, model, preview, save, unused } = searchParts(page);
+    assert.deepEqual(source.querySelectorAll('option').slice(-2).map(option => [option.getAttribute('value'), option.textContent]),
+        [[GIGA.id, 'GigaSearch · giga'], [TWIN.id, 'GigaSearch · Finder-East']]);
+    assert.equal(source.value, TWIN.id);
+    assert.equal(model.closest('label').hidden, true);
+    assert.deepEqual([model.value, unused.hidden], ['gpt-search', false]);
+    assert.match(preview.textContent, /^Save asks you to confirm GigaSearch · Finder-East\./);
+    assert.match(page.container.querySelector('.settings-page-lead').textContent, /DuckDuckGo without a key.*installed search skill/);
+
+    await page.press(save);
+    assert.deepEqual(page.asked.map(({ title, titleParams, bodyParams }) => [title, titleParams, bodyParams]),
+        [['Send web search queries to {name}?', { name: 'GigaSearch · Finder-East' }, { recipient: TWIN.recipient }]]);
+    assert.deepEqual(page.server.posts, [{ settings: { [SOURCE_KEY]: TWIN.id }, confirmation: 'east-token',
+        precondition: { [SOURCE_KEY]: `${SOURCE_KEY}@0`, [MODEL_KEY]: `${MODEL_KEY}@0` } }]);
+    assert.equal(page.server.values[MODEL_KEY], 'gpt-search');
+});
+
+test('Web search never opens a late confirmation from a parked editor, and an already confirmed Save can finish there', async t => {
+    for (const leave of ['hidden', 'detached']) await t.test(leave, async t => {
+        const found = { ...GIGA, status: 'needs_confirmation', confirmation_token: 'token' };
+        let onScreen = true, connected = true;
+        const page = await open(t, 'models/role/websearch', { values: { websearch_sources: [GIGA], [MODEL_KEY]: 'gpt-search' },
+            routes: skillRoutes(found, [previewUrl(GIGA.id)]), onScreen: () => onScreen });
+        Object.defineProperty(page.container, 'isConnected', { get: () => connected });
+        const { source, save, discard, result } = searchParts(page);
+        await chooseSource(page, GIGA.id);
+        const entered = deferred(), preview = deferred(), url = previewUrl(GIGA.id), route = page.routes.get(url);
+        page.routes.set(url, async (...args) => { entered.resolve(); await preview.promise; return route(...args); });
+        const away = () => { if (leave === 'hidden') onScreen = false; else connected = false; };
+        const press = page.press(save); await entered.promise;
+        away(); preview.resolve(); await press;
+        assert.deepEqual([page.asked.length, page.server.posts.length, source.value, discard.hidden, page.handle.unsaved()],
+            [0, 0, GIGA.id, false, true]);
+        assert.match(result.textContent, /^Not saved yet/);
+
+        onScreen = connected = true;
+        const posted = deferred(), reply = deferred(), settings = page.routes.get('/api/settings');
+        page.routes.set('/api/settings', async (url, init = {}) => {
+            if (init.method === 'POST') { posted.resolve(); await reply.promise; }
+            return settings(url, init);
+        });
+        const afterReturn = page.press(save); await posted.promise;
+        assert.equal(page.asked.length, 1);
+        away(); reply.resolve(); await afterReturn;
+        assert.deepEqual(page.server.posts.map(post => post.settings), [{ [SOURCE_KEY]: GIGA.id }]);
+        assert.deepEqual([page.server.values[SOURCE_KEY], page.server.values[MODEL_KEY], page.handle.unsaved()], [GIGA.id, 'gpt-search', false]);
+        assert.match(result.textContent, /^Saved/);
+    });
+});
+
+test('Web search sends nothing when the question is cancelled or the source is unavailable, and says the server\'s refusal of a confirmation', async (t) => {
+    orderedText(t);
+    const found = { ...GIGA, status: 'needs_confirmation', confirmation_token: 'token-1' };
+    const page = await open(t, 'models/role/websearch', { values: { websearch_sources: [GIGA, OLD] },
+        routes: [...skillRoutes(found, [previewUrl(GIGA.id)]), ...skillRoutes(OLD, [previewUrl(OLD.id)])] });
+    const { source, model, preview, save, discard, result } = searchParts(page);
+    const ask = page.ctx.ask;
+    page.ctx.ask = async () => false;
+    await chooseSource(page, GIGA.id);
+    await page.press(save);
+    assert.deepEqual([page.server.posts, result.textContent, source.value, page.handle.unsaved()],
+        [[], 'Not saved. Confirmation was cancelled.', GIGA.id, true]);
+
+    await chooseSource(page, OLD.id);
+    assert.equal(preview.textContent, 'Old search is not available. Turn its skill on in Skills.');
+    await page.press(save);
+    assert.deepEqual([page.server.posts, result.textContent], [[], 'Not saved. Turn its skill on in Skills.']);
+
+    page.ctx.ask = ask;
+    await chooseSource(page, GIGA.id);
+    page.server.answers.push(() => response({ saved: false, error: 'The destination changed while you were confirming. Save again.' }, 409));
+    await page.press(save);
+    assert.deepEqual([page.server.posts.length, page.server.values[SOURCE_KEY], result.textContent, page.handle.unsaved()],
+        [1, 'auto', 'Not saved. The destination changed while you were confirming. Save again.', true]);
+    await page.press(discard);
+    assert.deepEqual([source.value, model.hidden, page.handle.unsaved()], ['auto', false, false]);
+});
+
+test('Web search asks again when the saved source\'s destination changes: a Save with no other change confirms it, and a lost reply does not wedge the next Save', async (t) => {
+    orderedText(t);
+    const found = { ...GIGA };
+    const page = await open(t, 'models/role/websearch', { values: { [SOURCE_KEY]: GIGA.id, [MODEL_KEY]: 'gpt-search',
+        websearch_sources: [GIGA] }, routes: skillRoutes(found) });
+    const { source, model, preview, save, result } = searchParts(page);
+    const shown = async () => { page.window.dispatchEvent({ type: 'ouro:settings-page-shown', detail: { path: 'models/role/websearch' } }); await settle(); };
+    assert.deepEqual([source.value, model.hidden, preview.textContent], [GIGA.id, true, `Uses GigaSearch. Web search queries go to ${GIGA.recipient}.`]);
+    await page.press(save);
+    assert.deepEqual([page.asked, page.server.posts, result.textContent], [[], [], 'Nothing to save.']);
+
+    Object.assign(found, { status: 'needs_confirmation', recipient: 'https://eu.search.example.com (path hidden)',
+        reason: 'The destination changed since you confirmed it.', confirmation_token: 'token-2' });
+    await shown();
+    assert.equal(preview.textContent, 'Save asks you to confirm GigaSearch. The destination changed since you confirmed it. '
+        + 'Web search queries would then go to https://eu.search.example.com (path hidden).');
+    page.server.answers.push(() => {
+        Object.assign(found, { status: 'ready', reason: '' });
+        return response({ ok: true, status: 'saved', changes: {} });  // the confirmation changes no setting
+    });
+    await page.press(save);
+    assert.deepEqual(page.asked.map(({ title, bodyParams }) => [title, bodyParams]), [['Confirm {name} again?',
+        { reason: 'The destination changed since you confirmed it.', recipient: 'https://eu.search.example.com (path hidden)' }]]);
+    assert.deepEqual(page.server.posts, [{ settings: { [SOURCE_KEY]: GIGA.id }, confirmation: 'token-2',
+        precondition: { [SOURCE_KEY]: `${SOURCE_KEY}@0`, [MODEL_KEY]: `${MODEL_KEY}@0` } }]);
+    assert.match(result.textContent, /^Saved/);
+    assert.deepEqual([page.handle.unsaved(), page.server.values[MODEL_KEY]], [false, 'gpt-search']);
+    assert.match(preview.textContent, /^Uses GigaSearch\./);
+
+    Object.assign(found, { status: 'needs_confirmation', confirmation_token: 'token-3' });
+    page.server.answers.push(() => { Object.assign(found, { status: 'ready' }); return response({ error: 'reply lost' }, 502); });
+    await page.press(save);
+    assert.match(result.textContent, /^Save not confirmed/);
+    await page.press(save);
+    assert.deepEqual([page.server.posts.length, result.textContent], [2, 'Nothing to save.']);
+
+    // Lost and not taken: the source still needs its confirmation, so the next Save asks and sends it again.
+    Object.assign(found, { status: 'needs_confirmation', confirmation_token: 'token-4' });
+    page.server.values.websearch_sources = [{ ...GIGA, status: 'needs_confirmation' }];
+    page.server.answers.push(() => response({ error: 'reply lost' }, 502));
+    await page.press(save);
+    assert.match(result.textContent, /^Save not confirmed/);
+    assert.equal(modelWritePending('models:websearch'), true);
+    let restore;
+    page.server.answers.push(() => {
+        Object.assign(found, { status: 'ready' });
+        restore = failReads(page);
+        return response({ ok: true, status: 'saved', changes: {} });
+    });
+    await page.press(save);
+    assert.deepEqual(page.server.posts.slice(2).map((post) => [post.settings, post.confirmation]),
+        [[{ [SOURCE_KEY]: GIGA.id }, 'token-4'], [{ [SOURCE_KEY]: GIGA.id }, 'token-4']]);
+    assert.match(result.textContent, /^Saved/);
+    assert.equal(modelWritePending('models:websearch'), false, 'the successful POST settles the row without a settings read or Source change');
+    assert.equal(page.handle.unsaved(), false);
+    restore();
+
+    // Settings moved elsewhere under a confirmation alone: there is nothing typed to discard, so it says none.
+    Object.assign(found, { status: 'needs_confirmation', confirmation_token: 'token-5' });
+    page.server.answers.push(() => response({ saved: false, code: 'settings_changed_elsewhere', error: 'changed' }, 409));
+    await page.press(save);
+    assert.equal(result.textContent, 'Not saved. It changed on another device.');
+});
+
+test('a saved skill source stays chosen and named when its skill is gone, and Models says which source needs the owner', async (t) => {
+    const gone = { id: 'plugin:gone', title: '', recipient: '', status: 'unavailable', reason: 'Its skill is not installed.' };
+    const page = await open(t, 'models/role/websearch', { values: { [SOURCE_KEY]: gone.id, websearch_sources: [] },
+        routes: skillRoutes(gone) });
+    const { source, preview, save, result } = searchParts(page);
+    assert.equal(source.value, gone.id);
+    assert.equal(source.querySelectorAll('option').at(-1).textContent, 'gone (not available)');
+    assert.match(preview.textContent, /gone is not available\./);
+    await page.press(save);
+    assert.deepEqual([page.asked, page.server.posts, result.textContent], [[], [], 'Nothing to save.']);
+
+    const facts = async (sources) => {
+        const list = await open(t, 'models', { values: { [SOURCE_KEY]: sources.saved, websearch_sources: sources.listed } });
+        const row = list.container.querySelector('[data-setting-row="models:websearch"]');
+        const meta = row.querySelector('[data-setting-meta]');
+        return [row.querySelector('[data-row-value]').textContent, meta.textContent, meta.getAttribute('data-tone')];
+    };
+    assert.deepEqual(await facts({ saved: gone.id, listed: [] }),
+        ['gone (not available)', 'This source is not available now. Open it to see why.', 'warn']);
+    assert.deepEqual(await facts({ saved: GIGA.id, listed: [{ ...GIGA, status: 'needs_confirmation' }] }),
+        ['GigaSearch', 'Needs your confirmation before it gets search queries.', 'warn']);
+    const [value, , tone] = await facts({ saved: GIGA.id, listed: [GIGA] });
+    assert.deepEqual([value, tone], ['GigaSearch', null]);
+    const [twinValue, , twinTone] = await facts({ saved: `  ${TWIN.id}  `, listed: [GIGA, TWIN] });
+    assert.deepEqual([twinValue, twinTone], ['GigaSearch · Finder-East', null]);
+});
+
+test('a Save under a skill source puts the saved model back into the hidden field at once, and keeps what was typed since', async (t) => {
+    const found = { ...GIGA, status: 'needs_confirmation', confirmation_token: 'token-1' };
+    const page = await open(t, 'models/role/websearch', { values: { [SOURCE_KEY]: 'deepseek', [MODEL_KEY]: 'deepseek@team::',
+        DEEPSEEK_API_KEY: 'test-key', websearch_sources: [GIGA] }, routes: skillRoutes(found, [previewUrl(GIGA.id)]) });
+    const { source, model, save } = searchParts(page);
+    const real = page.routes.get('/api/settings');
+    let cut = false;  // every settings read fails once the Save has been answered
+    page.routes.set('/api/settings', async (url, init = {}) => {
+        if (init.method !== 'POST') return cut ? response({ error: 'unavailable' }, 503) : real(url, init);
+        const answer = await real(url, init);
+        cut = true;
+        return answer;
+    });
+    await chooseSource(page, 'openai');  // drops the DeepSeek key spelling from the draft
+    assert.equal(model.value, '');
+    await chooseSource(page, GIGA.id);
+    await page.press(save);
+    assert.equal(model.value, 'deepseek@team::', 'no later read is needed');
+    Object.assign(found, { status: 'ready', confirmation_token: undefined });
+    await chooseSource(page, 'deepseek');
+    assert.equal(model.value, 'deepseek@team::');
+    cut = false;
+    await page.press(save);
+    assert.deepEqual(page.server.posts.at(-1).settings, { [SOURCE_KEY]: 'deepseek' });
+    assert.equal(page.server.values[MODEL_KEY], 'deepseek@team::');
+
+    // Typed while the Save is out: those words stay, unsaved.
+    const held = deferred();
+    page.server.answers.push(async () => { await held.promise; return response({ ok: true, status: 'saved', changes: {} }); });
+    await chooseSource(page, GIGA.id);
+    const pressing = page.press(save);
+    await settle();
+    await chooseSource(page, 'openai');
+    model.value = 'gpt-later';
+    await model.fire('input', { target: model });
+    held.resolve();
+    await pressing;
+    assert.deepEqual([source.value, model.value, page.handle.unsaved()], ['openai', 'gpt-later', true]);
+});
+
+test('Web search words a second confirmation apart from the first, and a lost reply to it is not confirmed by the Source token moving', async (t) => {
+    orderedText(t);
+    const again = 'It was updated or its address changed after it was confirmed.';
+    const found = { ...GIGA, status: 'needs_confirmation', confirmation_token: 'token-1' };
+    const page = await open(t, 'models/role/websearch', { values: { [SOURCE_KEY]: GIGA.id, websearch_sources: [{ ...GIGA, status: 'needs_confirmation' }] },
+        routes: skillRoutes(found) });
+    const { preview, save, result } = searchParts(page);
+    const shown = async () => { page.window.dispatchEvent({ type: 'ouro:settings-page-shown', detail: { path: 'models/role/websearch' } }); await settle(); };
+    assert.equal(preview.textContent, `Save asks you to confirm GigaSearch. Web search queries would then go to ${GIGA.recipient}.`);
+    page.ctx.ask = async (question) => { page.asked.push(question); return false; };
+    await page.press(save);
+    Object.assign(found, { reason: again });
+    page.ctx.ask = async (question) => { page.asked.push(question); return true; };
+    page.server.answers.push(() => response({ error: 'reply lost' }, 502));
+    await page.press(save);
+    const tail = 'Each web search query goes to {recipient}. You confirm the full address, including any part not shown.';
+    assert.deepEqual(page.asked.map(({ title, body }) => [title, body]),
+        [['Send web search queries to {name}?', tail], ['Confirm {name} again?', `{reason} ${tail}`]]);
+    assert.match(result.textContent, /^Save not confirmed/);
+    page.server.tokens[SOURCE_KEY] = 2;  // another device moved the Source away and back
+    await shown();
+    assert.match(result.textContent, /^Save not confirmed/);
+    assert.equal(modelWritePending('models:websearch'), true);
+    assert.match(preview.textContent, /^Save asks you to confirm GigaSearch\./);
+});
+
+test('Web search keeps an unchanged-source approval unknown when its readback and the retry read both fail', async t => {
+    orderedText(t);
+    const found = { ...GIGA, status: 'needs_confirmation', reason: 'The address changed.', confirmation_token: 'token' };
+    const page = await open(t, 'models/role/websearch', { values: { [SOURCE_KEY]: GIGA.id, [MODEL_KEY]: 'gpt-saved',
+        websearch_sources: [{ ...GIGA, status: found.status, reason: found.reason }] }, routes: skillRoutes(found) });
+    const { source, model, save, discard, result } = searchParts(page);
+    const reading = page.container.querySelector('[data-models-reading]'), [line, retry] = reading.children;
+    await chooseSource(page, 'openai');
+    model.value = 'gpt-draft'; await model.fire('input', { target: model });
+    await chooseSource(page, GIGA.id);
+    let restore;
+    page.server.answers.push(() => { restore = failReads(page); return response({ error: 'reply lost' }, 502); });
+    await page.press(save);
+    assert.match(result.textContent, /^Save not confirmed/);
+    assert.deepEqual([reading.hidden, retry.hidden, line.textContent], [false, false, 'Could not be read']);
+    await page.press(save);
+    assert.match(result.textContent, /^This Save was not sent\. The earlier Save is still unconfirmed\./);
+    assert.deepEqual([source.value, model.value, discard.hidden, page.handle.unsaved()], [GIGA.id, 'gpt-draft', false, true]);
+    assert.deepEqual([page.server.posts.length, page.asked.length], [1, 1]);
+
+    // A fresh observation of readiness can retire the pending choice, but no observer can claim that POST succeeded.
+    restore(); page.server.values.websearch_sources = [GIGA]; Object.assign(found, GIGA);
+    await retry.fire('click'); await settle();
+    assert.equal(reading.hidden, true);
+    assert.match(result.textContent, /earlier Save is still unconfirmed/);
+    assert.equal(modelWritePending('models:websearch'), false);
+    await page.press(save);
+    assert.deepEqual([page.server.posts.length, page.asked.length, result.textContent], [1, 1, 'Nothing to save.']);
+    assert.deepEqual([model.value, page.server.values[MODEL_KEY]], ['gpt-saved', 'gpt-saved']);
+});
+
+test('an MCP server’s name, tools, addresses and skill stand as written on the list and on its page; the phrases around them are asked for', async (t) => {
+    const remote = { id: 'quill_srv', name: 'Settings', enabled: true, transport: 'streamable_http', url: 'https://quill.example/mcp', headers: { 'X-Quill': '***set***' } };
+    const bound = { id: 'quill_own', name: 'Quill', enabled: true, transport: 'stdio', skill: 'quill_skill' };
+    const status = () => response({ enabled: true, sdk_available: true, servers: [remote, bound].map(({ id, skill }) => ({ id, enabled: true, skill, transport: 'stdio', tool_count: 1,
+        listed_at: LISTED_AT, tools: [{ name: 'quill_read', description: 'Reads the notes of Quill' }] })) });
+    // The document that comes back after this test is a bare one: the overlay's translator, which stands for the process, finds no text in it.
+    const back = globalThis.document || {};
+    back.createTreeWalker ??= () => ({ nextNode: () => null });
+    back.documentElement ??= new NodeStub('html');
+    const listed = await open(t, 'tools', { values: { MCP_SERVERS: [remote, bound] }, status });
+    NodeStub.prototype.cloneNode = function () { return new NodeStub(this.tagName); };
+    t.after(() => { delete NodeStub.prototype.cloneNode; });
+    const page = overlayPage(t, { doc: listed.document });
+    listed.window.dispatchEvent(new CustomEvent('ouro:language-changed'));  // the list says its phrases again in this language
+    page.read(listed.container);
+    assert.equal(head(listed.container, 'quill_srv').querySelector('[data-entry-switch]').getAttribute('aria-label'), 'Use Settings', 'a server may be called Settings');
+    const titles = [];
+    for (const id of ['quill_srv', 'quill_own']) {
+        const editor = new NodeStub();
+        const handle = await settingsPageFor(`tools/${id}`).mount(editor, { path: `tools/${id}`, ctx: { ...listed.ctx, setLiteralTitle: (name) => titles.push(name) } });
+        await settle();
+        if (id === 'quill_srv') {
+            const address = editor.querySelector('[data-mcp-field="url"]');
+            address.value = 'https://other.example/mcp';
+            await address.fire('input');
+            assert.match(editor.querySelector('[data-mcp-endpoint-notice]').textContent, /from https:\/\/quill\.example to https:\/\/other\.example\. Saved values of X-Quill stay/);
+        }
+        page.read(editor);
+        assert.equal(editor.querySelector('.mcp-tools-list').querySelector('strong').textContent, 'quill_read');
+        handle?.unmount?.();
+    }
+    assert.deepEqual([...new Set(titles)], ['Settings', 'Quill'], 'the page is titled by the name as written');
+    // Several entries with one ID: their page is titled by that ID, as written too.
+    applyMcpSettings({ MCP_SERVERS: [{ ...remote, id: 'quill_two' }, { ...bound, id: 'quill_two' }] });
+    const twin = new NodeStub();
+    (await settingsPageFor('tools/quill_two').mount(twin, { path: 'tools/quill_two', ctx: { ...listed.ctx, readSettings: async () => null, setLiteralTitle: (name) => titles.push(name) } }))?.unmount?.();
+    page.read(twin);
+    assert.equal(titles.at(-1), 'quill_two');
+    const asked = page.asked();
+    assert.deepEqual(asked.filter((key) => /quill|other\.example/i.test(key)), []);
+    for (const key of ['Use {server}', 'Address changes from {from} to {to}. Saved values of {names} stay with this server and go to the new address when you Test or Save.', 'Tools it offers', 'Discovered tools']) {
+        assert.ok(asked.includes(key), `${key} is asked for`);
+    }
+    assert.ok(asked.some((key) => key.startsWith('The server the skill {skill} declares.')) && asked.some((key) => key.includes('The skill {skill} sets this lifetime')));
+});
+
+test('a key, an account and a model on the Models list and in the search preview stand as written; the sentences around them are asked for', async (t) => {
+    // The document that comes back after this test is a bare one, as in the test above.
+    const back = globalThis.document || {};
+    back.createTreeWalker ??= () => ({ nextNode: () => null });
+    back.documentElement ??= new NodeStub('html');
+    const listed = await open(t, 'models', { values: { OUROBOROS_MODEL: 'claudexor::codex=quill-main', OUROBOROS_MODEL_ACCOUNTS: { main: 'quill@private.test' }, OUROBOROS_MODEL_LIGHT: '', OUROBOROS_MODEL_SAFETY: '',
+        OUROBOROS_MODEL_VISION: 'openai::Settings', OUROBOROS_MODEL_FALLBACKS: 'openai@quill::quill-2, openai::quill-3',
+        OUROBOROS_CONNECTIONS: [{ kind: 'openai', name: 'quill', label: 'Quill', enabled: false, api_key: 'sk-q' }] } });
+    NodeStub.prototype.cloneNode = function () { return new NodeStub(this.tagName); };
+    t.after(() => { delete NodeStub.prototype.cloneNode; });
+    const page = overlayPage(t, { doc: listed.document });
+    listed.window.dispatchEvent({ type: 'ouro:settings-page-shown', detail: { path: 'models' } });  // the rows are said again in this language
+    await settle();
+    page.read(listed.container);
+    const value = (id) => inside(listed.container.querySelector(`[data-setting-row="${id}"]`), '[data-row-value]').textContent;
+    assert.deepEqual([value('models:vision'), value('models:safety')], ['Settings', 'quill-main · account quill@private.test · 64K window setting · as Main, via Light'], 'a model may be called Settings');
+    assert.equal(inside(head(listed.container, 'fallback/1'), '.ui-row-meta').textContent, 'OpenAI · Quill is turned off in Accounts; nothing is sent through it.');
+    listed.routes.set('/api/settings?websearch_preview=1', async () => response({ legs: [{ source: 'openai', model: 'quill-search' }, { source: 'deepseek', connection: 'quill' }], unapplied_model: 'quill-old' }));
+    const search = new NodeStub();
+    const handle = await settingsPageFor('models/role/websearch').mount(search, { path: 'models/role/websearch', ctx: listed.ctx });
+    await settle();
+    page.read(search);
+    assert.match(search.querySelector('[data-websearch-preview]').textContent, /^Uses OpenAI, then DeepSeek\. No built-in search serves the saved model quill-old;/);
+    handle?.unmount?.();
+    const asked = page.asked();
+    assert.deepEqual(asked.filter((key) => /quill/i.test(key)), []);
+    for (const key of ['{key} is turned off in Accounts; nothing is sent through it.', 'account {name}', 'as Main, via Light',
+        'Uses OpenAI, then DeepSeek. No built-in search serves the saved model {saved}; Auto uses the recommended models.', 'OpenAI · {model1}; DeepSeek · connection {key2}. Uses saved account credentials.']) {
+        assert.ok(asked.includes(key), `${key} is asked for`);
+    }
+});
+
+
+test('a withheld Light tier needs its own pick even when the model stays on the same key', async t => {
+    const key = MODEL_PROCESSING_PREFERENCES_KEY, connection = apiKey('openai');
+    const light = () => mainPage(t, { [key]: { light: 'fast' } }, { path: 'models/role/light',
+        meta: { connections: [connection], role_fast_withheld: ['light'] } });
+    const ordinary = await light();
+    assert.equal(shownTier(ordinary)[0], 'withheld');
+    await ordinary.type('gpt-next');
+    await ordinary.save();
+    assert.equal(ordinary.server.wire[0].role_fast, undefined);
+    assert.deepEqual(lightPost(ordinary).settings, { OUROBOROS_MODEL_LIGHT: 'openai::gpt-next' });
+    const explicit = await light();
+    await pickTier(explicit, 'fast');
+    await explicit.save();
+    const sent = explicit.server.wire[0];
+    assert.deepEqual([sent.role_options, sent.role_fast, sent.if_unchanged.connection], ['light', 'light', connection.revision]);
+    assert.deepEqual(sent.settings[key], { light: 'fast' });
+    assert.ok(explicit.handle.unsaved(), 'the read still withholds Light, so an equal map proves nothing');
+    assert.match(explicit.result(), /Settings saved.*Fast could not be confirmed/);
+    const conflict = await light();
+    await conflict.type('gpt-next');
+    conflict.server.meta.role_fast_withheld = [];
+    await readSettings();
+    await conflict.save();
+    assert.deepEqual(conflict.server.wire, []);
+    assert.equal(conflict.handle.unsaved(), true);
+    assert.equal(conflict.container.querySelector('[data-model-role-model]').value, 'gpt-next');
+});
+
+for (const failed of [false, true]) for (const proven of [false, true]) {
+    test(`Light after ${failed ? 'saved:true and HTTP 500' : 'no_changes'} verifies Fast on GET, confirmed: ${proven}`, async t => {
+        const key = MODEL_PROCESSING_PREFERENCES_KEY, connection = apiKey('openai');
+        const page = await mainPage(t, { [key]: { light: 'fast' } }, { path: 'models/role/light',
+            meta: { connections: [connection], role_fast_withheld: ['light'] } });
+        await pickTier(page, 'fast');
+        const endpoint = '/api/owner/safety-model', write = page.routes.get(endpoint);
+        let beforeProof;
+        page.routes.set(endpoint, async (url, init) => {
+            const receipt = await write(url, init);
+            if (!receipt.ok) return receipt;
+            beforeProof = page.server.reads;
+            if (proven) page.server.meta.role_fast_withheld = [];
+            else page.server.tokens[key] = 0; // Only the binding would advance this unchanged map's token.
+            return failed ? response({ saved: true, status: 'saved_with_post_commit_error', error: 'Follow-up failed', post_commit_failed: 'Fast confirmation' }, 500)
+                : response({ ok: true, status: 'saved', no_changes: true, changes: {} });
+        });
+        await page.save();
+        assert.equal(page.server.wire.length, 1, page.result());
+        const sent = page.server.wire[0];
+        assert.deepEqual([sent.role_options, sent.role_fast, sent.if_unchanged.connection], ['light', 'light', connection.revision]);
+        assert.equal(sent.if_unchanged[key], key + '@0');
+        assert.ok(page.server.reads > beforeProof, 'a GET follows the POST');
+        assert.equal(page.handle.unsaved(), !proven, page.result());
+        if (proven) assert.match(page.result(), failed ? /Saved.*step failed/ : /^Saved/);
+        else {
+            assert.match(page.result(), failed ? /Settings saved.*Fast could not be confirmed/ : /Could not confirm Fast/);
+            assert.equal(shownTier(page)[0], 'fast');
+        }
+    });
+}
+
+test('a new proof for identical Fast blocks an earlier reset or fallback move but leaves window edits alone', async t => {
+    const key = MODEL_PROCESSING_PREFERENCES_KEY, meta = { connections: [apiKey('openai')], role_fast_withheld: [] };
+    const values = { OUROBOROS_MODEL_FALLBACKS: 'openai::a, openai::b', [key]: { light: 'fast', fallback: ['fast', 'fast'] } };
+    for (const path of ['models/role/light', 'models/role/fallback/1']) {
+        const page = await mainPage(t, values, { path, meta });
+        await pickTier(page, '');
+        page.elsewhere(key, values[key]);
+        await page.save();
+        assert.deepEqual(page.server.wire, []);
+        assert.ok(page.handle.unsaved(), path);
+        assert.match(page.result(), /another device/);
+    }
+    const main = await mainPage(t, { [key]: { vision: 'fast' } }, { meta });
+    await main.type('openai::next');
+    main.elsewhere(key, { vision: 'fast' });
+    await readSettings();
+    await main.save();
+    assert.deepEqual(main.server.wire, []);
+    assert.ok(main.handle.unsaved());
+    for (const changed of [key, 'OUROBOROS_MODEL_FALLBACKS']) {
+        const list = await open(t, 'models', { values, meta });
+        list.server.tokens[changed] = 1;
+        await list.press(inside(head(list.container, 'fallback/2'), '[data-fallback-move]'));
+        assert.deepEqual(list.server.wire, [], changed);
+    }
+    const page = await mainPage(t, values, { path: 'models/role/light', meta });
+    await typeWindow(page, '96000');
+    page.elsewhere(key, values[key]);
+    await page.save();
+    assert.equal(page.server.values[MODEL_CONTEXT_KEY].light, 96000);
+    assert.equal(page.handle.unsaved(), false, page.result());
+});
+
+test('a lost manual Fast reselection needs a new proof and retirement of the temporary binding', async t => {
+    const key = MODEL_PROCESSING_PREFERENCES_KEY;
+    const page = await mainPage(t, { [key]: { light: 'fast' } }, { path: 'models/role/light',
+        meta: { connections: [apiKey('openai')], role_fast_withheld: [], fast_bind_ids: { roles: { light: 'a'.repeat(32) } } } });
+    await pickTier(page, '');
+    await pickTier(page, 'fast');
+    let writes = 0;
+    page.routes.set('/api/owner/safety-model', async () => { ++writes; return response({ error: 'reply lost' }, 502); });
+    await page.save();
+    assert.equal(page.handle.saveStatus(), 'Save not confirmed');
+    page.server.tokens[key] = 1;
+    await readSettings();
+    assert.ok(page.handle.unsaved(), 'a sibling could have moved the token');
+    delete page.server.meta.fast_bind_ids;
+    await readSettings();
+    assert.ok(page.handle.unsaved(), 'missing binding facts cannot retire a temporary assignment');
+    page.server.meta.fast_bind_ids = { roles: {} };
+    await readSettings();
+    assert.equal(page.handle.unsaved(), false);
+    assert.equal(writes, 1);
+});
+
+test('equal fallback routes and tiers still send the old positions and all three arrays', async t => {
+    const key = MODEL_PROCESSING_PREFERENCES_KEY;
+    const page = await open(t, 'models', { meta: { connections: [apiKey('openai')], role_fast_withheld: ['fallback:1'] },
+        values: { OUROBOROS_MODEL_FALLBACKS: 'openai::a, openai::a', [key]: { fallback: ['fast', 'fast'] },
+            [MODEL_CONTEXT_KEY]: {}, [MODEL_ACCOUNTS_KEY]: {} } });
+    await page.press(inside(head(page.container, 'fallback/2'), '[data-fallback-move]'));
+    const sent = page.server.wire[0];
+    assert.deepEqual(sent.fallback_from, [1, 0]);
+    assert.equal(sent.role_options, 'fallback');
+    assert.equal(sent.role_fast, undefined);
+    assert.deepEqual(sent[key], { fallback: ['fast', 'fast'] });
+    assert.ok(sent[MODEL_CONTEXT_KEY] && sent[MODEL_ACCOUNTS_KEY]);
+});
+
+test('Auto Search offers Processing only on the available primary, including when its alternate is missing', async t => {
+    const first = { source: 'openai', model: 'search', model_source: 'selection' };
+    const alternate = { source: 'openrouter', model: 'openai/search', model_source: 'selection' };
+    for (const [preview, visible] of [
+        [{ primary: 'openai::search', legs: [first], unavailable: [alternate] }, true],
+        [{ primary: 'openai::search', legs: [alternate], unavailable: [first] }, false],
+        [{ primary: 'openai@work::search', legs: [first], unavailable: [] }, false],
+        [{ legs: [first], unavailable: [] }, true],
+        [{ legs: [alternate], unavailable: [first] }, false],
+        [{ legs: [alternate], unavailable: [{ source: 'openai' }] }, false],
+        [{ legs: [alternate] }, false],
+    ]) {
+        const page = await open(t, 'models/role/websearch', { meta: { connections: [apiKey('openai'), apiKey('openrouter')], role_fast_withheld: [] },
+            values: { OUROBOROS_WEBSEARCH_MODEL: 'openai::search' }, routes: [[previewUrl(), async () => response(preview)]] });
+        assert.equal(page.container.querySelector('#s-websearch-processing').closest('label').hidden, !visible);
+        if (visible) assert.equal(page.container.querySelector('[data-search-connection]').textContent, 'Applies to OpenAI.');
+    }
+});
+
+test('Search reconfirms only the previewed connection and writes just the tier', async t => {
+    const key = MODEL_PROCESSING_PREFERENCES_KEY, connection = apiKey('openai@one');
+    const page = await open(t, 'models/role/websearch', { meta: { connections: [{ ...connection, display: 'Team key' }], role_fast_withheld: ['websearch'] },
+        values: { OUROBOROS_WEBSEARCH_BACKEND: 'openai', OUROBOROS_WEBSEARCH_MODEL: 'openai@one::search', [key]: { websearch: 'fast' } },
+        routes: [[previewUrl(), async () => response({ primary: 'openai@one::search',
+            legs: [{ source: 'openai', connection: 'one', model: 'search', model_source: 'selection' }] })]] });
+    const tier = page.container.querySelector('#s-websearch-processing');
+    const says = () => page.container.querySelector('[data-search-connection]').textContent;
+    assert.equal(says(), 'Choose Fast again to use it on Team key.');
+    assert.equal(tier.value, 'withheld');
+    tier.value = 'fast';
+    await tier.fire('change', { target: tier });
+    assert.equal(says(), 'Applies to Team key.');
+    await page.press(page.container.querySelector('[data-editor-save]'));
+    const sent = page.server.wire[0];
+    assert.deepEqual(page.server.posts[0].settings, { [key]: { websearch: 'fast' } });
+    assert.deepEqual([sent.role_options, sent.role_fast, sent.if_unchanged.connection], ['websearch', 'websearch', connection.revision]);
+    for (const field of [key, 'OUROBOROS_WEBSEARCH_MODEL', 'OUROBOROS_WEBSEARCH_BACKEND']) assert.ok(sent.if_unchanged[field]);
+});
+
+test('a Search Fast whose primary is unavailable can only be cleared, whether or not it is withheld', async t => {
+    const key = MODEL_PROCESSING_PREFERENCES_KEY;
+    const first = { source: 'openai', model: 'search', model_source: 'selection' };
+    const alternate = { source: 'openrouter', model: 'openai/search', model_source: 'selection' };
+    const named = 'OpenAI is unavailable, so Fast is not used now. Choose Route default to clear it.';
+    for (const [preview, withheld, line] of [
+        [{ primary: 'openai::search', legs: [alternate], unavailable: [first] }, ['websearch'], named],
+        [{ primary: 'openai::search', legs: [alternate], unavailable: [first] }, [], named],
+        [{ primary: '', legs: [{ source: 'ddgs', model: '' }], unavailable: [first] }, ['websearch'],
+            'Fast is not used now. Choose Route default to clear it.'],
+    ]) {
+        const page = await open(t, 'models/role/websearch', { meta: { connections: [apiKey('openai'), apiKey('openrouter')], role_fast_withheld: withheld },
+            values: { OUROBOROS_WEBSEARCH_MODEL: 'openai::search', [key]: { websearch: 'fast' } }, routes: [[previewUrl(), async () => response(preview)]] });
+        const tier = page.container.querySelector('#s-websearch-processing');
+        const says = () => page.container.querySelector('[data-search-connection]').textContent;
+        assert.equal(tier.closest('label').hidden, false);
+        assert.deepEqual(tier.querySelectorAll('option').map(option => option.getAttribute('value')), ['', 'withheld'], 'the alternate is offered no tier');
+        assert.deepEqual([tier.value, says()], ['withheld', line]);
+        tier.value = '';
+        await tier.fire('change', { target: tier });
+        assert.equal(says(), 'Fast will be cleared when you save.', 'an unavailable source is not said to be in use');
+        await page.press(page.container.querySelector('[data-editor-save]'));
+        assert.equal(page.server.wire[0]?.role_fast, undefined);
+        assert.deepEqual(page.server.posts.map(post => post.settings), [{ [key]: { websearch: '' } }], page.container.querySelector('[data-editor-result]').textContent);
+    }
+});
+
+
+test('a same-source Light edit cannot accept Fast chosen in another window', async t => {
+    const key = MODEL_PROCESSING_PREFERENCES_KEY;
+    const page = await mainPage(t, {}, { path: 'models/role/light',
+        meta: { connections: [apiKey('openai')], role_fast_withheld: [] } });
+    await page.type('gpt-next');
+    page.elsewhere(key, { light: 'fast' });
+    await readSettings();
+    await page.save();
+    assert.deepEqual(page.server.wire, []);
+    assert.equal(page.handle.unsaved(), true);
+});
+
+test('Settings role and Fallback Fast saves accept a minted connection revision only from a verified writer receipt', async t => {
+    const key = MODEL_PROCESSING_PREFERENCES_KEY;
+    const oldOpenai = apiKey('openai', 'a'), newOpenai = apiKey('openai', 'b'), otherOpenai = apiKey('openai', 'c');
+    const oldRouter = apiKey('openrouter', 'd'), newRouter = apiKey('openrouter', 'e');
+
+    for (const slot of ['main', 'light', 'fallback']) {
+        for (const mode of ['unknown', 'noop', 'concurrent_destination', 'mismatched_tier_token', 'verified']) {
+            const isFallback = slot === 'fallback';
+            const path = isFallback ? 'models/role/fallback/1' : `models/role/${slot}`;
+            const endpoint = isFallback ? '/api/settings' : '/api/owner/safety-model';
+            const roleName = isFallback ? 'fallback:0' : slot;
+            const connections = [structuredClone(oldOpenai), structuredClone(oldRouter)];
+            const page = await mainPage(t, {
+                OUROBOROS_MODEL: 'openai::gpt-main',
+                OUROBOROS_MODEL_LIGHT: 'openai::gpt-light',
+                OUROBOROS_MODEL_FALLBACKS: 'openrouter::vendor/a, openai::gpt-b',
+                [MODEL_ACCOUNTS_KEY]: {},
+                [MODEL_CONTEXT_KEY]: {},
+                [key]: isFallback ? { fallback: ['fast', 'fast'] } : { [slot]: 'fast' },
+            }, { path, meta: { connections, role_fast_withheld: [roleName] } });
+
+            const write = page.routes.get(endpoint);
+            let minted = false;
+            page.routes.set(endpoint, async (url, init) => {
+                if (init.method !== 'POST' || minted) return write(url, init);
+                minted = true;
+                if (mode === 'unknown') {
+                    connections.splice(0, 2, structuredClone(newOpenai), structuredClone(newRouter));
+                    page.server.meta.role_fast_withheld = [];
+                    page.server.tokens[key] = (page.server.tokens[key] || 0) + 1;
+                    return response({ error: 'reply lost' }, 502);
+                }
+                if (mode === 'noop') {
+                    connections.splice(0, 2, structuredClone(newOpenai), structuredClone(newRouter));
+                    page.server.meta.role_fast_withheld = [];
+                    page.server.tokens[key] = (page.server.tokens[key] || 0) + 1;
+                    return response({
+                        ok: true,
+                        status: 'saved',
+                        no_changes: true,
+                        changes: {},
+                        connection_revisions: {
+                            openai: { old: oldOpenai.revision, new: newOpenai.revision },
+                            openrouter: { old: oldRouter.revision, new: newRouter.revision },
+                        },
+                    });
+                }
+                const receipt = await write(url, init);
+                if (!receipt.ok) return receipt;
+                const body = await receipt.json();
+                page.server.meta.role_fast_withheld = [];
+                if (isFallback) page.server.tokens.OUROBOROS_MODEL_FALLBACKS = (page.server.tokens.OUROBOROS_MODEL_FALLBACKS || 0) + 1;
+                if (mode === 'mismatched_tier_token') page.server.tokens[key] = (page.server.tokens[key] || 0) + 1;
+                connections.splice(0, 2,
+                    structuredClone(mode === 'concurrent_destination' ? otherOpenai : newOpenai),
+                    structuredClone(newRouter));
+                body.connection_revisions = {
+                    openai: { old: oldOpenai.revision, new: newOpenai.revision },
+                    openrouter: { old: oldRouter.revision, new: newRouter.revision },
+                };
+                return response(body);
+            });
+
+            await pickTier(page, 'fast');
+            await page.save();
+            const label = `${slot}:${mode}`;
+            if (mode === 'verified') {
+                assert.equal(page.handle.unsaved(), false, `${label} -> ${page.result()}`);
+                assert.match(page.result(), /^Saved/, label);
+                if (isFallback) {
+                    const win = page.container.querySelector('[data-model-role-context]');
+                    win.value = '64000';
+                    await win.fire('input', { target: win });
+                    await page.save();
+                    assert.equal(page.handle.unsaved(), false, `${label} follow-up -> ${page.result()}`);
+                    assert.equal(page.server.values[MODEL_CONTEXT_KEY].fallback[0], 64000);
+                }
+            } else {
+                assert.equal(page.handle.unsaved(), true, label);
+                assert.match(page.result(), mode === 'unknown' ? /^Save not confirmed/ : /confirm Fast|Fast could not be confirmed/, label);
+            }
+        }
+    }
 });

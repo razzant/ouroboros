@@ -31,17 +31,31 @@ _NON_FEED_CHAT_KINDS = frozenset((
 ))
 
 
-def _topology(root: pathlib.Path) -> Tuple[Dict[str, dict], FrozenSet[int], FrozenSet[int], Any]:
-    from ouroboros.place_arrivals import place_room_chats
-    from ouroboros.projects_registry import RoomResolver, list_reserved_projects
+class _Reservations(dict):
+    """Borrowed ``reserved_rooms`` map tagged with the registry identity observed before its read."""
 
-    projects = {str(p["id"]): p for p in list_reserved_projects(root, strict=True)}
-    project_chats = frozenset(int(p["chat_id"]) for p in projects.values() if p.get("chat_id") is not None)
-    placed = frozenset(int(c) for c in place_room_chats(root))
-    return projects, project_chats, placed, RoomResolver(root, strict=True, reserved=projects)
+    __slots__ = ("stamp",)
 
 
-def _is_canonical_main_chat(chat: Any, project_chats: FrozenSet[int], placed: FrozenSet[int]) -> bool:
+def _topology(root: pathlib.Path) -> Tuple[Dict[str, dict], FrozenSet[int], Any]:
+    from ouroboros.project_admission import reserved_rooms
+    from ouroboros.project_registry_recovery import routing_row
+    from ouroboros.projects_registry import RoomResolver, _reply_registry_identity
+
+    # The counter checks only the rooms of its questions. Main's other facts and recipient
+    # check still need every route. Both borrow one registry reading while its identity holds.
+    stamp = _reply_registry_identity(root)
+    projects = _Reservations((row["id"], row) for row in reserved_rooms(root))
+    projects.stamp = stamp
+    try:
+        project_chats = frozenset(routing_row(row)["chat_id"] for row in projects.values())
+    except ValueError:
+        log.debug("Main room routes unavailable", exc_info=True)
+        return projects, frozenset(), None
+    return projects, project_chats, RoomResolver(root, strict=True, reserved=projects)
+
+
+def _is_canonical_main_chat(chat: Any, project_chats: FrozenSet[int]) -> bool:
     from ouroboros.contracts.chat_id_policy import WEB_UI_CHAT_ID
     from ouroboros.dialogue_store import OWNER_ROOMS
 
@@ -49,7 +63,7 @@ def _is_canonical_main_chat(chat: Any, project_chats: FrozenSet[int], placed: Fr
         return False
     if chat == WEB_UI_CHAT_ID:
         return True
-    return OWNER_ROOMS[0] <= chat <= OWNER_ROOMS[1] and chat not in project_chats and chat not in placed
+    return OWNER_ROOMS[0] <= chat <= OWNER_ROOMS[1] and chat not in project_chats
 
 
 def _main_revision_of_row(body: Any) -> Optional[int]:
@@ -127,7 +141,7 @@ def _scan_room_owner(
 
 
 def _last_human_in_main(
-    root: pathlib.Path, project_chats: FrozenSet[int], placed: FrozenSet[int], resolver: Any,
+    root: pathlib.Path, project_chats: FrozenSet[int], resolver: Any,
 ) -> Tuple[str, str, Optional[int], Optional[int]]:
     """``(iso_ts_or_marker, channel, seq, main_rev)`` across canonical Main in ONE read transaction.
 
@@ -139,7 +153,7 @@ def _last_human_in_main(
     from ouroboros.dialogue_store import OWNER_ROOMS
 
     try:
-        excluded_set = set(project_chats | placed | {WEB_UI_CHAT_ID})
+        excluded_set = set(project_chats | {WEB_UI_CHAT_ID})
         project_owner_chats = sorted(
             c for c in project_chats if c != WEB_UI_CHAT_ID and OWNER_ROOMS[0] <= c <= OWNER_ROOMS[1]
         )
@@ -167,8 +181,7 @@ def _last_human_in_main(
                         seen_in_page += 1
                         last_seq_in_page = int(seq_val)
                         if (dir_val != "in" or kind_val is not None or not isinstance(chat_val, int)
-                                or chat_val == WEB_UI_CHAT_ID or not (OWNER_ROOMS[0] <= chat_val <= OWNER_ROOMS[1])
-                                or chat_val in placed):
+                                or chat_val == WEB_UI_CHAT_ID or not (OWNER_ROOMS[0] <= chat_val <= OWNER_ROOMS[1])):
                             continue
                         is_colliding = chat_val in project_chats
                         if is_colliding and not (isinstance(cmid_val, str) and cmid_val.startswith("tg:")):
@@ -428,64 +441,22 @@ def _web_unread(
         return "unknown"
 
 
-def _main_questions(
-    root: pathlib.Path, projects: Dict[str, dict], resolver: Any,
-) -> Tuple[str, str, str]:
-    """``(open_questions, unanswered_finished, unconfirmed_answers)`` matching Main's attention pill
-    (``main_decisions.question_waits``) from the exact same projected rows."""
-    from ouroboros.contracts.chat_id_policy import WEB_UI_CHAT_ID
-    from ouroboros.gateway.main_decisions import _native_question, question_display_rooms, question_waits
-    from ouroboros.obligations import members
-    from ouroboros.owner_quiz import proven_publication, quiz_needs_retention
-    from ouroboros.project_dialogue import project_question_pointer
-    from ouroboros.task_results import load_task_result
+def _main_questions(root: pathlib.Path, projects: Dict[str, dict]) -> Tuple[str, str, str]:
+    """``(open_questions, unanswered_finished, unconfirmed_answers)`` of Main's attention pill: the census's own reading
+    (``main_decisions.read_current_questions``) counted by its rule (``question_waits``); a gap in it or a registry
+    change across the borrowed reading leaves them unknown. No card address is sought for a number."""
+    from ouroboros.gateway.main_decisions import question_waits, read_current_questions
+    from ouroboros.projects_registry import _reply_registry_identity
 
     try:
-        candidates = members(root, "owner_questions")
-        if not candidates:
-            return "0", "0", "0"
-        resolver.warm(list(candidates))
-        project_ids = {int(row["chat_id"]): row["id"] for row in projects.values() if row.get("chat_id")}
-        open_q: set[Tuple[str, str]] = set()
-        finished_q: set[Tuple[str, str]] = set()
-        unconfirmed_q: set[Tuple[str, str]] = set()
-        for task_id in candidates:
-            result = load_task_result(root, task_id, strict=True)
-            if not isinstance(result, dict):
-                return "unknown", "unknown", "unknown"
-            quizzes = result.get("owner_quiz") or {}
-            if not isinstance(quizzes, dict):
-                continue
-            retained = {qid: blk for qid, blk in quizzes.items() if quiz_needs_retention(blk, (task_id, qid))}
-            if not retained:
-                continue
-            proof = question_display_rooms(root, task_id, retained, rooms=resolver, project_ids=project_ids)
-            for quiz_id, block in retained.items():
-                if proven_publication(block) is None:
-                    return "unknown", "unknown", "unknown"
-                room = proof.get(quiz_id) or {}
-                if room.get("state") != "known":
-                    return "unknown", "unknown", "unknown"
-                project = projects.get(room.get("project_id"))
-                if project:
-                    projected = project_question_pointer({"task_id": task_id, "quiz_id": quiz_id}, block, project, result.get("owner_wait"))
-                    if not projected:
-                        return "unknown", "unknown", "unknown"
-                elif room.get("chat_id") == WEB_UI_CHAT_ID and not room.get("project_id"):
-                    projected = _native_question(task_id, quiz_id, block, result.get("owner_wait"))
-                else:
-                    continue
-                if not question_waits(projected):
-                    continue
-                q_state = projected.get("quiz_state")
-                key = (task_id, str(quiz_id))
-                if q_state == "open":
-                    open_q.add(key)
-                elif q_state == "expired_terminal":
-                    finished_q.add(key)
-                elif q_state == "answered":
-                    unconfirmed_q.add(key)
-        return str(len(open_q)), str(len(finished_q)), str(len(unconfirmed_q))
+        stamp = getattr(projects, "stamp", None)
+        if stamp is None:
+            return "unknown", "unknown", "unknown"
+        current = read_current_questions(root, projects)
+        if current.gaps or _reply_registry_identity(root) != stamp:
+            return "unknown", "unknown", "unknown"
+        waiting = [row["quiz_state"] for row in current.rows if question_waits(row)]
+        return str(waiting.count("open")), str(waiting.count("expired_terminal")), str(waiting.count("answered"))
     except Exception:
         log.debug("Main questions read failed", exc_info=True)
         return "unknown", "unknown", "unknown"
@@ -518,9 +489,7 @@ def _has_explicit_binding(resolver: Any, task_id: Any, parent_id: Any = "", root
     return any(bool(resolver.binding_chat(key)) for tid in (task_id, parent_id, root_id) if (key := str(tid or "").strip()))
 
 
-def _active_main_works(
-    root: pathlib.Path, project_chats: FrozenSet[int], placed: FrozenSet[int], resolver: Any,
-) -> str:
+def _active_main_works(root: pathlib.Path, project_chats: FrozenSet[int], resolver: Any) -> str:
     from ouroboros.dialogue_provenance import is_presence_task
     from ouroboros.task_store import documents_by_ids, task_facts
 
@@ -544,7 +513,7 @@ def _active_main_works(
             if is_presence_task(doc) or doc.get("presence_binding_id") or meta.get("presence_event_identity") or doc.get("_presence_turn"):
                 continue
             chat = doc.get("chat_id")
-            if _is_canonical_main_chat(chat, project_chats, placed) or _is_colliding_telegram_dm_task(
+            if _is_canonical_main_chat(chat, project_chats) or _is_colliding_telegram_dm_task(
                 root, chat, meta.get("source") or doc.get("source"),
                 meta.get("client_message_id") or doc.get("client_message_id"),
                 meta.get("reply_to") or doc.get("reply_to"),
@@ -559,34 +528,29 @@ def _active_main_works(
 
 
 def main_room_snapshot(
-    drive_root: Any, *, topology: Optional[Tuple[Dict[str, dict], FrozenSet[int], FrozenSet[int], Any]] = None,
+    drive_root: Any, *, topology: Optional[Tuple[Dict[str, dict], FrozenSet[int], Any]] = None,
 ) -> Dict[str, str]:
     """Return bare facts of Main as strings (never raises; fail-closed on gaps)."""
     root = pathlib.Path(drive_root)
+    snapshot = dict.fromkeys(("web_unread", "last_human", "open_questions", "unanswered_finished",
+                              "unconfirmed_answers", "active_works"), "unknown")
     try:
-        projects, project_chats, placed, resolver = _topology(root) if topology is None else topology
+        projects, project_chats, resolver = _topology(root) if topology is None else topology
     except Exception:
         log.debug("Main room topology read failed", exc_info=True)
-        return {
-            "web_unread": "unknown", "last_human": "unknown",
-            "open_questions": "unknown", "unanswered_finished": "unknown",
-            "unconfirmed_answers": "unknown", "active_works": "unknown",
-        }
-    last_human, channel, seq, main_rev = _last_human_in_main(root, project_chats, placed, resolver)
-    open_q, finished_q, unconfirmed_q = _main_questions(root, projects, resolver)
-    return {
-        "web_unread": _web_unread(root, channel, seq, main_rev),
-        "last_human": last_human,
-        "open_questions": open_q,
-        "unanswered_finished": finished_q,
-        "unconfirmed_answers": unconfirmed_q,
-        "active_works": _active_main_works(root, project_chats, placed, resolver),
-    }
+        return snapshot
+    open_q, finished_q, unconfirmed_q = _main_questions(root, projects)
+    snapshot.update(open_questions=open_q, unanswered_finished=finished_q, unconfirmed_answers=unconfirmed_q)
+    if resolver is not None:
+        last_human, channel, seq, main_rev = _last_human_in_main(root, project_chats, resolver)
+        snapshot.update(last_human=last_human, web_unread=_web_unread(root, channel, seq, main_rev),
+                        active_works=_active_main_works(root, project_chats, resolver))
+    return snapshot
 
 
 def _classify_recipient(
     ctx: Any, root: Optional[pathlib.Path],
-) -> Tuple[bool, Optional[Tuple[Dict[str, dict], FrozenSet[int], FrozenSet[int], Any]]]:
+) -> Tuple[bool, Optional[Tuple[Dict[str, dict], FrozenSet[int], Any]]]:
     """Decide eligibility (cheap checks first) and return any topology read so ``main_room_snapshot`` reuses it."""
     from ouroboros.chronicle_store import DELEGATED_FOCUS_ROLES
     from ouroboros.consciousness_authority import is_consciousness_origin, is_own_work
@@ -620,7 +584,9 @@ def _classify_recipient(
     if not task_id and not check_project_chat:
         return False, None
     topo = _topology(root)
-    _projects, project_chats, _placed, resolver = topo
+    _projects, project_chats, resolver = topo
+    if resolver is None:
+        return False, None
     if task_id and _has_explicit_binding(resolver, task_id, metadata.get("parent_task_id"), metadata.get("root_task_id")):
         return True, topo
     if check_project_chat and chat_id in project_chats and not _is_colliding_telegram_dm_task(

@@ -48,6 +48,13 @@ def _chain():
     add(custody.START_FAILED, invocation_id="inv-b", task_id="t2", definite=True)
     add(custody.START_REQUESTED, invocation_id="inv-b", task_id="t2", root_task_id="t1")
     add(custody.START_REQUESTED, invocation_id="inv-c", task_id="t3", root_task_id="t1")
+    add(custody.RECONCILED, invocation_id="inv-c", task_id="t3", action="recovery_unreachable")
+    # An older sweep took the refusal of its replay for the start's end, in two rows; of inv-f only the second was kept.
+    add(custody.START_REQUESTED, invocation_id="inv-e", task_id="t3", root_task_id="t1")
+    add(custody.START_FAILED, invocation_id="inv-e", task_id="t3", reason="recovery_refused_bad_request", definite=True)
+    add(custody.RECONCILED, invocation_id="inv-e", task_id="t3", action="invocation_retired")
+    add(custody.START_REQUESTED, invocation_id="inv-f", task_id="t3", root_task_id="t1")
+    add(custody.RECONCILED, invocation_id="inv-f", task_id="t3", action="invocation_retired")
     add(custody.STARTED, run_id="d", task_id="t4", root_task_id="t1",
         project_id="project", project_owned=True, delegated=True)
     origin = {"daemon_store_id": "store", "registration_store_id": "store", "registration_root": "/fixture/canonical"}
@@ -55,22 +62,14 @@ def _chain():
         daemon_store_id="store", project_resolution=origin)
     add(custody.STARTED, run_id="legacy-creator", task_id="t1", project_id="legacy", project_owned=True,
         daemon_store_id="store", project_resolution=origin)
-    # A creator can anchor a match without OWED, including a pending invocation that binds later.
-    add(current.USE_MATCHED, run_id="legacy-creator", project_id="legacy", **origin,
-        matched_runs=["link-run"], matched_invocations=["inv-link"])
-    add(current.USE_MATCHED, run_id="legacy-creator", project_id="legacy", daemon_store_id="store",
-        registration_root="/fixture/wrong-root", matched_runs=["wrong-root"])
     add(custody.REGISTRATION_OWED, project_id="bound", daemon_store_id="store",
         registration_store_id="store", registration_root="/fixture/canonical")
     add(custody.REGISTRATION_OWED, project_id="project", removal_lane="custody")
-    # A claim that found both duties alive: one use row under each, gone with its own duty ("project" closes below).
+    # An earlier body's history of a folder: links in a claim, a release's match. They count in the order, nothing else.
     add(custody.START_REQUESTED, invocation_id="inv-link", task_id="t6", root_task_id="t6",
         registration_links=[current.owed_key("project", {}), current.owed_key("bound", origin)])
     add(custody.STARTED, run_id="link-run", invocation_id="inv-link", task_id="t6", root_task_id="t6")
-    # A release's match: one row per run under each live duty; "project" closes below and takes its row along.
-    add(current.USE_MATCHED, project_id="bound", daemon_store_id="store", matched_runs=["link-run"])
-    add(current.USE_MATCHED, project_id="project", matched_runs=["link-run"])
-    add(current.USE_MATCHED, project_id="never-owed", matched_runs=["link-run"])  # no live duty: nothing kept
+    add("delegate_run_registration_use_matched", project_id="bound", daemon_store_id="store", matched_runs=["link-run"])
     add(current.REMOVAL_EVENT, project_id="project", daemon_store_id="elsewhere", removal_lane="historical")
     add(custody.PROJECT_RETIRED, run_id="d", project_id="project", removal_lane="", removal_outcome="removed")
     add(custody.PROJECT_RETIRED, project_id="project", removal_lane="")  # distinct event, already closed
@@ -115,7 +114,6 @@ def _reduced(rows):
                      conn.execute("SELECT run_id, facts, state FROM custody_runs")},
             "open": txn.set_rows("custody_open"), "refused": txn.set_rows("custody_refused"),
             "marks": txn.set_rows("custody_marks"), "registrations": txn.set_rows(current.OWED),
-            "registration_uses": txn.set_rows(current._USES),
             "removals": txn.set_rows(current._REMOVALS), "removal_stamp": txn.meta(current._REMOVAL_STAMP) or "",
             "registration_closures": sorted(closed), "lane_closures": {k: sorted(v) for k, v in cleared.items()},
             "invocations": txn.set_rows(inv.INVOCATIONS), "operations": txn.set_rows(inv.OPERATIONS),
@@ -137,17 +135,10 @@ def test_required_chain_matches_at_every_prefix_and_at_import(tmp_path):
         live_cost, folded_cost = live.pop("cost_revisions"), folded.pop("cost_revisions")
         assert folded_cost.items() <= live_cost.items()
         assert live == folded, f"prefix {end}"
-    assert set(live["open"]) == {"invocation:inv-c"}
-    assert set(live["refused"]) == {"inv-b"}
+    assert set(live["open"]) == {"invocation:inv-c", "invocation:inv-f"} and set(live["refused"]) == {"inv-b", "inv-e"}
+    assert {key: record["state"] for key, record in live["invocations"].items() if record.get(inv.REPLAYED)} == {
+        "inv-b": "failed_definite", "inv-c": "pending", "inv-e": "failed_definite", "inv-f": "pending"}
     [duty] = live["registrations"].values()
-    bound_key = current.owed_key("bound", {"daemon_store_id": "store"})
-    legacy_key = current.owed_key("legacy", {"daemon_store_id": "store"})
-    legacy_match = {"same": True, "registration_root": "/fixture/canonical"}
-    assert live["registration_uses"] == {f"{bound_key}\ninv-link": {"invocation_id": "inv-link"},
-                                         f"{bound_key}\nrun:link-run": {"run_id": "link-run", "same": True},
-                                         f"{legacy_key}\nrun:link-run": {**legacy_match, "run_id": "link-run"},
-                                         f"{legacy_key}\ninvocation:inv-link": {**legacy_match, "invocation_id": "inv-link"}}, (
-        "one row per linked START and per matched run, never a rewritten list; the closed duty's rows went with it")
     origin = live["runs"]["bound-run"][0]["project_resolution"]
     assert all(duty[key] == value for key, value in origin.items())
     assert (duty["project_id"], duty["registration_store_id"], duty["registration_root"]) == (

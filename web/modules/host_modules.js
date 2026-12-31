@@ -10,13 +10,14 @@
 // notice names the newly held modules with "Start it"; a new revision of the skill starts as usual. What stands is a
 // case (`pageModuleCases`): one per contribution and revision, said in its place (Settings' card and Extensions row,
 // the card that starts Extensions › Skills) with its own action, until the fact changes.
-import { getHolds, HELD_LINES, START_SETTLE_MS } from './holds.js';
+import { getHolds, HELD_LINES, LOOKS_KEY, START_SETTLE_MS } from './holds.js';
 import { fmt, tr } from './i18n.js';
 import { showToast } from './toast.js';
 import { boundedText } from './utils.js';
 import { WIDGET_REQUEST_TIMEOUT_MS } from './widget_job.js';
 
 export const HOST_MODULE_API = 1;
+export { LOOKS_KEY };
 const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '::1', '[::1]']);
 
 /** Where the page runs, as a module may need it: a secure context, and this computer (a loopback host). */
@@ -64,15 +65,19 @@ export function pageModuleCases(facts = {}) {
  * `notice(text, tone, options)` a toast, `holds` the start ledger; `importModule`, `mountTimeoutMs` and
  * `settleMs` are seams for tests.
  */
-export function createHostModules({ store, draft = null, win = globalThis.window, doc = globalThis.document,
+export function createHostModules({ store, draft = null, ws = null, win = globalThis.window, doc = globalThis.document,
     importModule = (url) => import(url), notice = (text, tone, options) => showToast(text, tone, options),
     holds = getHolds(), mountTimeoutMs = WIDGET_REQUEST_TIMEOUT_MS, settleMs = START_SETTLE_MS } = {}) {
-    const mounts = new Map();  // contribution key -> { item, controller, status, stage, handle, settle }
+    const mounts = new Map();  // contribution key -> { item, controller, status, stage, handle, looks, settle }
     const providers = new Map();  // contribution key -> { entry, record }
     const providerListeners = new Set();
     const factListeners = new Set();
     const disposers = [];
     const announced = new Set();  // `key@revision` of held modules a notice already named
+    // early_looks.js puts the last page's looks back as `link[data-look]`, until their modules ask for them, and takes
+    // `blocking` off once the sheet and its imports loaded.
+    const came = (link) => !link.hasAttribute('blocking');
+    let leaving = false;  // the page is going away: nobody sees what a repaint would draw
     const heldToasts = new Set();  // held notices still offering Start it: this page's Panic withdraws the offer
     // The held notices still on the page: one that left (its time ran out, closed or pressed) is let go.
     const shownHeldToasts = () => {
@@ -97,6 +102,32 @@ export function createHostModules({ store, draft = null, win = globalThis.window
         for (const listener of [...factListeners]) {
             try { listener(); } catch (error) { console.error('page-module fact listener failed', error); }
         }
+    }
+
+    /** The colours moved: charts, diagrams and app cards on screen read them again (theme.js). */
+    const repainted = () => { if (!leaving) win?.ouroTheme?.repainted?.(); };
+
+    /** Take the early looks `unwanted(key)` names off the page: no module of this page took them over. */
+    function dropEarlyLooks(unwanted) {
+        for (const link of doc?.querySelectorAll?.('link[data-look]') || []) {
+            if (!unwanted(link.dataset.look)) continue;
+            link.remove();
+            if (came(link)) repainted();
+        }
+    }
+
+    /** Only at ordinary pagehide, which settles the ledger. No session space taken from edits or a profile change. */
+    function keepLooks() {
+        try {
+            if (!win.ouroHoldsStore || win.ouroHoldsStore !== win.localStorage || ws?.foreignProfile?.()) return;
+            const looks = [];
+            const started = [...mounts.values()].filter((rec) => rec.status === 'mounted');
+            for (const link of doc.querySelectorAll('link')) {
+                const item = started.find((rec) => rec.looks.get(link))?.item;
+                if (item) looks.push({ key: moduleHoldKey(item), rev: item.revision, href: link.href });
+            }
+            if (looks.length) win.sessionStorage.setItem(LOOKS_KEY, JSON.stringify(looks));
+        } catch { /* storage blocked or full: the next page opens in the shipped colours */ }
     }
 
     function letGo(handle) {
@@ -161,9 +192,47 @@ export function createHostModules({ store, draft = null, win = globalThis.window
             signal: controller.signal,
             providers: Object.freeze({ register: (kind, impl) => registerProvider(rec, kind, impl) }),
             notice(text) {
-                if (live(rec)) notice(`${item.skill_label || item.skill}: ${boundedText(String(text ?? ''), 300)}`, 'info');
+                if (live(rec)) notice(fmt('{name}: {text}', { name: item.skill_label || item.skill, text: boundedText(String(text ?? ''), 300) }), 'info');
             },
             draft: Object.freeze({ insert: (text) => live(rec) && Boolean(draft?.insert(String(text ?? ''))) }),
+            // The skill's own stylesheet, named beside the module as an import is: on the page with it, gone with it.
+            style(path) {
+                const module = new URL(item.render.url, win.location.href).href, href = new URL(String(path), module).href;
+                const folder = module.match(/^.*?\/ui\/[^/]+\/ui\//)?.[0];  // this revision's own: …/<skill>/ui/<revision>/ui/
+                if (!folder || !href.startsWith(folder)) throw new Error(`${path} is not a file of this skill's ui folder`);
+                // On the page since before the first paint (its own load told the charts), or added now. One that has not
+                // come is not waited for: the new link stands before it, so a late sheet moves no cascade. Only the early
+                // looks behind this start's own sheets count: a module's sheets stand in the order it asks for them.
+                const links = [...(doc.querySelectorAll?.('link') || [])];
+                const early = links.slice(links.findLastIndex((node) => rec.looks.has(node)) + 1)
+                    .filter((node) => node.dataset.look === moduleHoldKey(item));
+                const place = early.find((node) => node.href === href);
+                const taken = Boolean(place && came(place) && live(rec));
+                const link = taken ? place : Object.assign(doc.createElement('link'), { rel: 'stylesheet', href });
+                if (taken) delete link.dataset.look;
+                if (rec.status === 'mounting') rec.looks.set(link, taken);
+                return new Promise((resolve, reject) => {
+                    let applied = taken;
+                    const end = (why) => {  // whatever ends it, no start waits for it
+                        link.remove();
+                        rec.looks.delete(link);
+                        if (applied) repainted();
+                        reject(new Error(why));
+                    };
+                    if (!live(rec)) { end('the module was let go'); return; }
+                    controller.signal.addEventListener('abort', () => end('the module was let go'), { once: true });
+                    if (taken) { resolve(); return; }
+                    link.onload = () => {
+                        applied = true;
+                        if (rec.looks.has(link)) rec.looks.set(link, true);
+                        repainted();
+                        resolve();
+                    };
+                    link.onerror = () => end(`${path} did not load`);
+                    const next = place || early[0];
+                    if (next) next.before(link); else doc.head.append(link);
+                });
+            },
             theme: Object.freeze({
                 get dark() { return root?.dataset?.theme !== 'light'; },
                 get reducedMotion() {
@@ -177,6 +246,7 @@ export function createHostModules({ store, draft = null, win = globalThis.window
     function mount(item) {
         // The ledger entry stands before the module's first byte runs and goes a second after its start settled.
         const rec = { item, controller: new AbortController(), status: 'mounting', stage: 'import', handle: null,
+            looks: new Map(),  // the stylesheets its start asked for -> whether each came: the next page paints with those
             settle: holds.starting(moduleHoldKey(item), item.revision) };
         mounts.set(item.key, rec);
         let timer = 0;
@@ -199,6 +269,7 @@ export function createHostModules({ store, draft = null, win = globalThis.window
             fail(rec, error);
         }).finally(() => {
             clearTimeout(timer);
+            dropEarlyLooks((key) => key === moduleHoldKey(item));  // its start is over: what it did not ask for is not its look
             setTimeout(rec.settle, settleMs);
         });
     }
@@ -253,6 +324,11 @@ export function createHostModules({ store, draft = null, win = globalThis.window
         const fresh = [...wanted.values()].filter((item) => !mounts.has(item.key) && !store.fault(item.key));
         const held = fresh.filter((item) => holds.reason(moduleHoldKey(item), item.revision));
         fresh.filter((item) => !held.includes(item)).forEach(mount);
+        const { loaded, error } = store.status();
+        if (loaded || error) {
+            const starting = new Set([...mounts.values()].map((rec) => moduleHoldKey(rec.item)));
+            dropEarlyLooks((key) => !starting.has(key));
+        }
         announce(held);
         notifyFacts();
     }
@@ -262,13 +338,23 @@ export function createHostModules({ store, draft = null, win = globalThis.window
         if (mode === 'stopped') return;
         mode = 'stopped';
         for (const rec of [...mounts.values()]) retire(rec);
+        dropEarlyLooks(() => true);
         for (const toast of shownHeldToasts()) toast.dispose?.();
         heldToasts.clear();
         notifyFacts();
     }
 
     function onPageHide(event) {
-        if (!event?.persisted) stop();
+        if (event?.persisted) return;
+        if (mode === 'running' && mounts.size) keepLooks();
+        leaving = true;
+        stop();
+    }
+
+    function onPageShow(event) {
+        if (!event.persisted) return;
+        // Back to an editable page without running early_looks.js. Discard the outgoing page's handoff.
+        try { win.sessionStorage.removeItem(LOOKS_KEY); } catch { /* blocked */ }
     }
 
     const api = {
@@ -279,9 +365,11 @@ export function createHostModules({ store, draft = null, win = globalThis.window
             disposers.push(store.onChange(sync));
             win?.addEventListener?.('ouro:panic', stop);
             win?.addEventListener?.('pagehide', onPageHide);
+            win?.addEventListener?.('pageshow', onPageShow);
             disposers.push(() => {
                 win?.removeEventListener?.('ouro:panic', stop);
                 win?.removeEventListener?.('pagehide', onPageHide);
+                win?.removeEventListener?.('pageshow', onPageShow);
             });
             sync();
             return api;

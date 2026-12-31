@@ -6,6 +6,9 @@ import { fullText } from '../modules/text_fit.js';
 import { installDom, PREVIEW_SCOPE, restoreDom, walkCard } from './chat_dom_fixture.js';
 const fixture = JSON.parse(readFileSync(new URL('./fixtures/consciousness_contract.json', import.meta.url), 'utf8'));
 
+// The cards of quiet runs are read in a Project's room: Main keeps none of them (task_origin.test.js).
+const ROOM = 4132;
+
 async function replay(history, check) {
     const { prior, mount } = installDom(async (url) => ({ ok: true, json: async () =>
         String(url).startsWith('/api/chat/history') ? { profile_scope: PREVIEW_SCOPE, ...structuredClone(history) } : {} }));
@@ -16,7 +19,7 @@ async function replay(history, check) {
         gate() { return Promise.resolve(this.begin()); }, isCurrent: () => true, apply() {} };
     try {
         instance = createChatInstance({ ws, state: { activePage: 'chat', projectChatIds: new Set(), unreadCount: 0 },
-            updateUnreadBadge() {}, stateSnapshots, chatId: 1, idPrefix: 'chat', mountEl: mount, asPanel: true });
+            updateUnreadBadge() {}, stateSnapshots, chatId: ROOM, idPrefix: 'chat', mountEl: mount, asPanel: true });
         await instance.refreshHistory({ revision: 1 });
         await new Promise(resolve => setTimeout(resolve, 0));
         await check(document.byId.get('chat-messages'), handlers, instance);
@@ -64,7 +67,7 @@ test('the authored summary is the first Details fact on replay, absent on older 
 
 test('live terminal frames add and clear the authored summary through card facts', async () => {
     await replay(fixture.running_history, (feed, handlers) => {
-        const send = (summary) => handlers.get('log')({ chat_id: 1, data: { type: 'task_done',
+        const send = (summary) => handlers.get('log')({ chat_id: ROOM, data: { type: 'task_done',
             task_id: 'w-running', status: 'completed', wake_summary: summary, quiet_effective: true,
             ts: '2026-10-24T08:00:00+00:00' } });
         send('Kept my own words.');
@@ -85,10 +88,10 @@ const checkpoint = (task_id, extra = {}) => {
     return row;
 };
 const terminal = (task_id, words = {}) => ({ role: 'system', system_type: 'task_summary', summary_kind: 'terminal_root_projection',
-    task_id, chat_id: 1, ts: AT, text: 'Done · no message', status: 'completed', outcome_phase: 'done', outcome_final: true,
+    task_id, chat_id: ROOM, ts: AT, text: 'Done · no message', status: 'completed', outcome_phase: 'done', outcome_final: true,
     outcome_authority: 'canonical_task_result_after_finalization', wake_silent: true, quiet_effective: true, ...words });
 const evidence = (task_id, words = {}) => ({ role: 'system', system_type: 'task_summary', summary_kind: 'terminal_root_projection',
-    task_id, chat_id: 1, ts: AT, text: '', is_progress: false, wake_silent: true, quiet_effective: true,
+    task_id, chat_id: ROOM, ts: AT, text: '', is_progress: false, wake_silent: true, quiet_effective: true,
     historical_terminal: { status: 'completed', phase: 'done', ts: AT, wake_silent: true, quiet_effective: true }, ...words });
 const named = { suggested_name: 'Daily check', schedule_name: 'Daily check' };
 const find = (node, test) => (test(node) ? node : (node?.children || []).map((child) => find(child, test)).find(Boolean));
@@ -146,7 +149,7 @@ test('the task own terminal carriers clear an absent sentence even in the same a
         await replay({ messages: [checkpoint('cleared'), terminal('cleared', { ...named, wake_summary: SENTENCE })],
             window: { complete: true } }, (feed, handlers) => {
             assert.equal(view(feed, 'cleared').line, SENTENCE);
-            if (source === 'task_done') handlers.get('log')({ chat_id: 1, data: {
+            if (source === 'task_done') handlers.get('log')({ chat_id: ROOM, data: {
                 type: 'task_done', task_id: 'cleared', status: 'completed', task_terminal_status: 'completed', ts: AT } });
             else handlers.get('chat')(terminal('cleared', named));
             assert.notEqual(view(feed, 'cleared').line, SENTENCE);
@@ -156,7 +159,7 @@ test('the task own terminal carriers clear an absent sentence even in the same a
 });
 
 // A wake's narration as the live path sends it and history replays it: the words after the mark are its line.
-const narration = (task_id, words, extra = {}) => ({ task_id, chat_id: 1, ts: '2026-10-28T06:30:00+00:00', role: 'assistant',
+const narration = (task_id, words, extra = {}) => ({ task_id, chat_id: ROOM, ts: '2026-10-28T06:30:00+00:00', role: 'assistant',
     is_progress: true, narration: true, text: `💬 ${words}`, content: `💬 ${words}`, ...extra });
 
 test('replay and live: a wake whose sentence is its title shows that sentence alone, no older narration under it', async () => {
@@ -180,7 +183,7 @@ test('replay and live: a wake whose sentence is its title shows that sentence al
     });
     await replay({ messages: [], window: { complete: true } }, (feed, handlers) => {
         handlers.get('chat')(wake);
-        handlers.get('log')({ chat_id: 1, data: { type: 'task_done', task_id: 'w1', status: 'completed', wake_summary: SENTENCE,
+        handlers.get('log')({ chat_id: ROOM, data: { type: 'task_done', task_id: 'w1', status: 'completed', wake_summary: SENTENCE,
             wake_silent: true, quiet_effective: true, initiator: 'consciousness', ts: AT } });
         handlers.get('task_named')({ task_id: 'w1', suggested_name: SENTENCE });  // _wake_finished names the card after task_done
         const seen = view(feed, 'w1');
@@ -205,7 +208,7 @@ test('a host cause that holds the line is not hidden by the sentence', async () 
 
 test('live: the terminal frame of a quiet schedule run names the card and puts its sentence under the name', async () => {
     await replay({ messages: [], window: { complete: true } }, (feed, handlers) => {
-        handlers.get('chat')({ chat_id: 1, ts: '2026-10-28T06:30:00+00:00', task_id: 'l1', role: 'assistant', is_progress: true,
+        handlers.get('chat')({ chat_id: ROOM, ts: '2026-10-28T06:30:00+00:00', task_id: 'l1', role: 'assistant', is_progress: true,
             text: '💬 Reading the disk', content: '💬 Reading the disk', suggested_name: 'Daily check' });
         assert.equal(view(feed, 'l1').title, 'Daily check');
         handlers.get('chat')(terminal('l1', { ...named, wake_summary: SENTENCE }));
@@ -234,7 +237,7 @@ test('live: the supervisor\'s task_done names the origin without waiting for a h
     await replay({ messages: [], window: { complete: true } }, (feed, handlers) => {
         handlers.get('chat')(narration('l2', 'Reading the disk', { suggested_name: 'Daily check' }));
         assert.doesNotMatch(view(feed, 'l2').facts, /Started by/);
-        handlers.get('log')({ chat_id: 1, data: { type: 'task_done', task_id: 'l2', status: 'completed', wake_summary: SENTENCE,
+        handlers.get('log')({ chat_id: ROOM, data: { type: 'task_done', task_id: 'l2', status: 'completed', wake_summary: SENTENCE,
             schedule_name: 'Daily check', wake_silent: true, quiet_effective: true, ts: AT } });
         const seen = view(feed, 'l2');
         assert.equal(seen.title, 'Daily check');
@@ -245,9 +248,16 @@ test('live: the supervisor\'s task_done names the origin without waiting for a h
 
 
 test('an ordinary root says its closing sentence once; a held cause keeps the sentence in Details', async () => {
-    for (const held of [false, true]) {
-        const row = terminal('o-summary', { suggested_name: 'Owner work', wake_summary: SENTENCE,
-            quiet_effective: false, ...(held ? { status: 'cancelled', outcome_phase: 'cancelled', reason_code: 'author_stop' } : {}) });
+    const done = (objective, execution) => ({ outcome_axes: { lifecycle: { status: 'completed' },
+        execution: { status: 'ok', ...execution }, objective: { status: 'pass', ...objective } } });
+    for (const [held, ending] of [
+        [false, {}],
+        // A fact that asks nothing of a person takes no line (owner 24.12, A); a real limitation of a Done does.
+        [false, done({ warnings: ['receipt_absent'] })],
+        [true, done({}, { plan_review: 'awaiting' })],
+        [true, { status: 'cancelled', outcome_phase: 'cancelled', reason_code: 'author_stop' }],
+    ]) {
+        const row = terminal('o-summary', { suggested_name: 'Owner work', wake_summary: SENTENCE, quiet_effective: false, ...ending });
         await replay({ messages: [checkpoint('o-summary'), row], window: { complete: true } }, feed => {
             const seen = view(feed, 'o-summary');
             assert.equal(seen.facts.includes('In its words'), held);
@@ -261,9 +271,9 @@ for (const [type, status] of [['task_started', 'running'], ['task_done', 'comple
     await replay({ messages: [checkpoint('retry'), terminal('retry', { suggested_name: 'Owner work', wake_summary: SENTENCE,
         task_attempt: 1 })], window: { complete: true } }, (feed, handlers) => {
         assert.equal(view(feed, 'retry').line, SENTENCE);
-        handlers.get('log')({ chat_id: 1, data: { type: 'task_metrics_event', task_id: 'retry', rounds: 2 } });
+        handlers.get('log')({ chat_id: ROOM, data: { type: 'task_metrics_event', task_id: 'retry', rounds: 2 } });
         assert.equal(view(feed, 'retry').line, SENTENCE, 'a partial same-attempt update does not erase the sentence');
-        handlers.get('log')({ chat_id: 1, data: { type, task_id: 'retry', status,
+        handlers.get('log')({ chat_id: ROOM, data: { type, task_id: 'retry', status,
             task_attempt: 2, ts: '2026-10-28T07:00:00+00:00' } });
         assert.notEqual(view(feed, 'retry').line, SENTENCE);
         assert.ok(!view(feed, 'retry').facts.includes(SENTENCE));

@@ -17,8 +17,11 @@ heuristics, not compiler or package-manager rules, even for a unique match.
 from __future__ import annotations
 
 import posixpath
+import re
+from array import array
+from bisect import bisect_left, bisect_right
 from pathlib import PurePosixPath
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 
 _LANGUAGES = {"py": "python", "js": "javascript", "jsx": "javascript",
               "ts": "typescript", "tsx": "typescript", "rs": "rust"}
@@ -36,6 +39,19 @@ def _text(node: Any) -> str:
 
 def _field(node: Any, name: str) -> Any:
     return node.child_by_field_name(name)
+
+
+def literal_branches(raw: bytes, literal: str | None) -> Callable[[Any], Iterable[Any]]:
+    """How a walk of the syntax tree of ``raw`` takes a node's children, last first, when it wants only names and
+    leaves spelled ``literal``: every node above one encloses it, so a child holding none is skipped. All children
+    without a literal, or with U+FFFD in it, which also stands for undecodable bytes."""
+    if not literal or "\ufffd" in literal:
+        return lambda node: reversed(node.children)
+    needle = literal.encode("utf-8", "replace")
+    # One linear pass lists no spelling that overlaps an earlier one; its child is taken for that earlier one.
+    starts = array("Q", (match.start() for match in re.finditer(re.escape(needle), raw)))
+    return lambda node: [child for child in reversed(node.children)
+                         if bisect_right(starts, child.start_byte - len(needle)) < bisect_left(starts, child.end_byte)]
 
 
 def _literal(node: Any) -> str:

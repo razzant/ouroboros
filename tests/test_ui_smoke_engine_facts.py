@@ -1,5 +1,5 @@
 """The Accounts module keeps engine measurements and recovery legible at both widths."""
-from pathlib import Path
+import os
 
 import pytest
 from ouroboros.test_evidence import diagnostic_directory
@@ -35,11 +35,8 @@ def test_engine_facts_status_line_at_both_widths(direct_server_with_data, tmp_pa
         'quota': [], 'quota_absences': [], 'unified_accounts': True,
         'reads': {'catalog': 'ok', 'accounts': 'ok', 'quota': 'ok'},
     }
-    # A system browser binary uses a fresh Playwright-owned temporary profile.
-    # It reads no operator Chrome profile; other platforms use the test browser.
-    chrome = Path('/Applications/Google Chrome.app/Contents/MacOS/Google Chrome')
     with sync_playwright() as playwright:
-        browser = playwright.chromium.launch(**({'executable_path': str(chrome)} if chrome.is_file() else {}))
+        browser = getattr(playwright, os.environ.get('OUROBOROS_UI_BROWSER_ENGINE', 'chromium')).launch()
         try:
             for name, width in [('desktop', 1440), ('phone', 390), ('recovery-desktop', 1440), ('recovery-phone', 390)]:
                 if name.startswith('recovery'):
@@ -68,6 +65,8 @@ def test_engine_facts_status_line_at_both_widths(direct_server_with_data, tmp_pa
                 assert diagnostics.is_hidden() and toggle.get_attribute('aria-expanded') == 'false'
                 toggle.click()
                 diagnostics.wait_for(state='visible')
+                toggle.focus()  # a click alone does not focus a button in WebKit
+                assert toggle.evaluate('(el) => el === document.activeElement')
                 page.evaluate("""async () => {
                     const {claudexorStatus} = await import('/static/modules/claudexor_status_store.js');
                     await claudexorStatus.refresh();
@@ -81,9 +80,11 @@ def test_engine_facts_status_line_at_both_widths(direct_server_with_data, tmp_pa
                 assert 'Loop' not in line.inner_text() and 'headroom' not in line.inner_text()
                 if name.startswith('recovery'):
                     # Not ready: what blocks work, and why the engine stopped, stay on the line.
-                    assert 'Recovery only; product work is not admitted' in line.inner_text()
-                    assert 'Import verifying: 2/3 partitions, 1.0/2.0 MiB' in line.inner_text()
-                    assert 'accounts' in line.inner_text().lower() and 'could not be read' in line.inner_text()
+                    assert 'is checking the saved data it moved to a new format: 2 of 3 parts, 1.0 of 2.0 MiB. ' in line.inner_text()
+                    assert 'takes no new work until it is ready. This page updates by itself' in line.inner_text()
+                    assert diagnostics.locator('[data-fact="Import"] dd').inner_text().startswith('verifying, 2/3 partitions, 1.0/2.0 MiB')
+                    # The accounts read the recovering engine refused is that recovery, not a second report.
+                    assert 'could not be read' not in line.inner_text()
                     assert 'Last stop: heap exhausted while serving (signal 6)' in line.inner_text()
                     assert 'integrity unknown' in measured
                 else:

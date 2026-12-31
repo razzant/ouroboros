@@ -1,0 +1,172 @@
+{
+  "id": "start",
+  "name": ["Установка и первый запуск", "Installation and first launch"],
+  "sub": [
+    "Загрузка, мастер настройки и подключение первой модели.",
+    "Download, setup wizard and connecting your first model."
+  ],
+  "min": 5,
+  "what": [
+    "Установка Ouroboros занимает около пяти минут. Сначала вы ставите программу на macOS, Windows или Linux. Затем мастер за четыре шага подключает модель, навыки и Telegram и показывает лимиты.",
+    "Installing Ouroboros takes about five minutes. First you install the app on macOS, Windows or Linux. Then a four-step setup wizard connects a model, skills and Telegram and shows the limits."
+  ],
+  "need": [
+    [
+      "Компьютер с macOS 12+ (Apple silicon), Windows x64 или Linux x86_64.",
+      "macOS 12+ on Apple silicon, Windows x64 or Linux x86_64."
+    ],
+    [
+      "Подписка ChatGPT, API-ключ (например, OpenRouter или OpenAI) или место на диске для локальной модели.",
+      "A ChatGPT plan, an API key (for example from OpenRouter or OpenAI) or disk space for a local model."
+    ]
+  ],
+  "when": [
+    [
+      "Вы устанавливаете Ouroboros на компьютер впервые.",
+      "You are installing Ouroboros on your computer for the first time."
+    ],
+    [
+      "Вы переустанавливаете программу и хотите сохранить данные и память.",
+      "You are reinstalling the app and want to keep your data and memory."
+    ],
+    [
+      "Вы сбросили настройки и запускаете мастер заново.",
+      "You reset settings and are running the setup wizard again."
+    ]
+  ],
+  "table": {
+    "title": ["Установка на разных системах", "Installation by platform"],
+    "head": [
+      ["Система", "System"],
+      ["Что скачать", "What to download"],
+      ["Как установить", "How to install"]
+    ],
+    "rows": [
+      [
+        ["macOS (Apple silicon)", "macOS (Apple silicon)"],
+        ["Образ DMG или Homebrew", "DMG image or Homebrew"],
+        [
+          "Перенесите `Ouroboros.app` из DMG в `Applications` или поставьте через `brew install --cask`",
+          "Drag `Ouroboros.app` from the DMG to `Applications`, or use `brew install --cask`"
+        ]
+      ],
+      [
+        ["Windows x64", "Windows x64"],
+        ["Установщик .exe или архив ZIP", ".exe installer or portable ZIP"],
+        [
+          "Запустите .exe или распакуйте ZIP и откройте Ouroboros.exe",
+          "Run .exe or extract ZIP and run Ouroboros.exe"
+        ]
+      ],
+      [
+        ["Linux x86_64", "Linux x86_64"],
+        ["Установщик .deb, .rpm или AppImage", ".deb, .rpm installer or AppImage"],
+        [
+          "Установите .deb или .rpm либо разрешите запуск AppImage",
+          "Install .deb or .rpm, or make AppImage executable"
+        ]
+      ]
+    ]
+  },
+  "steps": [
+    {
+      "t": ["Скачайте и установите программу", "Download and install the app"],
+      "p": [
+        "Скачайте установщик для вашей системы и поставьте программу по таблице выше. После первого запуска откроется мастер настройки из четырёх шагов.",
+        "Download the installer for your system and install Ouroboros using the table above. Opening the app launches a four-step setup wizard."
+      ]
+    },
+    {
+      "t": ["Войдите в аккаунт", "Sign in"],
+      "p": [
+        "Нажмите `Continue with ChatGPT` и войдите на открывшейся странице: одной подписки достаточно. Без подписки нажмите `API key` и вставьте ключ OpenRouter или OpenAI. Когда появится `You’re in.`, нажмите `Continue`.",
+        "Click `Continue with ChatGPT` and sign in on the page that opens: one plan is enough. Without a plan, click `API key` and paste a key from OpenRouter or OpenAI. When you see `You’re in.`, click `Continue`."
+      ]
+    },
+    {
+      "t": ["Выберите навыки и подключите Telegram", "Pick skills and connect Telegram"],
+      "p": [
+        "На шаге `Skills` уже отмечены базовые навыки: снимите лишние. Чтобы писать Ouroboros с телефона, нажмите `Connect` в карточке `Phone via Telegram`. Подробности в уроке [[phone|«Ouroboros в телефоне»]].",
+        "On `Skills`, starter skills are already checked: untick what you do not need. To write to Ouroboros from your phone, click `Connect` on `Phone via Telegram`. [[phone|Ouroboros on your phone]] has the details."
+      ]
+    },
+    {
+      "t": ["Посмотрите доступ и лимиты", "Look over access and limits"],
+      "p": [
+        "На шаге `Limits` всё уже выбрано: доступ `Advanced`, фоновая работа `Consciousness` включена, для API-ключей стоит потолок $200 в месяц. Это ограничение, а не списание. Об уровнях доступа рассказано в уроке [[access|«Права доступа и проверки»]].",
+        "On `Limits`, everything is set: `Advanced` access, `Consciousness` on for background work and a cap of $200 a month for API keys. It is a cap, not a charge. The levels are explained in [[access|Access and safety checks]]."
+      ]
+    },
+    {
+      "t": ["Проверьте выбор и запустите", "Check your choices and start"],
+      "p": [
+        "На шаге `Review` каждая строка меняется кнопкой `Change`. Язык интерфейса выбирается в правом верхнем углу и включится после запуска. Нажмите `Start Ouroboros`: откроется чат, и Ouroboros напишет первым.",
+        "On `Review`, every line has a `Change` button. The display language is in the top right corner and takes effect after the start. Click `Start Ouroboros`: the chat opens and Ouroboros writes first."
+      ]
+    },
+    {
+      "t": ["Подключите свою модель", "Use your own model"],
+      "p": [
+        "Этот шаг необязателен. На первом шаге нажмите `Local model`: мастер скачает и запустит модель на вашем компьютере. Если у вас уже есть сервер моделей, выберите `I already run a model server` и введите адрес и имя модели.",
+        "This step is optional. On the first step, click `Local model`: the wizard downloads a model and runs it on your computer. If you already have a model server, choose `I already run a model server` and enter its address and the model’s name."
+      ],
+      "extra": true
+    }
+  ],
+  "know": [
+    [
+      "Подписки Claude Code, Cursor и Antigravity при первом запуске подходят для субагентов, но сам Ouroboros на них не думает. Их можно добавить на том же шаге после входа.",
+      "At first launch, Claude Code, Cursor and Antigravity plans work for subagents, but Ouroboros does not think with them. You can add them on the same step after signing in."
+    ],
+    [
+      "Если вы платите по API-ключу, фоновая работа `Consciousness` тратит не больше $15 за последние 24 часа и держит не больше двух своих задач одновременно. Сумму можно поменять на шаге `Limits`.",
+      "When you pay by API key, `Consciousness` spends up to $15 per rolling 24 hours and runs up to two of its own tasks at once. You can change the sum on `Limits`."
+    ],
+    [
+      "Не запускайте программу из открытого образа DMG на macOS и из нераспакованного архива ZIP на Windows.",
+      "Do not launch Ouroboros directly from a mounted macOS DMG or an unextracted Windows ZIP."
+    ],
+    [
+      "Данные и память хранятся в папке `~/Ouroboros`, поэтому переустановка программы их не удаляет.",
+      "Your data and memory live in `~/Ouroboros`, so reinstalling the app does not delete them."
+    ],
+    [
+      "Модели по ролям, лимит на одну задачу и список субагентов задаются после запуска в `Settings`.",
+      "Models by role, the limit for one task and the list of subagents are set in `Settings` after the start."
+    ]
+  ],
+  "fix": [
+    {
+      "q": ["macOS не открывает `Ouroboros.app`", "macOS refuses to open `Ouroboros.app`"],
+      "a": [
+        "Система блокирует приложение из интернета. Откройте `System Settings` → `Privacy & Security` и нажмите `Open Anyway`.",
+        "macOS blocks apps downloaded from the internet. Open `System Settings` → `Privacy & Security` and click `Open Anyway`."
+      ]
+    },
+    {
+      "q": [
+        "Мастер не пускает дальше первого шага",
+        "Setup does not go past the first step"
+      ],
+      "a": [
+        "Сначала Ouroboros должен получить модель. Войдите через `Continue with ChatGPT`, вставьте API-ключ или скачайте локальную модель: одной подписки Claude Code или Cursor для этого мало.",
+        "Ouroboros needs a model first. Use `Continue with ChatGPT`, paste an API key or get a local model: a Claude Code or Cursor plan alone is not enough for this."
+      ]
+    },
+    {
+      "q": [
+        "После нажатия `Start Ouroboros` настройка не завершается или выдаёт ошибку",
+        "`Start Ouroboros` fails or does not finish"
+      ],
+      "a": [
+        "Если программа пишет, что результат сохранения неизвестен, нажмите `Check status`. Если какая-то подписка не дала субагентов, шаг `Review` назовёт её: попробуйте ещё раз или продолжайте без неё, добавить её можно позже.",
+        "If the save result is unknown, click `Check status`. If a plan gave no subagents, `Review` names it: try again or go on without it and add it later."
+      ]
+    }
+  ],
+  "rel": ["tour", "models", "access", "appearance"],
+  "keys": [
+    "инсталлятор, дистрибутив, билд, релиз, распаковка, конфигурация, приветствие, инициализация, быстрый старт",
+    "onboarding, binary, archive, unpack, initial config, quickstart, welcome, bootstrap, launch guide"
+  ]
+}

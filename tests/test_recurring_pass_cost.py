@@ -48,7 +48,7 @@ def _pending(tmp_path, monkeypatch, name: str, rows: int):
     for index in range(rows):
         task_id = f"{name}-{index}"
         write_task_result(root, task_id, "scheduled", chat_id=0, text="queued work " * 2000)
-        workers.PENDING.append({"id": task_id, "type": "task", "chat_id": 0, "_attempt": 1})
+        workers.PENDING.append({"id": task_id, "type": "task", "chat_id": 0, "_attempt": 1, "admitted_dispatch": "none"})
     return root, queue, workers
 
 
@@ -70,29 +70,23 @@ def test_l3_the_pending_pass_reads_once_at_any_queue_size_and_never_a_body(tmp_p
     assert small["counts"]["begins"] == 1 and small["counts"]["writes"] == 0, small
 
 
-def test_l3_a_new_intent_still_settles_its_row_and_the_next_row_reads_the_moved_projection(
-        tmp_path, monkeypatch, meter):
-    """The companion: the one read per pass still acts, and the row AFTER a settlement sees what it changed."""
+def test_l3_a_stopped_row_costs_the_pass_no_write_and_never_starts(tmp_path, monkeypatch, meter):
+    """The companion: the one read per pass still acts. The stopped row stays for its Stop's own custody, whose cost
+    read and store writes held this lock for seconds, and the pass neither writes nor reads a second time for it."""
     from ouroboros import cancel_intents
-    from ouroboros.task_results import STATUS_CANCELLED, load_task_result
-    from supervisor import workers as workers_module
+    from ouroboros.task_results import load_task_result
 
     root, queue, workers = _pending(tmp_path, monkeypatch, "live", 3)
-    monkeypatch.setattr(workers_module, "_emit_task_done_terminal", lambda *a, **k: True)
     cancel_intents.request_cancel(root, "live-1", reason="owner Stop")
     reads = []
     real = cancel_intents.active_intents
     monkeypatch.setattr(cancel_intents, "active_intents",
                         lambda *a, **k: reads.append(1) or real(*a, **k))
     with queue._queue_lock:
-        assert workers._drop_cancelled_pending() is True
-    assert [row["id"] for row in workers.PENDING] == ["live-0", "live-2"]
-    assert load_task_result(root, "live-1")["status"] == STATUS_CANCELLED
-    assert not real(root), "the settled intent left the projection"
-    reads.clear()
-    with queue._queue_lock:
-        assert workers._drop_cancelled_pending() is True
-    assert len(reads) == 1, "a pass over rows nothing cancels reads the projection once"
+        outcome = counted(meter, "L3:stopped", workers._drop_cancelled_pending)
+    assert outcome["result"] is True and outcome["counts"]["writes"] == 0 and len(reads) == 1, outcome
+    assert [row["id"] for row in workers.PENDING] == ["live-0", "live-1", "live-2"] and workers.STOP_OWED == {"live-1"}
+    assert load_task_result(root, "live-1")["status"] == "scheduled" and real(root)
 
 
 @pytest.mark.parametrize("gap", ["unknown_status", "unreadable_projection"])

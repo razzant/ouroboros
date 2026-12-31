@@ -9,13 +9,16 @@ from __future__ import annotations
 
 import copy
 from contextlib import contextmanager
-from typing import Any, Optional
+from typing import Any, Iterable, Optional
 
 from ouroboros.contracts.chat_id_policy import project_chat_id
-from ouroboros.project_facts import sanitize_project_id
+from ouroboros.project_facts import (
+    active_project_name_key, has_project_name_fallback, project_display_name, project_id_from_display_name,
+    project_name_key, same_project_name, sanitize_project_id,
+)
 from ouroboros.project_registry_recovery import (
-    PROJECT_ACTIVE, could_be_first_registry, read_document, registry_path, routing_row as _routing_row,
-    validated_registry,
+    PROJECT_ACTIVE, PROJECT_DELETING, could_be_first_registry, read_document, registry_path,
+    routing_row as _routing_row, validated_registry,
 )
 
 
@@ -67,9 +70,13 @@ def returned_basis(task: dict, stored: dict, attempt: int) -> dict:
     (``conversation_lane.handle_direct_turn_bound``) lands; a stop between them leaves the row without it.
     Only that gap is filled: the result is this task's, of the row's attempt (a direct first launch records
     0 for the row's 1, as ``task_admission._working_attempt_unstarted`` reads it), for the room the row names.
-    A basis the row carries, attested absence, another room or attempt, or a result without one adds
-    nothing: restore still holds that row, and the room's current row is never read in its place."""
-    if "_project_admission" in task or task.get("_project_scope_none") is True or not isinstance(
+    A deferred program note's legacy stamp is provisional: only its carrier binds the actual folder.
+    Never replace a real binding or attested absence, or look up today's folder to fill the gap."""
+    prior = task.get("_project_admission")
+    note = task.get("admission_author")
+    provisional = (note and isinstance(prior, dict) and prior.get("legacy_basis") is True
+                   and prior.get("project_id") == task.get("project_id"))
+    if ("_project_admission" in task and not provisional) or task.get("_project_scope_none") is True or not isinstance(
             stored.get("_project_admission"), dict):
         return {}
     pid, recorded, owner = str(task.get("project_id") or "").strip(), stored.get("task_attempt"), stored.get("execution_owner")
@@ -79,6 +86,15 @@ def returned_basis(task: dict, stored: dict, attempt: int) -> dict:
             or stored["_project_admission"].get("project_id") != pid
             or type(recorded) is not int or recorded != attempt and not first_direct):
         return {}
+    if note:
+        try:
+            basis = validate_project_admission(stored["_project_admission"])
+        except ProjectAdmissionError:
+            return {}
+        room = basis["project"]
+        if (not basis["frozen"] or basis.get("legacy_basis") or room is None
+                or not room["chat_id"] == task.get("chat_id") == stored.get("chat_id")):
+            return {}
     return carried_basis(stored)
 
 
@@ -225,14 +241,143 @@ def reserved_rooms(drive_root: Any) -> list:
     return _strict_admission_snapshot(drive_root, allow_missing=True, identity_only=True)[0]["projects"]
 
 
+def _batch_keys(values: Iterable, kind: type) -> set:
+    """Check each address before deduplication: True and 1 would otherwise share a key."""
+    if isinstance(values, (str, bytes, bytearray)):
+        raise TypeError("Expected a collection of Project addresses")
+    keys = set()
+    for value in values:
+        if type(value) is not kind:
+            raise TypeError(f"Expected an exact {kind.__name__} Project address")
+        keys.add(value)
+    return keys
+
+
+def by_ids(root: Any, ids: Iterable[str]) -> dict[str, dict]:
+    """Exact reservations in file order, any lifecycle. Even an empty batch checks every identity.
+    Only matches get routing checks and defaults. A failed check refuses the entire read."""
+    wanted = _batch_keys(ids, str)
+    data, _ = _strict_admission_snapshot(root, allow_missing=True, identity_only=True, preserve_raw=True)
+    return {row["id"]: _routing_row(row) for row in data["projects"] if row["id"] in wanted}
+
+
+def by_chats(root: Any, chat_ids: Iterable[int]) -> dict[int, dict]:
+    """As by_ids, by reserved chat (including a legacy row's derived address). Nonpositive ids miss."""
+    wanted = _batch_keys(chat_ids, int)
+    return {row["chat_id"]: _routing_row(row) for row in reserved_rooms(root) if row["chat_id"] in wanted}
+
+
+def _addressed_rows(rows: list, ids: set[str], chats: set[int]) -> Iterable[dict]:
+    """Raw matches on either key, including a damaged row that still claims one of them."""
+    for raw in rows:
+        if not isinstance(raw, dict):
+            continue
+        pid, chat = raw.get("id"), raw.get("chat_id")
+        if isinstance(pid, str) and pid in ids:
+            yield raw
+        elif chats:
+            if "chat_id" not in raw:
+                try:
+                    chat = _routing_row(raw, identity_only=True)["chat_id"]
+                except ValueError:
+                    continue  # no legacy address can be derived
+            if type(chat) is int and chat in chats:
+                yield raw
+
+
+_SIDEBAR_LIFECYCLES = (PROJECT_ACTIVE, PROJECT_DELETING)
+
+
+def display_row(raw: Any, *, sidebar: bool = False) -> dict | None:
+    """One identifiable reservation. The sidebar only counts rows it excludes, without reading their fields."""
+    if not isinstance(raw, dict):
+        return None
+    pid = raw.get("id")
+    if not isinstance(pid, str) or not pid or sanitize_project_id(pid) != pid:
+        return None
+    row = {"lifecycle": PROJECT_ACTIVE, "chat_id": project_chat_id(pid), **raw}
+    if type(row["chat_id"]) is not int or row["chat_id"] <= 0:
+        return None  # invalid identity cannot mint a substitute chat reservation
+    if sidebar and row["lifecycle"] not in _SIDEBAR_LIFECYCLES:
+        return row
+    if not isinstance(row["lifecycle"], str):
+        row["lifecycle"] = "invalid"
+    for field in ("routing_generation", "visible_revision"):
+        try:
+            row[field] = max(0, int(row.get(field) or 0))
+        except (TypeError, ValueError):
+            row[field] = 0
+    if not isinstance(row.get("working_dir", ""), str):
+        row["working_dir"] = ""
+    return row
+
+
+def display_candidates(root: Any, *, ids: Iterable[str] = (), chat_ids: Iterable[int] = ()) -> list[dict]:
+    """Display matches in file order, retaining duplicates and every lifecycle. Document errors propagate."""
+    wanted, chats = _batch_keys(ids, str), _batch_keys(chat_ids, int)
+    if not wanted and not chats:
+        return []
+    data, _ = _registry_snapshot(root, allow_missing=True)
+    return [row for raw in _addressed_rows(data["projects"], wanted, chats) if (row := display_row(raw)) is not None]
+
+
+def _read_mark_claims(rows: list, requested: set[str], stamped: set[int]) -> Iterable[dict]:
+    """A competing reservation can precede the row that tells us its other key."""
+    ids, chats = set(), set()
+    for raw in _addressed_rows(rows, requested, stamped):
+        row = _routing_row(raw, identity_only=True)
+        ids.add(row["id"])
+        chats.add(row["chat_id"])
+    if ids:
+        yield from _addressed_rows(rows, ids, chats)
+
+
+def read_mark_rooms(root: Any, ids: Iterable[str], chat_ids: Iterable[int]) -> tuple[dict[str, int], dict[int, str]]:
+    """Map requested active ids to chats and all selected chats back to their reserving ids.
+
+    A read mark needs an unambiguous identity, never a launch route. History keeps the reservation
+    through deletion. A missing document cannot confirm a mark and needs no search of past dialogue.
+    """
+    requested, stamped = _batch_keys(ids, str), _batch_keys(chat_ids, int)
+    if not requested and not stamped:
+        return {}, {}
+    data, _ = _registry_snapshot(root)
+    claims = _read_mark_claims(data["projects"], requested, stamped)
+    rows = validated_registry({**data, "projects": claims}, identity_only=True)["projects"]
+    active = {row["id"]: row["chat_id"] for row in rows
+              if row["id"] in requested and row["lifecycle"] == PROJECT_ACTIVE}
+    return active, {row["chat_id"]: row["id"] for row in rows}
+
+
+class InvalidRoomRoute(ValueError):
+    """A prepared reservation names the room but fails its routing check."""
+
+
 def reserved_project_for_chat(drive_root: Any, chat_id: int, *, rows: Optional[list] = None) -> dict:
     """Strict execution chat routing: every row's identity, then the matched room's routing; ``rows`` is a
     ``reserved_rooms`` read the caller already holds.
 
     Only a root with no surviving registry or Project store can attest to absence.
     """
-    rows = reserved_rooms(drive_root) if rows is None else rows
-    return next((_routing_row(row) for row in rows if row["chat_id"] == chat_id), {})
+    if rows is None and type(chat_id) is int:
+        return by_chats(drive_root, (chat_id,)).get(chat_id, {})
+    candidates = reserved_rooms(drive_root) if rows is None else rows
+    selected = next((row for row in candidates if row["chat_id"] == chat_id), None)
+    if selected is None:
+        return {}
+    try:
+        return _routing_row(selected)
+    except ValueError as exc:
+        if rows is None:
+            raise
+        raise InvalidRoomRoute(str(exc)) from exc
+
+
+def routed_reservation(root, chat, *, rows):
+    """A strict walk only uses prepared rows. None would silently start a second read."""
+    if rows is None:
+        raise RuntimeError("Room reservations were not prepared")
+    return reserved_project_for_chat(root, chat, rows=rows) or None
 
 
 def display_registry_snapshot(drive_root: Any, *, require_readable: bool = False, sidebar: bool = False,
@@ -247,7 +392,7 @@ def display_registry_snapshot(drive_root: Any, *, require_readable: bool = False
     ``prove_absence`` asks that evidence of the sidebar's completeness alone: the same rows, and
     a missing file complete only on first use (a lost or unconfirmed registry proves no absence).
     """
-    from ouroboros.projects_registry import PROJECT_ACTIVE, PROJECT_DELETING, PROJECT_TOMBSTONED, _registry_witness_path
+    from ouroboros.projects_registry import PROJECT_TOMBSTONED, _registry_witness_path
 
     data, present = _registry_snapshot(
         drive_root, allow_missing=True, require_known_absence=require_known_absence)
@@ -255,30 +400,15 @@ def display_registry_snapshot(drive_root: Any, *, require_readable: bool = False
         raise FileNotFoundError("Project registry is missing beside its commit witness")
     rows, tombstones, invalid_lifecycle = [], 0, False
     for raw in data["projects"]:
-        if not isinstance(raw, dict):
+        row = display_row(raw, sidebar=sidebar)
+        if row is None:
             continue
-        pid = raw.get("id")
-        if not isinstance(pid, str) or not pid or sanitize_project_id(pid) != pid:
-            continue
-        row = {"lifecycle": PROJECT_ACTIVE, "chat_id": project_chat_id(pid), **raw}
-        if type(row["chat_id"]) is not int or row["chat_id"] <= 0:
-            continue  # invalid identity cannot mint a substitute chat reservation
-        if sidebar:
+        if sidebar and row["lifecycle"] not in _SIDEBAR_LIFECYCLES:
             if row["lifecycle"] == PROJECT_TOMBSTONED:
                 tombstones += 1
-                continue
-            if row["lifecycle"] not in (PROJECT_ACTIVE, PROJECT_DELETING):
+            else:
                 invalid_lifecycle = True
-                continue
-        if not isinstance(row["lifecycle"], str):
-            row["lifecycle"] = "invalid"
-        for field in ("routing_generation", "visible_revision"):
-            try:
-                row[field] = max(0, int(row.get(field) or 0))
-            except (TypeError, ValueError):
-                row[field] = 0
-        if not isinstance(row.get("working_dir", ""), str):
-            row["working_dir"] = ""
+            continue
         rows.append(row)
     complete = (present or require_readable) and len(data["projects"]) == len(rows) + tombstones
     if require_readable and not rows and not complete:
@@ -334,6 +464,17 @@ def validate_project_admission(view: Any) -> dict:
     return view
 
 
+def child_project_lineage(task_id: str, metadata: dict, *, row: Optional[dict] = None) -> list[str]:
+    """Use the same host IDs at preparation and admission, in nearest-first order.
+
+    The worker already has the row's nonempty parent and root overlaid on metadata.
+    An old root retry's root names the prior attempt. Client retry labels name no room.
+    """
+    row = row or {}
+    ids = [task_id, *(row.get(key) or metadata.get(key) for key in ("parent_task_id", "root_task_id"))]
+    return list(dict.fromkeys(str(value) for value in ids if value))
+
+
 def lineage_project(drive_root: Any, identities: Any, *, bindings_snapshot: Optional[dict] = None) -> str:
     """The room the nearest bound identity of a lineage names now, else ``""``.
 
@@ -362,6 +503,7 @@ def task_project_membership(drive_root: Any, task: dict, *, bindings_snapshot: O
     task's room. Its children and the owner's related work read their lineage like any work.
     """
     from ouroboros.dialogue_provenance import presence_metadata_binding, presence_record_metadata
+    from ouroboros.store_binding_rows import checked_binding
     from ouroboros.store_bindings import projection
 
     metadata = task.get("metadata") if isinstance(task.get("metadata"), dict) else {}
@@ -378,10 +520,7 @@ def task_project_membership(drive_root: Any, task: dict, *, bindings_snapshot: O
     for identity in identities:
         if not identity or identity not in bindings:
             continue
-        row = bindings[identity]
-        bound = row.get("project_id") if isinstance(row, dict) else None
-        if not isinstance(bound, str) or not bound or sanitize_project_id(bound) != bound:
-            raise ValueError("Project binding is unavailable")
+        bound = checked_binding(bindings[identity], identity)["project_id"]
         if not pid:
             pid = bound
         known = known or bound == pid
@@ -414,13 +553,71 @@ def project_admission_basis(project_id: str, project: Optional[dict], *, frozen:
         )}, "frozen": frozen}
 
 
+def answers_to_name(room: dict, name: str) -> bool:
+    """Match a real name, else the one title a row could only key, else keep the id lookup of a source start or
+    rebuild that had no title to store."""
+    if key := active_project_name_key(room):
+        return project_name_key(name) == key
+    return same_project_name(name, room.get("name") or room["id"]) or (
+        room.get("origin") in ("promote_chat_to_task", "reconcile") and has_project_name_fallback(room))
+
+
+def require_project_name(room: dict, chosen_from: str) -> None:
+    """An id selected by name still has to answer to it at the effect's reader or writer."""
+    if chosen_from and not answers_to_name(room, chosen_from):
+        raise ProjectAdmissionError("project_routing_fence_changed", f"ID {room['id']!r} now belongs to a Project "
+                                    "with another name. Try again by name.")
+
+
+def named_project_view(drive_root: Any, name: str, *, include_name: bool = False) -> dict:
+    """The first id derived from this name that holds an active room now so titled, or is free for a new one.
+
+    Only for a fresh request by name, never an explicit id, binding or replayed admission. The ids tried
+    follow from the name alone, so a retry finds the room an earlier one made, while a room of that title
+    under any other id needs its id. A deleting, deleted or renamed room keeps its id and chat, not the name.
+    """
+    import hashlib
+    from itertools import count
+
+    base = project_id_from_display_name(name)
+    if not base:
+        raise ValueError("A project name is required")
+    data, present = _strict_admission_snapshot(drive_root, allow_missing=True, identity_only=True)
+    rooms = {row["id"]: row for row in data["projects"]}
+    chats = {row["chat_id"] for row in rooms.values()}
+    pid = base
+    for generation in count(1):
+        row = _routing_row(rooms[pid]) if pid in rooms else None
+        if row is None:
+            if project_chat_id(pid) not in chats:
+                break
+        elif row["lifecycle"] == PROJECT_ACTIVE and answers_to_name(row, name):
+            break
+        suffix = hashlib.sha256(f"{base}:{generation}".encode()).hexdigest()[:12]
+        # "--" never occurs in an id derived from a name. A hash-only id must still look unnamed.
+        pid = f"{base[:50]}--{suffix}" if project_display_name(base, base) else f"proj_{suffix}"
+    return _admission_view(pid, row, present, include_name=include_name)
+
+
 def project_admission_view(drive_root: Any, project_id: str, *,
-                           allow_unregistered: bool = False, frozen: bool = False) -> dict:
+                           allow_unregistered: bool = False, frozen: bool = False, chosen_from: str = "",
+                           include_name: bool = False) -> dict:
+    """An addressed routing basis. Check a selected name on the same full row, without carrying it into the basis."""
     data, present = _strict_admission_snapshot(drive_root, allow_missing=allow_unregistered, identity_only=True)
     project = next((_routing_row(row) for row in data["projects"] if row["id"] == project_id), None)
     if project is None and not allow_unregistered:
         raise ProjectAdmissionError("project_routing_fence_changed", "The registered Project is missing.")
-    return {**project_admission_basis(project_id, project, frozen=frozen), "registry_present": present}
+    if project is not None and project["lifecycle"] == PROJECT_ACTIVE:
+        require_project_name(project, chosen_from)
+    return _admission_view(project_id, project, present, frozen=frozen, include_name=include_name)
+
+
+def _admission_view(pid, row, present, *, frozen=False, include_name=False) -> dict:
+    view = {**project_admission_basis(pid, row, frozen=frozen), "registry_present": present}
+    # Same-read presentation for a duplicate receipt, outside the fenced room fields.
+    if include_name and row is not None:
+        view["project_name"] = row.get("name") or pid
+    return view
 
 
 def direct_turn_basis(drive_root: Any, project_id: str) -> dict:
@@ -482,7 +679,8 @@ def project_scope_admission(drive_root: Any, *, project_id: str = "", workspace_
 
 
 @contextmanager
-def project_admission_guard(drive_root: Any, view: dict, *, snapshot: Optional[tuple[dict, bool]] = None):
+def project_admission_guard(drive_root: Any, view: dict, *, snapshot: Optional[tuple[dict, bool]] = None,
+                            admitted: bool = False, bound: bool = False):
     """Final strict read while the caller holds Q continuously through append.
 
     Opening the committed file is the admission linearization point. Assignment,
@@ -491,6 +689,13 @@ def project_admission_guard(drive_root: Any, view: dict, *, snapshot: Optional[t
     resource basis. No registry lock, stat shortcut or provisional queue row.
     This removes lock waits, not the O(registry size) read/parse cost under Q,
     nor a derived census's filesystem resolution of each active folder.
+
+    ``admitted``: the host takes back work it accepted on this view (a saved row, a crash retry, a republished
+    occurrence, a released hold). An id with no Project then stays so for that work: one registered since
+    changes neither its chat nor its folder, and nothing is recaptured (yields ``None``, as then: a retry is stamped
+    with no model or helper mode of that room, while a setting read live by id is that room's). A preparation still
+    compares it, for it chose both without that room. ``bound``: a binding names this room, so it has to exist; a
+    released hold judges the work's own binding itself.
     """
     validate_project_admission(view)
     pid, prior = view["project_id"], view["project"]
@@ -508,14 +713,24 @@ def project_admission_guard(drive_root: Any, view: dict, *, snapshot: Optional[t
     current = indexed.get(pid)
     current = None if current is None else _routing_row(current)
     if current is not None and current["lifecycle"] != PROJECT_ACTIVE:
-        raise ProjectAdmissionError("project_routing_fence", "The Project no longer accepts new work.",
+        gone = "is being" if current["lifecycle"] == PROJECT_DELETING else "was"
+        raise ProjectAdmissionError("project_routing_fence", f"The Project no longer accepts new work: it {gone} deleted.",
                                     current["lifecycle"])
+    if prior is None and current is None and bound:
+        raise ProjectAdmissionError("project_routing_fence_changed", "The registered Project is missing.")
+    if prior is None and admitted:
+        yield None
+        return
     keys = ("id", "chat_id", "lifecycle", "routing_incarnation", "created_at")
     if not view.get("frozen"):
         keys += ("routing_generation", "working_dir")
-    if ((prior is None) != (current is None)
-            or prior is not None and any(prior.get(key) != current.get(key) for key in keys)):
-        raise ProjectAdmissionError("project_routing_fence_changed", "The Project changed during task preparation.")
+    if prior is None or current is None:
+        change = "" if prior is current else "it was not registered then" if prior is None else "it is no longer registered"
+    else:
+        change = ", ".join(key for key in keys if prior.get(key) != current.get(key))  # the names, never the values
+    if change:
+        raise ProjectAdmissionError("project_routing_fence_changed",
+                                    f"The Project changed since this task was prepared: {change}.")
     if "workspace_claims" in view:
         from ouroboros.project_facts import _normalized_workspace
 

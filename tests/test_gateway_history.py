@@ -1257,12 +1257,12 @@ def test_chat_history_never_turns_a_legacy_stamp_into_its_execution_cause(tmp_pa
     assert set(replayed) == {"legacy", "no-list", "finished-no-list"}, replayed
     record = replayed["legacy"]
     assert record["outcome_axes"]["execution"].get("reason_code", "") != stamp
-    assert record["outcome_phase"] == "error" and record["delegated_runs_unreconciled"] == []
+    assert record["outcome_phase"] == "cancelled" and record["delegated_runs_unreconciled"] == []
     assert record["reason_code"] == stamp and record["outcome_axes"]["objective"]["warning"] == stamp
     assert record["continuation_offer"] == {"eligible": False, "cause": stamp, "refusal": "interruption_cause_unrecorded"}
     unlisted = replayed["no-list"]
     assert unlisted["outcome_axes"]["execution"].get("reason_code", "") != stamp
-    assert unlisted["outcome_phase"] == "error" and unlisted["continuation_offer"] == record["continuation_offer"]
+    assert unlisted["outcome_phase"] == "cancelled" and unlisted["continuation_offer"] == record["continuation_offer"]
     finished = replayed["finished-no-list"]
     assert finished["outcome_axes"]["execution"]["reason_code"] == "final_message"
     assert finished["outcome_phase"] == "warn", "no list is no proof of reconciliation"

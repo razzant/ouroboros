@@ -228,6 +228,43 @@ test('Show more draws the next rows and moves the focus to the first of them', a
     storage.destroy();
 });
 
+test('files opened from chat have their row as soon as a copy stands, counted or not; the desktop app leads there', async (t) => {
+    const shown = [];
+    const api = { show_file: async (...args) => { shown.push(args); return { ok: true }; } };
+    const place = { id: 'opened_files', group: 'work', roots: ['/data/opened_files'], present: true, same_volume: true, bytes: 3e6,
+        logical_bytes: 3e6, files: 1, unreadable: 0, parts: [{ name: 'report.docx-0123456789ab', bytes: 3e6, files: 1 }], rest: { count: 0, bytes: 0 } };
+    const row = async (answered, bridge) => {
+        const { mount, window, storage } = mounted(t, { ...savedCount('2026-11-01T16:12:00Z', []), retention_days: 1, opened_files: true, ...answered });
+        window.pywebview = bridge && { api: bridge };
+        void storage.refresh();
+        await tick();
+        const drawn = mount.querySelector('[data-storage-place="opened_files"]');
+        const button = drawn?.querySelector('[data-opened-files]');
+        if (button) await mount.querySelector('[data-storage-places]').fire('click', { target: button });
+        const panel = mount.querySelector('[data-storage-panel]').hidden, disks = mount.querySelectorAll('.storage-disk').length;
+        storage.destroy();
+        return [drawn?.textContent, Boolean(button), panel, disks];
+    };
+    const counted = { ...savedCount('2026-11-01T16:12:00Z', []).count, places: [place] };
+    for (const bridge of [null, api]) {
+        const [text, button] = await row({ count: counted }, bridge);
+        assert.match(text, /Files opened from chat/);
+        assert.match(text, /A copy you changed stays until you delete it\. An unchanged one is removed by the app’s own cleanup 1 day after you last opened it\./);
+        assert.match(text, /Largest partsreport\.docx3\.0 MB/, 'the file\'s name, without the digest its folder ends in');
+        assert.deepEqual([button, text.includes('data/opened_files')], [Boolean(bridge), !bridge], 'the button leads there, elsewhere the folder is named');
+    }
+    assert.deepEqual(shown, [['']], 'the folder of them all');
+    assert.equal((await row({ count: counted, opened_files: false }, api))[0], undefined, 'counted then, all gone since');
+    // Opened since the last count, or before any: the row all the same. Nothing opened: no row, and no folder promised.
+    for (const count of [undefined, null]) {
+        const [text, button, hidden, disks] = await row(count === null ? { count } : {}, api);
+        assert.match(text, /unknown[\s\S]*after you last opened it\. · Not measured yet\./);
+        assert.equal(disks, 1, 'the free space of the disk is said once');
+        assert.deepEqual([button, hidden], [true, false]);
+        assert.equal((await row({ ...(count === null ? { count } : {}), opened_files: false }, api))[0], undefined);
+    }
+});
+
 test('a row is keyed by its folder, spelled so a quoted selector keeps it whole', () => {
     const markup = html(counted([folder('C:\\Users\\a"b%', 'Example: odd', GB, { parts: [{ name: 'x', bytes: GB }] })]));
     for (const key of ['deleted-row:', 'deleted-parts:', 'deleted-parts-open:']) assert.match(markup, new RegExp(`data-key="${key}C:%5cUsers%5ca%22b%25"`));

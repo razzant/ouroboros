@@ -9,6 +9,7 @@ import { emptyWorkState, roomStatusView, workRowView } from '../modules/work_sta
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 import { ElementStub, TextStub } from './chat_dom_fixture.js';
+import { socketListeners } from './helpers/socket_listeners.js';
 import { projection, room, work } from './work_fixture.js';
 
 // A chip as the page has it: the shared status mark first, its words one text node beside it.
@@ -185,9 +186,10 @@ async function childQueueHydration({ unconfirmed = false } = {}) {
     let connected = true;
     let detailStatus = 'running';
     const reads = [];
+    let queueReads = 0;
     const { prior, mount } = installDom(async url => {
         url = String(url);
-        if (url === '/api/tasks?queue_only=1') return { ok: true, json: async () => ({ queue }) };
+        if (url === '/api/tasks?queue_only=1') { queueReads += 1; return { ok: true, json: async () => ({ queue }) }; }
         if (url.startsWith('/api/tasks/')) {
             reads.push(url);
             return { ok: true, json: async () => ({ task_id: url.split('/').at(-1), status: detailStatus }) };
@@ -195,8 +197,8 @@ async function childQueueHydration({ unconfirmed = false } = {}) {
         return { ok: true, json: async () => url.startsWith('/api/chat/history')
             ? { messages: [] } : { active_direct_turns: [] } };
     });
-    const handlers = new Map();
-    const ws = { on(type, fn) { handlers.set(type, fn); return () => handlers.delete(type); },
+    const handlers = socketListeners();
+    const ws = { on: handlers.on,
         isConnected: () => connected, send() {} };
     let instance;
     try {
@@ -248,6 +250,13 @@ async function childQueueHydration({ unconfirmed = false } = {}) {
             'a fresh child queue read restores its own hold after reconnect');
         assert.equal(markOf(child.querySelector('[data-live-phase]')), 'still/ink');
         if (unconfirmed) return;
+        const before = queueReads;
+        instance.page.dataset.covered = '';  // a place lies over the room (room_retire.js `cover`), which goes on living
+        snapshot(); await settle();
+        assert.equal(queueReads, before, 'a covered room asks for no queue');
+        delete instance.page.dataset.covered;
+        snapshot(); await settle();
+        assert.equal(queueReads, before + 1, 'the next ordinary read catches up');
         queue.pending[0].task.project_admission_hold = {};
         snapshot(); await settle();
         assert.equal(child.querySelector('[data-live-phase]').textContent, 'Activity unconfirmed');

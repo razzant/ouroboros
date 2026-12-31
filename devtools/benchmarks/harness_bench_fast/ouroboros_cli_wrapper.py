@@ -7,8 +7,9 @@
     argv=[...configured command..., <official task prompt>]
 
 This wrapper preserves that contract and delegates to ``ouroboros run`` with the
-current working directory as the external workspace root. The wrapper writes
-per-task logs outside the transient benchmark workspace so they survive cleanup.
+current working directory as the external workspace root, always at an explicit
+server address: the one ``--url`` names, else a server this call starts and stops
+itself. The wrapper writes per-task logs outside the transient benchmark workspace so they survive cleanup.
 Downstream the prompt is handed to ``ouroboros run`` via ``--prompt-file`` (the
 durable ``prompt.txt`` in the log dir), never as an argv tail (E2BIG hygiene).
 """
@@ -22,6 +23,7 @@ import pathlib
 import re
 import subprocess
 import sys
+import tempfile
 import time
 from typing import Any
 
@@ -32,13 +34,13 @@ DEFAULT_REPO = pathlib.Path(__file__).resolve().parents[3]
 if str(DEFAULT_REPO) not in sys.path:
     sys.path.insert(0, str(DEFAULT_REPO))
 
-from devtools.benchmarks.common.model_slots import (  # noqa: E402
-    fixed_model_actor_snapshot,
-)
 from devtools.benchmarks.common.result_index import runtime_terminal_disclosure  # noqa: E402
+from devtools.benchmarks.common.run_profile import task_receipt  # noqa: E402
+from devtools.benchmarks.common.run_roots import caller_settings_path, run_root  # noqa: E402
+from devtools.benchmarks.common.run_server import RunServer, refused_before_acceptance  # noqa: E402
+from devtools.benchmarks.harness_bench_fast.run_server import compile_profile  # noqa: E402
 
-DEFAULT_DATA = DEFAULT_REPO.parent / "data"
-DEFAULT_SETTINGS = DEFAULT_DATA / "settings.json"
+TIMEOUT_EXIT = 124  # as ``timeout(1)`` exits
 DEFAULT_OUROBOROS_BIN = DEFAULT_REPO.parent / ".venv" / "bin" / "ouroboros"
 
 
@@ -112,20 +114,31 @@ def _ensure_workspace_git_root(workspace: pathlib.Path) -> dict[str, Any]:
     }
 
 
+def _cli_prefix(named: str) -> list[str]:
+    """The named client, else the workspace's installed one, else this interpreter's own module."""
+    if named or DEFAULT_OUROBOROS_BIN.is_file():
+        return [str(pathlib.Path(named or DEFAULT_OUROBOROS_BIN).expanduser())]
+    return [sys.executable, "-m", "ouroboros.cli"]
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--repo-dir", default=str(DEFAULT_REPO))
-    parser.add_argument("--data-dir", default=str(DEFAULT_DATA))
-    parser.add_argument("--settings-path", default=str(DEFAULT_SETTINGS))
-    parser.add_argument("--ouroboros-bin", default=os.environ.get("OUROBOROS_BIN") or str(DEFAULT_OUROBOROS_BIN))
+    parser.add_argument("--url", default="", help="use this running server read-only; default: start one for this call")
+    parser.add_argument("--data-dir", default="",
+                        help="new or empty data root for the started server; with --url, the root that server must serve")
+    parser.add_argument("--settings-path", default="")
+    parser.add_argument("--ouroboros-bin", default=os.environ.get("OUROBOROS_BIN", ""))
     parser.add_argument("--model", required=True)
     parser.add_argument("--log-root", default="")
     parser.add_argument("--timeout", type=int, default=600)
     parser.add_argument("--memory-mode", default="empty", choices=["empty", "forked", "shared"])
-    parser.add_argument("--no-start-server", action="store_true")
+    parser.add_argument("--no-start-server", action="store_true", help="never start a server; needs --url")
     parser.add_argument("--prompt-file", default="")
     parser.add_argument("prompt", nargs=argparse.REMAINDER)
     args = parser.parse_args(argv)
+    if args.no_start_server and not args.url:
+        parser.error("--no-start-server needs --url: no default server address is assumed")
 
     prompt_parts = list(args.prompt or [])
     if prompt_parts and prompt_parts[0] == "--":
@@ -138,35 +151,69 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     workspace = pathlib.Path.cwd().resolve(strict=False)
-    git_workspace = _ensure_workspace_git_root(workspace)
     repo_dir = pathlib.Path(args.repo_dir).expanduser().resolve(strict=False)
-    data_dir = pathlib.Path(args.data_dir).expanduser().resolve(strict=False)
-    settings_path = pathlib.Path(args.settings_path).expanduser().resolve(strict=False)
+    data_dir = pathlib.Path(args.data_dir).expanduser().resolve(strict=False) if args.data_dir else None
+    settings_path = caller_settings_path(args.settings_path)
+    log_root = (pathlib.Path(args.log_root).expanduser().resolve(strict=False) if args.log_root
+                else run_root("harness_bench_fast"))
     task_id = _task_id_from_workspace(workspace)
-    log_root = pathlib.Path(args.log_root).expanduser().resolve(strict=False) if args.log_root else data_dir / "bench_logs" / "harness_bench_fast"
-    run_id = f"{_safe_slug(task_id)}_{int(time.time())}_{os.getpid()}"
-    log_dir = log_root / run_id
-    log_dir.mkdir(parents=True, exist_ok=True)
+    log_root.mkdir(parents=True, exist_ok=True)
+    log_dir = pathlib.Path(tempfile.mkdtemp(prefix=f"{_safe_slug(task_id)}_", dir=log_root))
+    record: dict[str, Any] = {}
+    profile: dict[str, Any] | None = None
+    server = RunServer(model=args.model, settings_path=settings_path, named=bool(args.settings_path),
+                       url=args.url, data_root=data_dir, record=record)
+    try:
+        if server.attached:
+            server.attach()
+        else:
+            profile = compile_profile(args.model, settings_path, named=bool(args.settings_path))
+            server.start(profile, repo_dir=repo_dir, parent=log_dir)
+        returncode, summary = _run_task(args, server, prompt=prompt, workspace=workspace, repo_dir=repo_dir, log_dir=log_dir)
+    except (OSError, ValueError, RuntimeError) as exc:
+        print(f"harness-bench-fast wrapper: {exc}", file=sys.stderr)
+        returncode, summary = 1, {"returncode": 1, "error": f"{type(exc).__name__}: {exc}"}
+    finally:
+        server.finish()
+    actor = profile["actor"] if profile else {}
+    _write_json(
+        log_dir / "summary.json",
+        {
+            "schema": "ouroboros.harness_bench_fast.wrapper.v1",
+            "task_id_guess": task_id,
+            "workspace": str(workspace),
+            "repo_dir": str(repo_dir),
+            "data_dir": str(server.data_root or ""),
+            "settings_path": str(settings_path) if args.settings_path else "",
+            "model": server.model,  # as the server that ran the task spells it
+            # A server named by --url keeps its own settings: they are reported as it serves them.
+            "model_slots": actor.get("model_slots", {}),
+            "available_subagents": actor.get("available_subagents", {}),
+            "fixed_model_actor": actor,
+            "profile_evidence": "server_observation" if "server_observation" in record else "not_observed",
+            "server_started_by": "named_by_url" if server.attached else "this_call",
+            **record,
+            "memory_mode": args.memory_mode,
+            **summary,
+        },
+    )
+    return returncode
 
+
+def _run_task(args: argparse.Namespace, server: RunServer, *, prompt: str, workspace: pathlib.Path,
+              repo_dir: pathlib.Path, log_dir: pathlib.Path) -> tuple[int, dict[str, Any]]:
+    """One prompt through the CLI, addressed to this server alone; its exit code and what the task recorded."""
+    git_workspace = _ensure_workspace_git_root(workspace)
+    log_dir.mkdir(parents=True, exist_ok=True)
     prompt_path = log_dir / "prompt.txt"
     prompt_path.write_text(prompt, encoding="utf-8")
-    summary_path = log_dir / "summary.json"
     result_json = log_dir / "ouroboros-task-result.json"
     started = time.time()
-
-    env = os.environ.copy()
-    fixed_actor = fixed_model_actor_snapshot(args.model, target=env, target_is_env=True)
-    env.update(
-        {
-            "OUROBOROS_REPO_DIR": str(repo_dir),
-            "OUROBOROS_DATA_DIR": str(data_dir),
-            "OUROBOROS_SETTINGS_PATH": str(settings_path),
-            "OUROBOROS_RUNTIME_MODE": "pro",
-            "PYTHONUNBUFFERED": "1",
-        }
-    )
+    env = server.cli_env(repo_dir)
     cmd = [
-        str(pathlib.Path(args.ouroboros_bin).expanduser()),
+        *_cli_prefix(args.ouroboros_bin),
+        "--url",
+        server.base_url,
         "run",
         "--workspace",
         str(workspace),
@@ -180,68 +227,60 @@ def main(argv: list[str] | None = None) -> int:
         "--actor-id",
         "harness-bench-fast",
     ]
-    if not args.no_start_server:
-        cmd.append("--start")
     # E2BIG hygiene (C5): the prompt already lives on disk above; it travels to
     # `ouroboros run` as a file, never as an argv tail.
     cmd.extend(["--prompt-file", str(prompt_path)])
 
-    def _run_once() -> subprocess.CompletedProcess[str]:
-        return subprocess.run(
-            cmd,
-            cwd=str(repo_dir),
-            env=env,
-            text=True,
-            capture_output=True,
-            timeout=max(1, int(args.timeout)) + 90,
-        )
+    timed_out = False
 
-    # The shared server can return HTTP 503 "supervisor is still starting" on a
+    def _run_once() -> subprocess.CompletedProcess[str]:
+        nonlocal timed_out
+        try:
+            return subprocess.run(
+                cmd,
+                cwd=str(repo_dir),
+                env=env,
+                text=True,
+                capture_output=True,
+                timeout=max(1, int(args.timeout)) + 90,
+            )
+        except subprocess.TimeoutExpired as exc:  # its output so far arrives as bytes even in text mode
+            timed_out = True
+            stdout, stderr = (part.decode("utf-8", errors="replace") if isinstance(part, bytes) else part or ""
+                              for part in (exc.stdout, exc.stderr))
+            return subprocess.CompletedProcess(cmd, TIMEOUT_EXIT, stdout, stderr)
+
+    # The server can return HTTP 503 "supervisor is still starting" on a
     # cold start (or mid-run supervisor restart). That is an infra startup race,
     # not the task's own time budget, so retry a few times instead of scoring
-    # the task as an instant failure.
+    # the task as an instant failure. Any other failure may follow a task the server took.
     completed = _run_once()
     startup_retries = 0
-    while (
-        completed.returncode != 0
-        and startup_retries < 18
-        and "supervisor is still starting" in (completed.stderr or "")
-    ):
-        time.sleep(10)
-        startup_retries += 1
-        completed = _run_once()
+    if completed.returncode:
+        while startup_retries < 18 and refused_before_acceptance(completed, result_json):
+            time.sleep(10)
+            startup_retries += 1
+            completed = _run_once()
 
     (log_dir / "stdout.txt").write_text(completed.stdout or "", encoding="utf-8")
     (log_dir / "stderr.txt").write_text(completed.stderr or "", encoding="utf-8")
-    _write_json(
-        summary_path,
-        {
-            "schema": "ouroboros.harness_bench_fast.wrapper.v1",
-            "task_id_guess": task_id,
-            "workspace": str(workspace),
-            "workspace_git": git_workspace,
-            "repo_dir": str(repo_dir),
-            "data_dir": str(data_dir),
-            "settings_path": str(settings_path),
-            "model": args.model,
-            "model_slots": fixed_actor["model_slots"],
-            "available_subagents": fixed_actor["available_subagents"],
-            "fixed_model_actor": fixed_actor,
-            "memory_mode": args.memory_mode,
-            "returncode": completed.returncode,
-            "startup_retries": startup_retries,
-            "elapsed_sec": round(time.time() - started, 3),
-            "stdout_chars": len(completed.stdout or ""),
-            "stderr_chars": len(completed.stderr or ""),
-            "result_json": str(result_json),
-            # The runtime task result is written to `result_json` by `--result-json-out`, but
-            # the summary only ever POINTED at it, so a task the runtime truncated (per-task
-            # USD rail, round cap) was indistinguishable from an honest verifier failure in
-            # every artefact a reader of this summary sees.
-            "runtime_outcome": runtime_terminal_disclosure(_read_json(result_json)),
-        },
-    )
-    return int(completed.returncode)
+    result = _read_json(result_json)
+    return int(completed.returncode), {
+        "workspace_git": git_workspace,
+        "returncode": completed.returncode,
+        "timed_out": timed_out,
+        "startup_retries": startup_retries,
+        "elapsed_sec": round(time.time() - started, 3),
+        "stdout_chars": len(completed.stdout or ""),
+        "stderr_chars": len(completed.stderr or ""),
+        "result_json": str(result_json),
+        # The runtime task result is written to `result_json` by `--result-json-out`, but
+        # the summary only ever POINTED at it, so a task the runtime truncated (per-task
+        # USD rail, round cap) was indistinguishable from an honest verifier failure in
+        # every artefact a reader of this summary sees.
+        "runtime_outcome": runtime_terminal_disclosure(result),
+        "task_receipt": task_receipt(result, model=server.model),
+    }
 
 
 if __name__ == "__main__":

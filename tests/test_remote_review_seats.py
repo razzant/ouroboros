@@ -902,6 +902,186 @@ def test_result_inputs_survive_a_proven_staging_retry_but_not_a_second_post(host
         client.close()
 
 
+@pytest.mark.parametrize("claimed, late", [(False, False), (True, False), (False, True), (True, True)])
+def test_stop_after_staging_never_posts_a_remote_review(host, tmp_path, monkeypatch, claimed, late):
+    from ouroboros import remote_deadline, store, subagents
+    from ouroboros.cancel_intents import request_cancel
+    from ouroboros.delegate_engine_claims import opted_in
+    from ouroboros.delegate_invocation import CLAIM, CLAIM_RETURNED
+    from ouroboros.review_custody import _review_exception_projection, _ReviewAttemptHistory, review_stop_cause
+    from ouroboros.review_execution import ReviewRouteUnavailable, SessionInvocation, run_delegated_review_session
+    from ouroboros.task_results import write_task_result
+
+    data, task = tmp_path / "data", "t-stop-staging"
+    data.mkdir()
+    write_task_result(data, task, "running", root_task_id=task, task_attempt=1)
+    owner = SimpleNamespace(drive_root=data, task_id=task, root_task_id=task)
+    host.state.update(start_bytes=[], run_state="succeeded", start_claims=claimed,
+                      primary_output={"text": "[]", "truncated": False})
+    monkeypatch.setattr(subagents, "route_health", lambda *_a, **_kw: ("", ""))
+    prepare = remote_engines.RemoteEngineGateway._prepare_start
+    keys, state = [], {}
+
+    def stop_task():
+        request_cancel(data, task, reason="owner Stop", source="owner",
+                       requested_by="owner", requested_stop_policy="immediate")
+        assert review_stop_cause(owner) == "stopped"
+
+    stop_wanted = remote_deadline.stop_wanted
+
+    def stop_after_posting(record, root=None):
+        key = record["invocation_id"]
+        assert keys == [key] and record.get("posted")
+        stop_task()
+        remote_deadline._mark(root, remote_deadline._path(key, root).stem, "stop")
+        return stop_wanted(record, root)
+
+    def stop_after_upload(self, request, key, **kwargs):
+        staged = prepare(self, request, key, **kwargs)
+        assert (host.remote_root / key / "work" / "f.txt").read_bytes() == b"v0\n"
+        record = custody.invocation_record(data, key)
+        assert record and bool(opted_in(record)) is claimed
+        keys.append(key)
+        if not late:
+            stop_task()
+        return staged
+
+    monkeypatch.setattr(remote_engines.RemoteEngineGateway, "_prepare_start", stop_after_upload)
+    if late:
+        monkeypatch.setattr(remote_deadline, "stop_wanted", stop_after_posting)
+    route = dataclasses.replace(subagents.parse_subagent_harness("codex=gpt-6"), engine="vps")
+    refusal = None
+    try:
+        run_delegated_review_session(
+            prompt="review", root=str(_author(tmp_path)), custody_drive=data,
+            invocation=SessionInvocation(task_id=task, surface="multi_model_review",
+                                         slot_id="remote-reviewer", timeout_sec=600,
+                                         session_route=route, operation_id="op-stop-staging",
+                                         access="readonly", retry_state=state))
+    except Exception as exc:
+        refusal = exc
+
+    assert len(keys) == 1, refusal
+    key = keys[0]
+    assert not host.state["start_bytes"], _posts(host, key)
+    assert not [call for call in host.state["calls"] if call["path"].startswith("/v2/start-claims")]
+    assert isinstance(refusal, ReviewRouteUnavailable), refusal
+    facts, _, _, outcome, code = _review_exception_projection(refusal, state, _ReviewAttemptHistory(), {})
+    expected = "remote_start_stopped" if late else "stopped"
+    assert (code, outcome, facts["review_failure_phase"]) == (expected, "not_dispatched", "authority")
+    cause = refusal.__cause__
+    assert isinstance(cause, ClaudexorUnavailable)
+    claim_fate = "unsent" if claimed else ""
+    assert facts.get("engine_claim", "") == getattr(cause, "engine_claim", "") == claim_fate
+    assert bool(getattr(refusal, "unsent", False)) is not claimed
+    record = custody.invocation_record(data, key)
+    assert record["state"] == "failed_definite"
+    assert "pending_invocation_id" not in state
+    if claimed:
+        assert record[CLAIM] is None
+        with store.open_store(data, write=False) as txn:
+            duty = txn.get_row(remote_retirement.RUNLESS_DUTIES, key)
+            closure = txn.get_row("custody_refused", key)["failure"]
+        assert duty == {"closure_event_id": closure["event_id"], "staged": True}
+        assert (closure["type"], closure["reason"], closure["expected_phase"], closure[CLAIM_RETURNED]) == (
+            custody.START_FAILED, expected, "staging", True)
+        assert remote_deadline.read(key)["state"] == "unconfirmed" and (host.remote_root / key).is_dir()
+        assert [row["action"] for row in remote_retirement.retire_runless(data, lambda: True)] == [
+            remote_retirement.RUNLESS_RETIRED]
+    permit = remote_deadline.read(key)
+    assert (permit["state"], permit["ended"], bool(permit.get("posted"))) == ("terminal", expected, late)
+    assert not (host.remote_root / key).exists()
+
+
+@pytest.mark.parametrize("target, scope, held, claimed", [
+    pytest.param("review-parent", "cascade", True, False, id="ancestor-cascade"),
+    pytest.param("review-parent", "cascade", True, True, id="claimed-cascade"),
+    pytest.param("review-parent", "single", False, False, id="parent-single"),
+    pytest.param("other-root", "cascade", False, False, id="other-tree"),
+])
+def test_ancestor_stop_during_remote_permission_write(host, tmp_path, monkeypatch, target, scope, held, claimed):
+    from ouroboros import remote_deadline, store, subagents
+    from ouroboros.delegate_engine_claims import opted_in
+    from ouroboros.delegate_invocation import CLAIM, CLAIM_RETURNED
+    from ouroboros.cancel_intents import active_intent, cancel_pending, request_cancel
+    from ouroboros.review_custody import _review_exception_projection, _ReviewAttemptHistory
+    from ouroboros.review_execution import ReviewRouteUnavailable, SessionInvocation, run_delegated_review_session
+    from ouroboros.task_results import write_task_result
+    from ouroboros.usage_accounting import UsageScope, usage_scope
+
+    data, root, parent, child = tmp_path / "data", "review-root", "review-parent", "review-child"
+    data.mkdir()
+    for task, above, tree in (
+        (root, "", root), (parent, root, root), (child, parent, root), ("other-root", "", "other-root"),
+    ):
+        write_task_result(data, task, "running", root_task_id=tree, parent_task_id=above, task_attempt=1)
+    host.state.update(start_bytes=[], start_claims=claimed, run_state="succeeded",
+                      primary_output={"text": "[]", "truncated": False})
+    monkeypatch.setattr(subagents, "route_health", lambda *_a, **_kw: ("", ""))
+    write, keys, state = remote_deadline._write, [], {}
+
+    def write_then_stop(record, root=None, **kwargs):
+        written = write(record, root, **kwargs)
+        if not keys and record.get("posted"):
+            key = record["invocation_id"]
+            assert (host.remote_root / key / "work" / "f.txt").read_bytes() == b"v0\n"
+            assert bool(opted_in(custody.invocation_record(data, key))) is claimed
+            assert not host.state["start_bytes"]
+            request_cancel(data, target, scope=scope, reason="owner Stop", source="owner",
+                           requested_by="owner", requested_stop_policy="immediate")
+            assert active_intent(data, target, strict=True)["scope"] == scope
+            assert not cancel_pending(data, child, strict=True)
+            permit = remote_deadline.read(key, root)
+            assert permit["posted"] == record["posted"]
+            assert not any(permit.get(k) for k in ("stop_requested", "owed_stop", "_intents_unknown"))
+            keys.append(key)
+        return written
+
+    monkeypatch.setattr(remote_deadline, "_write", write_then_stop)
+    route = dataclasses.replace(subagents.parse_subagent_harness("codex=gpt-6"), engine="vps")
+    invocation = SessionInvocation(task_id=child, surface="multi_model_review",
+                                   slot_id="remote-reviewer", timeout_sec=600, session_route=route,
+                                   operation_id="op-ancestor-stop", access="readonly", retry_state=state)
+    workspace = _author(tmp_path)
+    result = refusal = None
+    with usage_scope(UsageScope(drive_root=data, task_id=child, root_task_id=root, parent_task_id=parent)):
+        try:
+            result = run_delegated_review_session(
+                prompt="review", root=str(workspace), custody_drive=data, invocation=invocation)
+        except ReviewRouteUnavailable as exc:
+            refusal = exc
+
+    assert len(keys) == 1, refusal
+    key = keys[0]
+    assert not [call for call in host.state["calls"] if call["path"].startswith("/v2/start-claims")]
+    if not held:
+        assert refusal is None, refusal
+        assert len(host.state["start_bytes"]) == len(_posts(host, key)) == 1
+        assert result["text"] == "[]"
+        return
+
+    assert not host.state["start_bytes"], _posts(host, key)
+    assert refusal is not None
+    facts, _, _, outcome, code = _review_exception_projection(refusal, state, _ReviewAttemptHistory(), {})
+    assert (code, outcome, facts["review_failure_phase"]) == ("stopped", "not_dispatched", "authority")
+    if claimed:
+        assert facts["engine_claim"] == "unsent" and custody.invocation_record(data, key)[CLAIM] is None
+        with store.open_store(data, write=False) as txn:
+            duty = txn.get_row(remote_retirement.RUNLESS_DUTIES, key)
+            closure = txn.get_row("custody_refused", key)["failure"]
+        assert duty == {"closure_event_id": closure["event_id"], "staged": True}
+        assert closure["expected_phase"] == "staging" and closure[CLAIM_RETURNED] is True
+        assert [row["action"] for row in remote_retirement.retire_runless(data, lambda: True)] == [
+            remote_retirement.RUNLESS_RETIRED]
+    else:
+        assert refusal.unsent is True and not facts.get("engine_claim")
+    permit = remote_deadline.read(key)
+    assert (permit["state"], permit["ended"], bool(permit.get("posted"))) == ("terminal", "stopped", True)
+    assert custody.invocation_record(data, key)["state"] == "failed_definite"
+    assert "pending_invocation_id" not in state
+    assert not (host.remote_root / key).exists()
+
+
 def test_a_folderless_result_seat_on_another_engine_reads_exactly_its_subject_and_copies(host, tmp_path, monkeypatch):
     """#5066: a read-only seat of a result that changed no workspace starts in an empty folder on the engine's host;
     the retained subject text and the inventory's copies travel byte-exact, each once, under their own names, mapped

@@ -1,4 +1,4 @@
-"""The native Anthropic lane.
+"""Speaks Anthropic's own Messages API: its blocks for text, tools, thinking and cache marks.
 
 Anthropic is not OpenAI-compatible: system text is its own block list, tool
 calls and tool results are content blocks, thinking is a request-level setting,
@@ -10,9 +10,9 @@ shape never leaks into the native wire format or back out of it.
 
 from __future__ import annotations
 
-import asyncio
 import json
 import logging
+import os
 import re
 import time
 from collections import defaultdict
@@ -64,7 +64,7 @@ from ouroboros.usage_accounting import UsageAccountingError, last_physical_attem
 from ouroboros._usage_settlement import settled_cost_facts
 from ouroboros._usage_response import (
     _bounded_response_metadata_label, cache_pricing_usage, cache_write_split, cache_write_total,
-    malformed_token_counts, native_prompt_tokens, observed_processing_mode, preserve_round_finish, reported_price,
+    malformed_token_counts, native_prompt_tokens, observed_processing_mode, preserve_round_finish,
     response_reported_price, stamp_physical_timing, text_token_counts,
 )
 from ouroboros.event_usage import REPORTED_TOKENS_KEY, anthropic_token_counts, token_count
@@ -165,7 +165,7 @@ def _canonical_exposure_row(row: Dict[str, Any]) -> Tuple[List[tuple], Optional[
                 ordinary.extend((_exposure_block(role, block), True) for block in blocks or [part])
                 continue
             ordinary.extend((_exposure_block(role, block), False) for block in blocks)
-            if isinstance(part, dict) and not text_part(part) and not (blocks and part.get("type") == "image_url"):
+            if isinstance(part, dict) and not text_part(part) and not (blocks and blocks[0]["type"] in ("image", "document")):
                 ordinary.append(lost)  # the retained blocks still constrain the order
         calls, arguments_lost = _AnthropicLaneMixin._anthropic_assistant_blocks({**row, "content": None})
         ordinary.extend((_exposure_block(role, block), False) for block in calls)
@@ -293,45 +293,6 @@ def anthropic_exposed_units(messages: list, wire: Sequence[Optional[str]]) -> tu
 class _AnthropicLaneMixin:
     """Native Anthropic request building, dispatch and response normalisation."""
 
-    async def _chat_anthropic_async(self, *args, **kwargs):
-        """Retain the requests worker and its capture through logical cancellation."""
-        from ouroboros.usage_accounting import adopt_physical_attempt_capture
-
-        pop_replay_omission()
-
-        def invoke():
-            adopt_physical_attempt_capture(None)
-            try:
-                result = self._chat_anthropic(*args, **kwargs)
-                return result, None, last_physical_attempt_capture(), pop_replay_omission()
-            except BaseException as exc:
-                capture = getattr(exc, "physical_attempt_capture", None) or last_physical_attempt_capture()
-                if capture is not None:
-                    exc.physical_attempt_capture = capture
-                return None, exc, capture, False
-
-        worker = asyncio.create_task(asyncio.to_thread(invoke))
-        cancellation = None
-        while not worker.done():
-            try:
-                await asyncio.shield(worker)
-            except asyncio.CancelledError as exc:
-                cancellation = exc
-        result, error, capture, omitted = worker.result()
-        adopt_physical_attempt_capture(capture)
-        if cancellation is not None:
-            cancellation.physical_attempt_capture = capture
-            if error is not None and hasattr(error, "stream_receipt"):
-                cancellation.stream_receipt = error.stream_receipt
-            elif result is not None and result[1].get("stream_receipt"):
-                cancellation.stream_receipt = result[1]["stream_receipt"]
-            raise cancellation from error
-        if error is not None:
-            raise error
-        # ContextVar writes in to_thread stay in its copy unless handed back explicitly.
-        note_replay_omission(omitted)
-        return result
-
     @staticmethod
     def _stringify_anthropic_content(value: Any) -> str:
         if value is None:
@@ -379,6 +340,18 @@ class _AnthropicLaneMixin:
             },
         }
 
+    @staticmethod
+    def _anthropic_document_block(part: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """The ``document`` block of a canonical PDF original (``tools/vision_media.media_part``), its bytes unchanged
+        and its file name as the documented ``title`` (1 to 500 characters); None for any other file part."""
+        from ouroboros.media_wire import part_media
+
+        if part_media(part) != ("file", "application/pdf"):
+            return None
+        title = str(part["file"].get("filename") or "").strip()[:500]
+        return {"type": "document", **({"title": title} if title else {}), "source": {
+            "type": "base64", "media_type": "application/pdf", "data": part["file"]["file_data"].split(";base64,", 1)[-1]}}
+
     @classmethod
     def _anthropic_blocks_from_content(cls, content: Any) -> List[Dict[str, Any]]:
         if content is None:
@@ -420,6 +393,9 @@ class _AnthropicLaneMixin:
                 image_block = cls._anthropic_image_block(image_url)
                 if image_block:
                     blocks.append(image_block)
+                continue
+            if block_type == "file" and (document := cls._anthropic_document_block(block)):
+                blocks.append(document)
                 continue
             if block.get("text"):
                 normalized = {"type": "text", "text": str(block.get("text") or "")}
@@ -470,10 +446,17 @@ class _AnthropicLaneMixin:
 
     @classmethod
     def _anthropic_tool_result(cls, msg: Dict[str, Any], content: Any) -> Dict[str, Any]:
+        from ouroboros.media_wire import TOOL_WIRE_PART_KEY
+
         tool_use_id = str(msg.get("tool_call_id") or "")
         if not tool_use_id:
             raise ValueError("Anthropic direct tool result is missing tool_call_id.")
         if isinstance(content, list):
+            # Only the explicit current-model read adds canonical media to a tool result.
+            # Existing native result blocks and cache boundaries retain their spelling.
+            content = [part for block in content for part in (
+                cls._anthropic_blocks_from_content([block])
+                if isinstance(block, dict) and block.get(TOOL_WIRE_PART_KEY) else [block])]
             content = _MessageShapingMixin._copy_messages_with_cache_policy(
                 [{"role": "tool", "content": content}], allow_message_cache_control=True,
                 flatten_tool_content_blocks=False,
@@ -624,10 +607,7 @@ class _AnthropicLaneMixin:
             usage["cache_write_tokens_by_ttl"] = write_split
         if isinstance(target.get("wire_layout"), dict):  # the shape this call's payload took (``_build_remote_candidate``)
             usage["wire_layout"] = dict(target["wire_layout"])
-        if isinstance(wire_response, AssembledResponse):
-            amount, invalid, basis, _ = response_reported_price(resp_dict, raw_usage, wire_response)
-        else:
-            amount, invalid, basis = reported_price(raw_usage, resp_dict.get("total_cost_usd"))
+        amount, invalid, basis, _ = response_reported_price(resp_dict, raw_usage, wire_response)
         if basis:
             usage["cost_basis"] = basis
         if amount is not None:
@@ -746,7 +726,6 @@ class _AnthropicLaneMixin:
         max_tokens: int,
         tool_choice: str,
         temperature: Optional[float] = None,
-        no_proxy: bool = False,
         timeout: Optional[float] = None,
         allow_server_web_search: bool = False,
         stream: bool = False,
@@ -755,9 +734,13 @@ class _AnthropicLaneMixin:
 
         from ouroboros.credential_refusal import require_key
 
-        require_key(target)  # no x-api-key, no request: the sync and the async send both start here
+        require_key(target)  # no x-api-key, no request
         pop_replay_omission()
         reasoning_omitted = False
+        request_timeout = float(timeout) if timeout and timeout > 0 else 120
+        # A caller that leaves this lane its own two minutes is answered by a stream: they bound a silence then, not the
+        # time Claude thinks. One that allows less keeps the whole answer within its time.
+        asked, stream = stream, stream or request_timeout >= 120
         payload = self._build_remote_candidate(
             target, messages, reasoning_effort, max_tokens, tool_choice, temperature, tools,
             stream=stream,
@@ -770,7 +753,6 @@ class _AnthropicLaneMixin:
             "anthropic-version": "2023-06-01",
             "content-type": "application/json",
         }
-        request_timeout = float(timeout) if timeout and timeout > 0 else 120
         prior_capture = None
         sent = None
 
@@ -780,11 +762,18 @@ class _AnthropicLaneMixin:
             request = _attempt_request(target, candidate, source="llm.anthropic")
 
             def _post():
-                single_send = single_physical_send_active()
+                from urllib.request import getproxies
+
+                from ouroboros.net_transport import answer_hook, reaches_directly, requests_verify_kwargs
+                from ouroboros.utils import transport_no_proxy
+
+                # A send holding an original follows no redirect either: requests could repeat its bytes
+                # and the key's own header at another address (``vision_media.bind_for_target``).
+                reject_redirects = single_physical_send_active() or target.get("follow_redirects") is False
                 t_dispatch = time.monotonic()
 
                 def receive(sent):
-                    if single_send and 300 <= sent.status_code < 400:
+                    if reject_redirects and 300 <= sent.status_code < 400:
                         # The first request received a reply; it cannot be released as unsent.
                         sent.close()
                         raise requests.HTTPError(f"Model endpoint redirect not followed (HTTP {sent.status_code})",
@@ -799,28 +788,38 @@ class _AnthropicLaneMixin:
                         if refusal is error:
                             raise error
                         raise refusal from error
-                    return consume_stream(stream_answered(sent), native=True, started_mono=t_dispatch) if candidate.get("stream") else sent
+                    if not candidate.get("stream"):
+                        return sent
+                    headers = getattr(sent, "headers", None) or {}
+                    if asked or "text/event-stream" in str(headers.get("content-type")).lower():
+                        return consume_stream(stream_answered(sent), native=True, started_mono=t_dispatch)
+                    getattr(sent, "content", None)  # a gateway that does not stream answers whole; read inside this send
+                    return sent
 
                 def post(sender):
                     nonlocal t_dispatch
                     t_dispatch = time.monotonic()
-                    from ouroboros.net_transport import requests_verify_kwargs
                     try:
                         out = receive(sender(url, headers={**headers, **processing_contract_headers(target, candidate)},
                                              json=candidate, timeout=physical_dispatch_timeout(request_timeout),
-                                             **({"allow_redirects": False} if single_send else {}),
+                                             hooks=answer_hook(follows_redirects=not reject_redirects),
+                                             **({"allow_redirects": False} if reject_redirects else {}),
                                              **requests_verify_kwargs(),
                                              **({"stream": True} if candidate.get("stream") else {})))
                     except Exception as error:
                         stamp_physical_timing(error, t_dispatch)  # a refused send's measured time rides its error
                         raise
-                    if not candidate.get("stream"):
+                    if not isinstance(out, AssembledResponse):
                         stamp_physical_timing(out, t_dispatch)
                     return out
 
-                if no_proxy:
+                # ``requests`` asks for a proxy by itself; an address reached past one takes a session that does not and
+                # is told the certificates the environment names.
+                if (transport_no_proxy() or getproxies()) and reaches_directly(target):
                     with requests.Session() as session:
                         session.trust_env = False
+                        session.verify = (os.environ.get("REQUESTS_CA_BUNDLE") or os.environ.get("CURL_CA_BUNDLE")
+                                          or True)
                         return post(session.post)
                 return post(requests.post)
 
@@ -907,15 +906,15 @@ def anthropic_web_search_server_tool(
 
     import anthropic
     import os
-    from ouroboros.model_slots import resolve_processing_preference
+    from ouroboros.search_routes import search_processing_preference
     from ouroboros.usage_accounting import current_usage_scope
     from dataclasses import replace
 
     if target is None:
         base_url = os.environ.get("ANTHROPIC_BASE_URL") or "https://api.anthropic.com"
-        target = {"provider": "anthropic", "usage_model": model, "resolved_model": model,
+        target = {"provider": "anthropic", "usage_model": model, "resolved_model": model, "_explicit_settings": True,
                   "api_key": api_key, "base_url": base_url.rstrip("/") + "/v1"}
-    target = {**target, "processing_preference": resolve_processing_preference("websearch", override=processing_preference)}
+    target = {**target, "processing_preference": search_processing_preference(target, model, processing_preference)}
     # Messages.create adds /v1/messages; keep any prefix on the chosen endpoint.
     messages_base = target["base_url"].rstrip("/")
     if not messages_base.endswith("/v1"):
@@ -933,13 +932,15 @@ def anthropic_web_search_server_tool(
         messages=[{"role": "user", "content": query}],
     )
     apply_processing_preference(target, payload)
-    from ouroboros.net_transport import trust_ssl_context
-    trust = trust_ssl_context()
+    from ouroboros.net_tls import ssl_context_for_bundle
+    from ouroboros.net_transport import extra_ca_bundle, observe_sends
+
+    bundle = extra_ca_bundle()
     http_cls = getattr(anthropic, "DefaultHttpxClient", None)
-    if trust is not None and http_cls is not None:
+    if bundle is not None and http_cls is not None:
         # The SDK's own Default client keeps env proxies and takes the trust bundle as ``verify``.
-        client_kwargs["http_client"] = http_cls(verify=trust)
-    client = anthropic.Anthropic(**client_kwargs)
+        client_kwargs["http_client"] = http_cls(verify=ssl_context_for_bundle(bundle))
+    client = observe_sends(anthropic.Anthropic(**client_kwargs))
     def send(**candidate):
         # The stable Messages SDK exposes beta speed only through extra_body.
         # The merged HTTP body still equals the sealed native candidate above.

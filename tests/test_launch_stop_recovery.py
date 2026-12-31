@@ -38,6 +38,8 @@ from tests._launch_stop_shared import (
     _executor_start,
     _held,
     _launch_row,
+    linked_member,
+    synthetic_birth,
     _ledgered_service,
     _payload,
     _pid_from,
@@ -369,7 +371,7 @@ def test_a_child_drive_stop_spares_the_installation_daemon_and_holds_it_while_it
         if consumer == "quiesce":
             ok, blockers = quiesce_custodied_services(drive)
             confirmed = (ok, blockers) == (True, [])
-            assert confirmed or blockers == [f"custody_service:{leader.pid}"]
+            assert confirmed or blockers == [f"custody_service:{leader.pid} (service:svc): spared_roots_unknown"], blockers
         elif consumer == "reaper":
             reap_orphaned_processes(drive, running_task_ids=set())
             confirmed = '"service:svc"' not in ledger_path(drive).read_text(encoding="utf-8")
@@ -418,11 +420,12 @@ def test_the_generation_stop_ends_many_services_in_shared_passes_and_reports_an_
 
 
 @pytest.mark.parametrize(("mode", "consumer"), [("same-exit", "quiesce"), ("separate-exit", "reaper")])
-def test_a_legacy_row_whose_leader_exited_keeps_its_old_group_stop_and_is_never_held_forever(
+def test_a_legacy_row_whose_leader_exited_signals_no_group_and_is_forgotten_once_that_group_is_empty(
         tmp_path, scripts, consumer, mode):
-    """A row without a launch identity (an older row's shape) keeps the stop it always had: a group that
-    outlived its leader is ended through that group, an emptied one is forgotten, and a sibling whose owner
-    still runs is kept by the reaper. What left the group unmarked was never traceable from such a row."""
+    """A row without a launch identity (an older row's shape) names a group by its number alone once its leader
+    exited: a program still in it is never signalled and holds every update by name until it ends by itself (#6007).
+    An emptied group is forgotten, and a sibling whose owner still runs is kept by the reaper. What left the group
+    unmarked was never traceable from such a row."""
     from ouroboros.process_custody import (
         ledger_path,
         quiesce_custodied_services,
@@ -441,12 +444,20 @@ def test_a_legacy_row_whose_leader_exited_keeps_its_old_group_stop_and_is_never_
         assert "scope_marker" not in ledger_path(tmp_path).read_text(encoding="utf-8").splitlines()[0]
 
         if consumer == "quiesce":
-            assert quiesce_custodied_services(tmp_path) == (True, [])
+            blocker = f"custody_service:{leader.pid} (service:legacy): not proven ours, so not stopped"
+            for _attempt in range(2):  # a retry learns nothing new: neither a signal nor a waiver
+                assert quiesce_custodied_services(tmp_path, timeout_sec=0) == (False, [blocker])
+                assert _same_process_alive(pid, birth) and _answers(port), "a number alone gives no right to signal"
+                assert '"service:legacy"' in ledger_path(tmp_path).read_text(encoding="utf-8")
+            _end(pid, birth)  # the program's own end, played by the test that started it
+            assert quiesce_custodied_services(tmp_path, timeout_sec=_PATIENCE) == (True, [])
+            events = tmp_path / "logs" / "supervisor.jsonl"
+            assert not events.exists() or "process_reaped_for_update" not in events.read_text(encoding="utf-8")
         else:
             reap_orphaned_processes(tmp_path, running_task_ids={"running"})
 
         assert '"service:legacy"' not in ledger_path(tmp_path).read_text(encoding="utf-8")
-        assert _answers(port) is (mode == "separate-exit"), "its group is its whole reach"
+        assert _answers(port) is (mode == "separate-exit"), "a server that left the group is out of the row's reach"
         if sibling is not None:
             assert _answers(sibling_port) and _same_process_alive(sibling_pid, sibling_birth)
             assert '"service:sibling"' in ledger_path(tmp_path).read_text(encoding="utf-8")
@@ -470,12 +481,12 @@ def test_a_denied_chain_member_stays_owed_on_the_row_and_the_next_pass_of_each_c
     marker = "OURO_LAUNCH_SCOPE_" + "a" * 32
     rows = {
         leader: process_census._Row(leader, 2, leader, birth, 123.0, "alive", {marker}),
-        child: process_census._Row(child, leader, child, birth, 123.0, "alive", set()),
+        child: process_census._Row(child, leader, child, birth, 123.0, "alive", set(), synthetic_birth(1001)),
     }
     signals, denied = [], {child}
 
     def identities(pids):
-        return {pid: process_census._Identity("alive", rows[pid].birth, rows[pid].pgid)
+        return {pid: process_census._Identity("alive", rows[pid].birth, rows[pid].pgid, rows[pid].ppid, rows[pid].linux_birth)
                 if pid in rows else process_census._Identity("absent") for pid in pids}
 
     def signal(pid, *, graceful):
@@ -496,6 +507,7 @@ def test_a_denied_chain_member_stays_owed_on_the_row_and_the_next_pass_of_each_c
     monkeypatch.setattr(process_custody, "live_daemon_root_pids", lambda *a, **kw: set())
     monkeypatch.setattr(process_scope, "census", lambda *a, **kw: dict(rows))
     monkeypatch.setattr(process_scope, "read_identities", identities)
+    monkeypatch.setattr("ouroboros.platform_linux_abi.open_pidfd", lambda _pid: os.open(os.devnull, os.O_RDONLY))
     monkeypatch.setattr(process_scope, "birth_epoch", lambda value: 123.0 if value else 0.0)
     monkeypatch.setattr(platform_layer, "deliver_signal", signal)
     monkeypatch.setattr(process_scope, "_RESCAN_SETTLE_SEC", 0)
@@ -519,7 +531,7 @@ def test_a_denied_chain_member_stays_owed_on_the_row_and_the_next_pass_of_each_c
 
     stop()
     assert leader not in rows and child in rows
-    owed = {"pid": child, "birth": birth}
+    owed = linked_member(child, birth, synthetic_birth(1001))
     latest = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()][-1]
     assert latest["known_members"] == [owed], "the ledger row carries it"
     record = next(row for row in owned_shutdown.owned_records(tmp_path) if row["host_pid"] == leader)
@@ -699,11 +711,11 @@ def test_an_old_launchs_owed_child_outlives_a_new_process_that_reuses_its_dead_l
 
     ledger, records = _view(tmp_path)
     a_id, b_id = "launch-" + _HEX_A, ("launch-" + _HEX_B if b_row == "launch" else f"pid-{_PID}")
-    assert [row.get("known_members") for row in ledger if row["purpose"] == "service:old"] == [
-        [{"pid": _CHILD, "birth": _OLD_BIRTH}]], "A's owed child stays in the ledger"
+    owed = [linked_member(_CHILD, _OLD_BIRTH, synthetic_birth(_CHILD))]
+    assert [row.get("known_members") for row in ledger if row["purpose"] == "service:old"] == [owed]
     assert [row["owner_task"] for row in ledger if row["purpose"] == "service:new"] == ["running"], "and B's row"
     assert {rid: rec["ledger_entry"].get("known_members") for rid, rec in records.items()
-            if rec["purpose"] == "service:old"} == {a_id: [{"pid": _CHILD, "birth": _OLD_BIRTH}]}
+            if rec["purpose"] == "service:old"} == {a_id: owed}
     assert [rid for rid, rec in records.items() if rec["purpose"] == "service:new"] == [b_id]
 
     stop()

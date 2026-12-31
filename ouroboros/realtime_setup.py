@@ -8,7 +8,7 @@ from __future__ import annotations
 import asyncio
 
 from ouroboros.contracts.realtime import (
-    RealtimeInput, RealtimeSetupError, canonical_json, sha256,
+    MODEL_UNAVAILABLE, RealtimeInput, RealtimeSetupError, canonical_json, sha256,
 )
 from ouroboros.extension_registry_state import (
     _extensions, _lock, _realtime_providers, _unloading,
@@ -259,22 +259,69 @@ def ending_notice(host, reason, detail, refused_fit=None):
     return {"text": text, "record": f"{text} {STEPS['open_calls']}", **said}
 
 
-def call_ending(reason, status, detail="", notice=None, *, opened=True):
+def sheet_notice(notice):
+    """A refusal's words for the live sheet (``ending_notice``'s typed notice): its code and translatable phrase only.
+
+    Its step, instruction and Details (the engine's raw close among them) stay in the room's row; the sheet keeps the
+    English ``detail`` beside these words, and an older page reads only that."""
+    said = (notice or {}).get("notice") or {}
+    return {key: said[key] for key in ("code", "template", "values", "terms", "parts") if key in said}
+
+
+def sheet_sentence(code, sentence):
+    """The live sheet's words for a sentence the host wrote: the English with its typed phrase (``code`` the reason)."""
+    from ouroboros.host_notice import phrase
+
+    detail, said = phrase(code, sentence)
+    return {"detail": detail, "notice": sheet_notice(said)}
+
+
+# These producers use a phrase without a period on the sheet. Keep their existing, fixed room keys.
+_ENDING_SENTENCES = {
+    ("model_unavailable", MODEL_UNAVAILABLE): MODEL_UNAVAILABLE + ".",
+    ("not_connected", "no one joined the call"): "no one joined the call.",
+}
+
+
+def _refusal_ending(code, words, refusal, lead, *tail):
+    """``words`` said as clauses around a refusal's own typed phrase, so the room row and history read that sentence
+    in the reader's language. Keep a complete producer sentence as written; for a known undotted phrase use its
+    fixed counterpart. Return ``None`` without one or if the clauses do not match the stored English exactly."""
+    template = refusal.get("template") if isinstance(refusal, dict) else None
+    if not isinstance(template, str):
+        return None
+    if not template.endswith("."):
+        template = _ENDING_SENTENCES.get((str(refusal.get("code")), template))
+    if not template:
+        return None
+    from ouroboros.host_notice import composed
+
+    english, said = composed(code, [
+        {"template": lead},
+        {**refusal, "template": template},
+        *({"template": clause} for clause in tail)])
+    return said if english == words else None
+
+
+def call_ending(reason, status, detail="", notice=None, *, opened=True, refusal=None):
     """A call's terminal words and usage: one home for the ending every refusal and End share.
 
-    ``opened`` is false when no session ever opened (the End came during preparation)."""
+    ``opened`` is false when no session ever opened (the End came during preparation). ``refusal`` is the typed
+    phrase of the refusal ``detail`` quotes (``RealtimeSetupError.notice``); a provider's own words have none."""
     if notice is None:
         from ouroboros.host_notice import phrase
 
         if reason == "not_connected":  # nobody joined: no transcript to point at
             words, said = phrase("call_not_connected", "The call did not start: {detail}.", detail=detail.rstrip('.'))
+            said = _refusal_ending("call_not_connected", words, refusal, "The call did not start:") or said
         elif reason == "finished" and not opened:
             words, said = phrase("call_ended", CALL_ENDED_UNSTARTED)
-        elif status in ("ok", "cancelled") or not detail:
+        elif status == "ok" or not detail or (status == "cancelled" and refusal is None):  # no phrase for a person
             words, said = phrase("call_ended", CALL_ENDED)
         else:
             words, said = phrase("call_ended_detail", "Call ended: {detail}. Its transcript is in this room.",
                                  detail=detail.rstrip('.'))
+            said = _refusal_ending("call_ended_detail", words, refusal, "Call ended:", "Its transcript is in this room.") or said
         notice = {"text": words, "record": words, **said}
     return notice["record"], {"terminal_origin": "host_notice", "execution_status": status, "reason_code": reason,
                               "host_notice_row": notice}

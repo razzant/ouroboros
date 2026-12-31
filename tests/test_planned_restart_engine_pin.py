@@ -232,10 +232,12 @@ def test_pin_is_read_from_the_landed_checkout_not_the_cached_manager(planned, mo
     assert planned.calls == ["daemon_stop"]
 
 
-def test_a_switch_intent_compares_the_targets_pin_not_the_landed_checkouts(planned, monkeypatch, tmp_path):
+@pytest.mark.parametrize("result", ["newer", "unreadable", "panic"])
+def test_a_switch_intent_compares_the_targets_pin_not_the_landed_checkouts(planned, monkeypatch, tmp_path, result):
     """S3 fix 14 (Astra M12): with a store switch intent recorded, the seam moves the checkout to
     the intent's target after this cleanup, so the daemon is compared with THAT tree's pin."""
-    from ouroboros import store_switch
+    from ouroboros import server_control, store_switch
+    from ouroboros.tools import shell_process
 
     asked = []
     target = SimpleNamespace(version="3.11.0", build_sha="b" * 40)
@@ -244,16 +246,36 @@ def test_a_switch_intent_compares_the_targets_pin_not_the_landed_checkouts(plann
         return target if data == b"target-pin" else PIN
 
     def target_file(repo_dir, sha, rel):
-        asked.append((sha, rel))
-        return b"target-pin" if rel == "ouroboros/claudexor_runtime_pin.json" else None
+        with shell_process.tracked_start():
+            asked.append((sha, rel))
+            if result == "unreadable":
+                raise store_switch.TargetReadError("unavailable pin")
+            if result == "panic":
+                monkeypatch.setattr(server_control, "_restart_stop_requested", True)
+            return b"target-pin"
 
+    def admission_closed():
+        with pytest.raises(shell_process.CommandAdmissionClosed), shell_process.tracked_start():
+            pytest.fail("only the pin read may use restart admission")
+
+    def stop():
+        admission_closed()
+        planned.calls.append("daemon_stop")
+        return "stopped"
+
+    monkeypatch.setattr(config, "REPO_DIR", tmp_path)
     monkeypatch.setattr(claudexor_runtime, "load_runtime_pin", pin)
     monkeypatch.setattr(store_switch, "target_file_bytes", target_file)
-    monkeypatch.setattr(planned.manager, "stop_outcome", lambda: planned.calls.append("daemon_stop") or "stopped")
-    planned.serving("3.10.0", "a" * 40)  # the landed checkout's pin: without the intent nothing would stop
+    monkeypatch.setattr(planned.manager, "stop_outcome", stop)
+    gateway = _Gateway(PIN.version, PIN.build_sha)  # the landed checkout alone would keep it
+    monkeypatch.setattr(owned, "read_owned_gateway", lambda: admission_closed() or gateway)
     store_switch.record_switch_intent(tmp_path, target_sha="c" * 40, target_ref="v1.0", reason="owner rollback", door="ui_rollback")
+    monkeypatch.setattr(shell_process, "stop_begun", lambda: True)
     server_restart._stop_owned_daemon_for_new_pin()
-    assert planned.calls == ["daemon_stop"] and asked == [("c" * 40, "ouroboros/claudexor_runtime_pin.json")]
+    assert asked == [("c" * 40, "ouroboros/claudexor_runtime_pin.json")]
+    assert planned.calls == (["daemon_stop"] if result == "newer" else [])
+    assert gateway.closed is (result == "newer")
+    admission_closed()
 
 
 @pytest.mark.parametrize("version", ["3.10.1", "4.3.0", "10.0.0"])
@@ -283,17 +305,69 @@ def test_switch_downgrade_keeps_newer_engine(planned, monkeypatch, tmp_path):
 
 
 def test_an_adopted_candidates_lower_pin_keeps_newer_engine(planned, monkeypatch):
-    """The third pin origin: a bound body adoption's candidate file decides, not the landed checkout."""
-    from ouroboros import body_adoption
+    """A bound adoption reads both changed files from the candidate locally after Stop."""
+    from ouroboros import body_switch, remote_engines
+    from ouroboros.tools import shell_process
+    from supervisor import git_ops
 
+    sha = "e" * 40
+    files = {remote_engines.CAPABILITY_MARKER: json.dumps({"reads": remote_engines.BINDING_KINDS}).encode(),
+             "ouroboros/claudexor_runtime_pin.json": b"candidate-pin"}
     asked = []
-    planned.serving("4.3.0", "b" * 40)
-    monkeypatch.setattr(body_adoption, "bound_candidate_file",
-                        lambda data_dir, rel: asked.append(rel) or b"candidate-pin")
+
+    def show(argv, *, env, **kwargs):
+        with shell_process.tracked_start():
+            asked.append((argv[-1], env.get("GIT_ALLOW_PROTOCOL")))
+            return 0, files[argv[-1].split(":", 1)[1]], b""
+
+    gateway = planned.serving("4.3.0", "b" * 40)
+    monkeypatch.setattr(planned.manager, "stop_outcome", lambda: pytest.fail("the candidate pins a lower version"))
+    monkeypatch.setattr(config, "REPO_DIR", planned.root)
+    monkeypatch.setattr(body_switch, "read_handoff", lambda _: {
+        "phase": "authorized", "restart_bound": True, "repo_dir": str(planned.root), "cand": sha,
+        "switch": [{"path": path} for path in files]})
+    monkeypatch.setattr(git_ops, "_run_git_process_bounded", show)
+    monkeypatch.setattr(shell_process, "stop_begun", lambda: True)
     monkeypatch.setattr(claudexor_runtime, "load_runtime_pin", lambda path=None, *, data=None: SimpleNamespace(
         version="4.2.0" if data == b"candidate-pin" else "4.4.0", build_sha="c" * 40))
     server_restart._stop_owned_daemon_for_new_pin()
-    assert planned.calls == [] and asked == ["ouroboros/claudexor_runtime_pin.json"]
+    assert asked == [(f"{sha}:{path}", "") for path in files]
+    assert planned.calls == [] and gateway.closed
+
+
+@pytest.mark.parametrize("failure", ["handoff", "git"])
+def test_unreadable_candidate_pin_keeps_engine_without_falling_back(planned, monkeypatch, caplog, failure):
+    from ouroboros import body_adoption, body_switch, remote_engines
+    from ouroboros.tools import shell_process
+    from supervisor import git_ops
+
+    directory = body_adoption.helper_dir(planned.root)
+    directory.mkdir(parents=True)
+    path = "ouroboros/" + claudexor_runtime._PIN_FILENAME
+    sha = "e" * 40
+    if failure == "handoff":
+        (directory / body_switch.HANDOFF_NAME).write_text("{", encoding="utf-8")
+    else:
+        body_switch.write_handoff(str(directory), {
+            "phase": "authorized", "restart_bound": True, "repo_dir": str(planned.root), "cand": sha,
+            "switch": [{"path": path}]})
+    asked = []
+
+    def failed_read(argv, *, env, **kwargs):
+        with shell_process.tracked_start():
+            asked.append((argv[-1], env.get("GIT_ALLOW_PROTOCOL")))
+            return 128, b"partial pin", b"read failed"
+
+    monkeypatch.setattr(remote_engines, "check_next_generation", lambda: None)
+    monkeypatch.setattr(git_ops, "_run_git_process_bounded", failed_read)
+    monkeypatch.setattr(shell_process, "stop_begun", lambda: True)
+    monkeypatch.setattr(claudexor_runtime, "load_runtime_pin",
+                        lambda *a, **kw: pytest.fail("neither the old pin nor partial bytes may be used"))
+    monkeypatch.setattr(owned, "read_owned_gateway", lambda: pytest.fail("no pin to compare"))
+    with caplog.at_level(logging.INFO):
+        server_restart._stop_owned_daemon_for_new_pin()
+    assert asked == ([(f"{sha}:{path}", "")] if failure == "git" else [])
+    assert planned.calls == [] and "comparison is unavailable" in caplog.text
 
 
 @pytest.mark.parametrize("version,other,below", [

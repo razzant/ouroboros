@@ -18,7 +18,7 @@ import pytest
 
 from ouroboros import custody_owed, mcp_client, store, task_store, tool_custody
 from tests.test_batch4_producer_custody import _consumers, _registry
-from tests.test_invocation_ownership import claims, owner, run
+from tests._invocation_harness import claims, owner, run
 from tests.test_mcp_call_completion import SERVER, _transport
 from tests._cases import case_folders
 

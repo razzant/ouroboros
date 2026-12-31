@@ -77,6 +77,7 @@ def test_posix_tree_reads_one_snapshot_for_target_and_whole_retained_branch(monk
 @pytest.mark.parametrize("failure", ["missing", "malformed", "negative"])
 def test_posix_snapshot_failure_retains_legacy_descendants_and_sparing(monkeypatch, failure):
     monkeypatch.setattr(pl, "IS_WINDOWS", False)
+    monkeypatch.setattr(pl, "IS_LINUX", False)  # Linux reads /proc and starts no program at all
     calls = []
     children = {10: [11, 20], 11: [12], 20: [21]}
     def run(argv, **kwargs):
@@ -474,6 +475,7 @@ def test_launcher_forced_stop_passes_retained_subtree(monkeypatch):
             if self.waits == 1:
                 raise subprocess.TimeoutExpired("server", timeout)
     monkeypatch.setattr(launcher, "IS_WINDOWS", False)
+    monkeypatch.setattr(launcher, "IS_LINUX", False)
     monkeypatch.setattr(launcher, "_agent_proc", Process())
     monkeypatch.setattr(launcher, "_agent_job", None)
     monkeypatch.setattr(launcher, "_retained_shared_daemon_pids", lambda bounded=False: {9990022})
@@ -485,6 +487,7 @@ def test_launcher_forced_stop_passes_retained_subtree(monkeypatch):
 
 def test_recorded_server_cleanup_preserves_daemon_exclusions(tmp_path, monkeypatch):
     import launcher
+    monkeypatch.setattr(launcher, "IS_LINUX", False)
     path = tmp_path / "server_process.json"
     path.write_text(json.dumps({"pid": 9990011, "pgid": 0}))
     calls = []
@@ -502,6 +505,7 @@ def test_stray_reaper_filters_descendants_before_final_root_revalidation(monkeyp
     from ouroboros import launcher_server_reaper as reaper
     events = []
     monkeypatch.setattr(pl, "IS_WINDOWS", False)
+    monkeypatch.setattr(pl, "IS_LINUX", False)
     def snapshot():
         events.append("snapshot")
         return {10: [11, 20], 11: [12], 20: [21]}
@@ -513,6 +517,70 @@ def test_stray_reaper_filters_descendants_before_final_root_revalidation(monkeyp
     assert reaper._revalidate_and_kill(10, set(), set(), {20})
     assert events == ["snapshot", "command", "environment",
                       ("signal", 10), ("signal", 12), ("signal", 11)]
+
+
+@pytest.mark.parametrize("door", ["forced", "recorded", "stray", "stray changed"])
+def test_linux_launcher_spares_the_daemon_branch_and_reproves_the_server(tmp_path, monkeypatch, door):
+    import launcher
+    from ouroboros import launcher_server_reaper as reaper
+
+    root, child, leaf, daemon_pid, client = range(9990011, 9990016)
+    held, opened, sent, checks = set(), [], [], []
+    for module in (launcher, pl):
+        monkeypatch.setattr(module, "IS_WINDOWS", False)
+        monkeypatch.setattr(module, "IS_LINUX", True)
+    monkeypatch.setattr(launcher, "_retained_shared_daemon_pids", lambda bounded=False: {daemon_pid})
+    monkeypatch.setattr(pl, "linux_process_children", lambda: {root: [child, daemon_pid], child: [leaf], daemon_pid: [client]})
+    monkeypatch.setattr(pl, "linux_process_stat", lambda pid: (1, [b"S", root if pid == child else child]))
+
+    def open_target(target):
+        opened.append(int(target))
+        held.add(int(target))
+        return target
+
+    def request(target, *, graceful):
+        if target != root or door != "forced":
+            assert isinstance(target, pl.HeldPid) and target in held
+        sent.append((int(target), graceful))
+        return pl.SIGNAL_SENT
+
+    monkeypatch.setattr(pl.HeldPid, "acquire", open_target)
+    monkeypatch.setattr(pl.HeldPid, "runs", lambda target: target in held)
+    monkeypatch.setattr(pl.HeldPid, "__exit__", lambda target, *_: held.remove(int(target)))
+    monkeypatch.setattr(pl, "deliver_signal", request)
+    if door == "forced":
+        raw = SimpleNamespace(pid=root, returncode=None, stdin=None, stdout=None)
+        proc = pl.LinuxChild(raw)
+
+        def wait(timeout):
+            if (root, False) not in sent:
+                raise subprocess.TimeoutExpired("server", timeout)
+            raw.returncode = -9
+
+        monkeypatch.setattr(proc, "wait", wait)
+        monkeypatch.setattr(launcher, "_agent_proc", proc)
+        monkeypatch.setattr(launcher, "_agent_job", None)
+        monkeypatch.setattr(launcher, "_cleanup_recorded_server_group_for_pid", lambda *a: True)
+        assert launcher.stop_agent()
+    elif door == "recorded":
+        path = tmp_path / "server_process.json"
+        path.write_text(json.dumps({"pid": root}))
+        monkeypatch.setattr(launcher, "_server_process_record_path", lambda: path)
+        monkeypatch.setattr(launcher, "_recorded_server_identity", lambda row: checks.append(set(held)) or "ours")
+        monkeypatch.setattr(launcher, "pid_provably_gone", lambda pid: (pid, False) in sent)
+        assert launcher._cleanup_recorded_server_process() == [] and not path.exists()
+        assert checks == [set(), {root, child, leaf}]
+    else:
+        monkeypatch.setattr(reaper, "_runs_our_server", lambda *a: checks.append(set(held)) or True)
+        monkeypatch.setattr(reaper, "_is_launcher_managed", lambda *a: door == "stray")
+        monkeypatch.setattr(reaper, "_pid_gone", lambda pid: True)
+        assert reaper._revalidate_and_kill(root, set(), set(), {daemon_pid}) is (door == "stray")
+        assert checks == [{root, child, leaf}]
+    assert held == set() and set(opened) == ({child, leaf} if door == "forced" else {root, child, leaf})
+    expected = [(root, True)] if door == "forced" else []
+    if door != "stray changed":
+        expected.extend((pid, False) for pid in (root, child, leaf))
+    assert sent == expected
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="requires native Windows Job inheritance")

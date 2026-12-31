@@ -6,6 +6,9 @@ import test from 'node:test';
 import { switchActionWords, switchDialog, turnConsciousness } from '../modules/consciousness_switch.js';
 import { readSwitchPreview } from '../modules/consciousness_api.js';
 import { renderConfirmDialogDetails } from '../modules/confirm_dialog.js';
+import { openAddSourceDialog } from '../modules/skill_dialogs.js';
+import { setup } from './dashboard_dom_fixture.js';
+import { overlayPage } from './helpers/overlay_page.js';
 
 const PREVIEW = {
     lines: ['Ouroboros will act only when you write to it.', '3 places will be heard, not answered: Ops, Team and Home.'],
@@ -118,6 +121,22 @@ test('the dialog keeps a place\'s own name out of the page\'s translator', () =>
     assert.match(html, /<dd data-i18n-authored>Ops<\/dd>/);
     assert.match(renderConfirmDialogDetails({ rows: [{ label: 'Cause', value: 'host words' }] }), /<dd>host words<\/dd>/,
         'a host value stays translatable');
+});
+
+test('a question whose sentences name places is said by the host in the interface\'s language, never handed to the translator', async (t) => {
+    const asks = [], previous = globalThis.fetch;
+    globalThis.fetch = async (url) => { asks.push(String(url)); return { ok: true, status: 200, json: async () => ({ lines: ['x'], places: [] }) }; };
+    t.after(() => { globalThis.fetch = previous; });
+    await readSwitchPreview('off');
+    const page = overlayPage(t);
+    await readSwitchPreview('off');
+    assert.deepEqual(asks, ['/api/consciousness?switch=off', '/api/consciousness?switch=off&localized=1'], 'another language asks the host for its own words');
+    const dialog = switchDialog('off', { lines: ['1 place will be heard, not answered: Quill.'], places: [{ id: 'q', label: 'Settings', state: 'silent', people: 3 }] });
+    assert.equal(dialog.composed, true, 'confirm_dialog.js keeps the overlay off a composed body, its labels and its button');
+    const root = page.draw(renderConfirmDialogDetails(dialog.details, dialog.composed));
+    assert.equal(root.querySelector('dd').textContent, 'Settings · Silent', 'a place may be called Settings');
+    assert.ok(page.asked().includes('{n} people') && !page.asked().some((key) => /Quill|Settings/.test(key)));
+    assert.equal(switchDialog('off', { lines: ['Its places will be heard.'], places: null }).composed, false, 'a sentence that names no place stays the page\'s');
 });
 
 
@@ -283,3 +302,98 @@ test('the preview read validates after_panic facts and never carries a WebSocket
         globalThis.fetch = previous;
     }
 });
+
+// The preview may be read after the owner has gone on. A form opened meanwhile keeps what is typed in it, and the turn ends
+// unsent; over a field of the page the question opens on its safe answer. A button its caller draws again as the read ends
+// and gives the keyboard back to is no move of the owner's: the question opens as ever.
+test('a turn whose preview is read late leaves a form being filled, and takes no key meant for a field', async (t) => {
+    const { document } = setup(t);
+    const sent = [], shown = () => document.body.querySelector('[role="dialog"]');
+    const press = (selector) => shown().parentElement.fire('click', { target: shown().querySelector(selector) });
+    let answer;
+    const turn = (to, onRead) => turnConsciousness(to, { ws: { send: (frame) => sent.push(frame) }, win: {}, onRead,
+        read: () => new Promise((resolve) => { answer = resolve; }) });
+    const late = turn('on');
+    const added = openAddSourceDialog({ api: {} });
+    const form = shown(), revision = form.querySelector('[data-source-revision]');
+    revision.value = 'release/2.0';
+    revision.focus();
+    answer(PREVIEW);
+    assert.equal(await late, false);
+    assert.deepEqual([shown() === form, revision.value, document.activeElement === revision], [true, 'release/2.0', true]);
+    await press('[data-dialog-cancel]');
+    assert.equal(await added, null);
+
+    const asked = turn('off');
+    document.body.appendChild(document.createElement('textarea')).focus();
+    answer(PREVIEW);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(document.activeElement === shown().querySelector('[data-confirm-cancel]'), true);
+    await press('[data-confirm-cancel]');
+    assert.deepEqual([await asked, sent], [false, []]);
+
+    document.activeElement = document.body;  // the pressed button is disabled while it says «Reading…»
+    const plain = turn('off', () => document.body.appendChild(document.createElement('button')).focus());
+    answer(PREVIEW);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(document.activeElement === shown().querySelector('[data-confirm-ok]'), true);
+    await press('[data-confirm-cancel]');
+    assert.equal(await plain, false);
+});
+
+const afterPanic = (why) => ({ lines: ['One task stopped by Panic waits.'], places: [], afterPanic: { why, choice: true, held: 1, basis: 'a'.repeat(32) } });
+const bridge = (request) => ({ pywebview: { api: { request_panic_consciousness_start: request } } });
+
+// The desktop app asks its own question over every window of the page. A turn whose preview is read late, with a form being
+// filled by then, asks nothing there either: the form keeps its words and the keyboard, and nothing is sent.
+test('after Panic a turn read late opens no question of the app over the form being filled', async (t) => {
+    const { document } = setup(t);
+    const sent = [], dialogs = () => document.body.querySelectorAll('[role="dialog"]');
+    let answer, asked = 0;
+    const late = turnConsciousness('on', { ws: { send: (frame) => sent.push(frame) },
+        win: bridge(async () => { asked += 1; return { submitted: true, confirmed: false }; }),
+        read: () => new Promise((resolve) => { answer = resolve; }) });
+    const added = openAddSourceDialog({ api: {} });
+    const [form] = dialogs(), revision = form.querySelector('[data-source-revision]');
+    revision.value = 'release/2.0';
+    revision.focus();
+    answer(afterPanic('panic'));
+    assert.deepEqual([await late, asked, sent], [false, 0, []]);
+    assert.deepEqual([dialogs().length, revision.value, document.activeElement === revision], [1, 'release/2.0', true]);
+    await form.parentElement.fire('click', { target: form.querySelector('[data-dialog-cancel]') });
+    assert.equal(await added, null);
+});
+
+// After Panic a turn may end in a warning alone: the desktop app could not send the request, or only the handover is left
+// to do. The warning is never dropped, however late it comes; the form its owner is filling by then stays whole under it.
+// The app takes the request while the page has nothing else open, and says what became of it later.
+for (const [what, why, said] of [
+    ['a request that was not sent', 'panic', /Nothing was sent/],
+    ['a handover only the desktop app does', 'held', /resume individual tasks manually/i],
+]) {
+    test(`after Panic the late warning about ${what} stands over the form being filled and leaves it as it was`, async (t) => {
+        const { document } = setup(t);
+        const sent = [], dialogs = () => document.body.querySelectorAll('[role="dialog"]');
+        const press = (dialog, selector) => dialog.parentElement.fire('click', { target: dialog.querySelector(selector) });
+        const settle = () => new Promise((resolve) => setImmediate(resolve));
+        let answer, unsent;
+        const late = turnConsciousness('on', { ws: { send: (frame) => sent.push(frame) },
+            win: why === 'panic' ? bridge(() => new Promise((resolve) => { unsent = () => resolve({ submitted: false, error: 'Nothing was sent.' }); })) : {},
+            read: () => new Promise((resolve) => { answer = () => resolve(afterPanic(why)); }) });
+        if (why === 'panic') { answer(); await settle(); }
+        const added = openAddSourceDialog({ api: {} });
+        const [form] = dialogs(), revision = form.querySelector('[data-source-revision]');
+        revision.value = 'release/2.0';
+        revision.focus();
+        (unsent || answer)();
+        await settle();
+        const warning = dialogs()[1];
+        assert.match(warning.querySelector('[data-confirm-body]').textContent, said);
+        assert.equal(document.activeElement === warning, true, 'no key meant for the form confirms it');
+        await press(warning, '[data-confirm-ok]');
+        assert.deepEqual([await late, sent, dialogs().length], [false, [], 1]);
+        assert.deepEqual([revision.value, document.activeElement === revision], ['release/2.0', true]);
+        await press(form, '[data-dialog-cancel]');
+        assert.equal(await added, null);
+    });
+}

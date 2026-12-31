@@ -55,14 +55,15 @@ def test_story_forms_draw_each_whole_record_once_per_listing(monkeypatch):
     quote = syn.said(0, "human", "Keep this exact.")
     lead["quotes"] = [{"speaker": "human", "address": quote["address"], "text": "Keep this exact."}]
     draft = dict(opening, id="telling-draft", kind="telling", scope="across", status="draft", floor_order=[900, 1])
-    snapshot = syn.snapshot(story=[blank, opening, dict(draft, id="telling-accepted", status="accepted"),
+    accepted = dict(draft, id="telling-accepted", status="accepted")
+    snapshot = syn.snapshot(story=[blank, opening, accepted,
                                    lead, dict(lead, id="already-told", told_by=draft["id"]), draft, *syn.pointers(1)])
 
     render = mv._page_lines
     addressed = (draft, lead, opening, blank)
     # Ordinary leads precede emergency openings; each rung otherwise keeps floor order.
     expected = [(step, entry["id"], "\n".join(render(entry)), mv._page_short(entry, lead=step == "F5l"))
-                for step, records in (("F5l", (lead, draft, opening)), ("F5", addressed)) for entry in records]
+                for step, records in (("F5l", (lead, accepted, draft, opening)), ("F5", addressed)) for entry in records]
     rendered = Counter()
 
     def count_render(entry, *args, **kwargs):
@@ -73,7 +74,7 @@ def test_story_forms_draw_each_whole_record_once_per_listing(monkeypatch):
     for _ in range(2):  # Reuse within a listing must not retain the strings for its next call.
         rendered.clear()
         assert [element for element in memory_forms.list_elements(snapshot) if element[0] in ("F5l", "F5")] == expected
-        assert rendered == Counter(entry["id"] for entry in addressed)
+        assert rendered == Counter(entry["id"] for entry in (*addressed, accepted))
 
 
 def test_cold_story_form_prices_escape_the_shared_whole_once(monkeypatch):
@@ -214,7 +215,8 @@ def test_a_gist_reply_no_work_line_covers_takes_the_plain_reply_forms():
         assert memory_forms.stage_of(snapshot, "F2", "bare:" + rows[name]["address"]) == "physical_rows"
     assert {"work:t202:final", "work:t203:progress"} <= f2 and not {"work:t201:final", "work:t203:final"} & f2
     covered = {r["address"] for name, r in rows.items() if name in ("b1", "b2", "c1", "c2")}
-    plain = {ident.removeprefix("bare:") for ident in f2 if not ident.startswith("work:")}
+    assert {i for i in f2 if i.startswith("bare:work:")} == {"bare:work:t202:final", "bare:work:t203:progress"}  # each work's last line
+    plain = {ident.removeprefix("bare:") for ident in f2 if "work:" not in ident}
     neither = {r["address"] for r in rows.values()} - covered - plain
     assert not covered & plain and not covered & neither and not plain & neither
     assert plain == {rows[n]["address"] for n in ("a", "c3", "d", "e")}
@@ -229,7 +231,7 @@ def test_at_the_floor_such_replies_are_inside_the_range_line_and_are_not_counted
     shown = mf.render_view_for_mode(snapshot, **frame, shortest=True)
     text, gone = shown.room, dict(shown.level.addressed)
     assert _form(text, rows["a"]) == "range" and "F7a" in gone
-    folded = {i.removeprefix("bare:") for i in gone.get("F2", ())} | folded_work_rows(snapshot.room, gone)[0]
+    folded = {i.removeprefix("bare:") for i in gone.get("F2", ())} | folded_work_rows(snapshot.room, gone)
     mine = [r for r in snapshot.room["lane1"] if r["kind"] == "ouroboros" and r["address"] in folded]
     assert rows["a"] in mine and f"({len(mine)} my replies, " in text
     assert rows["a"]["pos"] not in memory_reading.whole_positions(snapshot.room, gone)

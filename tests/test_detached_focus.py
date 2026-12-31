@@ -25,7 +25,6 @@ from tests.conversation_carrier_support import lane_row, park_lane_pause
 
 TASK_ID = "head"
 INLINE_WID = 97  # the inline executor's pseudo-slot
-RECENT = {"reader": "recent_tasks"}
 
 
 def _actor(host, monkeypatch, events):
@@ -45,12 +44,11 @@ def _materialize(actor, task):
     return ctx
 
 
-def _publish(actor, text, source=RECENT):
-    """The model's tool call through the loop's own dispatch, guards included."""
+def _publish(actor, text, **older):
+    """The model's tool call through the loop's own dispatch, guards included; ``older``: arguments the schema had."""
     from ouroboros.loop_tool_execution import _execute_single_tool
 
-    call = {"id": "focus-call", "function": {"name": "update_focus",
-                                             "arguments": json.dumps({"text": text, "source_ref": source})}}
+    call = {"id": "focus-call", "function": {"name": "update_focus", "arguments": json.dumps({"text": text, **older})}}
     tools = actor.tools
     return _execute_single_tool(tools, call, Path(tools._ctx.drive_root) / "logs", tools._ctx.task_id)["result"]
 
@@ -168,7 +166,7 @@ def test_handed_off_root_publishes_through_every_real_consumer(pooled, host):
     answer = _publish(pooled.actor, text)
     assert answer.startswith(f"OK: focus[{TASK_ID}]"), answer
     focus = _focus(host.root)
-    assert focus["text"] == text and focus["author_task_id"] == TASK_ID and focus["source_handle"]
+    assert focus["text"] == text and focus["author_task_id"] == TASK_ID
 
     # The supervisor's projection of the event this carrier emitted...
     [event] = _focus_events(pooled.events)
@@ -189,7 +187,8 @@ def test_handed_off_root_publishes_through_every_real_consumer(pooled, host):
 
 
 def test_reported_path_project_move_handoff_then_a_journal_source(direct, host, monkeypatch):
-    """#2494 as observed: an owner turn moved to a Project, continued in the pool, wrote its journal."""
+    """#2494 as observed: an owner turn moved to a Project, continued in the pool, wrote its journal. A work under way
+    across the update still names that journal as its source: the line is published, the source left alone."""
     from ouroboros.loop_tool_execution import _execute_single_tool
     from ouroboros.project_placement import move_task_to_project, placement_basis
     from ouroboros.projects_registry import project_id_for_task
@@ -203,13 +202,9 @@ def test_reported_path_project_move_handoff_then_a_journal_source(direct, host, 
         {"kind": "note", "text": "Milestone after the handoff"})}}
     written = _execute_single_tool(pooled.actor.tools, call, Path(pooled.ctx.drive_root) / "logs", TASK_ID)
     assert not written["is_error"], written
-    answer = _publish(pooled.actor, "Reading the Project's own journal", {"reader": "journal_read"})
+    answer = _publish(pooled.actor, "Reading the Project's own journal", source_ref={"reader": "journal_read"})
     assert answer.startswith(f"OK: focus[{TASK_ID}]"), answer
-    focus = _focus(host.root)
-    assert focus["source_ref"] == {"reader": "journal_read", "project_id": "alpha"}
-    from tests._source_store_helpers import read_retained_source_bytes
-
-    assert "Milestone after the handoff" in read_retained_source_bytes(host.root, TASK_ID, focus["source_handle"]).decode("utf-8")
+    assert set(_focus(host.root)) == {"text", "authored_at", "author_task_id"}
     assert len(_focus_events(pooled.events)) == 1
 
 
@@ -271,7 +266,7 @@ def _end(pooled, host, monkeypatch):
 
 @pytest.mark.parametrize(("moment", "change"), [
     pytest.param("before_the_call", _superseding_attempt, id='before_the_call-superseded'),
-    pytest.param("while_retaining_the_source", _superseding_attempt, id='while_retaining_the_source-superseded'),
+    pytest.param("after_the_first_read", _superseding_attempt, id='after_the_first_read-superseded'),
     pytest.param("before_the_locked_write", _end, id='before_the_locked_write-ended'),
 ])
 def test_ended_or_superseded_pooled_attempt_writes_nothing(pooled, host, monkeypatch, change, moment):
@@ -281,14 +276,15 @@ def test_ended_or_superseded_pooled_attempt_writes_nothing(pooled, host, monkeyp
     changed = []
     if moment == "before_the_call":
         changed.append(change(pooled, host, monkeypatch))
-    elif moment == "while_retaining_the_source":  # past the first liveness read
-        real_retain = project_journal._retain_focus_source
+    elif moment == "after_the_first_read":  # past the first liveness read
+        real_normalize = project_journal.normalize_focus
 
-        def retain(*args, **kwargs):
-            changed.append(change(pooled, host, monkeypatch))
-            return real_retain(*args, **kwargs)
+        def normalize(*args, **kwargs):
+            if not changed:
+                changed.append(change(pooled, host, monkeypatch))
+            return real_normalize(*args, **kwargs)
 
-        monkeypatch.setattr(project_journal, "_retain_focus_source", retain)
+        monkeypatch.setattr(project_journal, "normalize_focus", normalize)
     else:  # past the second read too: only the projector, under the row's own lock, still decides
         real_write = task_results.write_task_result
 
@@ -307,12 +303,10 @@ def test_ended_or_superseded_pooled_attempt_writes_nothing(pooled, host, monkeyp
         assert _focus(host.root)["text"] == "From the current attempt"
 
 
-def test_source_and_newer_focus_checks_still_bind_after_handoff(pooled, host):
+def test_a_newer_focus_still_wins_after_handoff(pooled, host):
     from ouroboros.focus import normalize_focus
 
-    missing = _publish(pooled.actor, "Pointing at a ghost", {"reader": "get_task_result", "task_id": "missing1"})
-    assert "FOCUS_SOURCE_UNRESOLVED" in missing and _focus(host.root) is None and _focus_events(pooled.events) == []
-    newer = normalize_focus("Already newer", RECENT, task_id=TASK_ID, authored_at="2999-01-01T00:00:00+00:00")
+    newer = normalize_focus("Already newer", task_id=TASK_ID, authored_at="2999-01-01T00:00:00+00:00")
     write_task_result(host.root, TASK_ID, "running", focus=newer)
     stale = _publish(pooled.actor, "Older than the record")
     assert "FOCUS_STALE" in stale and _focus(host.root) == newer and _focus_events(pooled.events) == []
@@ -356,15 +350,17 @@ def test_absent_or_malformed_owner_is_no_fact_and_the_origin_decides(tmp_path, o
     write_task_result(tmp_path, TASK_ID, "running", _is_direct_chat=origin_direct, task_attempt=1, execution_owner=recorded)
     ctx = SimpleNamespace(task_id=TASK_ID, drive_root=tmp_path, project_id="", is_direct_chat=origin_direct,
                           task_metadata={"root_task_id": TASK_ID, "_execution_owner": owner})
-    assert expected in _update_focus(ctx, "Inferred nothing", RECENT)
+    assert expected in _update_focus(ctx, "Inferred nothing")
     assert bool(_focus(tmp_path)) is (expected == "OK:")
 
 
 @pytest.mark.parametrize("kind,metadata,flags", [
     ("pooled", {"delegation_role": "subagent", "parent_task_id": "head", "root_task_id": "head"}, {}),
-    ("presence", {"source": "presence", "presence": {"binding_id": "b"}}, {"_presence_turn": True}),
-    ("pooled", {"presence_binding_authority": {"binding_id": "b"}, "root_task_id": TASK_ID}, {}),
-], ids=["child", "presence_turn", "acting_for_a_binding"])
+    ("presence", {"source": "presence", "presence": {"binding_id": "b"}, "presence_event_identity": "e"}, {"_presence_turn": True}),
+    ("pooled", {"presence_binding_authority": {"binding_id": "b"}, "delegation_role": "subagent",
+                "parent_task_id": "head", "root_task_id": "head"}, {}),
+    ("pooled", {"presence_binding_authority": {}, "root_task_id": TASK_ID}, {}),
+], ids=["child", "presence_turn", "helper_of_a_places_work", "place_nothing_confirms"])  # a place's own work: test_place_live_works
 def test_the_carrier_grants_no_child_or_presence_authority(tmp_path, kind, metadata, flags):
     from ouroboros.task_status import execution_owner_record
     from ouroboros.tools.project_journal import _update_focus
@@ -373,5 +369,5 @@ def test_the_carrier_grants_no_child_or_presence_authority(tmp_path, kind, metad
     write_task_result(tmp_path, TASK_ID, "running", _is_direct_chat=True, task_attempt=1, execution_owner=owner)
     ctx = SimpleNamespace(task_id=TASK_ID, drive_root=tmp_path, project_id="", is_direct_chat=True,
                           task_metadata={**metadata, "_execution_owner": owner}, **flags)
-    assert "TOOL_FORBIDDEN" in _update_focus(ctx, "Not mine to publish", RECENT)
+    assert "TOOL_FORBIDDEN" in _update_focus(ctx, "Not mine to publish")
     assert _focus(tmp_path) is None

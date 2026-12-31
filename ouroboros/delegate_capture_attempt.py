@@ -19,8 +19,10 @@ from __future__ import annotations
 
 import copy
 import errno
+import logging
 import uuid
 
+log = logging.getLogger(__name__)
 POLICY = "immutable-named-evidence-v1"
 GENERATION = uuid.uuid4().hex
 
@@ -28,10 +30,16 @@ GENERATION = uuid.uuid4().hex
 def failure_retry(exc, *, first_directory_entry=None):
     """Retry typed read failures; permission repairs need new input or an explicit attempt."""
     from ouroboros.gateways.claudexor import ClaudexorUnavailable, DAEMON_BUSY_CODES
+    from ouroboros.gateways.claudexor_observation import is_observation_hole
+    from ouroboros.skill_loader import SkillPayloadUnreadable
 
+    if isinstance(exc, SkillPayloadUnreadable):
+        exc = exc.err  # why the file or the folder of the skill did not open
     if isinstance(exc, ClaudexorUnavailable):
         if exc.status_code in (410, 413):
             return "changed_input"  # Reclaimed/over-cap bytes cannot heal with another generation.
+        if exc.status_code == 503 and is_observation_hole(exc):
+            return "transient"  # A typed stopping daemon did not answer the read, even without retryable.
         if first_directory_entry is not None and not exc.status_code:
             if exc.code == "run_store_mismatch":
                 return "transient"  # Before GET; the next pass must still prove the same store.
@@ -148,10 +156,30 @@ def collection_due(entry, *, generation=GENERATION, recapture=False):
             or (attempt.get("retry") == "transient" and attempt.get("generation") != generation))
 
 
-def record_attempt(root, entry, *, generation=GENERATION, retry="", errors=(), output=None, fact_snapshot=None):
+def answer_unread(entry) -> bool:
+    """Whether the collector will read an ended ordinary run's answer from its engine again: the output is still owed, and
+    no attempt was made for this very final, or the output's own read failed for a passing reason. Even a short final may
+    have an earlier part only that read returns. An attempt that never got to the output, its saved final gone, is no
+    reason to wait. A reviewer's run and a deep self-review are ``delegate_registration_policy.review_use``'s to say."""
+    if entry.review_owned or entry.source == "deep_self_review":
+        return False
+    if not entry.terminal_source:
+        return entry.terminal_read_owed is True
+    if not output_owed(entry):
+        return False
+    attempt = entry.collection_attempt
+    read = attempt.get("output") or {}
+    return (collection_due(entry, generation=attempt.get("generation"))
+            or read.get("retry") == "transient" and read.get("terminal_sha") == entry.terminal_source.get("sha256"))
+
+
+def record_attempt(root, entry, *, terminal_sha=None, generation=GENERATION, retry="", errors=(), output=None,
+                   fact_snapshot=None):
     from ouroboros import delegate_custody as custody
 
     outcome = {"inputs": inputs(entry), "generation": generation, "retry": retry, "errors": list(errors)}
+    if terminal_sha is not None:  # This pass's read, even if another final arrived before its effects were saved.
+        outcome["inputs"]["terminal_sha"] = terminal_sha
     output = entry.collection_attempt.get("output") if output is None else output
     if output:
         outcome["output"] = output
@@ -180,3 +208,18 @@ def record_fact_snapshot(root, entry, fact_snapshot):
     outcome = {**copy.deepcopy(attempt), "fact_snapshot": fact_snapshot}
     return custody.emit(root, custody.COLLECTION_ATTEMPTED,
                         {"run_id": entry.run_id, "task_id": entry.task_id, "outcome": outcome})
+
+
+def refresh_after_absence(root, entry) -> None:
+    """A run closed as absent is never collected, so its closure brings up to date the capture that an ended helper owes
+    for the folder the run wrote in place. Best effort, outside the closure's decision lock: the capture takes its own
+    task custody, and what it cannot do now the parent's apply still does."""
+    from ouroboros.delegate_directory import is_in_place_run
+    from ouroboros.headless import refresh_in_place_native_capture
+
+    if not is_in_place_run(entry):
+        return
+    try:
+        refresh_in_place_native_capture(root, entry)
+    except Exception:
+        log.warning("The capture owed after absent run %s was not refreshed", entry.run_id, exc_info=True)

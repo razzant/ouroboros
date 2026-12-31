@@ -24,17 +24,22 @@ mid-production makes the next probe differ: one more production, never a stale b
              each RUNNING row's live model activity, which the documents do not carry;
 ``stores``   ``meta.commit_seq`` of the data root's current store and of the last production's
              owned auxiliary stores (a task's ``budget_drive_root``); ``usage`` the usage ledger's
-             ``publication_marker`` of the same roots;
-``dialogue`` one aggregate over the dialogue store's rooms (unread/activity facts, Main's revision);
+             ``publication_marker`` of the same roots, its count of local days and the local day now;
+``dialogue`` the file, both stream ends and the revisions of changes outside append, in one snapshot;
 ``bindings`` ``projects_registry.bindings_revision`` (the bindings' store revision and the registry file: the census names Projects too);
 ``files``    the identities of ``state.json`` (and its last-good copy), ``settings.json`` and the
              evolution campaign; ``places`` those of the place store and the link registry, which the
              consciousness state line reads (a linked Ouroboros that may start work names the switch's Off);
              ``checkout`` the runtime checkout's identity and, when another tree, that of the checkout the builtin
              interface's ``web/`` resolves into, observed once per refresh for the key and the body alike;
+``window_preview`` the identity of the folder with the window previews' sockets (``window_preview.directory``): a
+             session's socket appearing or going moves this folder and no store, and the cards' ``window_previews``
+             are read from it (``window_preview.attach_offers``);
 ``live``     the in-memory census inputs no revision covers: the direct turns (``_direct_turns_source``,
-             the one seam for their source), the post-task owners still running, the resolved budget limit
-             (``settings.json``'s stamp covers a save, not an environment or run-cap answer);
+             the one seam for their source), the post-task owners still running, the money limit in force with the
+             month it counts (``settings.json``'s stamp covers a save, not an environment or run-cap answer);
+``model_routing_catalog`` the live extension model routers and tools, using one detached catalog for the key and
+             body rather than reloading extensions or rereading routing settings on a warm poll;
 ``presence`` the live Presence authors' witnesses (``conversation_lease.live_presence_roots``, observed once per
              refresh for the key and the body alike): who holds one, and whether every held one could be read (a
              released unreadable one makes the census whole again), and the cancel intents
@@ -43,10 +48,11 @@ mid-production makes the next probe differ: one more production, never a stale b
 ``panic_recovery_ready`` whether task startup and saved queue custody were established before the census, and if not why
              (``_panic_queue_state``): an unreadable saved queue is a different publication from an unowned one.
 ``consciousness_stop_here`` the serving clock's local veto, which still changes when saving Stop fails.
+``consciousness_allowance`` the 24 h window the serving clock shows now: this look, not a new body, refreshes a due one.
 
 A component that cannot prove itself unchanged (a registry file written within the clock tick, a
 service file likewise) makes the key unequal to every other, so it is never reused. The same holds when the census
-or a current/usage revision probe could not read (``census_reusable``, #4788): a failed probe says nothing about
+or a current, usage or dialogue revision probe failed (``census_reusable``, #4788): a failed probe says nothing about
 what a later production can read, even when two probes fail in the same way. A gap covered by the revision
 (a turn not written yet, a send proved malformed), or a stable refusal of another install's payer, can be reused.
 
@@ -57,7 +63,7 @@ as the last production read them: the in-memory value ``/api/health`` serves wit
 
 Display only: no mutation authority is derived from a publication (every door re-reads its own);
 its generation and age ride the response headers. A parked deadline bounds reuse on the ordinary state poll;
-other clock-only wording (consciousness due, rolling allowance) refreshes at the next revision move.
+other clock-only wording (consciousness due) refreshes at the next revision move.
 """
 from __future__ import annotations
 
@@ -70,6 +76,9 @@ import threading
 import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Optional, Tuple
+
+from ouroboros import utils
+from ouroboros.store_access import published_dialogue_reads
 
 log = logging.getLogger(__name__)
 
@@ -103,8 +112,9 @@ class Publication:
 
 
 def encode(value: Any) -> bytes:
-    """The same bytes ``JSONResponse`` renders (NaN refused, so a bad value fails as it did)."""
-    return json.dumps(value, ensure_ascii=False, allow_nan=False, indent=None, separators=(",", ":")).encode("utf-8")
+    """Compact UTF-8 JSON with POSIX name bytes escaped and non-finite numbers refused."""
+    text = utils.json_dumps_utf8(value, ensure_ascii=False, allow_nan=False, indent=None, separators=(",", ":"))
+    return text.encode("utf-8")
 
 
 def wire_bindings(bindings: Any) -> Dict[str, Dict[str, Any]]:
@@ -138,10 +148,6 @@ def _unprovable() -> object:
     return object()
 
 
-def _failure(exc: BaseException) -> Tuple[str, str]:
-    return ("unavailable", type(exc).__name__)
-
-
 def _queue_revision(folder_waits: Optional[dict] = None) -> Tuple[Any, ...]:
     """The queue's revision, the live ids, each RUNNING row's model activity, sent attempt context, lead, tier receipt
     and Preparing phase/reason (in-memory facts the documents omit), and the admission reservations (id and
@@ -150,6 +156,7 @@ def _queue_revision(folder_waits: Optional[dict] = None) -> Tuple[Any, ...]:
     list whole."""
     from supervisor import queue
     from supervisor.queue_publication import queue_revision
+    from supervisor.task_model_wait import connection_wait
 
     pending = [str(task.get("id") or "") for task in list(queue.PENDING) if isinstance(task, dict)]
     running = []
@@ -160,7 +167,7 @@ def _queue_revision(folder_waits: Optional[dict] = None) -> Tuple[Any, ...]:
         if folder_waits is not None and wait:
             folder_waits[str(task_id), attempt] = wait
         live = [(meta.get("active_llm_call") or {}).get("model_activity"), *(meta.get(key) for key in (
-            "context_attempt", "lead", "_lead_request_id", "processing_last")), wait]
+            "context_attempt", "lead", "_lead_request_id", "processing_last")), wait, connection_wait(meta)]
         running.append((str(task_id), attempt, json.dumps(live, sort_keys=True, default=str),
                         str(meta.get("turn_phase") or "")))
     reserved = tuple(sorted((str(tid), str(token)) for tid, token in dict(queue.ADMISSION_RESERVATIONS).items()))
@@ -178,14 +185,19 @@ def _store_revision(root: str) -> Any:
 
 
 def _usage_revision(root: str) -> Any:
+    """The ledger's marker and what moves the month's facts without a write of a call: a count of the days that runs,
+    lands or fails, and the local day itself (at midnight a day is complete, on the first the month is another one)."""
     from ouroboros import store, usage_store
+    from ouroboros.budget_period import day_key
     from ouroboros.store_access import published_usage_reads
+    from ouroboros.usage_days import count_runs, zone_in_force
 
     try:
         if published_usage_reads() and store.file_identity(pathlib.Path(root) / usage_store.STORE_REL) is None:
             return ()  # An absent ledger is not a failed marker read; publication changes the key.
         with usage_store.read(root, allow_stale=True) as txn:
-            return tuple(txn.marker())
+            days = txn.days_meta()
+            return (*txn.marker(), (days or {}).get("counted"), count_runs(days), day_key(time.time(), zone_in_force(days)))
     except Exception:
         return None
 
@@ -230,19 +242,27 @@ def _ledger_revisions(primary: str, roots) -> tuple:
 
 
 def _dialogue_revision(root: str) -> Any:
-    """Every room's revision, read revision, last row and activity, folded: each only grows; and the generation
-    and revision of the rooms' message times (``room_messages``), which dating the history moves alone."""
-    from ouroboros import dialogue_store, room_messages
+    """Appends already advance next_seq, including a change below another room's maximum.
+    Only keyed reads. A confirmed empty root has its own key, a failed observation has none."""
+    from ouroboros import dialogue_store as ds, room_messages, store
+    from ouroboros.installation_stop import confirm_absent
 
     try:
-        with dialogue_store.transaction(root, write=False) as conn:
-            record = conn.execute("SELECT count(*), total(revision), total(read_revision), max(last_seq), "
-                                  "max(activity_at) FROM rooms").fetchone()
-            dated = tuple(dialogue_store._meta(conn, key) for key in (room_messages.GENERATION_KEY,
-                                                                      room_messages.REVISION_KEY))
-        return tuple(record) + dated
-    except Exception as exc:
-        return _failure(exc)
+        path = ds.path(root)
+        identity = store.file_identity(path)
+        if identity is None:
+            if ds.holds_dialogue_files(root, strict=True):
+                return None
+            confirm_absent(path)
+            return ()
+        with ds.transaction(root, write=False, existing_only=True) as conn:
+            ends = tuple(conn.execute("SELECT next_seq FROM streams WHERE stream=?", (stream,)).fetchone()[0]
+                         for stream in ds.STREAMS)
+            marks = tuple(ds._meta(conn, key) for key in ("created_at", "chat_text_revision", ds.STATE_REVISION,
+                                                          room_messages.GENERATION_KEY, room_messages.REVISION_KEY))
+        return (identity, ends, marks) if store.file_identity(path) == identity else None
+    except Exception:
+        return None
 
 
 def _bindings_revision(root: str) -> Any:
@@ -250,14 +270,12 @@ def _bindings_revision(root: str) -> Any:
 
     try:
         return bindings_revision(root) or _unprovable()
-    except Exception as exc:
-        return _failure(exc)
+    except Exception:
+        return _unprovable()
 
 
 def _file_stamps(paths) -> Tuple[Any, ...]:
     """The identity of each service file the body reads; one changed within the clock tick proves nothing."""
-    from ouroboros import utils
-
     started, stamps = time.time_ns(), []
     for path in paths:
         try:
@@ -265,8 +283,8 @@ def _file_stamps(paths) -> Tuple[Any, ...]:
         except FileNotFoundError:
             stamps.append(None)
             continue
-        except OSError as exc:
-            stamps.append(_failure(exc))
+        except OSError:
+            stamps.append(_unprovable())
             continue
         if max(info.st_mtime_ns, info.st_ctime_ns) >= started - utils._RACY_NS:
             return (_unprovable(),)
@@ -314,8 +332,8 @@ def _post_task_owners(root: str) -> Tuple[Any, ...]:
         if owner is not None and not getattr(owner, "closed", False):
             try:
                 waits = json.dumps(owner.snapshot(), sort_keys=True, default=str)
-            except Exception as exc:
-                waits = _failure(exc)
+            except Exception:
+                waits = _unprovable()
         facts.append((str(task), waits))
     return tuple(facts)
 
@@ -328,8 +346,8 @@ def _presence_authors(root: str, census: Any = None) -> Any:
     try:
         census = live_presence_roots(root) if census is None else census
         return tuple(sorted((str(row["task_id"]), bool(row["local"])) for row in census["roots"])), census["complete"]
-    except Exception as exc:
-        return _failure(exc)
+    except Exception:
+        return _unprovable()
 
 
 def checkout_identities(builtin_dir: Any) -> Tuple[Any, Any]:
@@ -357,12 +375,16 @@ def checkout_identities(builtin_dir: Any) -> Tuple[Any, Any]:
 
 def probe(drive_root: str, roots=frozenset(), *, direct: Optional[Tuple[list, bool]] = None,
           builtin_dir: Any = None, checkout: Optional[Tuple[Any, Any]] = None, authors: Any = None,
-          folder_waits: Optional[dict] = None) -> Tuple[Any, ...]:
+          folder_waits: Optional[dict] = None, model_catalog: Optional[tuple] = None,
+          spend: Optional[dict] = None) -> Tuple[Any, ...]:
     """The revision of everything the body reads (module docstring), read before the production; ``checkout`` and
-    ``authors`` are a refresh's observations (``checkout_identities``, ``live_presence_roots``), read here if absent."""
+    ``authors`` and ``spend`` are a refresh's observations (``checkout_identities``, ``live_presence_roots``,
+    ``observed_allowance``), read here if absent."""
     from ouroboros.cancel_intents import _intents_path_read
-    from ouroboros.settings_setup_contract import resolve_total_budget_usd
-    from supervisor.consciousness_carriers import observed_stop_here
+    from ouroboros.extension_routing import model_routing_catalog
+    from ouroboros.settings_setup_contract import limit_identity
+    from ouroboros.window_preview import directory
+    from supervisor.consciousness_carriers import observed_allowance, observed_stop_here
 
     direct_rows, complete = direct if direct is not None else _direct_turns_source()
     return (
@@ -371,11 +393,14 @@ def probe(drive_root: str, roots=frozenset(), *, direct: Optional[Tuple[list, bo
         ("dialogue", _dialogue_revision(str(drive_root))),
         ("bindings", _bindings_revision(str(drive_root))),
         ("files", _file_stamps(_service_files())),
+        ("window_preview", _file_stamps([directory(drive_root)])),
         ("consciousness_stop_here", observed_stop_here(drive_root)),
+        ("consciousness_allowance", observed_allowance(drive_root) if spend is None else spend),
         ("places", _file_stamps(_place_files(str(drive_root)))),
         ("checkout", *(checkout if checkout is not None else checkout_identities(builtin_dir))),
         ("live", json.dumps(direct_rows, sort_keys=True, default=str), complete, _post_task_owners(str(drive_root)),
-         resolve_total_budget_usd()),
+         limit_identity()),
+        ("model_routing_catalog", model_routing_catalog() if model_catalog is None else model_catalog),
         ("presence", _presence_authors(str(drive_root), authors), _file_stamps([_intents_path_read(drive_root)])),
     )
 
@@ -431,22 +456,26 @@ class Publisher:
         with self._lock:
             self._settings_revision += 1
 
+    @published_dialogue_reads()
     def refresh(self, produce: Callable[..., Dict[str, Any]], *, tasks_ready: bool = False,
                 supervisor_failed: bool = False, builtin_dir: Any = None) -> Publication:
         """On the executor, probe and reuse or produce. Both key and body share one observation of direct turns,
-        checkout identities, Presence authors and live folder waits (including their absence)."""
+        checkout identities, Presence authors, live folder waits and the extension model catalog."""
         from ouroboros.conversation_lease import live_presence_roots
+        from ouroboros.extension_routing import model_routing_catalog
+        from supervisor.consciousness_carriers import observed_allowance
 
         with self._lock:
             held, settings_revision = self.held, self._settings_revision
         panic_queue = _panic_queue_state(self.drive_root, tasks_ready)
         direct, checkout = _direct_turns_source(), checkout_identities(builtin_dir)
         authors = live_presence_roots(self.drive_root)
-        folder_waits: dict = {}
+        model_catalog = model_routing_catalog()
+        folder_waits, spend = {}, observed_allowance(self.drive_root)
         key = (*probe(self.drive_root, held.roots if held else frozenset(), direct=direct, checkout=checkout,
-                      authors=authors, folder_waits=folder_waits),
+                      authors=authors, folder_waits=folder_waits, model_catalog=model_catalog, spend=spend),
                ("panic_recovery_ready", panic_queue), ("supervisor_start", tasks_ready, supervisor_failed))
-        probed = ("stores", None) not in key and ("usage", None) not in key
+        probed = all((source, None) not in key for source in ("stores", "usage", "dialogue"))
         if (held is not None and probed and held.census_reusable and held.key == key
                 and held.settings_revision == settings_revision and held.covers_clock(time.time())):
             if not held.member_run_activity:
@@ -455,9 +484,11 @@ class Publisher:
 
             if held.member_run_activity == current_activities(self.drive_root, held.member_run_activity):
                 return held
-        produced = produce(direct, checkout, authors, folder_waits)
+        produced = produce(direct, checkout, authors, folder_waits, model_catalog)
         bindings = produced.pop("task_bindings") or {}
         roots, verified = _owned_dependencies(produced.get("roots") or (), self.drive_root)
+        # A read of the spend that landed since the probe may stand in this body: then the key is not its own.
+        verified = verified and observed_allowance(self.drive_root) == spend
         with self._lock:
             self._generation += 1
             self.productions += 1
@@ -622,6 +653,7 @@ def _accounting_block(accounting: Dict[str, Any], available: bool, limit: float)
         "limit_usd": limit,
         "remaining_known_usd": (float(accounting.get("remaining_known_usd") or 0.0)
                                 if available and limit > 0 else None),
+        "month": accounting.get("month"),  # ``usage_days.month_facts``, said with and without a monthly limit
         **({"error_code": "ledger_unavailable"} if not available else {}),
     }
 
@@ -636,7 +668,6 @@ def produced_fields(snap: Dict[str, Any]) -> Dict[str, Any]:
     limit, spent, available = snap["limit"], snap["spent"], snap["accounting_available"]
     # A read that is not current never renders its controls as known (#1307).
     state_read = st.get(STATE_READ_KEY) if isinstance(st.get(STATE_READ_KEY), dict) else {}
-    evolution_known, evolution_enabled = control_value(st, "evolution_mode_enabled")
     bg = snap.get("bg_state")
     if not bg:
         from ouroboros.consciousness_view import describe_consciousness_state
@@ -653,7 +684,7 @@ def produced_fields(snap: Dict[str, Any]) -> Dict[str, Any]:
         # supervisor's recorded pair, whole, only when that checkout names none (``state._runtime_repo_identity``).
         "branch": runtime_branch,
         "sha": (runtime_sha or "")[:8],
-        "evolution_enabled": bool(evolution_enabled) if evolution_known else None,
+        "evolution_enabled": snap["evolution_state"].get("enabled"),
         # Older clients read only the effective position; a saved On is not an effective On.
         "bg_consciousness_enabled": bg.get("enabled"),
         "state_quality": {"quality": str(state_read.get("quality") or "current"),
@@ -669,7 +700,9 @@ def produced_fields(snap: Dict[str, Any]) -> Dict[str, Any]:
         "computers": snap.get("computers"),  # None: unread (remote_placement.state_view)
         "processing_tiers": snap.get("processing_tiers") or {"main": "", "default": ""},
         "main_chat": snap.get("main_chat") or {"model_choice": {"kind": "main"}, "processing_choice": ""},
+        "model_routing": snap["model_routing"],
         "media_recipients": snap.get("media_recipients") or {},
+        "main_account": snap.get("main_account"),  # None: unread
         "github_token_configured": snap["github_token_configured"],
         "accounting": _accounting_block(snap["accounting"], available, limit),
         "projects": snap["projects"],

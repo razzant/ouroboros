@@ -15,6 +15,7 @@ import {
     ACTION_STOP_NOW,
     TASK_CONTROL_LABELS,
     TASK_CONTROL_TRIGGER_LABEL,
+    closeExpiredAction,
     heldWorkFacts,
     hurryRequestId,
     hurryTaskAction,
@@ -22,6 +23,7 @@ import {
     pauseTaskAction,
     requestHurry,
     requestStop,
+    requestStopAll,
     resumeAcceptedWords,
     resumeEligible,
     resumeTaskAction,
@@ -31,7 +33,7 @@ import {
     taskControlTriggerLabel,
 } from '../modules/task_control_menu.js';
 import { ownerHurryProjection, summarizeChatLiveEvent, taskSoftStopPending } from '../modules/log_events.js';
-import { applyPayload, currentPayload, flushMisses, pendingMisses, setMissTransport } from '../modules/i18n.js';
+import { applyPayload, currentPayload, flushMisses, pendingMisses, setMissTransport, tx } from '../modules/i18n.js';
 
 const chat = readFileSync(new URL('../modules/chat.js', import.meta.url), 'utf8');
 const activity = readFileSync(new URL('../modules/activity.js', import.meta.url), 'utf8');
@@ -225,6 +227,27 @@ test('Hurry distinguishes a lost receipt from admission refusal; retries POST th
         ['Hurry up: refused — work is stopping', 'error'], ['Hurry up: refused — task state is unavailable', 'error'],
         ['Hurry up: already accepted for this task.', 'ok'],
     ]);
+});
+
+test('a refused control asks for its own words, and for the server\'s reason only as the server\'s', async (t) => {
+    const prior = currentPayload(), priorFetch = globalThis.fetch;
+    t.after(() => { globalThis.fetch = priorFetch; applyPayload(prior); flushMisses(); });
+    setMissTransport(() => Promise.resolve(null));
+    applyPayload({ language: 'ru', english: false, revision: 1, entries: { Settings: { text: 'Настройки' } } });
+    const refused = (reason) => async () => { throw Object.assign(new Error(reason), { status: 409, body: { error: reason } }); };
+    const shown = [];
+    const toast = (words, _tone, { translate = true } = {}) => shown.push(translate ? tx(words, '', { said: translate === 'server' ? 'server' : '' }) : words);  // as toast.js lets the overlay read it
+    await pauseTaskAction('quill-1', { pause: refused('Settings'), toast });
+    await closeExpiredAction('quill-1', 'a'.repeat(64), { close: refused('Settings'), toast });
+    await requestStopAll(['quill-1', 'quill-2'], ACTION_STOP_NOW, { stopOne: refused('Quill 7 is busy'), toast });
+    let stops = 0;
+    await requestStopAll(['quill-1', 'quill-2'], ACTION_STOP_NOW, { stopOne: async () => { if (stops++) await refused('Quill 7 is busy')(); }, toast });
+    globalThis.fetch = async () => ({ ok: false, status: 409, json: async () => ({ ok: false, error: 'Quill 7 is stopping' }) });
+    await hurryTaskAction('quill-1', { toast });
+    assert.deepEqual(shown, ['Pause refused: Settings', 'Настройки', 'Stop failed: Quill 7 is busy',
+        'Stop failed for 1 of 2 parts of this work: Quill 7 is busy', 'Hurry up: refused — Quill 7 is stopping']);
+    assert.deepEqual(pendingMisses(), ['Pause refused: {reason}', 'Stop failed: {reason}',
+        'Stop failed for {failed} of {total} parts of this work: {reason}', 'Hurry up: refused — {reason}']);
 });
 
 // --- no chat message, ever (HQ1) ---
@@ -446,6 +469,9 @@ test('the chat card re-offers the escalation during a pending soft stop', () => 
 
 test('a budget-paused member offers Resume (where its work asks for it) and the stop escalation only', () => {
     assert.deepEqual(taskControlActions({ budgetPaused: true, resume: true }), [ACTION_RESUME, ACTION_STOP_NOW]);
+    // Work that goes on by itself can be kept still by its tree's Pause; a child's Pause would not name its own tree.
+    assert.deepEqual(taskControlActions({ budgetPaused: true, resume: true, returns: true }), [ACTION_PAUSE, ACTION_RESUME, ACTION_STOP_NOW]);
+    assert.deepEqual(taskControlActions({ budgetPaused: true, returns: true, wholeTree: false }), [ACTION_STOP_NOW]);
     assert.deepEqual(taskControlActions({ budgetPaused: true }), [ACTION_STOP_NOW],
         'a paused phase alone offers no Resume (a held Continue is never the owner\'s to resume)');
     // A pending cancel outranks the pause: only the hard escalation remains.
@@ -1219,10 +1245,10 @@ test('a consciousness wake resumed at its daily share says the room its Resume g
         + 'allowance.', 'info', { translate: false }]]);
     assert.equal(resumeAcceptedWords({ ok: true, consciousness_resume: { additional_usd: 0 } }),
         'Resuming: the task returns to the queue. The consciousness allowance gives it nothing more, so it may pause again.');
-    // The total budget is its own limit beside the allowance: what it leaves of the room now is said as an observation.
+    // The limit all work shares, whose name the answer does not carry, stands beside the allowance: what it leaves of the room now is said as an observation.
     assert.equal(resumeAcceptedWords({ ok: true, consciousness_resume: { additional_usd: 4.5, available_now_usd: 1.25 } }),
         'Resuming: the task returns to the queue. It may spend up to $4.50 more of the consciousness allowance; '
-        + '$1.25 of it is available now under the total budget.');
+        + '$1.25 of it is available now under the spending limit.');
     for (const now of [undefined, null, '1', -1, 4.5]) {  // an older receipt, an unreadable or no narrower value says nothing of it
         assert.equal(resumeAcceptedWords({ ok: true, consciousness_resume: { additional_usd: 4.5, available_now_usd: now } }),
             'Resuming: the task returns to the queue. It may spend up to $4.50 more of the consciousness allowance.', String(now));

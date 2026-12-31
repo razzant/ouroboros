@@ -40,11 +40,11 @@ def mind_notes(notes):
 
 def measure(marks, notes, conversations=(), drafts=None):
     """Captured active marks, unsealed notes, my other conversations (``memory_view_conversations.capture``'s
-    groups: what of them no page holds, no extra read) and the acting helper drafts no decision has met
+    groups: what of them no page holds, no extra read; None: not read) and the acting helper drafts no decision has met
     (``ChronicleStore.waiting_drafts``; None: not read). An open project awaits nothing by being open."""
     from ouroboros.memory_view_conversations import owed
 
-    reviews, unsealed, debts = late_reviews(marks), mind_notes(notes), owed(conversations)
+    reviews, unsealed, debts = late_reviews(marks), mind_notes(notes), owed(conversations or ())
 
     def facts(items, date):
         stamps = [str(date(item) or "") for item in items]
@@ -63,9 +63,11 @@ def measure(marks, notes, conversations=(), drafts=None):
                            "rooms": [list(i) for i in sorted(Counter(room for room, _ts in drafts).items(),
                                                              key=lambda i: (-i[1], i[0]))[:3]],  # lists: the frame is JSON
                            "in_rooms": len({room for room, _ts in drafts if room})}} if drafts is not None else {}),
-            "conversations": {**facts(debts, lambda item: str(item["earliest"])[:10]),
-                              "largest": [[item["group"]["label"], item["chars"]] for item in  # JSON-stable pairs
-                                          sorted(debts, key=lambda item: -item["chars"])[:3]]}}
+            **({} if conversations is None else {"conversations": {
+                **facts(debts, lambda item: str(item["earliest"])[:10]),
+                "chars": sum(item["chars"] for item in debts),
+                "largest": [[item["group"]["label"], item["chars"]] for item in  # JSON-stable pairs
+                            sorted(debts, key=lambda item: -item["chars"])[:3]]}})}
 
 
 def text(waiting):
@@ -80,6 +82,8 @@ def text(waiting):
                            *(f"{label} ~{chars} chars" for label, chars in facts.get("largest", ()))])
         held = facts.get("in_rooms")  # absent in a view captured before the count existed
         where = f" in {held} room{'' if held == 1 else 's'}" if held else ""
+        if total := facts.get("chars"):  # every open row of theirs, as the three largest are measured
+            where += f", ~{total} chars in all"
         if without := facts.get("without_room"):
             where += f", {without} without a room"
         # Late reviews: how many say PASS with nothing to read and, while any remain, how many keep no outcome on

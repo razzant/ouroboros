@@ -224,6 +224,41 @@ def test_only_a_load_error_revert_leaves_the_turn_on_request_open(drive):
     assert turn_on_blocker(drive, "plain") == "not_requested"
 
 
+@pytest.mark.parametrize("damage", ["", '{"enabled": fal', "[]", '{"actor": "owner_ui"}', None],
+                         ids=["emptied", "cut", "a list", "no switch in it", "refused"])
+def test_a_switch_nobody_can_read_is_neither_turned_on_nor_written_over(drive, monkeypatch, damage):
+    """The person turned the skill off. An emptied or unread ``enabled.json`` was taken for "nothing was chosen": the pass
+    at a start turned the skill on over it, and so did an earlier consent of the setup."""
+    from ouroboros import skill_builtin, utils
+    from ouroboros.skill_lifecycle_actions import off_chosen_since
+
+    make_skill(drive, specs=False)
+    skill = reviewed(drive)
+    request_turn_on(drive)
+    assert skill_builtin._skills_needing_work(drive, ["demo"], log) == ["demo"]  # asked to turn on, and nothing chosen yet
+    assert not off_chosen_since(drive, "demo", "")
+    save_enabled(drive, "demo", False, actor="owner_ui")
+    path = skill_state_dir(drive, "demo") / "enabled.json"
+    saved = path.read_text(encoding="utf-8")
+    with monkeypatch.context() as fault:
+        if damage is None:
+            read = utils.json_snapshot
+
+            def refused(at, **kwargs):
+                if at == path and kwargs.get("strict"):
+                    raise PermissionError(13, "in use")
+                return None if at == path else read(at, **kwargs)
+            fault.setattr(utils, "json_snapshot", refused)
+        else:
+            path.write_text(damage, encoding="utf-8")
+        assert turn_on_blocker(drive, "demo") == "switch_unreadable"
+        assert reconcile_turn_on_when_ready(drive, "demo", repo_path="")["action"] == "switch_unreadable"
+        assert skill_builtin._dependency_pass(drive, ["demo"], log) == []
+        assert off_chosen_since(drive, "demo", "") and off_chosen_since(drive, "demo", "2099-01-01T00:00:00+00:00")
+    assert path.read_text(encoding="utf-8") == (saved if damage is None else damage)
+    assert enable(drive, skill)["ok"] is True and turn_on_blocker(drive, "demo") == "already_on"  # the person's own press
+
+
 def test_a_failure_just_recorded_is_not_re_run_by_the_turn_on_in_the_same_job(drive, monkeypatch):
     from ouroboros import skill_builtin
 
@@ -409,7 +444,7 @@ def test_the_launcher_grant_goes_through_the_server(tmp_path, monkeypatch):
         requests.append((req.full_url, req.get_method(), json.loads(req.data.decode("utf-8")), timeout))
         return Response(b'{"ok": true, "turn_on_when_ready": "enabled"}')
 
-    monkeypatch.setattr(launcher.urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(launcher, "open_url", urlopen)
     result = launcher._request_skill_key_grant("demo", ["inject_chat"], lambda *a: True, allow_pending=True)
     assert result == {"ok": True, "turn_on_when_ready": "enabled"}
     assert requests == [("http://127.0.0.1:9876/api/skills/demo/grants", "POST",
@@ -426,7 +461,7 @@ def test_the_launcher_grant_goes_through_the_server(tmp_path, monkeypatch):
     def refused(req, timeout=0):
         raise urllib.error.HTTPError(req.full_url, 409, "Conflict", None, io.BytesIO(b'{"ok": false, "error": "It turns on after a review passes.", "code": "acceptance"}'))
 
-    monkeypatch.setattr(launcher.urllib.request, "urlopen", refused)
+    monkeypatch.setattr(launcher, "open_url", refused)
     assert launcher._request_skill_key_grant("demo", ["inject_chat"], lambda *a: True)["code"] == "acceptance"
 
 

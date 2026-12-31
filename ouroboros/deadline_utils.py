@@ -1,4 +1,4 @@
-"""Small shared helpers for deadline-aware task behavior."""
+"""Computes how long a wait, a send or a review may still take before a deadline."""
 
 from __future__ import annotations
 
@@ -18,6 +18,15 @@ _SYSTEM_TIME = time.time
 _ACCEPTED_READ_CLOCK: contextvars.ContextVar[bool] = contextvars.ContextVar("caller_accepted_read_clock", default=False)
 
 
+def caller_calendar_scope(deadline_ts: Optional[float], *, dispatch_only: bool):
+    """Bind one caller clock, including for work that prepares a send before entering the client."""
+    from ouroboros.model_wait import calendar_scope
+
+    if deadline_ts is None:
+        return contextlib.nullcontext()
+    return calendar_scope(datetime.fromtimestamp(float(deadline_ts), timezone.utc).isoformat(), dispatch_only=dispatch_only)
+
+
 def caller_deadline_scoped(function):
     """Carry caller-owned absolute bounds through preparation and all recovery sends.
 
@@ -28,9 +37,9 @@ def caller_deadline_scoped(function):
     """
     signature = inspect.signature(function)
 
-    @contextlib.contextmanager
-    def scope(args, kwargs):
-        from ouroboros.model_wait import calendar_scope, execution_deadline_scope
+    @functools.wraps(function)
+    def scoped(*args, **kwargs):
+        from ouroboros.model_wait import CALLER_BOUNDS, execution_deadline_scope
 
         values = signature.bind(*args, **kwargs).arguments
         has_cal = values.get("caller_deadline_ts") is not None
@@ -39,27 +48,16 @@ def caller_deadline_scoped(function):
             if has_cal or has_disp:
                 tok = _ACCEPTED_READ_CLOCK.set(has_cal and has_disp)
                 stack.callback(_ACCEPTED_READ_CLOCK.reset, tok)
+            bounds = {key: values.get(key) for key in ("model_poll_control", "timeout")}  # the preparation's, as the send's
+            stack.callback(CALLER_BOUNDS.reset, CALLER_BOUNDS.set(bounds))
             execution = values.get("caller_execution_deadline")
             for key, dispatch_only in (("caller_deadline_ts", False), ("caller_dispatch_deadline_ts", True)):
                 if values.get(key) is not None:
-                    stack.enter_context(calendar_scope(datetime.fromtimestamp(
-                        float(values[key]), timezone.utc).isoformat(), dispatch_only=dispatch_only))
+                    stack.enter_context(caller_calendar_scope(values[key], dispatch_only=dispatch_only))
             if execution is not None:
                 stack.enter_context(execution_deadline_scope(float(execution)))
-            yield
-
-    if inspect.iscoroutinefunction(function):
-        @functools.wraps(function)
-        async def asynchronous(*args, **kwargs):
-            with scope(args, kwargs):
-                return await function(*args, **kwargs)
-        return asynchronous
-
-    @functools.wraps(function)
-    def synchronous(*args, **kwargs):
-        with scope(args, kwargs):
             return function(*args, **kwargs)
-    return synchronous
+    return scoped
 
 
 def physical_dispatch_timeout(explicit: Any = None) -> Any:
@@ -504,9 +502,11 @@ def task_wall_origin(frame: Any) -> Optional[float]:
     """The wall origin of the task frame (#4917): a frozen review frame's ``started_wall``, else the task's
     ``task_started_at``. A continuation preserves the original start; a fresh pool worker shares the
     supervisor's dispatch timestamp. ``None`` means the frame has no recorded wall origin."""
+    # Close publishes the origin before releasing the context. Read in the opposite order.
+    ctx = getattr(frame, "tool_context", None)
     origin = getattr(frame, "started_wall", None)
     if origin is None:
-        origin = getattr(getattr(frame, "tool_context", None), "task_started_at", None)
+        origin = getattr(ctx, "task_started_at", None)
     valid = isinstance(origin, (int, float)) and not isinstance(origin, bool) and math.isfinite(origin) and origin > 0
     return float(origin) if valid else None
 
@@ -696,7 +696,7 @@ def review_deadline_reserve_exhausted(ctx: Any) -> Optional[dict]:
 
 
 def arm_stream_watchdog(close_fn: Any) -> tuple[list[str], Any, Optional[str]]:
-    """Arm a context-preserving sync stream timer; returns ``(interrupted_reasons, cancel_all, initial_reason)``."""
+    """Arm a context-preserving stream timer; returns ``(interrupted_reasons, cancel_all, initial_reason)``."""
     import contextvars
     import threading
 
@@ -722,45 +722,3 @@ def arm_stream_watchdog(close_fn: Any) -> tuple[list[str], Any, Optional[str]]:
     if remaining is not None and not reason:
         _arm(remaining)
     return interrupted, (lambda: [t.cancel() for t in timers]), reason
-
-
-async def next_stream_chunk_async(aiter: Any) -> tuple[bool, bytes]:
-    """Read one async byte chunk under ``accepted_stream_window`` without cancelling on paused logical clocks."""
-    import asyncio
-    from ouroboros.llm_attempt import PhysicalDispatchInterrupted
-
-    remaining, reason = accepted_stream_window()
-    if reason:
-        raise PhysicalDispatchInterrupted(reason)
-    if remaining is None:
-        try:
-            chunk = await aiter.__anext__()
-        except StopAsyncIteration:
-            return False, b""
-    else:
-        fut = asyncio.ensure_future(aiter.__anext__())
-        try:
-            while True:
-                done_set, _ = await asyncio.wait({fut}, timeout=max(0.001, remaining))
-                if done_set:
-                    break
-                remaining, reason = accepted_stream_window()
-                if reason:
-                    raise PhysicalDispatchInterrupted(reason)
-                if remaining is None:
-                    await asyncio.wait({fut})
-                    break
-            try:
-                chunk = fut.result()
-            except StopAsyncIteration:
-                return False, b""
-        except BaseException:
-            if not fut.done():
-                fut.cancel()
-                with contextlib.suppress(BaseException):
-                    await fut
-            raise
-    _rem, reason = accepted_stream_window()
-    if reason:
-        raise PhysicalDispatchInterrupted(reason)
-    return True, chunk

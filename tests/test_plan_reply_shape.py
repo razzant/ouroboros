@@ -95,7 +95,7 @@ def test_an_agent_session_seat_reply_is_read_whole_even_after_the_schema_conform
     executor._raw_transcript, executor._conformance_passed = "Here is my answer:\n" + REPLY_TEXT, False
     loose = executor._verdict_result()
     assert loose.raw_text.endswith(REPLY_TEXT) and loose.usage["verdict_method"] == "plan_reply" and llm.calls == []
-    assert _organ_reads(loose, slot)["reply"]["prose"] == REPLY["prose"]
+    assert _organ_reads(loose, slot)["reply"] == {**REPLY, "prose": "Here is my answer:\n" + REPLY_TEXT, "prose_inline": True}
 
 
 def test_the_plan_surface_asks_for_the_reply_contract_on_every_retrieving_route(tmp_path):

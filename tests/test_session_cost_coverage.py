@@ -25,6 +25,23 @@ def attempts():
             {"usageCost": {"cashUsd": None, "cashKnowledge": "unknown"}}]
 
 
+def unknown_cash_reply(state="interrupted", *, spend=None, attempts=None, **budget):
+    """A control reply whose engine states that the run's cash is unknown: the vendor's list price is only a valuation.
+    ``spend`` is an amount no such reply should carry; a run stopped before its telemetry has no ``attemptExecution``."""
+    return {"summary": {"state": state, "spendUsd": spend, "spendEstimated": True,
+                        "outcomeFacts": {"lifecycle": state, "reason": state}},
+            "budget": {"source": "events", "cashKnowledge": "unknown", "spendUsd": spend, "controllableSpendUsd": None,
+                       "remainingUsd": None, "estimated": True, "valuationUsd": 3.21,
+                       "valuationKnowledge": "estimated", **budget},
+            **({} if attempts is None else {"attemptExecution": attempts})}
+
+
+def cash_reply(spend, *, estimated=False, **budget):
+    """A reply that prices the run; without ``cashKnowledge`` it is an older engine's."""
+    return {"summary": {"state": "succeeded", "spendUsd": spend, "spendEstimated": estimated},
+            "budget": {"source": "events", "spendUsd": spend, "estimated": estimated, "valuationUsd": 3.21, **budget}}
+
+
 def card_consumers(frames):
     """The task card's own JS words for real producer frames: label and detail, frame as context."""
     import json
@@ -109,6 +126,316 @@ def test_collector_keeps_exact_debit_and_unpriced_remainder(tmp_path):
     nanny = _reported_cost(detail["summary"], attempt_execution=attempts())
     assert nanny["cost_usd"] == 2 and nanny["cost_final"] is False
     assert "ESTIMATED" not in nanny["note"]
+
+
+EXACT_ATTEMPT = {"usageCost": {"cashUsd": 2, "cashKnowledge": "exact"}}
+
+
+@pytest.mark.parametrize("detail,amount,final,partial", [
+    pytest.param(unknown_cash_reply(), None, False, True, id="unknown-events-interrupted"),
+    pytest.param(unknown_cash_reply("failed"), None, False, True, id="unknown-events-failed"),
+    pytest.param(unknown_cash_reply("succeeded", source="decision"), None, False, True, id="unknown-decision-succeeded"),
+    pytest.param(unknown_cash_reply("succeeded", source="decision", attempts=[]), None, False, True, id="unknown-no-attempts"),
+    pytest.param(unknown_cash_reply(spend=3.21), None, False, True, id="unknown-beside-an-amount"),
+    pytest.param(unknown_cash_reply(spend=0), None, False, True, id="unknown-beside-a-zero"),
+    pytest.param(unknown_cash_reply(attempts=[{"usageCost": {"cashUsd": 0, "cashKnowledge": "unknown"}}]),
+                 None, False, True, id="unknown-attempt"),
+    pytest.param(unknown_cash_reply(attempts=attempts()), 2, False, True, id="known-part-and-unknown-attempt"),
+    pytest.param(unknown_cash_reply(attempts=[EXACT_ATTEMPT]), 2, False, True, id="known-part-of-an-unknown-total"),
+    pytest.param(cash_reply(1.25, estimated=True), 1.25, False, False, id="older-engine-estimate"),
+    pytest.param(cash_reply(1.25), 1.25, True, False, id="older-engine-exact"),
+    pytest.param({"summary": {"state": "interrupted", "spendUsd": 1.25, "spendEstimated": True}},
+                 1.25, False, False, id="older-engine-without-budget"),
+    pytest.param(cash_reply(1.25, cashKnowledge="exact"), 1.25, True, False, id="exact"),
+    pytest.param(cash_reply(1.25, estimated=True, cashKnowledge="estimated"), 1.25, False, False, id="estimated"),
+    pytest.param(cash_reply(0, cashKnowledge="exact"), 0, True, False, id="exact-zero"),
+    pytest.param({**cash_reply(9, cashKnowledge="exact"), "attemptExecution": [EXACT_ATTEMPT]}, 2, True, False,
+                 id="exact-attempts-win"),
+])
+def test_every_surface_states_the_engines_own_cash_knowledge(tmp_path, detail, amount, final, partial):
+    """Ledger, budget, delegation receipt, review and delegate_wait: one amount, one finality, and unknown is no $0."""
+    from ouroboros.delegate_collection import record_terminal_money
+    from ouroboros.delegate_evidence import task_execution_evidence
+    from ouroboros.review_session_usage import incomplete_review_cash, session_usage_chain
+    from ouroboros.tools.delegate_terminal_evidence import _reported_cost
+
+    usage.record_subscription_session("paid", drive_root=tmp_path, route="test", task_id="task-one",
+                                      root_task_id="task-one", spend_usd=2)
+    assert usage.usage_projection(tmp_path, global_limit_usd=10)["remaining_known_usd"] == 8
+    assert record_terminal_money(tmp_path, start(tmp_path), detail)["ledger_recorded"]
+
+    row = usage.read_usage_records(tmp_path)[1]
+    bound = None if partial else amount
+    assert (row["cost_usd"], row["reservation_upper_bound_usd"], row["cost_final"]) == (amount, bound, final)
+    assert row["pricing_known"] is (amount is not None) and "cost_invalid" not in row  # undisclosed, not malformed
+    after = usage.usage_projection(tmp_path, global_limit_usd=10)
+    assert after["remaining_known_usd"] == 8 - (amount or 0) and after["unknown_unmetered"] == int(partial)
+    assert after["cost_final"] is final
+    fields = reconstruct_task_cost("task-one", fields=True, drive_root=tmp_path)
+    assert fields["cost_presentation"]["has_unpriced"] is partial
+
+    receipt = task_execution_evidence(tmp_path, "task-one")
+    assert (receipt["subscription_cost_usd"], receipt["subscription_cost_partial"]) == (amount, partial)
+    chain = session_usage_chain("run-one", requested_route="test", observed_attempt=None, summary=detail["summary"],
+                                attempt_execution=detail.get("attemptExecution"), budget=detail.get("budget"), previous=[])
+    assert (chain["cost_disclosed_usd"], chain["cost_final"], chain["cost_partial"]) == (amount, final, partial)
+    assert incomplete_review_cash(chain) is not final
+    told = _reported_cost(detail["summary"], attempt_execution=detail.get("attemptExecution"), budget=detail.get("budget"))
+    assert (told["cost_usd"], told["cost_final"]) == (amount, final)
+
+
+def usage_cost(cash, knowledge, *, valuation=0, unknown=0):
+    return {"cashUsd": cash, "cashKnowledge": knowledge, "valuationUsd": valuation,
+            "valuationKnowledge": "unknown" if unknown or not valuation else "estimated", "unknownUsd": unknown}
+
+
+def crashed(*costs):
+    """Attempts of a run stopped before its telemetry: the engine knows only their identity and amounts."""
+    return [{"attemptId": f"a{i:02d}", "harnessId": "test", "usageCost": cost} for i, cost in enumerate(costs, 1)]
+
+
+def included(cost, **basis):
+    return {**crashed(cost)[0], "processingCostBasis": {"kind": "included", "source": "allowance", **basis}}
+
+
+def settle_and_read(root, detail):
+    """Book ``detail`` as a reviewer session and return (row, ledger projection, review reading, seat measured).
+
+    Every reading is taken before booking, after it and after the same reply is collected again; they must agree."""
+    from ouroboros import usage_store
+    from ouroboros.delegate_collection import record_terminal_money
+    from ouroboros.review_price import REVIEW_USAGE_CATEGORY
+    from ouroboros.review_session_usage import session_usage_chain
+
+    def review(**ledger):
+        chain = session_usage_chain("run-one", requested_route="test", observed_attempt=None, summary=detail["summary"],
+                                    attempt_execution=detail.get("attemptExecution"), budget=detail.get("budget"),
+                                    previous=[], **ledger)
+        return {key: chain[key] for key in ("cost", "cost_disclosed_usd", "cost_partial", "cost_final")}
+
+    entry = start(root, category=REVIEW_USAGE_CATEGORY, review_wave_id="wave", review_slot_id="critic")
+    entry.model = "observed"
+    seen = [review()]
+    for _ in range(2):
+        entry.ledger_recorded = entry.settled = False
+        assert record_terminal_money(root, entry, detail)["ledger_recorded"]
+        seen += [review(ledger_root=root, entry=entry), usage.read_usage_records(root)]
+    assert seen[0] == seen[1] == seen[3] and seen[2] == seen[4] and len(seen[2]) == 1
+    with usage_store.read(root) as txn:
+        (seat,) = txn.review_seat_costs("category=?", (REVIEW_USAGE_CATEGORY,), limit=5)
+    return seen[2][0], usage.usage_projection(root, global_limit_usd=10), seen[0], bool(seat["priced"])
+
+
+ORDINARY = included(usage_cost(0, "unknown", valuation=5), debit="unobserved")
+PROVEN_ZERO = included(usage_cost(0, "exact", unknown=2))  # the engine's own case: plan work, a vendor figure of unknown basis
+UNCHOSEN_SPEED = included(usage_cost(0, "exact", unknown=2), kind="unknown")  # no speed was requested: the engine marks no plan work
+UNMARKED_CODEX = included(usage_cost(0, "unknown"), kind="unknown", debit="unobserved")  # the same request on Codex
+PLAN, OPEN = "subscription", "unknown"
+
+
+# ``known``: the cash that counts. ``rest``: what the review says of the remainder (None: nothing remains open).
+@pytest.mark.parametrize("detail,known,final,rest", [
+    pytest.param(unknown_cash_reply(attempts=crashed(usage_cost(0, "unknown", valuation=5))), None, False, OPEN, id="valuation"),
+    pytest.param({**cash_reply(2, estimated=True, cashKnowledge="estimated"),
+                  "attemptExecution": crashed(usage_cost(2, "estimated"))}, 2, False, None, id="payment"),
+    pytest.param({**cash_reply(2, estimated=True, cashKnowledge="estimated"), "attemptExecution": [
+        *crashed(usage_cost(2, "estimated")), {"attemptId": "a02", "harnessId": "test"}]}, 2, False, OPEN, id="payment-beside-a-silent-attempt"),
+    pytest.param(unknown_cash_reply(attempts=crashed(usage_cost(.25, "estimated", valuation=.5))),
+                 .25, False, OPEN, id="payment-and-valuation"),
+    pytest.param(unknown_cash_reply(attempts=crashed(usage_cost(.25, "estimated"), usage_cost(0, "unknown", valuation=.5))),
+                 .25, False, OPEN, id="payment-and-valuation-apart"),
+    pytest.param(unknown_cash_reply(attempts=crashed(usage_cost(.25, "estimated", unknown=.5))),
+                 .25, False, OPEN, id="payment-and-unclassified"),
+    pytest.param(unknown_cash_reply(attempts=crashed(usage_cost(0, "unknown", unknown=.5))), None, False, OPEN, id="unclassified"),
+    pytest.param(unknown_cash_reply(attempts=crashed(usage_cost(0, "exact"), usage_cost(2, "estimated"))),
+                 2, False, OPEN, id="zero-then-payment"),
+    pytest.param(unknown_cash_reply(attempts=crashed(usage_cost(0, "exact"), usage_cost(0, "unknown"))),
+                 None, False, OPEN, id="a-known-zero-is-no-known-part"),
+    pytest.param(cash_reply(0, cashKnowledge="exact"), 0, True, None, id="all-settled-at-zero"),
+    pytest.param(cash_reply(.25), .25, True, None, id="older-cash"),
+    pytest.param(cash_reply(.25, estimated=True), .25, False, None, id="older-amount-of-unrecorded-meaning"),
+    pytest.param(unknown_cash_reply("succeeded", source="decision", attempts=[ORDINARY]), None, False, PLAN, id="codex-or-grok"),
+    pytest.param(unknown_cash_reply("succeeded", source="decision", attempts=[included(usage_cost(0, "exact")), ORDINARY]),
+                 None, False, PLAN, id="wholly-included-beside-an-exact-zero"),
+    pytest.param(unknown_cash_reply("succeeded", source="decision", attempts=[
+        ORDINARY, included(usage_cost(0, "unknown", unknown=.5), debit="unobserved")]), None, False, OPEN, id="included-but-one-unclassified"),
+    pytest.param(unknown_cash_reply("succeeded", source="decision", attempts=[ORDINARY, *crashed(usage_cost(0, "unknown"))]),
+                 None, False, OPEN, id="included-but-one-unmarked"),
+    pytest.param(unknown_cash_reply("succeeded", source="decision", attempts=[ORDINARY, *crashed(usage_cost(.25, "exact"))]),
+                 .25, False, OPEN, id="included-beside-a-payment"),
+    *(pytest.param(unknown_cash_reply("succeeded", source="decision", attempts=[included(usage_cost(0, "exact")), other]),
+                   None, False, OPEN, id=f"exact-plan-zero-beside-{name}") for name, other in {
+        "paid-credits": included(usage_cost(0, "unknown"), kind="paid_credits"),
+        "unclassified": crashed(usage_cost(0, "unknown", unknown=.5))[0],
+        "unmarked": crashed(usage_cost(0, "unknown"))[0]}.items()),
+    pytest.param({**cash_reply(0, cashKnowledge="exact"), "attemptExecution": [PROVEN_ZERO]}, 0, True, None,
+                 id="exact-plan-zero-keeps-its-unclassified-amount"),
+    pytest.param(unknown_cash_reply("succeeded", source="decision", attempts=[PROVEN_ZERO]), None, False, OPEN,
+                 id="exact-plan-zero-under-an-unknown-total"),
+    pytest.param({**cash_reply(0, cashKnowledge="exact"), "attemptExecution": [UNCHOSEN_SPEED]}, 0, True, None,
+                 id="exact-zero-of-an-unchosen-speed"),
+    pytest.param(unknown_cash_reply("succeeded", source="decision", attempts=[UNCHOSEN_SPEED]), None, False, OPEN,
+                 id="unchosen-speed-under-an-unknown-total"),
+    pytest.param(unknown_cash_reply("succeeded", source="decision", attempts=[
+        included(usage_cost(0, "unknown", unknown=2), kind="unknown")]),
+                 None, False, OPEN, id="unchosen-speed-of-unknown-cash"),
+    pytest.param(unknown_cash_reply("succeeded", source="decision", attempts=[UNMARKED_CODEX]), None, False, OPEN,
+                 id="codex-without-a-chosen-speed"),
+    pytest.param({**cash_reply(None, estimated=True), "attemptExecution": [included(usage_cost(0, "unknown", unknown=.5))]},
+                 None, False, OPEN, id="unclassified-without-the-budget-field"),
+    pytest.param({**cash_reply(2, estimated=True, cashKnowledge="estimated"),
+                  "attemptExecution": [included(usage_cost(2, "estimated", unknown=.5))]}, 2, False, OPEN, id="unclassified-beside-estimated-budget"),
+    pytest.param({**cash_reply(None, estimated=True), "attemptExecution": [
+        {"usageCost": {"cashUsd": 0, "cashKnowledge": "unknown"}}]}, None, False, PLAN, id="older-attempt-without-the-fields"),
+    pytest.param(unknown_cash_reply(attempts=crashed(usage_cost(2, "unknown", valuation=5))), 2, False, OPEN,
+                 id="known-part-named-by-an-attempt-of-unknown-cash"),
+    pytest.param(unknown_cash_reply("succeeded", source="decision", attempts=[included(usage_cost(0, "estimated"))]),
+                 None, False, OPEN, id="estimated-zero-is-no-plan-work"),
+    pytest.param({**cash_reply(None, estimated=True), "attemptExecution": [included(usage_cost(0, "assumed"))]},
+                 None, False, OPEN, id="zero-of-unrecognized-knowledge"),
+    pytest.param({**cash_reply(None, estimated=True), "attemptExecution": [included(usage_cost(2, "assumed"))]},
+                 None, False, OPEN, id="amount-of-unrecognized-knowledge"),
+    pytest.param({**cash_reply(5), "attemptExecution": crashed(usage_cost(None, "unknown"))}, None, False, OPEN,
+                 id="summary-amount-beside-silent-attempts"),
+])
+def test_ledger_and_review_agree_on_what_the_engine_knows(tmp_path, detail, known, final, rest):
+    row, ledger, review, measured = settle_and_read(tmp_path, detail)
+    assert (row["cost_usd"], row["cost_final"]) == (known, final)
+    assert row["reservation_upper_bound_usd"] == (known if rest is None else None)
+    assert ledger["remaining_known_usd"] == 10 - (known or 0) and ledger["cost_final"] is final
+    assert ledger["unknown_unmetered"] == int(rest is not None)
+    assert (review["cost_disclosed_usd"], review["cost_final"], review["cost_partial"]) == (known, final, rest == OPEN)
+    assert measured is (final or rest == PLAN)
+
+
+@pytest.mark.parametrize("first,later,amount", [
+    (unknown_cash_reply(), cash_reply(5), None),
+    (cash_reply(1.25, cashKnowledge="exact"), unknown_cash_reply(), 1.25),
+], ids=["unknown-then-amount", "amount-then-unknown"])
+def test_a_later_reading_never_departs_from_the_booked_row(tmp_path, first, later, amount):
+    from ouroboros.delegate_collection import record_terminal_money
+    from ouroboros.delegate_evidence import task_execution_evidence
+    from ouroboros.review_session_usage import session_usage_chain
+
+    entry = start(tmp_path)
+    first["summary"]["state"] = later["summary"]["state"] = "failed"
+    with pytest.MonkeyPatch.context() as patch:  # the row lands, its settled receipt does not
+        emit = custody.emit
+        patch.setattr(custody, "emit", lambda root, kind, row: kind != custody.SETTLED and emit(root, kind, row))
+        assert record_terminal_money(tmp_path, entry, first)["settled"] is False
+    booked = usage.read_usage_records(tmp_path)
+    assert record_terminal_money(tmp_path, entry, later)["settled"] is True
+    assert usage.read_usage_records(tmp_path) == booked and len(booked) == 1 and booked[0]["cost_usd"] == amount
+    receipt = task_execution_evidence(tmp_path, "task-one")
+    assert receipt["subscription_cost_usd"] == amount and receipt["subscription_cost_partial"] is (amount is None)
+    chain = session_usage_chain("run-one", requested_route="test", observed_attempt=None, summary=later["summary"],
+                                attempt_execution=None, budget=later["budget"], previous=[], ledger_root=tmp_path, entry=entry)
+    assert chain["cost_disclosed_usd"] == amount and chain["cost_partial"] is (amount is None)
+
+
+@pytest.mark.parametrize("first,later,amount", [
+    (unknown_cash_reply(), cash_reply(5), None),
+    (cash_reply(1.25, cashKnowledge="exact"), unknown_cash_reply(), 1.25),
+], ids=["unknown-then-amount", "amount-then-unknown"])
+def test_a_booked_row_that_cannot_be_read_keeps_its_settlement_owed(tmp_path, monkeypatch, first, later, amount):
+    """The row may state another amount than this reading, so neither is written into the one final receipt."""
+    from ouroboros import usage_store
+    from ouroboros.delegate_collection import record_terminal_money
+    from ouroboros.review_session_usage import session_usage_chain
+    from ouroboros.store import StoreBusy
+
+    entry = start(tmp_path)
+    usage.record_subscription_session(entry.run_id, drive_root=tmp_path, route=entry.route_id, task_id=entry.task_id,
+        root_task_id=entry.root_task_id, spend_usd=first["summary"]["spendUsd"], budget=first["budget"])
+
+    def busy(*_args, **_kwargs):
+        raise StoreBusy("synthetic ledger contention", reason="contention")
+
+    later["summary"]["state"] = "failed"
+    with monkeypatch.context() as patch:
+        patch.setattr(usage_store, "read", busy)
+        owed = record_terminal_money(tmp_path, entry, later)
+        chain = session_usage_chain("run-one", requested_route="test", observed_attempt=None, summary=later["summary"],
+                                    attempt_execution=None, budget=later["budget"], previous=[], ledger_root=tmp_path, entry=entry)
+    assert owed["settled"] is False and owed["ledger_recorded"] is True and not entry.settled
+    assert (chain["cost_disclosed_usd"], chain["cost_final"], chain["cost_partial"]) == (None, False, True)
+    assert chain["cost_unread"] is True and "cost_unsettled" not in chain  # not read, which is no correction to unknown
+    assert record_terminal_money(tmp_path, entry, later)["settled"] is True
+    assert entry.settled and custody.replay(tmp_path)["run-one"].cost_usd == amount
+    assert [row["cost_usd"] for row in usage.read_usage_records(tmp_path)] == [amount]
+
+
+@pytest.mark.parametrize("basis,covered", [("paid_credits", False), ("cash", False), ("included", True)])
+def test_a_booked_row_says_itself_whether_its_missing_amount_is_plan_work(tmp_path, basis, covered):
+    """A row booked before the marker existed; the later reading of the same run claims the opposite."""
+    from ouroboros.review_session_usage import incomplete_review_cash, session_usage_chain
+
+    row, later = ([included(usage_cost(0, "unknown"), kind=kind)]
+                  for kind in (basis, "paid_credits" if covered else "included"))
+    usage.record_subscription_session("run-one", drive_root=tmp_path, route="test", task_id="task-one",
+                                      root_task_id="task-one", attempt_execution=row)
+    assert not usage.read_usage_records(tmp_path)[0].get("cost_unsettled")
+    route = {"requested_route": "test", "observed_attempt": None, "ledger_root": tmp_path, "entry": start(tmp_path)}
+    first = session_usage_chain("run-one", **route, summary={"state": "failed"}, attempt_execution=later, previous=[])
+    assert first["cost_disclosed_usd"] is None and first["cost_partial"] is not covered
+    assert first["attempt_execution"] == later
+    chain = session_usage_chain("run-two", **{**route, "entry": None}, summary={"state": "succeeded"}, previous=[first],
+                                attempt_execution=crashed(usage_cost(2, "exact")))
+    assert (chain["cost_disclosed_usd"], chain["cost_final"], chain["cost_partial"]) == (2, covered, not covered)
+    assert incomplete_review_cash(chain) is not covered
+
+
+def test_a_row_of_another_task_states_no_price_of_this_run(tmp_path):
+    """The run's ID finds a row somebody else paid for: its amount is not this run's, and no later reading changes that."""
+    from ouroboros.delegate_evidence import task_execution_evidence
+    from ouroboros.owner_stop_receipt import capture_receipt
+    from ouroboros.review_session_usage import session_usage_chain
+    from ouroboros.task_results import write_task_result
+    from ouroboros.tools.delegate_terminal_evidence import retained_terminal_result
+
+    from ouroboros.delegate_collection import collect_terminal
+
+    write_task_result(tmp_path, "task-one", "running", root_task_id="task-one")
+    entry = start(tmp_path)
+    usage.record_subscription_session(entry.run_id, drive_root=tmp_path, route="test", task_id="foreign",
+                                      root_task_id="foreign", spend_usd=5)
+    assert custody.emit(tmp_path, custody.LEDGER_RECORDED, {"run_id": entry.run_id, "task_id": entry.task_id})
+    reply = {**cash_reply(2), "lastSeq": 4, "primaryOutput": {"text": "answer", "bytes": 6, "truncated": False}}
+    reply["summary"].update(runId=entry.run_id, effectiveAccess="readonly")
+    collect_terminal(tmp_path, entry.run_id, detail=reply)
+    settled = custody.replay(tmp_path)[entry.run_id]
+    evidence = task_execution_evidence(tmp_path, entry.task_id)
+    [run] = capture_receipt(tmp_path, entry.task_id, {}, stop=("task-one", "ci_stop"))["owner_stop_children"]["runs"]
+    answer = retained_terminal_result(SimpleNamespace(task_id="task-one", drive_root=tmp_path, budget_drive_root=tmp_path,
+                                                      task_metadata={}), entry.run_id)
+    amounts = (settled.cost_usd, evidence["subscription_cost_usd"], run["accounting"]["cost_usd"], answer["cost"]["cost_usd"])
+    assert settled.settled and amounts == (None,) * 4
+    assert evidence["subscription_cost_partial"] is True and "subscription_cost_unread" not in evidence
+    assert "cost_unread" not in run["accounting"] and run["accounting"]["cost_final"] is False
+    chain = session_usage_chain(entry.run_id, requested_route="test", observed_attempt=None, summary=reply["summary"],
+                                attempt_execution=None, budget=reply["budget"], previous=[], ledger_root=tmp_path, entry=settled)
+    assert (chain["cost_disclosed_usd"], chain["cost_final"], chain["cost_partial"]) == (None, False, True)
+    assert "cost_unread" not in chain
+
+
+@pytest.mark.parametrize("booked", [True, False])
+def test_a_later_credit_selection_never_reopens_a_session_booked_as_plan_work(tmp_path, booked):
+    """The booked row decides; an unbooked session is still judged by what its reading selected."""
+    from ouroboros.review_session_usage import incomplete_review_cash, review_cost_facts, session_usage_chain
+
+    entry = start(tmp_path)
+    if booked:
+        usage.record_subscription_session(entry.run_id, drive_root=tmp_path, route="test", task_id=entry.task_id,
+            root_task_id=entry.root_task_id, attempt_execution=[included(usage_cost(0, "unknown"))])
+    later = [{**included(usage_cost(0, "unknown")), "creditAdmissions": [
+        {"client": "review", "harnessId": "test", "profileId": "profile", "payerId": "payer"}]}]
+    chain = session_usage_chain(entry.run_id, requested_route="test", observed_attempt=None, summary={"state": "succeeded"},
+                                attempt_execution=later, previous=[], ledger_recorded=booked, ledger_root=tmp_path, entry=entry)
+    assert chain["attempt_execution"] == later  # the later selection stays readable as evidence
+    assert incomplete_review_cash(chain) is not booked
+    assert review_cost_facts(chain["cost"], route="agent_session", incomplete=incomplete_review_cash(chain),
+                             credit_selected=chain.get("credit_selection_observed") is True) == {
+        "cost_usd": None, "cost_kind": "subscription" if booked else "unknown"}
 
 
 def test_receipt_and_terminal_observation_close_money_despite_cleanup_hold(tmp_path):
@@ -196,14 +523,36 @@ def test_receipts_and_amounts_share_one_ledger_transaction(tmp_path, monkeypatch
                 def summary_rows(self, *a, **kw):  # the amounts captured in one step (store_capture)
                     seen.append("amount")
                     return txn.summary_rows(*a, **kw)
-                def attempt(self, *a, **kw):
+                def attempt_rows(self, *a, **kw):
                     seen.append("receipt")
-                    return txn.attempt(*a, **kw)
+                    return txn.attempt_rows(*a, **kw)
             yield View()
             reads.append(seen)
     monkeypatch.setattr(usage_store, "read", counted)
     assert reconstruct_task_cost(entry.task_id, fields=True, drive_root=tmp_path)["cost_final"] is True
     assert len(reads) == 1 and "amount" in reads[0] and "receipt" in reads[0]
+
+
+def test_a_trees_receipts_are_one_statement_and_a_peers_run_asks_none(tmp_path, monkeypatch):
+    from ouroboros import usage_store
+    from ouroboros.delegate_collection import record_terminal_money
+
+    start(tmp_path, run="letter", task="peer", tree="peer",
+          engine_ref={"kind": "peer", "place_id": "place", "link_id": "link"})
+    for spend in range(3):
+        entry = start(tmp_path, run=f"run-{spend}", task="root", tree="root")
+        if spend:  # the first run still owes its receipt
+            record_terminal_money(tmp_path, entry, {"summary": {"state": "succeeded", "spendUsd": spend}})
+    asked = []
+    for name in ("attempt", "attempt_rows"):
+        real = getattr(usage_store.Txn, name)
+        monkeypatch.setattr(usage_store.Txn, name, lambda *a, real=real, **kw: (asked.append(a[1]), real(*a, **kw))[1])
+    tree = usage.usage_breakdown(tmp_path, root_task_id="root", include_custody=True)
+    assert len(asked) == 1, asked
+    assert tree["settled_usd"] == 3 and tree["cost_custody"]["unrecorded_run_ids"] == ["run-0"]
+    asked.clear()
+    peer = usage.usage_breakdown(tmp_path, root_task_id="peer", include_custody=True)
+    assert asked == [] and peer["cost_custody"]["unrecorded_run_ids"] == [], "it is booked on the receiving Ouroboros"
 
 
 def test_own_tree_sibling_and_review_scopes(tmp_path):
@@ -306,7 +655,42 @@ def test_continued_review_retains_exact_cash_and_unknown_total(monkeypatch):
     assert seen[1]["cost"] == 0 and seen[1]["cost_final"] is True
 
 
-@pytest.mark.parametrize("prior", ["included", "legacy-included", "unbooked", "unbooked-cash", "unpriced-credit",
+@pytest.mark.parametrize(("row", "disclosed", "mark"), [
+    ("booked", 2.5, None), ("unknown", 2, "cost_unsettled"), ("unread", 2, "cost_unread")], ids=["booked", "unknown", "unread"])
+def test_a_rejoined_chain_restates_only_its_last_run(tmp_path, monkeypatch, row, disclosed, mark):
+    """An older host's continued reviewer saved both its runs and their subtotal while the last one was not booked yet. The
+    collection that rejoins its answer reads that last run's ledger row alone: the run before it stays as saved and the
+    subtotal still counts both. What the row does not state leaves the subtotal a known part, named on its own run."""
+    from ouroboros import usage_store
+    from ouroboros.review_session_usage import replayed_producer_usage, session_usage_chain
+
+    def unreadable(*_args, **_kwargs):
+        raise OSError("synthetic unreadable ledger")
+
+    route, entry = {"requested_route": "test", "observed_attempt": None, "attempt_execution": None}, start(tmp_path)
+    stopped = session_usage_chain("run-stopped", **route, summary={"state": "failed", "spendUsd": 2}, previous=[])
+    saved = session_usage_chain(entry.run_id, **route, summary={"state": "succeeded", "spendUsd": 0.25}, previous=[stopped],
+                                ledger_recorded=False)
+    assert (saved["cost"], saved["cost_disclosed_usd"], saved["cost_partial"]) == (None, 2.25, True)
+    spend = {"spend_usd": None, "budget": unknown_cash_reply()["budget"]} if row == "unknown" else {"spend_usd": 0.5}
+    usage.record_subscription_session(entry.run_id, drive_root=tmp_path, route=entry.route_id, task_id=entry.task_id,
+                                      root_task_id=entry.root_task_id, **spend)
+    if row == "unread":
+        monkeypatch.setattr(usage_store, "read", unreadable)
+    reading = session_usage_chain(entry.run_id, **route, summary={"state": "succeeded", "spendUsd": 9}, previous=[],
+                                  ledger_root=tmp_path, entry=entry)
+    rejoined = replayed_producer_usage({"usage": {**saved, "earlier_answer_read_pending": True}}, reading, entry)
+    exact = mark is None
+    assert tuple(rejoined[key] for key in ("cost", "cost_disclosed_usd", "cost_final", "cost_partial")) == (
+        disclosed if exact else None, disclosed, exact, not exact)
+    before, last = rejoined["session_usage_events"]
+    assert before == stopped and last["delegated_run_id"] == entry.run_id
+    assert last["cost_disclosed_usd"] == (0.5 if exact else None)
+    assert [key for key in ("cost_unsettled", "cost_unread") if key in last] == ([mark] if mark else [])
+    assert not {"cost_unsettled", "cost_unread", "earlier_answer_read_pending"} & set(rejoined)
+
+
+@pytest.mark.parametrize("prior", ["included", "unclassified", "legacy-included", "unbooked", "unbooked-cash", "unpriced-credit",
                                    "unobserved", "cash", "paid_credits"])
 def test_continued_review_counts_booked_included_runs_without_hiding_paid_successor(prior):
     from ouroboros.review_records import reported_review_cost
@@ -315,9 +699,9 @@ def test_continued_review_counts_booked_included_runs_without_hiding_paid_succes
     route = {"requested_route": "codex", "observed_attempt": {"harness_id": "codex", "model": "observed"}}
     selection = {"client": "review", "harnessId": "codex", "profileId": "profile", "payerId": "payer"}
     attempt = {"attemptId": "a01", "usageCost": {"cashKnowledge": "unknown", "cashUsd": 0}}
-    if prior in {"included", "cash", "paid_credits"}:
-        attempt["processingCostBasis"] = {"kind": prior}
-        attempt["usageCost"]["unknownUsd"] = 0 if prior == "paid_credits" else 0.89
+    if prior in {"included", "unclassified", "cash", "paid_credits"}:
+        attempt["processingCostBasis"] = {"kind": "included" if prior == "unclassified" else prior}
+        attempt["usageCost"]["unknownUsd"] = 0.89 if prior in {"unclassified", "cash"} else 0
     if prior == "unpriced-credit":
         attempt["creditAdmissions"] = [selection]
     if prior == "unbooked-cash":

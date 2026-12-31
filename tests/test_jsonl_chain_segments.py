@@ -9,6 +9,7 @@ kept stat naming the reader's live inode is stat'ed again, as it can be that rea
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import pathlib
@@ -100,6 +101,36 @@ def test_a_reader_holding_its_live_file_across_two_rotations_reads_each_row_once
     with utils.jsonl_chain_handles(live, strict=True, closed_segments=after_the_live_open) as handles:
         rows = [json.loads(handle.read())["n"] for _path, handle in handles]
     assert rows == [0, 1, 2, "second live", "live"]  # the held file once, as the live generation
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows refuses to rename a file a reader holds open")
+@pytest.mark.parametrize("refused", [False, True])
+def test_a_positional_read_is_a_prefix_of_a_chain_that_rotates_twice_at_every_listing(tmp_path, monkeypatch, refused):
+    # A byte position counts what precedes the opened live file, nothing newer. This chain never holds still, so
+    # a capture that started over until it did would not return: it lists once more, and closes what it opened.
+    live = _chain(tmp_path, 3)
+    listings, opened = [], []
+    real, real_open = utils.jsonl_archive_segments, pathlib.Path.open
+
+    def rotating(path, **kwargs):
+        listings.append(path)
+        if refused and len(listings) == 2:
+            raise utils.JsonlChainUnreadable("second listing refused")
+        for turn in range(2):
+            live.rename(tmp_path / "archive" / f"chat_2026102{len(listings)}T00000{turn}.jsonl")
+            live.write_text('{"n": "newer"}\n', encoding="utf-8")
+        return real(path, **kwargs)
+
+    def recorded(path, *args, **kwargs):
+        opened.append(real_open(path, *args, **kwargs))
+        return opened[-1]
+
+    monkeypatch.setattr(utils, "jsonl_archive_segments", rotating)
+    monkeypatch.setattr(pathlib.Path, "open", recorded)
+    with pytest.raises(utils.JsonlChainUnreadable, match="refused") if refused else contextlib.nullcontext():
+        with utils.jsonl_chain_handles(live, strict=True, start_offset=0) as handles:
+            assert [json.loads(handle.read())["n"] for _path, handle in handles] == [0, 1, 2, "live"]
+    assert len(listings) == 2 and opened and all(handle.closed for handle in opened)
 
 
 def test_a_kept_stat_naming_the_live_inode_stays_when_a_fresh_stat_shows_another_file(tmp_path):

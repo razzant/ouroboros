@@ -15,29 +15,9 @@ from types import SimpleNamespace
 
 import pytest
 
-from tests._budget_pause_exact_helpers import _fast_hold, _install_queue, _loop_ctx, _quiet_external, _supervisor_ctx
-
-
-def cold_park(root, monkeypatch, workers, queue, task_id, *, tree="", **selected):
-    """Arm and take a real cold sleep of RUNNING ``task_id`` (member of ``tree``), then park it in PENDING."""
-    from ouroboros import budget_pause as bp, model_sleep
-    from supervisor.events_budget import install_exact_budget_pause
-
-    ctx, limit = _loop_ctx(root, task_id)
-    ctx.root_task_id = tree or task_id
-    ctx.task_metadata = {"root_task_id": tree or task_id}
-    _fast_hold(monkeypatch, bp)
-    _quiet_external(monkeypatch, bp)
-    armed = model_sleep.request_sleep(ctx, model_sleep.selectors(ctx, **selected), model_sleep.MODE_COLD)
-    assert armed["reason"] == "sleep_armed", armed
-    try:
-        with pytest.raises(bp.BudgetPauseRequested) as raised:
-            bp.enter_cold_sleep(limit)
-    finally:
-        bp.end_dispatch_fence(task_id)
-    install_exact_budget_pause(_supervisor_ctx(root, workers, queue, [], []), task_id,
-                               bp.exact_pause_marker(raised.value.pause)["checkpoint"])
-    return raised.value.pause
+from tests._budget_pause_exact_helpers import (
+    _fast_hold, _install_queue, _loop_ctx, _quiet_external, _supervisor_ctx, cold_park,
+)
 
 
 def _folder(root) -> str:

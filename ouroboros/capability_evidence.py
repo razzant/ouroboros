@@ -49,7 +49,7 @@ from ouroboros.utils import (
     is_credential_header_name,
     json_snapshot,
     json_update_lock,
-    read_json_dict,
+    read_json_strict,
     utc_now_iso,
 )
 from ouroboros.context_budget import _parse_ctx_limit_number  # noqa: F401 — shared overflow parser
@@ -294,6 +294,7 @@ def model_account_options(model: str, *, role: str = "", settings: Any = None,
     same shape. Accept a carried identity only when source, model and pin match;
     a profile name alone never supplies the missing account fingerprint.
     """
+    from ouroboros.claudexor_model_source import SOURCE_ID
     from ouroboros.model_slots import MODEL_ACCOUNTS_KEY, model_role_option
     from ouroboros.provider_models import parse_claudexor_model, parse_model_route
 
@@ -306,11 +307,12 @@ def model_account_options(model: str, *, role: str = "", settings: Any = None,
            model_role_option(MODEL_ACCOUNTS_KEY, role, settings=settings, model=model, use_local=False))
     options = {"source_id": source, "credential_profile_id": str(pin or "")}
     observed = model_route if isinstance(model_route, dict) else {}
-    if (observed.get("source") == source and observed.get("model") == native_model
-            and (not pin or observed.get("credentialProfileId") == pin)
-            and observed.get("credentialProfileId") and observed.get("accountFingerprint")):
-        options.update(credential_profile_id=observed["credentialProfileId"],
-                       account_fingerprint=observed["accountFingerprint"])
+    profile = observed.get("credentialProfileId") if observed.get("source") == source else ""
+    if profile and (not pin or profile == pin):
+        if observed.get("accountFingerprint") and observed.get("model") == native_model:
+            options.update(credential_profile_id=profile, account_fingerprint=observed["accountFingerprint"])
+        elif source == SOURCE_ID:  # it names no account: whose catalog row to read, and no identity
+            options["credential_profile_id"] = profile
     return options
 
 
@@ -350,8 +352,8 @@ def _store_path(drive_root: Any) -> pathlib.Path:
     return pathlib.Path(drive_root) / "state" / "capability_evidence.json"
 
 
-def _load(drive_root: Any) -> Dict[str, Any]:
-    data = read_json_dict(_store_path(drive_root)) or {}
+def _load(drive_root: Any) -> Dict[str, Any]:  # one not read stops the write (``OSError``); a damaged one starts anew
+    data = read_json_strict(_store_path(drive_root), anew=True) or {}
     # Preserve legacy model-global effort and rejected-parameter rows; request_wire_recovery owns adaptation now.
     for kind in ("probes", "owner_acks", "effort_ceilings", "effort_floors", "rejected_params", "token_density", "image_input"):
         data.setdefault(kind, {})
@@ -761,10 +763,8 @@ def resolve_main_token_density(drive_root: Any, route_fp: str, model_id: str, *,
                     return newest[1][1], basis
     except Exception:
         pass
-    # Empirical tokenizer classes (audit D8), never a per-model window table.
-    from ouroboros.provider_models import parse_model_route
-    native = parse_model_route(str(model_id).lower(), use_local=False).model
-    return (4 / 2.7 if "claude" in native else 1.0), "cold_estimate"
+    from ouroboros.density_identity import cold_density
+    return cold_density(model_id), "cold_estimate"
 
 
 def comparable_main_density_witnesses(
@@ -997,6 +997,7 @@ def _claudexor_metadata_evidence(model: str, base_url: str, headers: Any,
     an account fingerprint cannot reuse a prior account's cached capacity. The same
     read's output maximum is returned beside it and stored unless ``record`` is off.
     """
+    from ouroboros.claudexor_model_source import replied_row
     from ouroboros.context_timing import counted
     from ouroboros.llm import LLMClient
     from ouroboros.provider_models import claudexor_engine_kwargs, parse_claudexor_model
@@ -1010,8 +1011,11 @@ def _claudexor_metadata_evidence(model: str, base_url: str, headers: Any,
         requested_model=native_model, **claudexor_engine_kwargs(model), **({"for_dispatch": True} if for_dispatch else {}))
     profile = str(catalog.get("credentialProfileId") or "")
     fingerprint = str(catalog.get("accountFingerprint") or "")
-    observed = str(catalog.get("observedAt") or "")
     provenance = str(catalog.get("provenance") or "")
+    matches = [item for item in catalog.get("models", []) if isinstance(item, dict) and item.get("id") == native_model]
+    replied = None if fingerprint else replied_row(source, matches)
+    matches = [replied] if replied else matches  # its numbers and their date are one statement
+    observed = str(replied["limitsObservation"]["observedAt"] if replied else catalog.get("observedAt") or "")
     if (
         catalog.get("source") != source
         or (options.get("source_id") and options["source_id"] != source)
@@ -1019,13 +1023,9 @@ def _claudexor_metadata_evidence(model: str, base_url: str, headers: Any,
         or (options.get("account_fingerprint") and fingerprint != options["account_fingerprint"])
     ):
         raise ValueError("Claudexor model catalog account binding mismatch")
-    options.update(source_id=source, credential_profile_id=profile,
-                   account_fingerprint=fingerprint)
-    fp = route_fingerprint(provider="claudexor", model=model, base_url=base_url,
-                           headers=headers, options=options)
-    matches = [item for item in catalog.get("models", [])
-               if isinstance(item, dict) and item.get("id") == native_model]
-    bound = bool(profile and fingerprint and provenance and parse_deadline_ts(observed))
+    options.update(source_id=source, credential_profile_id=profile, account_fingerprint=fingerprint)
+    fp = route_fingerprint(provider="claudexor", model=model, base_url=base_url, headers=headers, options=options)
+    bound = bool(profile and (fingerprint or replied) and provenance and parse_deadline_ts(observed))
     window = max((positive_limit(item.get(key)) for item in matches
                   for key in ("contextWindow", "maxContextWindow")), default=0) if bound else 0
     output = dict(provider="claudexor", model=model, base_url=base_url, options=options,
@@ -1035,7 +1035,7 @@ def _claudexor_metadata_evidence(model: str, base_url: str, headers: Any,
     return CapabilityEvidence(
         window, STATUS_CONFIRMED if window else STATUS_UNPROBEABLE,
         SOURCE_PROVIDER_METADATA, fp, model, "claudexor", ts=observed,
-        detail="advertised account capacity" if window else "account capacity unknown",
+        detail=("stated in this sign-in's last reply" if replied else "advertised account capacity") if window else "account capacity unknown",
         stale=_age_seconds(observed) > _CONFIRMED_TTL_SEC,
         source_id=source, credential_profile_id=profile,
         account_fingerprint=fingerprint, provenance=provenance, response_limit=asdict(limit),
@@ -1166,7 +1166,7 @@ def _probe_window(
             ts=utc_now_iso(), detail="live serving window" if window > 0 else "serving window unknown",
         ), instance_id=getattr(window, "instance_id", "")), "answered" if window > 0 else ""
 
-    from ouroboros.kimi_code import is_kimi_code, metadata_cache_key
+    from ouroboros.kimi_code import is_kimi_profile, metadata_cache_key
     from ouroboros.provider_models import parse_model_route
     from ouroboros.server_window import ollama_window_request, private_host, read_bound_metadata_window, read_metadata_window, read_ollama_window
     from ouroboros.llm_ollama import OllamaRouteUnsettledError, OllamaUpgradeRequired
@@ -1249,7 +1249,7 @@ def _probe_window(
             raise
         except OllamaRouteUnsettledError as exc:
             return CapabilityEvidence(0, STATUS_FAILED, SOURCE_NONE, fp, model, provider, detail=str(exc)), "failed"
-    if native is None and is_kimi_code(target):
+    if native is None and is_kimi_profile(target):
         window, source = read_bound_metadata_window(model, target, evidence_root=drive_root)
         observed_at, stated = utc_now_iso(), [source]
     elif native is None and headers and target and provider == "openai-compatible" and private_host(base_url):
@@ -1317,7 +1317,7 @@ def _probe_window(
                                 detail="no provider window metadata; sizing evidence is unknown")
     if native is None:  # No observation of a native load; do not replace a concurrent /ps receipt.
         _store_evidence(drive_root, "probes", cache_key, ev.to_json())
-    return ev, "failed" if ev.status == STATUS_FAILED or is_kimi_code(target) else ""  # do not repeat Kimi's read for output
+    return ev, "failed" if ev.status == STATUS_FAILED or is_kimi_profile(target) else ""  # do not repeat Kimi's read for output
 
 
 def with_role_window(evidence: CapabilityEvidence, window: int) -> CapabilityEvidence:
@@ -1415,31 +1415,21 @@ def _pinned_record(drive_root: Any, route: Dict[str, Any], fingerprint: str = ""
 
 def probe(drive_root: Any, *, ask: Optional[Dict[str, Any]] = None, target: Optional[dict] = None,
           include_response_limit: bool = True, **route) -> CapabilityEvidence:
-    """Resolve independent context and output facts; one owner's window ack cannot suppress output discovery.
+    """A window acknowledgement precedes metadata and the pool minimum and leaves output discovery independent.
+    Role declarations apply in ``response_limits.resolve_role_window``, then observations in ``context_window.window_authority``.
 
-    The route's acknowledgement precedes fresh metadata and a failed Auto read's pool minimum. Role declarations
-    apply in ``response_limits.resolve_role_window``; ``context_window.window_authority`` combines the chosen
-    declaration with serving facts and settled observations.
-
-    One catalog read serves both: a read that answered also states the output limit, and a read that failed (live, its
-    ten-minute record, or a live failure that kept an exact prior record stale) is named by it, so neither is
-    repeated. After a failed read a fetching probe of an unpinned
-    Auto route plans by the pool's smallest fresh statement (``_pool_bound``); a reader that may not fetch keeps it unknown.
-    A pin keeps the fresh record of its profile and account fingerprint instead (``_pinned_record``), and that
-    account's output limit only from its own records: the failed read is the pin's, never written as that account's.
-
-    ``ask``: the route's own question (Auto, or the pin) when ``options`` name the exact account a send will prefer
-    (its identity). That account's fresh record answers without a question; otherwise ``ask`` is asked, so a
-    preference never becomes a pin, and the pool bound or the pin's record follow that question.
+    One catalog read serves both limits. On failure only a fetching probe can borrow Auto's smallest
+    fresh statement or the pinned profile's own account record. Its failure stays with the question.
+    With a preferred identity in ``options``, a miss returns to the original ``ask`` (Auto or pin).
     """
     from ouroboros.response_limits import probe_response_limit
 
     from ouroboros.qwencloud import is_qwencloud_target
-    from ouroboros.kimi_code import is_kimi_code
+    from ouroboros.kimi_code import is_kimi_profile
     from ouroboros.server_window import private_host
     if is_qwencloud_target(target):  # its endpoint serves no model list (``ouroboros.qwencloud``): nothing to read
         route["allow_fetch"] = False
-    elif is_kimi_code(target):
+    elif is_kimi_profile(target):
         # The installed app's honest User-Agent goes over HTTP, not into the route's capability identity.
         route.update(base_url=target["base_url"], api_key=target["api_key"])
     elif target and route["provider"] == "openai-compatible" and private_host(target.get("base_url")):
@@ -1455,11 +1445,7 @@ def probe(drive_root: Any, *, ask: Optional[Dict[str, Any]] = None, target: Opti
     catalog = route.get("catalog_window")
     stated = dict((catalog if catalog and catalog.route_fp == evidence.route_fp else evidence).response_limit or {})
     read_failed = read == "failed" or evidence.status == STATUS_FAILED
-    if evidence.source != SOURCE_USER_SETTING and is_known(evidence, require_fresh=True):
-        evidence.server_window = dict(tokens=evidence.window_tokens, kind=evidence.window_kind,
-                                      source=evidence.source, observed_at=evidence.ts, read_id=evidence.window_read_id,
-                                      instance_id=evidence.window_instance_id, sequence=evidence.window_sequence,
-                                      sequence_route=evidence.window_sequence_route)
+    keep_server_window(evidence)
     lent = None  # the pin's own record after a failed read: that account's output is read only from its records
     if read_failed and route.get("allow_fetch", True):  # after the server's word: the pool's bound or the pin's record
         pool = _pool_bound(drive_root, evidence, route)
@@ -1470,7 +1456,25 @@ def probe(drive_root: Any, *, ask: Optional[Dict[str, Any]] = None, target: Opti
             and all((evidence.route_fp, evidence.source_id, evidence.credential_profile_id, evidence.account_fingerprint))):
         # The accepted catalog identity and its original date survive either owner override, even at equal sizes.
         evidence.account_window = (evidence.route_fp, evidence.window_tokens, evidence.window_kind, evidence.ts)
-    ack = stored_window_ack(_read(drive_root), evidence.route_fp, **{
+    evidence = apply_window_ack(evidence, route, _read(drive_root))
+    if include_response_limit:  # A bound Nano meter needs only the window, not a new response-limit target read.
+        evidence.response_limit = asdict(probe_response_limit(drive_root, evidence, route if lent is None else {
+            **route, "allow_fetch": False}, read_failed=read_failed, read=stated, target=target))  # not that account's failure
+    evidence.read = read
+    return evidence
+
+
+def keep_server_window(evidence):
+    if evidence.source != SOURCE_USER_SETTING and is_known(evidence, require_fresh=True):
+        evidence.server_window = dict(tokens=evidence.window_tokens, kind=evidence.window_kind,
+            source=evidence.source, observed_at=evidence.ts, read_id=evidence.window_read_id,
+            instance_id=evidence.window_instance_id, sequence=evidence.window_sequence,
+            sequence_route=evidence.window_sequence_route)
+
+
+def apply_window_ack(evidence, route, data):
+    """Apply only the exact route's acknowledgement, also when inspecting a saved snapshot."""
+    ack = stored_window_ack(data, evidence.route_fp, **{
         key: route[key] for key in ("provider", "base_url", "model", "headers", "options") if key in route})
     options = {**(route.get("options") or {}), **{key: getattr(evidence, key)
                for key in _ACCOUNT_BINDING_FIELDS if getattr(evidence, key)}}
@@ -1484,10 +1488,6 @@ def probe(drive_root: Any, *, ask: Optional[Dict[str, Any]] = None, target: Opti
             ts=str(ack.get("ts") or ""), detail=f"owner-ack by {ack.get('owner') or 'owner'}", route_facts=(
                 {**evidence.route_facts, "ack_window": asserted} if evidence.route_facts.get("requested_load") else evidence.route_facts),
             **{key: str(options.get(key) or "") for key in _ACCOUNT_BINDING_FIELDS})
-    if include_response_limit:  # A bound Nano meter needs only the window, not a new response-limit target read.
-        evidence.response_limit = asdict(probe_response_limit(drive_root, evidence, route if lent is None else {
-            **route, "allow_fetch": False}, read_failed=read_failed, read=stated, target=target))  # not that account's failure
-    evidence.read = read
     return evidence
 
 
@@ -1541,7 +1541,7 @@ def _record_settled_density(request, normalized, drive_root_resolver, tokenizer)
 
         # The ledger's inclusive prompt. An explicit unknown (a native reply whose writes have no total) is no
         # measurement: its ``input_tokens`` is then only the fresh subtotal, never the window's size or a density.
-        real = text_token_counts(normalized)[0] or 0
+        real = normalized.get("_density_input_tokens", text_token_counts(normalized)[0]) or 0  # of a Claude Code launch: its first response's
         # A cache-inclusive total landing on 2 x cached_tokens (+-1) is a gateway
         # adding the cache read on top of an already inclusive total, not a
         # tokenizer measurement (paid run 2026-09-04: 22 openrouter gemini rows

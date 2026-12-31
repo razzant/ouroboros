@@ -53,8 +53,7 @@ def test_scope_preparation_precedes_the_external_duty_that_the_spawn_retains(tmp
     """Through the registry's real invocation: the task marker is prepared BEFORE the external duty
     (``tool_custody.external_handoff``), so a refused preparation starts nothing and retains no duty,
     while an actual spawn carries the marker, finds its duty retained and its receipt discharges it."""
-    from tests.test_batch4_producer_custody import _registry
-    from tests.test_invocation_ownership import claims, owner, run
+    from tests._invocation_harness import _registry, claims, owner, run
 
     registry, _, _ = _registry(tmp_path, monkeypatch)
     command, real_popen, seen = [sys.executable, "-c", "print('ok')"], subprocess.Popen, []

@@ -22,6 +22,7 @@ from ouroboros.deadline_utils import physical_dispatch_timeout
 from ouroboros.model_concurrency import limit_physical_send, measurement_slot
 
 from ouroboros.context_budget import LocalContextTooLargeError  # the typed overflow lives with the overflow vocabulary
+from ouroboros.credit_admission_evidence import drop_host_facts
 from ouroboros.llm_messages import (
     ALTERNATING_TURNS_KEY, DISPLAY_KEY, NOTE_ROWS_KEY, STABLE_PREFIX_BLOCKS_KEY, alternating_turns, note_rows,
     normalize_replayed_tool_call_arguments, project_local_system_prefix, strip_empty_sdk_fields, system_spans,
@@ -139,10 +140,12 @@ def local_context_limits(max_tokens: int, evidence: Optional[Dict[str, Any]] = N
     return ctx_len, local_max
 
 
-# The model roles whose calls are Main's own work (``model_slots``: Main's slot; ``route_choice.LEAD_ROLE``: this work's
-# model); a fallback row of that work arrives under it (``work_role``, ``model_slots.send_processing_options``). Main
-# on the built-in model reasons; every other call keeps its template's default.
-MAIN_WORK_ROLES = frozenset({"main", "lead"})
+def work_of_the_mind(role: str) -> bool:
+    """Whether a call under ``role`` is the mind's own work: Main's, this work's model (``route_choice.LEAD_ROLE``), a
+    wake-up's, a helper's or a reviewer's. It reasons on the built-in model; a service call (Safety, memory drafts,
+    naming, translation) keeps its template's default. A fallback row of such work arrives under the work's role
+    (``work_role``, ``model_slots.send_processing_options``)."""
+    return role in {"main", "lead", "consciousness"} or role.startswith(("subagent:", "reviewer:"))
 
 
 def carry_template_effort(payload: Dict[str, Any], effort: Optional[str], *, keeps_reasoning: bool = False) -> None:
@@ -151,10 +154,10 @@ def carry_template_effort(payload: Dict[str, Any], effort: Optional[str], *, kee
     (llama.cpp reads both; a server refusing the field loses it once, ``request_wire_contract.NESTED_TEMPLATE_FIELD``).
     Any other effort keeps the template's own default.
 
-    ``keeps_reasoning`` is Main's own work on the built-in server (``MAIN_WORK_ROLES``; ``local_model_server`` hands
+    ``keeps_reasoning`` is the mind's own work on the built-in server (``work_of_the_mind``; ``local_model_server`` hands
     the field to its formatter): there every effort but ``none`` sends true, as llama.cpp's own server tells a template
     that reads it (b12421 ``tools/server/server-context.cpp`` 1704-1716, ``common/chat.cpp`` 1077). The GGUF's template
-    may default to off, so Main would never reason: Gemma 4's (``enable_thinking | default(false)``) and the shipped
+    may default to off, so it would never reason: Gemma 4's (``enable_thinking | default(false)``) and the shipped
     Qwen3.5-9B preset's (unsloth, revision 3885219b: only an explicit true opens ``<think>``). Service calls (Safety,
     memory drafts, naming, translation) keep the template's default."""
     off = str(effort or "").strip().lower() == "none"
@@ -187,7 +190,7 @@ def local_calibration_identity(instance: str) -> str:
 
 
 def local_text_token_counts(texts: List[str], *, instance: str = "", calibration: str = "",
-                            held_port: Optional[int] = None) -> Optional[List[int]]:
+                            held_port: Optional[int] = None, local_lead: Optional[Tuple[str, str]] = None) -> Optional[List[int]]:
     """The running owned local server's own vocabulary count of each text, in one bounded call, or None.
 
     No chat template, no formatter, no generation: ``LocalModelManager.count_text_tokens`` asks the loaded
@@ -195,24 +198,31 @@ def local_text_token_counts(texts: List[str], *, instance: str = "", calibration
     waiting, and so does an engine whose inference lock a generation holds (the server answers that at once,
     ``COUNT_TEXT_BUSY``). An unsupported count or a changed instance also leaves None; any unpriced form uses
     the existing estimate and exact wire guard, which may need an extra count. Every count binds these texts
-    (``text_fingerprint``). ``held_port`` belongs to the dispatcher's already admitted exact count; never take its slot again.
+    (``text_fingerprint``). ``held_port`` belongs to the dispatcher's already admitted exact count and recipient scope.
+    A ruled opening instead carries ``local_lead``, checked in the new slot before the transport sends fragment text.
     """
     from ouroboros.local_model import get_manager
     from ouroboros.local_model_server import text_fingerprint
     from ouroboros.model_concurrency import _attempt_measurement_slot, _chosen_cap, built_in_route
+    from ouroboros.routing_policy import lead_dispatch
 
     if not texts or not all(isinstance(text, str) for text in texts):
         return None
     held = None
+    port = held_port
     if held_port is None:
         cap, queue = _chosen_cap(), built_in_route()
+        if local_lead is not None and (port := _endpoint_port(queue["base_url"])) is None:
+            return None
         held = _attempt_measurement_slot(queue["usage_model"], queue) if cap is None or cap > 0 else None
         if held is None:  # busy, or no queue at all: a generation may hold the server
             return None
     try:
-        counter = getattr(get_manager(), "count_text_tokens", None)
-        options = {"expected_port": held_port} if held_port is not None else {}
-        measured = counter(texts, **options) if callable(counter) else None
+        recipient = lead_dispatch(local_lead[0], True, local_lead[1]) if local_lead is not None else nullcontext()
+        with recipient:
+            counter = getattr(get_manager(), "count_text_tokens", None)
+            options = {"expected_port": port} if port is not None else {}
+            measured = counter(texts, **options) if callable(counter) else None
     except Exception:
         measured = None
     finally:
@@ -314,6 +324,7 @@ def _rendered_without_tools(target: Dict[str, Any], candidate: Dict[str, Any]) -
     is sent either way. Each later send of that file and process that offers tools carries what the chat is told once
     (``template_caution``, the words naming the request it checked)."""
     from ouroboros.local_model import get_manager
+    from ouroboros.routing_policy import guard_local_target
 
     measured = target.get("local_input_measurement") or {}
     first, messages = _rendered_sha(measured), candidate.get("messages") or []
@@ -333,6 +344,7 @@ def _rendered_without_tools(target: Dict[str, Any], candidate: Dict[str, Any]) -
         port = _endpoint_port(base_url) if base_url else None
         measure_input = getattr(get_manager(), "measure_prepared_input", None)
         try:
+            guard_local_target(base_url)
             evidence = (measure_input(control, **({"expected_port": port} if port is not None else {}))
                         if callable(measure_input) and (port is not None or not base_url) else None)
         except Exception:
@@ -561,6 +573,10 @@ class _LocalLaneMixin:
         candidate = _finalized_physical_candidate(target, payload, "chat.completions")
         if not measure:
             return candidate
+        from ouroboros.routing_policy import guard_local_target
+
+        # A count contains the same text as a generation. Its own measurement slot may have waited too.
+        guard_local_target(target.get("local_dispatch_base_url"))
         measure_input = getattr(get_manager(), "measure_prepared_input", None)
         endpoint_port = _endpoint_port(target.get("local_dispatch_base_url")) if target.get("local_dispatch_base_url") else None
         if target.get("local_dispatch_base_url") and endpoint_port is None:
@@ -604,8 +620,8 @@ class _LocalLaneMixin:
         choice of copy (the route's record, then the copy the formatter takes: ``local_role_order``); a count that is
         no send names its copy (False: the ordinary one an estimate prices) and gets that copy's count alone, the
         record neither read nor written. The template switch is counted and sent alike (``carry_template_effort``;
-        ``local_model_server`` hands it to the formatter): off for ``none``, on for any other effort of Main's own
-        work (``model_role`` in ``MAIN_WORK_ROLES``), the template's own default otherwise. ``paged``: the send and
+        ``local_model_server`` hands it to the formatter): off for ``none``, on for any other effort of the mind's
+        own work (``work_of_the_mind``), the template's own default otherwise. ``paged``: the send and
         its lookahead take the paged form where it goes (``_build_local_candidate``); a count prices the one notice."""
         from ouroboros.send_clock import alternating_layout, joined_tail_layout, stamp_clock_note
 
@@ -622,7 +638,7 @@ class _LocalLaneMixin:
                                                           processing_preference=processing_preference,
                                                           base_url=base_url, alternating=alternating, paged=paged)
             target["requested_reasoning_effort"] = reasoning_effort
-            carry_template_effort(payload, reasoning_effort, keeps_reasoning=model_role in MAIN_WORK_ROLES)
+            carry_template_effort(payload, reasoning_effort, keeps_reasoning=work_of_the_mind(model_role))
             return target, payload
 
         def counted_by(counted):
@@ -704,6 +720,8 @@ class _LocalLaneMixin:
         model_role: str = "",
     ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
         """Send exactly the previously prepared complete local candidate."""
+        from ouroboros.routing_policy import guard_local_target
+
         client = self._get_local_client()
         # The queue, the measurement and the generation must name the endpoint this SDK actually
         # reaches: the client is snapshotted once, so its base_url is the address every later
@@ -734,6 +752,7 @@ class _LocalLaneMixin:
             before = _candidate_before_dispatch(candidate, request)
 
             def check_instance(reservation):
+                guard_local_target(client_base_url)
                 measured = local_target.get("local_input_measurement") or {}
                 if measured.get("supported"):
                     from ouroboros.local_model import get_manager
@@ -746,6 +765,7 @@ class _LocalLaneMixin:
                 return before(reservation)
 
             def send():
+                guard_local_target(client_base_url)
                 timeout = physical_dispatch_timeout(transport_timeout)
                 return client.chat.completions.create(**candidate, **({"timeout": timeout} if timeout is not None else {}))
 
@@ -769,6 +789,7 @@ class _LocalLaneMixin:
 
         resp_dict = resp.model_dump()
         usage = dict(resp_dict.get("usage") or {})
+        drop_host_facts(usage)
         for host_key in ("stream_receipt", "response_finish_reason", LATER_OUTPUT_LIMIT_USAGE_KEY, "wire_layout",
                          "reported_model", "_density_route_confirmed"):
             usage.pop(host_key, None)  # host-owned facts (the choice's own finish below), never a usage extension

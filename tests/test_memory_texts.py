@@ -722,5 +722,6 @@ def test_a_first_page_of_the_door_with_another_lists_fingerprint_is_told_to_read
     first = _read(ctx, source="identity", fingerprint="0" * 16)
     assert first.startswith("⚠️ TOOL_ERROR: position_mismatch: the fingerprint names another list of versions") and \
         first.endswith("a first page takes none, so read it without the fingerprint.") and "start=0" not in first, first
-    assert _read(ctx, source="identity", start=5, fingerprint="0" * 16).endswith("read it again from start=0.")
+    assert _read(ctx, source="identity", start=5, fingerprint="0" * 16).endswith(
+        "read it again from start=0, without a fingerprint.")
     assert _read(ctx, source="identity").startswith("[identity: versions newest first")

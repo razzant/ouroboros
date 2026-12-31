@@ -1,10 +1,11 @@
-"""Separate work's files follow the physical owner row, and its start result reports what admission recorded.
+"""Separate work's files follow the physical owner row, and their fate is told with what admission recorded.
 
-``start_task`` settles the files of the message the work answers before it sends the start (``_source_files``) and
-afterwards tells the model what became of each (``_files_note``). Selection is by physical row: a known row key
-decides, a legacy ref needs the one held row it identifies, and equal room, client id, time and words never do. The
-per-file sentence reads the token-matched admission (``routing_wait.admitted_files``), calls a file pending while none
-exists, and never reports the disk as it stood before the start ran. Everything here is synthetic.
+``start_task`` settles the files of the message the work answers before it sends the start (``_source_files``) and its
+answer calls each one pending (``_files_note``): the start is only queued. Selection is by physical row: a known row key
+decides, a legacy ref needs the one held row it identifies, and equal room, client id, time and words never do. What
+admission did not stage is told with the start's landing, from the token-matched admission
+(``routing_wait.append_sent_acts``, ``admitted_files``), never from the disk as it stood before the start ran.
+Everything here is synthetic.
 """
 
 from __future__ import annotations
@@ -12,6 +13,8 @@ from __future__ import annotations
 import types
 
 import pytest
+
+from tests._sent_acts import told
 
 TS = "2026-11-20T10:00:00+00:00"
 FIELDS = ("chat_id", "client_message_id", "ts", "text_sha256")
@@ -219,48 +222,33 @@ def test_an_unresolvable_legacy_origin_starts_without_files_and_says_the_list_is
 # --- the sentences of the start's result ----------------------------------------------------------------------------
 
 
-def _note(tmp_path, specs, receipt, files=([], False)):
+def _note(specs, files=([], False)):
     from ouroboros.tools.control_routing import _files_note
 
-    return _files_note(types.SimpleNamespace(drive_root=tmp_path), {"task_id": "t1", "attachment_uploads": specs},
-                       receipt, files)
+    return _files_note({"task_id": "t1", "attachment_uploads": specs}, files)
 
 
-def test_a_start_not_confirmed_yet_calls_its_files_pending_and_never_rewrites_a_name(tmp_path):
+def test_a_queued_start_calls_its_files_pending_and_never_rewrites_a_name(tmp_path):
     notes = tmp_path / "notes.txt"
     notes.write_text("notes\n", encoding="utf-8")
-    specs = [{"path": str(notes), "label": "report staged at start.txt"},
-             {"path": "", "label": "elsewhere.txt", "unavailable": "outside_store"},
-             {"path": "", "label": "lost.txt"}]
-    assert _note(tmp_path, specs, {"status": "unconfirmed", "reason": "confirmation_timeout"}) == (
+    assert _note([{"path": str(notes), "label": "report staged at start.txt"},
+                  {"path": "", "label": "elsewhere.txt", "unavailable": "outside_store"},
+                  {"path": "", "label": "lost.txt"}]) == (
         " Its source's files: report staged at start.txt (pending with its admission); "
         "elsewhere.txt (not staged: outside_store); lost.txt (not staged: invalid_path).")
 
 
-def test_a_scheduled_start_with_no_recorded_outcome_for_its_files_says_so(tmp_path):
-    assert _note(tmp_path, [{"path": "x", "label": "a.csv"}], {"status": "scheduled"}) == (
-        " Its source's files: a.csv (no admission outcome recorded).")
-
-
-def test_files_beyond_the_listed_rows_are_counted_when_the_complete_manifest_is_unreadable(tmp_path):
-    rows = [{"ordinal": index, "status": "staged", "reason": "", "label": f"f{index}.csv"} for index in range(2)]
-    specs = [{"path": "x", "label": f"f{index}.csv"} for index in range(5)]
-    assert _note(tmp_path, specs, {"status": "scheduled", "attachment_manifest": rows, "attachment_declared": 5}) == (
-        " Its source's files: f0.csv (staged at start); f1.csv (staged at start); "
-        "3 more are in the new work's own input manifest.")
-
-
-def test_an_unknown_file_list_and_the_displaced_own_files_each_get_a_sentence_of_their_own(tmp_path):
+def test_an_unknown_file_list_and_the_displaced_own_files_each_get_a_sentence_of_their_own():
     from ouroboros.owner_relay import NOT_GIVEN
 
-    assert _note(tmp_path, [], {"status": "scheduled"}, files=(["own.csv", "own2.csv"], True)) == (
+    assert _note([], files=(["own.csv", "own2.csv"], True)) == (
         " Its source's file list is unknown (no snapshot of it was recorded and its row cannot be read): "
         "no files were given."
         f" This turn's own files are {NOT_GIVEN} (own.csv; own2.csv): its source is the selected message.")
 
 
-def test_a_private_start_or_a_place_start_says_nothing_about_files(tmp_path):
-    assert _note(tmp_path, [{"path": "x", "label": "a.csv"}], {"status": "scheduled"}, files=None) == ""
+def test_a_private_start_or_a_place_start_says_nothing_about_files():
+    assert _note([{"path": "x", "label": "a.csv"}], files=None) == ""
 
 
 # --- the admission receipt carries what it recorded -----------------------------------------------------------
@@ -353,25 +341,13 @@ def test_an_unreadable_descriptor_leaves_the_listed_rows(tmp_path, monkeypatch):
 # --- the start tool, end to end over the durable receipt store -----------------------------------------------------
 
 
-def _start(tmp_path, monkeypatch, metadata, manifest=None):
-    """One real ``start_task``. ``manifest``: the files the supervisor's admission records, written through the real
-    store as it writes them; ``None``: nothing answers, as before a start is confirmed."""
-    from ouroboros.task_results import STATUS_SCHEDULED, write_task_result
-    from ouroboros.tools import control_events
+def _start(tmp_path, metadata):
+    """One real ``start_task`` whose event nobody has handled yet."""
     from ouroboros.tools.control import _start_task
 
-    monkeypatch.setattr(control_events, "_PROMOTE_CONFIRM_TIMEOUT_SEC", 2.0)
-    events: list = []
-
-    def admit(evt):
-        events.append(evt)
-        write_task_result(tmp_path, evt["task_id"], STATUS_SCHEDULED, attachment_manifest=manifest,
-                          promotion_admission={"status": "scheduled", "routing_token": evt["routing_token"]})
-
-    ctx = types.SimpleNamespace(
-        pending_events=events, event_queue=types.SimpleNamespace(put_nowait=admit) if manifest is not None else None,
-        current_chat_id=1, drive_root=tmp_path, task_metadata=dict(metadata))
-    return _start_task(ctx, "Check these inputs", title="Check inputs", workspace="none"), events
+    ctx = types.SimpleNamespace(pending_events=[], event_queue=None, current_chat_id=1, drive_root=tmp_path,
+                                task_metadata=dict(metadata), unconfirmed_routing_acts=[])
+    return _start_task(ctx, "Check these inputs", title="Check inputs", workspace="none"), ctx
 
 
 def _uploads(tmp_path):
@@ -382,23 +358,28 @@ def _uploads(tmp_path):
                                         {"path": str(notes), "label": "report staged at start.txt"}]}
 
 
-def test_start_task_tells_the_model_what_admission_recorded_for_each_file(tmp_path, monkeypatch):
-    manifest = [{"ordinal": 0, "status": "rejected", "reason": "copy_failed", "label": "table.csv"},
-                {"ordinal": 1, "status": "staged", "reason": "", "label": "report staged at start.txt"}]
-    out, events = _start(tmp_path, monkeypatch, _uploads(tmp_path), manifest)
-    assert out.startswith("OK: task"), out
-    assert (" Its source's files: table.csv (not staged: copy_failed); "
-            "report staged at start.txt (staged at start).") in out, out
-    assert "table.csv (staged at start)" not in out
-    assert [spec["label"] for spec in events[0]["attachment_uploads"]] == ["table.csv", "report staged at start.txt"]
+@pytest.mark.parametrize("declared", [2, 5, 0], ids=["all-listed", "more-declared", "no-outcome-recorded"])
+def test_a_start_answers_with_pending_files_and_its_landing_names_each_one_left_out(tmp_path, declared):
+    from ouroboros.task_results import STATUS_SCHEDULED, write_task_result
 
-
-def test_start_task_calls_its_files_pending_until_admission_answers(tmp_path, monkeypatch):
-    out, _events = _start(tmp_path, monkeypatch, _uploads(tmp_path))
-    assert out.startswith("Not confirmed yet:"), out
+    out, ctx = _start(tmp_path, _uploads(tmp_path))
+    assert out.startswith("Queued to start: separate task"), out
     assert ("Its source's files: table.csv (pending with its admission); "
             "report staged at start.txt (pending with its admission).") in out, out
-    assert "(staged at start)" not in out
+    [event] = ctx.pending_events
+    assert [spec["label"] for spec in event["attachment_uploads"]] == ["table.csv", "report staged at start.txt"]
+    assert told(tmp_path, ctx) == []
+    write_task_result(tmp_path, event["task_id"], STATUS_SCHEDULED, attachment_manifest=[
+        {"ordinal": 0, "status": "rejected", "reason": "copy_failed", "label": "table.csv"},
+        {"ordinal": 1, "status": "staged", "reason": "", "label": "report staged at start.txt"}] if declared else [],
+        **({"task_contract": {"attachment_manifest_ref": {"count": declared}}} if declared > 2 else {}),
+        promotion_admission={"status": "scheduled", "routing_token": event["routing_token"]})
+    [line] = told(tmp_path, ctx)
+    unread = {2: 0, 5: 3, 0: 2}[declared]  # an outcome nobody read is never called a refusal
+    said = (", files not staged: table.csv (copy_failed)" if declared else "") + (
+        f", no outcome read for {unread} file(s): see the new work's own input manifest" if unread else "")
+    assert f": scheduled{said}, recorded" in line, line
+    assert "report staged at start.txt" not in line and told(tmp_path, ctx) == []
 
 
 # --- fresh and historical files at admission -------------------------------------------------------------------------

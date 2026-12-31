@@ -1,0 +1,63 @@
+{
+  "comment": "Refusals whose sentences the host words, one constant template each with literal values. tests/test_realtime_room_server.py pins the admission bodies to the real call door and tests/test_live_conversation_config.py the Settings ones to the Calls Save route and the bare ones (an earlier core's, no typed phrase) to their producers; web/tests/call_language.test.js and extension_settings_hydration.test.js read them.",
+  "admission": {
+    "calls_disabled": {
+      "ok": false,
+      "code": "calls_disabled",
+      "error": "Calls (beta) are off.",
+      "notice": {"code": "calls_disabled", "template": "Calls (beta) are off.", "values": {}}
+    },
+    "credential": {
+      "ok": false,
+      "code": "credential",
+      "error": "Grant this engine its credential in Skills.",
+      "notice": {"code": "credential", "template": "Grant this engine its credential in Skills.", "values": {}}
+    },
+    "replacement": {
+      "ok": false,
+      "code": "skill_replacement_in_progress",
+      "error": "fixture is being replaced. Try again when the replacement finishes.",
+      "notice": {"code": "skill_replacement_in_progress", "template": "{skill} is being replaced. Try again when the replacement finishes.", "values": {"skill": "fixture"}}
+    },
+    "unavailable": {
+      "ok": false,
+      "code": "calls_unavailable",
+      "error": "Ouroboros isn’t ready to take calls yet. Try again in a moment, or connect a model in Settings.",
+      "notice": {"code": "calls_unavailable", "template": "Ouroboros isn’t ready to take calls yet. Try again in a moment, or connect a model in Settings.", "values": {}}
+    }
+  },
+  "bare": {
+    "credential_source": {"code": "credential_source", "words": "The OpenAI key is assigned to a compatible server. Choose another call engine, or move the server to its own connection and set a direct OpenAI key in Accounts and keys."},
+    "unstarted": {"code": "finished", "detail": "Call ended before it started."},
+    "presence_start_failed": {"code": "call_start_failed", "detail": "The call could not start."},
+    "start_failed": {"code": "call_start_failed", "detail": "The call could not start. Please try again."},
+    "store_busy": {"code": "store_busy", "detail": "The local store is busy. Please try the call again."}
+  },
+  "settings": {
+    "engine_missing": {
+      "ok": false,
+      "error": "configuration: Choose an engine.",
+      "notice": {"code": "configuration", "template": "Choose an engine.", "values": {}}
+    },
+    "provider_unavailable": {
+      "ok": false,
+      "error": "provider_unavailable: The selected engine is not loaded.",
+      "notice": {"code": "provider_unavailable", "template": "The selected engine is not loaded.", "values": {}}
+    },
+    "voice_unavailable": {
+      "ok": false,
+      "error": "voice_unavailable: Choose a voice from the selected model's catalog.",
+      "notice": {"code": "voice_unavailable", "template": "Choose a voice from the selected model's catalog.", "values": {}}
+    },
+    "thinking": {
+      "ok": false,
+      "error": "configuration: Choose a thinking level from the selected model's catalog.",
+      "notice": {"code": "configuration", "template": "Choose a thinking level from the selected model's catalog.", "values": {}}
+    },
+    "instructions": {
+      "ok": false,
+      "error": "configuration: instructions must be text up to 8000 characters",
+      "notice": {"code": "call_instructions_invalid", "template": "instructions must be text up to 8000 characters", "values": {}}
+    }
+  }
+}

@@ -647,7 +647,7 @@ def test_model_choice_on_the_real_server(direct_server_with_data, monkeypatch, t
             offered = desk.evaluate(_SHEET)
             seen["exits"] = offered
             assert offered["acts"] == [["return", "Return to mock-broken"], ["wait", "Wait for mock-broken"], ["keep", "Keep on mock-fallback"]], offered
-            assert offered["title"].startswith("Left mock-broken at "), offered
+            assert offered["title"].startswith(f"{lead['cause']} · Left mock-broken at "), offered
             close_popover(desk)
             _close_project(desk)
 

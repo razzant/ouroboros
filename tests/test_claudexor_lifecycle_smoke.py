@@ -10,6 +10,7 @@ import yaml
 
 from scripts import claudexor_lifecycle_smoke as smoke
 from ouroboros.gateways.claudexor import ClaudexorGateway, ClaudexorUnavailable
+from tests._ci_workflow import workflow_value
 
 
 @pytest.mark.parametrize('harness,kind,expected', [
@@ -49,7 +50,8 @@ def test_lifecycle_job_runs_the_smoke_with_the_environment_interpreter():
     """A bare inner `python` resolved outside the virtualenv on Windows (#1641)."""
     path = Path(__file__).resolve().parents[1] / ".github" / "workflows" / "claudexor-platform-gate.yml"
     job = yaml.safe_load(path.read_text(encoding="utf-8"))["jobs"]["lifecycle"]
-    assert "windows-latest" in job["strategy"]["matrix"]["os"]
+    assert "windows-latest" in workflow_value(
+        job["strategy"]["matrix"]["os"], event="pull_request", ref="refs/pull/42/merge")
     commands = "\n".join(str(step.get("run", "")) for step in job["steps"])
     assert '"$py" -I -S scripts/safe_test.py' in commands
     assert '-- "$py" scripts/claudexor_lifecycle_smoke.py' in commands

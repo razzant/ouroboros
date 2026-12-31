@@ -18,8 +18,10 @@ from __future__ import annotations
 import pytest
 
 from tests import test_subscription_setup_browser as setup_browser
-from tests.test_design_system_gate_browser import seed_page, settle, sidebar_metrics
-from tests.test_shell_interactions_browser import boot, chromium_ui, evidence, open_drawer, shell_ui
+from tests._shell_navigation import close_place, CROWD, NEED, open_drawer, settle
+from tests.settings_section_helpers import extensions_door, extensions_page, header_back
+from tests.test_design_system_gate_browser import seed_page, sidebar_metrics
+from tests.test_shell_interactions_browser import boot, chromium_ui, evidence, shell_ui
 
 subscription_ui = setup_browser.subscription_ui
 pytestmark = [pytest.mark.ui_browser]
@@ -42,8 +44,7 @@ RAIL = """() => {
             settingsInView: inView('.nav-rail [data-nav-page="settings"]')};
 }"""
 SCROLL = "f => { const s = document.getElementById('primary-sidebar'); s.scrollTop = f * (s.scrollHeight - s.clientHeight); }"
-CROWD = "document.getElementById('primary-sidebar').hasAttribute('data-bars-crowd')"
-RAIL_IDS = ['circles', 'files', 'widgets', 'context', 'memory', 'dashboard', 'settings']
+RAIL_IDS = ['circles', 'files', 'widgets', 'dashboard', 'settings']
 
 
 @pytest.mark.parametrize(('width', 'height', 'touch', 'tall'), [(1100, 480, False, 760), (390, 570, True, 844)],
@@ -190,13 +191,6 @@ def test_a_column_too_short_for_the_head_and_a_row_scrolls_both_with_the_list(sh
     assert facts['settings_opened'], facts
 
 
-# The crowd's own inputs (layout.js measurePinnedBars): the head's box, one Project row and the clearance at both edges.
-NEED = """() => {
-    const side = document.getElementById('primary-sidebar');
-    const h = (sel) => side.querySelector(sel).getBoundingClientRect().height;
-    const clearance = parseFloat(getComputedStyle(side).getPropertyValue('--space-4')) || 0;
-    return h('.sidebar-head') + h('#nav-projects-list .nav-project-row') + 2 * clearance;
-}"""
 # The attribute over a dozen frames, with the head's position in the last.
 HOLDS = """async () => {
     const side = document.getElementById('primary-sidebar'), seen = [];
@@ -461,12 +455,11 @@ def test_the_heads_and_the_rails_own_controls_leave_the_column_where_it_is(shell
 
 # The rail measured where it stands: its box, each place's target and the word that is its name.
 RU = {'Circles': 'Круги', 'Files': 'Файлы', 'Extensions': 'Расширения', 'Widgets': 'Виджеты', 'Dashboard': 'Панель управления',
-      'Context': 'Контекст', 'Memory': 'Память',
       'Settings': 'Настройки', 'Update': 'Обновить', 'Up to date': 'Обновлений нет', 'Check failed': 'Не удалось проверить',
       'Updating…': 'Обновляю…', 'Restoring…': 'Возвращаю…', 'Restart': 'Перезапуск', 'Failed': 'Сбой'}
 REST = {'managed': True, 'available': False, 'checked_at': '2026-11-21T10:00:00Z', 'local_changes': 'absent'}
 # The rail's places in the registry (pages.js), in its order: Extensions opens through Settings (owner 24.11).
-NAMES = ('Circles', 'Files', 'Widgets', 'Context', 'Memory', 'Dashboard', 'Settings')
+NAMES = ('Circles', 'Files', 'Widgets', 'Dashboard', 'Settings')
 
 
 def shown(lang, labels=None):
@@ -763,7 +756,7 @@ def test_a_1280_by_540_window_keeps_the_rail_whole_and_the_list_scrolls_alone(sh
     assert facts['scrollers'] == ['nav-projects-list'], ('the column itself does not scroll; the list does', facts)
     for state in (facts['before'], facts['after']):
         assert state['main'] and state['sideTop'] == 0, ('Main stays in the docked head', facts)
-        assert len(state['places']) == len(RAIL_IDS) + 1, facts
+        assert len(state['places']) == 6, facts
         assert all(place['top'] >= 0 and place['bottom'] >= 0 for place in state['places']), ('the rail whole', facts)
     assert facts['before']['list']['height'] >= 80 and facts['before']['list']['overflow'] > 0, ('a list of its own', facts)
     assert facts['after']['list']['top'] > 0, ('the wheel moved the list', facts)
@@ -820,44 +813,43 @@ CHOSEN = """() => ({page: document.querySelector('.page.active')?.id || '',
     rows: document.querySelectorAll('#primary-sidebar [data-nav-page="skills"]').length})"""
 
 
-def test_extensions_keeps_its_addresses_and_stands_under_settings(shell_ui, tmp_path):
-    """Extensions has no place in the rail (owner 24.11, «как задумано»), but every way in still opens it: its own
-    address `#skills`, the app's own `ouro:open-skills`, and Settings › Connections' door, whose ordinary Back returns
-    to Settings. While it shows, Settings stands chosen for it, as the current one of the set, not the page itself."""
+def test_extensions_keeps_its_addresses_and_is_a_page_of_settings(shell_ui, tmp_path):
+    """Extensions has no place in the rail (owner 24.11, «как задумано»): it is a page of Settings, and every way in opens
+    it there: its old address `#skills`, the app's own `ouro:open-skills`, the icon of Settings, which opens where Settings
+    was left, and the list's own row. Extensions is the current row of that list, for the pages over it too, whose Back
+    leads to it; in the rail Main stays the chosen one, for a place in its window chooses none."""
     page = seed_page(shell_ui, 1280, 860, touch=False)
     facts = {'engine': shell_ui['engine']}
+    row = page.locator('#page-settings [data-settings-open="extensions"]')
+
+    def shown(way, path):
+        extensions_page(page, path).wait_for(state='visible')
+        settle(page)
+        facts[way] = {**page.evaluate(CHOSEN), 'row': row.get_attribute('aria-current')}
     try:
         page.goto(shell_ui['url'] + '/#skills')
-        page.locator('#page-skills').wait_for(state='visible')
-        settle(page)
-        facts['address'] = page.evaluate(CHOSEN)
-        page.locator('#primary-sidebar [data-nav-page="chat"]').click()
+        shown('address', 'extensions')
+        close_place(page)
         page.locator('#page-chat').wait_for(state='visible')
         page.evaluate("window.dispatchEvent(new CustomEvent('ouro:open-skills', {detail: {}}))")
-        page.locator('#page-skills').wait_for(state='visible')
-        settle(page)
-        facts['event'] = page.evaluate(CHOSEN)
+        shown('event', 'extensions/browse')
+        close_place(page)
         page.locator('#primary-sidebar [data-nav-page="settings"]').click()
-        page.locator('#page-settings').wait_for(state='visible')
-        settle(page)
-        facts['settings'] = page.evaluate(CHOSEN)
-        page.locator('#page-settings [data-settings-open="page:skills"]').click()
-        page.locator('#page-skills').wait_for(state='visible')
-        settle(page)
-        facts['door'] = page.evaluate(CHOSEN)
-        back = page.locator('#page-skills > .app-page-header [data-shell-back]')
-        facts['back'] = back.get_attribute('aria-label')
-        back.click()
-        page.locator('#page-settings').wait_for(state='visible')
-        settle(page)
-        facts['returned'] = page.evaluate(CHOSEN)
+        shown('icon', 'extensions/browse')
+        row.click()
+        shown('row', 'extensions')
+        extensions_door(page, 'extensions/skills').click()
+        shown('skills', 'extensions/skills')
+        facts['back'] = header_back(page).get_attribute('aria-label')
+        header_back(page).click()
+        shown('returned', 'extensions')
     finally:
-        evidence(tmp_path, f'sidebar-rail-extensions-door-{shell_ui["engine"]}', facts)
+        evidence(tmp_path, f'sidebar-rail-extensions-page-{shell_ui["engine"]}', facts)
         page.close()
-    under = {'page': 'page-skills', 'chosen': [['settings', 'true']], 'rows': 0}
-    assert facts['address'] == facts['event'] == facts['door'] == under, facts
-    assert facts['settings'] == facts['returned'] == {'page': 'page-settings', 'chosen': [['settings', 'page']], 'rows': 0}, facts
-    assert facts['back'] == 'Back to Settings', facts
+    here = {'page': 'page-settings', 'chosen': [['chat', 'page']], 'rows': 0, 'row': 'page'}
+    assert {way: facts[way] for way in ('address', 'event', 'icon', 'row', 'skills', 'returned')} == dict.fromkeys(
+        ('address', 'event', 'icon', 'row', 'skills', 'returned'), here), facts
+    assert facts['back'] == 'Back to Extensions', facts
 
 
 RAIL_CROWD_HOLDS = """async () => {
@@ -1207,8 +1199,8 @@ def test_a_very_short_drawer_reveals_rail_version_and_update_controls_by_keyboar
     # The drawer's close leads the rail; Main and Projects separate it from the footer in document order.
     def rail_foot_ids(stops):
         return [s['id'] for s in stops if s['id'] in ordinary_order or s['id'] in update_order]
-    ordinary_order = ['nav-drawer-close', 'circles', 'files', 'widgets', 'context', 'memory', 'dashboard', 'settings', 'nav-version-check']
-    update_order = ['nav-drawer-close', 'circles', 'files', 'widgets', 'context', 'memory', 'dashboard', 'settings', 'update-pill', 'update-notice-close']
+    ordinary_order = ['nav-drawer-close', 'circles', 'files', 'widgets', 'dashboard', 'settings', 'nav-version-check']
+    update_order = ['nav-drawer-close', 'circles', 'files', 'widgets', 'dashboard', 'settings', 'update-pill', 'update-notice-close']
     assert rail_foot_ids(facts['ordinary_fwd']) == ordinary_order, facts
     assert rail_foot_ids(facts['ordinary_rev']) == list(reversed(ordinary_order[:-1])), facts
     assert rail_foot_ids(facts['update_fwd']) == update_order, facts

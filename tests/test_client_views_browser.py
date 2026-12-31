@@ -16,6 +16,7 @@ from urllib.parse import urlparse
 
 import pytest
 
+from tests._wizard_walk import sign_in_by_server
 from tests.separate_ui_support import (
     PASSWORD,
     REPO_ROOT,
@@ -186,20 +187,9 @@ def _painted_document(document):
     }""")
 
 
-def _keyless_models_step(document, endpoint):
-    """The real Accounts → Models route, without a subscription-only quick-start button."""
-    document.locator("#next-btn").wait_for(timeout=30_000)
-    details = document.locator('[data-collapse="api-access"]')
-    if details.get_attribute("open") is None:
-        details.locator("summary").first.click()
-    # A keyless endpoint is the compatible card's own Default key (docs/DESIGN.md §7: a key is a row of its provider's
-    # card), and the card opens by its own head, apart from the "More options" disclosure.
-    toggle = document.locator('[data-provider-card="compatible"] [data-provider-toggle]')
-    if toggle.get_attribute("aria-expanded") != "true":
-        toggle.click()
-    document.locator("#s-openai-compatible-base-url").fill(endpoint)
-    document.locator("#next-btn").click()
-    document.locator('[data-model-role="main"]').wait_for()
+def _keyless_sign_in(document, endpoint):
+    """The builtin page's first step works: a server without a key thinks, nothing is saved yet."""
+    sign_in_by_server(document, endpoint)
     _painted_document(document)
 
 
@@ -577,7 +567,7 @@ def test_copied_builtin_parent_recovers_a_broken_selected_setup(tmp_path, reques
             session.shot("1-broken-custom-frame")
             recovery.click()
             assert "builtin=1" in page.locator("iframe.onboarding-frame").get_attribute("src")
-            _keyless_models_step(frame, stack.core.model.base_url)
+            _keyless_sign_in(frame, stack.core.model.base_url)
             _painted_document(page)
             session.shot("2-builtin-recovery")
             _check_geometry(page)
@@ -614,9 +604,9 @@ def test_builtin_recovery_is_a_whole_working_page_before_and_after_auth(tmp_path
             page.get_by_text("Invalid password.").wait_for()
             assert not session.context.cookies()
             session.sign_in()
-            page.locator("#next-btn").wait_for(timeout=30_000)
+            page.locator('[data-turn="local"]').wait_for(timeout=30_000)  # setup's first question
             assert page.locator("body[data-client-view]").count() == 0
-            _keyless_models_step(page, stack.core.model.base_url)
+            _keyless_sign_in(page, stack.core.model.base_url)
             session.shot(custom_failure + "-builtin-setup")
             assert not (stack.core.data_dir / "settings.json").exists()
             assert session.unexpected_errors() == []

@@ -115,8 +115,8 @@ def test_help_and_explicit_clear_use_confirmed_upload_id_once(tmp_path, monkeypa
             session.submit("/attach", None)
             await session.modal
             await attach(session, file)
-            for part in ("to this server immediately", "Ordinary messages share PDF, audio and video as file references",
-                         "An addressed /reply can send the original to the task’s model if it supports that format"):
+            for part in ("to this server immediately", "PDF, audio and video go to this room’s model as they are when it takes that format",
+                         "with /reply to the task’s model", "Otherwise the model gets a file reference"):
                 assert all(part in line for line in session.term.lines[:3])
             assert server.events == [("POST", "original.example.invalid")] and not session.ws.frames
             session.submit("/attach clear", None)
@@ -151,7 +151,7 @@ def test_addressed_pdf_discloses_original_and_paused_routing_before_sending(atta
                 await attach(session, file)
             before_send = "\n".join(session.term.lines[start:])
             assert "this room answers" in before_send and "as context for when it resumes" in before_send
-            assert "file references" in before_send and "can send the original" in before_send
+            assert "with /reply to the task’s model" in before_send and "a file reference" in before_send
             assert server.events == [("POST", "original.example.invalid")] and not session.ws.frames
             session.submit("Check the attachment", None)
             await asyncio.gather(*session.writes)
@@ -254,6 +254,40 @@ def test_late_upload_does_not_enter_another_draft(change, tmp_path, monkeypatch)
                                          if change in {"clear", "room"} else [])
             if change not in {"clear", "room"}:
                 assert any("remain on the server" in line for line in session.term.lines)
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize("during", ["current", "clear", "socket", "cleanup"])
+def test_upload_profile_loss_leaves_only_its_current_connection(during, tmp_path, monkeypatch):
+    file = source_file(tmp_path)
+
+    async def check():
+        async with connected(monkeypatch) as (session, _):
+            session.online = True
+            session.term.keep("An unsent draft")
+            replacement = Socket()
+
+            async def moved(*args, **kwargs):
+                if during == "clear":
+                    session.submit("/attach clear", None)
+                elif during == "socket":
+                    session.ws = replacement
+                raise wire.WrongProfile("The server changed. Reopen the terminal.")
+
+            if during == "cleanup":
+                await attach(session, file)
+                monkeypatch.setattr(session.gateway, "delete_upload", moved)
+                session.submit("/attach clear", None)
+                await asyncio.gather(*session.attachments.cleaning)
+            else:
+                monkeypatch.setattr(session.gateway, "upload", moved)
+                await attach(session, file)
+            assert session.term.draft == "An unsent draft" and not session.view.staged
+            if during in ("current", "cleanup"):
+                assert session.ws is None and not session.online and not session.ready
+            else:
+                assert session.ready and session.online and (during != "socket" or session.ws is replacement)
+
     asyncio.run(check())
 
 

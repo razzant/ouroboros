@@ -191,22 +191,25 @@ def _await_published_command_child(proc, outgoing, workspace, seen, timeout=20.0
     return seen['pid']
 
 
-@pytest.mark.parametrize("platform_name", ["linux", "darwin"])
-def test_attached_request_never_turns_held_identity_into_numeric_group(monkeypatch, platform_name):
+@pytest.mark.parametrize("platform_name,holder", [("linux", "captured"), ("darwin", "captured"), ("darwin", "another")])
+def test_attached_request_never_turns_held_identity_into_numeric_group(monkeypatch, platform_name, holder):
+    """Linux signals the handle it holds. macOS has none that signals: the PID is, and only while the captured birth is
+    still read on it. Neither ever reaches the group."""
     from ouroboros import platform_layer as platform
     calls = []
     monkeypatch.setattr(platform, "IS_WINDOWS", False)
     monkeypatch.setattr(platform, "IS_MACOS", platform_name == "darwin")
+    monkeypatch.setattr(platform, "start_token", lambda _pid: "darwin-start:7.000000" if holder == "captured" else "")
     # The whole mocked POSIX surface, present on every host (Windows has no getpgid/killpg/SIGKILL).
     monkeypatch.setattr(platform.os, "getpgid", lambda *_: pytest.fail("numeric group lookup loses identity"),
                         raising=False)
-    monkeypatch.setattr(platform.os, "kill", lambda *_: pytest.fail("numeric PID cannot signal an attachment"))
+    monkeypatch.setattr(platform.os, "kill", lambda *a: calls.append(a) if platform_name == "darwin" else pytest.fail(
+        "a held handle is signalled, never its number"))
     monkeypatch.setattr(platform.os, "killpg", lambda *_: pytest.fail("numeric group cannot signal an attachment"),
                         raising=False)
     monkeypatch.setattr(platform.signal, "SIGKILL", getattr(platform.signal, "SIGKILL", 9), raising=False)
     monkeypatch.setattr(platform.signal, "pidfd_send_signal", lambda *a: calls.append(a), raising=False)
-    target = {"pid": 123, "handle": SimpleNamespace(fileno=lambda: 987, close=lambda: None), "pgid": 123}
+    target = {"pid": 123, "handle": SimpleNamespace(fileno=lambda: 987), "pgid": 123, "birth": "darwin-start:7.000000"}
     receipt = platform.request_process_tree_kill(target)
-    assert receipt["requested"] is (platform_name == "linux")
-    assert receipt["scope"] == "process"
-    assert calls == ([(987, platform.signal.SIGKILL)] if platform_name == "linux" else [])
+    assert receipt["requested"] is (holder == "captured") and receipt["scope"] == "process"
+    assert calls == ([(987 if platform_name == "linux" else 123, platform.signal.SIGKILL)] if holder == "captured" else [])

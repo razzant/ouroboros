@@ -64,6 +64,7 @@ TELEMETRY_LANE = "telemetry"
 LANES: Tuple[str, ...] = (CONTROL_LANE, PROGRESS_LANE, TELEMETRY_LANE)
 TREE_BARRIER = "tree"
 PRESENCE_PARK_BARRIER_FIELD = "_presence_turn_park"
+PRESENCE_EARLY_ACK_FIELD = "_presence_early_ack"  # a carrier's optional in-memory notification, not another event
 
 
 @dataclass(frozen=True)
@@ -187,6 +188,8 @@ EVENT_DISPOSITIONS: Dict[str, EventDisposition] = {
     "steer_task": _handled(
         "supervisor.steering", "ouroboros/tools/control_relay.py",
         "ouroboros/gateway/routing_decision.py"),
+    "message_undelivered": _handled(
+        "supervisor.steering", "ouroboros/presence_delivery.py", note="its letter is saved before it"),
     "task_dispatch_resolved": _handled(
         "supervisor.events_worker_reports", "ouroboros/agent_dispatch.py"),
     "task_focus_updated": _handled(
@@ -206,8 +209,8 @@ EVENT_DISPOSITIONS: Dict[str, EventDisposition] = {
     # --- a Host-admitted Presence turn's body in a carrier: its envelope and its settlement --
     "presence_turn_initial": _handled(
         "supervisor.events", "ouroboros/presence_carrier.py", progress_barrier=TREE_BARRIER,
-        note="a continuing author's initial envelope resolves the Host's initial future (a lazy wrapper: the "
-             "dispatcher never imports Presence at module level)"),
+        note="a continuing author's initial envelope resolves the Host's future; the bus can mirror an empty "
+             "readiness ACK without moving its ordered original or returning capacity"),
     "presence_turn_settled": _handled(
         "supervisor.events", "ouroboros/presence_carrier.py", progress_barrier=TREE_BARRIER,
         note="the body's result or error by value resolves the Host's future and frees the row (lazy wrapper)"),
@@ -222,6 +225,8 @@ EVENT_DISPOSITIONS: Dict[str, EventDisposition] = {
         "supervisor.task_model_wait", "ouroboros/model_wait.py", idle_input=True),
     "task_metrics": _handled(
         "supervisor.events_worker_reports", "ouroboros/agent_task_pipeline.py"),
+    "consciousness_wake_sooner": _handled(
+        "supervisor.events_runtime_controls", "ouroboros/tools/control_runtime.py"),
     "toggle_consciousness": _handled(
         "supervisor.events_runtime_controls", "ouroboros/tools/control_runtime.py"),
     "toggle_evolution": _handled(
@@ -238,6 +243,9 @@ EVENT_DISPOSITIONS: Dict[str, EventDisposition] = {
     "mcp_signed_in": _handled(
         "supervisor.events_worker_reports", "ouroboros/tools/mcp_sign_in.py",
         note="the sign-in file is already written; the host lists that server again, as only it publishes catalogs"),
+    "mcp_call_answered": _handled(
+        "supervisor.events_worker_reports", "ouroboros/mcp_discovery.py",
+        note="a server whose latest listing failed has answered a call; the host lists it again, as only it publishes catalogs"),
     "update_progress_changed": _handled(
         "supervisor.events_worker_reports", "ouroboros/tools/control_update_description.py",
         note="the update description is already saved; the host broadcasts the same-named frame to its windows"),

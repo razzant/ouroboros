@@ -3,11 +3,14 @@ import fs from 'node:fs';
 import test from 'node:test';
 import { apiClient } from '../modules/api_client.js';
 import {
-    HEADER_PLACEHOLDER as MASK, bindHeaderFields, canonicalServerId, credentialPayload, headerDraftRows, headerImportFacts,
-    headerKeepsSavedValues, headerSubmission, keptHeaderNames, renderHeaderFields, serverIdentity, settleHeaderRows, validateHeaderFields,
+    HEADER_PLACEHOLDER as MASK, bindHeaderFields, canonicalServerId, collectServer, credentialPayload, headerDraftRows, headerImportFacts,
+    headerKeepsSavedValues, headerSubmission, keptHeaderNames, renderHeaderFields, serverIdentity, settleHeaderRows, unsupportedFields, validateHeaderFields,
 } from '../modules/mcp_header_fields.js';
-import { endpointChange } from '../modules/mcp_import_dialog.js';
+import { endpointChange, openMcpImportDialog } from '../modules/mcp_import_dialog.js';
+import { applyPayload, pendingMisses, tx } from '../modules/i18n.js';
+import { setup } from './dashboard_dom_fixture.js';
 import { buttonsIn } from './helpers/button_html.js';
+import { shellStack } from './helpers/shell_stack.js';
 
 class El {
     constructor(doc, value = '') {
@@ -299,6 +302,16 @@ test('address changes are disclosed as origins only', () => {
         { from: 'http://a.example', to: 'https://a.example', sameOrigin: false });
 });
 
+test('the mcp.json import is one layer over the page: Back cancels it and applies nothing', async (t) => {
+    const layers = shellStack(t);
+    const { document } = setup(t);
+    const answer = openMcpImportDialog({ draftServers: () => [], draftFreshness: () => '', draftUrl: () => '',
+        onApply: () => assert.fail('Back applies nothing') });
+    assert.deepEqual([layers.size(), layers.get(layers.top())?.el === document.body.querySelector('[role="dialog"]')], [1, true]);
+    layers.back('host-back');
+    assert.deepEqual([await answer, document.body.children.length, layers.size()], [null, 0, 0]);
+});
+
 test('a header row added here and not saved yet is discarded; a saved header is removed', async () => {
     // Owner decision of 27.11.2026: removing a header field before it is saved is called Discard row.
     const server = saved();
@@ -329,5 +342,27 @@ test('a header a Save stored is a saved one once read back, though its value was
             : { tone: 'btn-default', words: 'Discard row', name: 'Discard row: header 1' }], stored ? 'read back' : 'not read back');
         assert.deepEqual(credentialPayload(server).headers, { 'X-Example': 'synthetic-second' }, 'the next Save sends the newer value');
         assert.deepEqual(keptHeaderNames(server), [], 'a typed value is never taken for the stored mask');
+    }
+});
+
+test('a refusal names a header and a server as written: only its sentence is asked for', async (t) => {
+    applyPayload({ language: 'ru', english: false, revision: 1, entries: {} });
+    t.after(() => applyPayload({ language: '', english: true, revision: 0, entries: {} }));
+    const renamed = mount({ ...saved(), headers: { 'X-Quill': MASK } }, 'docs');
+    await renamed.type(1, 'name', 'X-Other');
+    const moved = mount({ ...saved(), id: 'elsewhere', headers: { 'X-Quill': MASK } }, 'quill_docs');
+    const said = [...renamed.errors(), ...moved.errors()];
+    assert.ok(said.includes('The saved value belongs to header X-Quill. Restore that name, or enter a new value.'));
+    assert.ok(said.some((line) => line.startsWith('The saved value belongs to server quill_docs.')));
+    said.forEach((line) => tx(line));
+    assert.deepEqual(pendingMisses().sort(), ['The saved value belongs to header {header}. Restore that name, or enter a new value.',
+        'The saved value belongs to server {server}. Restore its Server ID, or enter the value again.']);
+});
+
+test('the service a saved server names is a field it has: Save keeps it and the form offers no removal of it', () => {
+    for (const server of [{ id: 'slack', transport: 'streamable_http', url: 'https://slack.example.test/mcp', destination: 'vendor:Slack' },
+        { id: 'screen', transport: 'stdio', command: 'npx', destination: 'host' }]) {
+        assert.deepEqual([unsupportedFields(server), collectServer(server).destination], [[], server.destination]);
+        assert.deepEqual(unsupportedFields({ ...server, service: 'Slack' }), ['service'], 'an unknown word still is one');
     }
 });

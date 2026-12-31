@@ -114,15 +114,19 @@ def _parent_meta(queue, task_id):
     return {"task": parked, "attempt": parked.get("_attempt", 1)} if parked else {}
 
 
-def _parent_sleep(meta):
-    """Only this attempt's model-selected sleep, never an owner-answer park."""
+def current_park(meta) -> dict:
+    """What this attempt is parked on: a running row's accepted or requested wait, else the pause its task was saved at."""
     from supervisor.worker_owner_wait import waiting_on_owner
 
     if waiting_on_owner(meta, int(meta.get("attempt") or 1)):
         pending = meta.get("owner_wait_park_pending") or {}
-        wait = ((pending.get("event") or {}).get("checkpoint") if pending else meta.get("owner_wait")) or {}
-    else:
-        wait = (meta.get("task") or {}).get("_budget_pause") or {}
+        return ((pending.get("event") or {}).get("checkpoint") if pending else meta.get("owner_wait")) or {}
+    return (meta.get("task") or {}).get("_budget_pause") or {}
+
+
+def _parent_sleep(meta):
+    """Only this attempt's model-selected sleep, never an owner-answer park."""
+    wait = current_park(meta)
     chosen = wait.get("sleep")
     return chosen if wait.get("reason") == "sleep" and isinstance(chosen, dict) else {}
 

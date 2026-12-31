@@ -13,10 +13,12 @@ from ouroboros.cost_projection import cost_display
 from ouroboros.delegate_invocation import CLAIM, HANDOFF_UNSENT, MODE, RECEIPT
 from ouroboros.gateways import claudexor_start_claims as wire
 from ouroboros.review_price import skill_result_usage, skill_review_progress
+from ouroboros.review_execution import ReviewRouteUnavailable
 from ouroboros.review_records import ReviewSlot
+from ouroboros.review_session_usage import incomplete_review_cash, review_cost_facts
 from ouroboros.task_results import write_task_result
 from supervisor.state import reconstruct_task_cost
-from tests.test_delegate_engine_claims import ClaimEngine
+from tests._claim_engine_shared import ClaimEngine
 
 
 STAMP = "2026-12-13T12:01:01Z"
@@ -28,15 +30,15 @@ def _billing_trees(root, *trees):
         write_task_result(root, tree, "running", root_task_id=tree)
 
 
-def _requested(root, token, *, task="buyer", tree="tree", wave="", reserve=False, **extra):
+def _requested(root, token, *, task="buyer", tree="tree", wave="", reserve=False, claimed=True, **extra):
     assert custody.record_start_requested(
         root, task_id=task, root_task_id=tree, invocation_id=token, idempotency_key=token,
         request={"prompt": "Review the candidate", "access": "readonly", "mode": "ask"},
         route="test", handshake_store_id="store", review_skill="weather" if wave else "", review_wave_id=wave,
-        **{MODE: True}, **({"handoff": HANDOFF_UNSENT} if reserve else {}), **extra)
+        **({MODE: True} if claimed else {}), **({"handoff": HANDOFF_UNSENT} if reserve else {}), **extra)
 
 
-def _close(root, token, status=None, *, task="buyer"):
+def _close(root, token, status=None, *, task="buyer", claimed=True):
     ref = {"invocation_id": token, "task_id": task}
     if status is None:
         assert custody.emit(root, custody.START_UNSENT, {**ref, "definite": True})
@@ -44,7 +46,8 @@ def _close(root, token, status=None, *, task="buyer"):
     turn = status == "turn_sealed"
     claim = {"claim_id": "sc-" + "1" * 32, "store_id": "store", "operation": wire.TURN if turn else wire.RUN,
              "thread_id": "thread" if turn else None, "request_digest": "sha256:" + "1" * 64}
-    assert custody.emit(root, custody.ENGINE_CLAIM, {**ref, CLAIM: claim})
+    if claimed:
+        assert custody.emit(root, custody.ENGINE_CLAIM, {**ref, CLAIM: claim})
     receipt = {**claim, "status": status, "decided_at": STAMP,
                **({"turn_id": "retained-turn", "sealed_at": STAMP} if turn else {})}
     assert custody.emit(root, custody.START_FAILED, {**ref, "definite": True, RECEIPT: receipt})
@@ -70,7 +73,7 @@ def test_closed_claim_reader_retains_diagnostic_gap_without_an_open_start(tmp_pa
         assert not own["cost_custody"]["pending_invocation_ids"]
         assert own["cost_final"] is False and own["accounted_upper_bound_usd"] is None
         assert own["cost_presentation"]["accounting_open"] is False
-        assert cost_display(own) == "unknown (diagnostic cost of a closed delegated start)"
+        assert cost_display(own) == "unknown (cost of a closed delegated start)"
         tree = usage.usage_breakdown(tmp_path, root_task_id="tree", include_custody=True)
         assert tree["cost_custody"]["closed_unpriced_invocation_ids"] == ["ordinary"] and not tree["cost_final"]
         assert not tree["by_task"]["buyer"]["cost_final"]
@@ -78,6 +81,31 @@ def test_closed_claim_reader_retains_diagnostic_gap_without_an_open_start(tmp_pa
         assert not empty["cost_presentation"]["has_unpriced"]
         assert "closed_unpriced_invocation_ids" not in empty["cost_custody"]
         current.rebuild(tmp_path, replace=True)
+
+
+@pytest.mark.parametrize("wave", ["", "wave"], ids=["a helper's", "a review seat's"])
+def test_a_closed_claim_leaves_its_tree_receipt_without_a_total(tmp_path, monkeypatch, wave):
+    """The tree closes and what is priced stays known. A start closed as never sent has no cost to look for."""
+    from ouroboros import store_hot_facts
+    from ouroboros.swarm_receipt import publish
+
+    def cost(state):
+        receipt = publish(tmp_path, "tree")
+        assert receipt["state"] == state and receipt["coverage"]["usage"] == "complete"
+        assert len(receipt["cost"]["attempts"]) == 1 and receipt["cost"]["unknown_attempts"] == 0
+        return [receipt["cost"][name] for name in ("known_final_usd", "unpriced_starts", "total_usd")]
+
+    write_task_result(tmp_path, "tree", "completed")
+    usage.record_subscription_session("paid", drive_root=tmp_path, route="codex", task_id="tree", root_task_id="tree", spend_usd=1.25)
+    _requested(tmp_path, "unsent", task="tree", wave=wave, reserve=True)
+    _close(tmp_path, "unsent", task="tree")
+    assert cost("closed") == [1.25, 0, 1.25]
+    _requested(tmp_path, "refusal", task="tree", wave=wave)
+    cost("provisional")
+    _close(tmp_path, "refusal", "refused", task="tree")
+    assert cost("closed") == [1.25, 1, None]
+    monkeypatch.setattr(store_hot_facts, "CLAIM_COST_VERSION", store.SCHEMA_VERSION + 1)  # an older store cannot tell
+    assert cost("closed") == [1.25, None, None]
 
 
 @pytest.mark.parametrize("opening", ["fresh", "upgrade"])
@@ -224,7 +252,10 @@ def test_cold_seat_and_attempt_repair_agree_on_exact_claim_closure(tmp_path, sta
     _close(tmp_path, "seat", status)
     record = {**custody.invocation_record(tmp_path, "seat"), "invocation_id": "seat"}
     row = {"operation_id": "seat-op", "slot_id": "slot", "pending_invocation_id": "seat",
-           "operation_state": "in_flight", "status": "not_dispatched", "usage": {"cost": 0.0}}
+           "operation_state": "in_flight", "status": "not_dispatched", "usage": {"cost": 0.0} if status else {}}
+    if not status:
+        row["usage"]["engine_claim"] = "unknown"
+        row["failure_details"] = {"engine_claim": "unknown", "provider": "fixture"}
     actor, disposition = review_session_custody.pending_claim_observation(
         tmp_path, None, ReviewSlot(slot_id="slot", model="test"), row, "seat-op", record,
         decide=False, usage_ctx=None)
@@ -234,6 +265,8 @@ def test_cold_seat_and_attempt_repair_agree_on_exact_claim_closure(tmp_path, sta
     attempt = SimpleNamespace(task_id="buyer", triad_raw_results=[row], scope_raw_result={})
     [repaired] = custody_closed_seats(tmp_path, attempt, {})
     assert repaired["operation_state"] == operation and repaired["status"] == actor.status
+    assert repaired["cost_usd"] == repaired["usage"]["cost"] == actor.usage["cost"]
+    assert repaired["usage"]["cost_final"] is actor.usage["cost_final"]
     if status:
         assert disposition == review_operation.COLLECTED
         assert actor.usage["cost"] is None and actor.usage["cost_final"] is False
@@ -241,9 +274,158 @@ def test_cold_seat_and_attempt_repair_agree_on_exact_claim_closure(tmp_path, sta
     else:
         assert disposition == review_operation.NEVER_DISPATCHED
         assert "claim_resolution" not in actor.usage
+        assert repaired["failure_details"] == {"engine_claim": "unsent", "provider": "fixture"}
+        assert repaired["usage"]["engine_claim"] == actor.failure_details["engine_claim"] == "unsent"
+        assert row["failure_details"]["engine_claim"] == "unknown"
         result = {"state": "settled", "verdict": {"aggregate": "NOT_DISPATCHED"},
                   "panel": {"assigned": ["slot"]}, "rows": [{**repaired, "seat_id": "slot"}]}
         assert skill_result_usage(tmp_path, "weather", result) == {"rounds": 0, "total_tokens": 0, "total_usd": 0.0}
+
+
+def test_plan_prices_a_confirmed_non_send_only_with_its_zero_receipt():
+    from ouroboros.review_records import ReviewRouteKind
+    from ouroboros.review_session_usage import plan_seat_cash
+    from ouroboros.tools.plan_ask import _actor_row, reply_facts_from_row
+
+    slot = ReviewSlot("seat", "test", route=ReviewRouteKind.AGENT_SESSION)
+
+    def price(facts):
+        return plan_seat_cash(facts, route=slot.route.value, model=slot.model)
+
+    refused = {"status": "refused", "cost_kind": "unknown"}
+    for resolution, amount, kind in [(refused, None, "unknown"), (None, 0.0, "measured")]:
+        actor = review_session_custody.claim_closure_actor(
+            slot, "review_continue_1", {}, "closed", resolution, code="closed")
+        facts = reply_facts_from_row(_actor_row(actor, slot))
+        assert (facts["cost"], facts["cost_kind"]) == (amount, kind)
+        assert price(facts) == {"cost_usd": amount, "cost_kind": kind}
+
+    # An initial refusal recovered from the intention ledger carries the amount without the kind.
+    local = {"operation_state": "not_dispatched"}
+    assert price(local)["cost_usd"] is None
+    assert price({**local, "cost": 0.0, "cost_incomplete": True}) == {"cost_usd": None, "cost_kind": "unknown"}
+    assert price({**local, "cost": 0.0}) == {"cost_usd": 0.0, "cost_kind": "measured"}
+    assert price({"operation_state": "settled", "delegated_run_id": "run", "cost": 0.0})["cost_kind"] == "subscription"
+
+
+@pytest.mark.parametrize("ended", [False, True], ids=["window-ended", "holder-ended"])
+def test_uncarried_continuation_keeps_the_paid_total_without_a_second_charge(tmp_path, ended):
+    from ouroboros import review_continuation as continuation, review_ledger as ledger, review_pause
+    from ouroboros.review_projection import ledger_record_panel
+    from ouroboros.review_state import CommitAttemptRecord, update_state
+
+    first = {"slot_id": "seat", "operation_id": "old", "operation_state": "settled", "status": "error",
+             "route": "agent_session", "cost_usd": .25, "delegated_run_id": "run"}
+    [seat] = ledger.build_rows({"triad_raw": [first], "slot_executions": {
+        "seat": {"effective": {"route": "agent_session:test"}, "cost_kind": "measured", "cost_usd": .25}}})
+    decision = {"operation_id": "next", "supersedes": "old", "invocation_id": "start", "surface": "multi_model_review"}
+    continuation._reopen(seat, decision)
+    record = ledger.write_record(tmp_path, ledger.ReviewLedgerRecord(
+        "wave", task_id="buyer", rows=[seat], panel={"pool": ["seat"]}, state="pending",
+        verdict={"aggregate": "NOT_PERFORMED"}))
+    if ended:
+        attempt = CommitAttemptRecord(STAMP, "candidate", "reviewing", task_id="buyer", attempt=1,
+                                      triad_raw_results=[first])
+        update_state(tmp_path, lambda state: state.record_attempt(attempt))
+        seats = []
+        review_pause._settle_left_record({"record_id": "wave", "task_id": "buyer", "drive_root": tmp_path},
+                                         seats, final=True, attempt=attempt, prior=record)
+        assert seats[0]["cost_usd"] == 0.0
+    else:
+        continuation._settle_unsent(tmp_path, record, {"seat": (decision, continuation.WINDOW_SPENT)})
+    saved = ledger.load_record(tmp_path, "wave")
+    [seat] = saved["rows"]
+    assert seat["operation_state"] == "not_dispatched" and seat["prior_operations"][0]["usd"] == .25
+    assert saved["cost"] == {"usd": .25, "unknown": False}
+    panel = ledger_record_panel(saved)
+    assert panel["actors"][0]["cost"] == {"kind": "usd", "usd": 0.0}
+    assert panel["cost"] == {"usd": .25, "seats": {"usd": 1, "unknown": 0, "subscription": 0}}
+
+
+@pytest.mark.parametrize("sent", [True, False], ids=["remote-refusal", "local-write-timeout"])
+def test_repair_prices_only_a_proven_local_failure_of_a_plain_start(tmp_path, sent):
+    from ouroboros.review_records import ReviewRequest, ReviewRouteKind, reported_review_cost
+    from ouroboros.review_session_usage import START_UNBOUND, claim_exception_usage
+    from ouroboros.tools.review_change_custody import custody_closed_seats
+
+    _billing_trees(tmp_path, "tree")
+    binding = dict(surface="multi_model_review", slot_id="slot", operation_id="seat-op")
+    _requested(tmp_path, "seat", claimed=False, source="review_substrate", **binding)
+    failure = ({"reason": "run_deadline_passed", "start_sent": True} if sent else
+               {"reason": "daemon_unreachable", "unsent_proof": {"transport": "WriteTimeout"}})
+    assert custody.emit(tmp_path, custody.START_FAILED, {
+        **binding, **failure, "task_id": "buyer", "invocation_id": "seat", "definite": True})
+    row = {**binding, "operation_state": "in_flight", "pending_invocation_id": "seat",
+           "cost_usd": None, "usage": {"cost": None, "cost_final": False}}
+    attempt = SimpleNamespace(task_id="buyer", triad_raw_results=[row], scope_raw_result={})
+    [seat] = custody_closed_seats(tmp_path, attempt, {})
+    assert "engine_claim" not in seat["usage"] and "engine_claim" not in seat.get("failure_details", {})
+    assert "claim_resolution" not in seat["custody_closure"]
+    assert seat["cost_usd"] == reported_review_cost(seat["usage"]) == (None if sent else 0.0)
+    assert seat["usage"]["cost_final"] is not sent
+    with pytest.raises(ReviewRouteUnavailable) as cold:
+        review_session_custody.recover_review_start(custody, tmp_path, "seat", "buyer", **binding)
+    assert claim_exception_usage(cold.value) == seat["usage"]
+    assert incomplete_review_cash(seat["usage"]) is sent
+    if sent:
+        assert seat["operation_state"] == "settled" and seat["failure_code"] == failure["reason"]
+        assert seat["cost_kind"] == "unknown"
+    else:
+        assert seat["operation_state"] == "not_dispatched" and seat["cost_kind"] == "measured"
+
+    # After the sender exits, both readers must replace even a provisional zero with the start's own facts.
+    request = ReviewRequest(surface=binding["surface"], task_id="buyer", goal="Review the candidate",
+                            reconciliation_identity={"root_task_id": "tree"})
+    slot = ReviewSlot("slot", "test", route=ReviewRouteKind.AGENT_SESSION)
+    pending = {**row, "usage": {"pending_invocation_id": "seat", "custody_state": START_UNBOUND,
+                                "cost": 0.0 if sent else None, "cost_final": sent}}
+    observed, fact = review_operation._observe_delegated_review(tmp_path, request, slot, pending, "seat-op")
+    bound, lookup = review_session_custody.lookup_recorded_continuation_start(
+        tmp_path, request, slot, pending, "seat", attach_only=True)
+    assert not bound and fact == (review_operation.COLLECTED if sent else review_operation.NEVER_DISPATCHED)
+    for actor in (observed, lookup):
+        assert (actor.status, actor.operation_state, actor.failure_code) == (
+            seat["status"], seat["operation_state"], seat["failure_code"])
+        assert actor.usage == seat["usage"] and not actor.late_result_pending
+        assert "engine_claim" not in actor.failure_details
+
+
+@pytest.mark.parametrize("sealed", [True, False], ids=["sealed_later", "never_read"])
+def test_an_unclaimed_starts_end_says_only_what_it_proves(tmp_path, sealed):
+    """Sealed after its plain create, a start is closed at an unknown price and not called unrun; one whose request the
+    engine never read cost nothing. The seat's cold reader and the attempt's repair agree."""
+    from ouroboros.tools.review_change_custody import custody_closed_seats
+
+    _billing_trees(tmp_path, "tree")
+    _requested(tmp_path, "seat", claimed=False, source="review_substrate", surface="multi_model_review",
+               slot_id="slot", operation_id="seat-op")
+    if sealed:
+        _close(tmp_path, "seat", "refused", claimed=False)
+    else:
+        assert custody.emit(tmp_path, custody.START_FAILED, {"invocation_id": "seat", "task_id": "buyer", "definite": True,
+                                                             "reason": "engine_request_too_large", "status_code": 413})
+    record = {**custody.invocation_record(tmp_path, "seat"), "invocation_id": "seat"}
+    row = {"operation_id": "seat-op", "slot_id": "slot", "pending_invocation_id": "seat",
+           "operation_state": "in_flight", "status": "error", "usage": {"cost": 0.0}}
+    seen = review_session_custody.pending_claim_observation(
+        tmp_path, None, ReviewSlot(slot_id="slot", model="test"), row, "seat-op", record, decide=False, usage_ctx=None)
+    # A rejoin that would send, and one that only looks, are told the same.
+    with pytest.raises(ReviewRouteUnavailable) as told:
+        review_session_custody.recover_review_start(custody, tmp_path, "seat", "buyer", "multi_model_review",
+                                                    slot_id="slot", operation_id="seat-op")
+    assert told.value.engine_claim == ("refused" if sealed else "unsent") and told.value.code != "review_custody_lost"
+    [repaired] = custody_closed_seats(tmp_path, SimpleNamespace(task_id="buyer", triad_raw_results=[row], scope_raw_result={}), {})
+    own = reconstruct_task_cost("buyer", fields=True, drive_root=tmp_path)
+    assert own["cost_final"] is not sealed
+    if not sealed:
+        assert seen is None and (repaired["operation_state"], repaired["status"]) == ("not_dispatched", "not_dispatched")
+        assert repaired["usage"] == row["usage"]  # keep the earlier price without inventing a claim
+        return
+    actor, disposition = seen
+    assert disposition == review_operation.COLLECTED and (actor.operation_state, actor.status) == ("settled", "error")
+    assert repaired["error"] == actor.error and "held no work of this start and refused it" in actor.error and not actor.raw_text
+    assert actor.usage["cost"] is repaired["usage"]["cost"] is None and "definitely_unrun" not in repaired["custody_closure"]
+    assert incomplete_review_cash(actor.usage) and incomplete_review_cash(repaired["usage"])  # no subscription covers it
 
 
 @pytest.mark.parametrize("ending", ["live", "accepted_unretained", "accepted_unavailable"])
@@ -274,8 +456,9 @@ def test_observed_review_start_joins_live_or_reports_unviewable_acceptance(tmp_p
     monkeypatch.setattr(execution_domain, "run_gateway", lambda *a, **k: engine.gateway())
     observed_runs = []
 
-    def observe(_root, request, _slot, _operation, run_id, invocation, *_args, raise_source_busy, stop=None):
-        assert not raise_source_busy
+    def observe(_root, request, _slot, operation, run_id, invocation, *_args, raise_source_busy, pending, stop=None):
+        assert not raise_source_busy and pending.operation_id == operation
+        assert not hasattr(pending, "_producer_payload")
         assert invocation["task_id"] == request.task_id and invocation["run_id"] == run_id
         observed_runs.append(run_id)
 
@@ -401,8 +584,10 @@ def test_a_claim_bound_run_is_read_only_against_its_original_schema(tmp_path, mo
     engine.settle_result = None  # the claim settles to the original accepted job, a running run
     observed, readable, bind, unreadable = [], observability.read_blob_ref, delegate_accepted.recover, [False]
 
-    def attach(_root, _request, _slot, _operation, run_id, invocation, _usage_ctx, _prompt_ref, wait, *, raise_source_busy,
-               stop=None):
+    def attach(_root, _request, _slot, operation, run_id, invocation, _usage_ctx, _prompt_ref, wait, *, raise_source_busy,
+               pending, stop=None):
+        assert pending.operation_id == operation
+        assert not hasattr(pending, "_producer_payload")  # no paid producer's receipt stands beside this claim
         observed.append((run_id, invocation["request"].get("outputSchema"), wait is seat.wait))  # the run is still live
 
     def start_body(root, ref, **kwargs):
@@ -442,7 +627,8 @@ def test_fresh_claim_create_checks_stop_after_its_registered_handoff(tmp_path, m
     monkeypatch.setattr(budget_pause, "dispatch_fenced", lambda *_: False)
     callbacks = []
 
-    def before_create(key, check, *, on_create):
+    def before_create(key, check, *, on_create, before_issue, before_arm):
+        assert callable(before_issue) and callable(before_arm)
         callbacks.append((key, check, on_create))
 
     monkeypatch.setattr(claims, "before_create", before_create)
@@ -458,6 +644,85 @@ def test_fresh_claim_create_checks_stop_after_its_registered_handoff(tmp_path, m
     with pytest.raises(ReviewRouteUnavailable) as exc:
         check()
     assert exc.value.code == "review_claim_author_fenced"
+
+
+@pytest.mark.parametrize("entry", ["own", "own-read-gap", "foreign", "unattributed", "reserved", "late", "lost-handoff-ack"])
+def test_only_the_sender_that_entered_can_return_after_an_unsent_write_failure(tmp_path, monkeypatch, entry):
+    from ouroboros import custody_owed, delegate_invocation as inv, skill_review
+    from ouroboros.review_continuation import PREFIX
+
+    task, key, sender = "api_skill_review", "seat", review_operation.controller_identity()
+    decision = dict(operation_id=PREFIX + "choice", surface="multi_model_review", invocation_id=key)
+    record = dict(task_id=task, review_wave_id="wave", state="pending", rows=[dict(
+        seat_id="slot", operation_id=decision["operation_id"], status="pending", continuations=[decision])])
+    _requested(tmp_path, key, task=task, tree=task, wave="wave", reserve=True, source="review_substrate",
+               surface=decision["surface"], operation_id=decision["operation_id"], slot_id="slot", **{inv.CLAIM_SENDER: sender})
+    monkeypatch.setattr(custody_owed, "_FACTS", {})
+    monkeypatch.setattr(custody_owed, "_wake", None)
+    monkeypatch.setattr(custody_owed, "_wake_sent", False)
+    emit, writes, misses = custody.emit, [], []
+    handoff = {"invocation_id": key, "task_id": task}
+
+    def fail_close(root, kind, facts, **kwargs):
+        writes.append(kind)
+        if kind == custody.START_UNSENT:
+            return False
+        written = emit(root, kind, facts, **kwargs)
+        return written and not (entry == "lost-handoff-ack" and kind == custody.START_HANDOFF)
+
+    def busy(root, token):
+        misses.append(token)
+        raise store.StoreBusy("sender return read busy", reason="contention")
+
+    def send():
+        if entry in {"own", "own-read-gap", "lost-handoff-ack"}:
+            invocation = SimpleNamespace(operation_id=decision["operation_id"], task_id=task)
+            assert review_session_custody.continuation_send_admitted(invocation, None, tmp_path, token=key)
+        elif entry in {"foreign", "unattributed"}:
+            other = {inv.CLAIM_SENDER: {**sender, "session": "other"}} if entry == "foreign" else {}
+            assert custody.emit(tmp_path, custody.START_HANDOFF, {**handoff, **other})
+        assert not custody.invocation_record(tmp_path, key).get(inv.CLAIM_RETURNED)
+        if entry in {"own-read-gap", "late"}:
+            patch.setattr(claims, "_read", busy)
+        raise ReviewRouteUnavailable("local refusal before issue", code="review_subject_unavailable")
+
+    monkeypatch.setattr(custody, "emit", fail_close)
+    with monkeypatch.context() as patch, pytest.raises(ReviewRouteUnavailable) as refused:
+        patch.setattr(review_session_custody, "_check_review_send", lambda *a, **k: None)
+        claims.armed(tmp_path, key, task, send, first=False, required=True)()
+    if entry in {"own-read-gap", "late"}:
+        assert inv.CLAIM_RETURNED not in custody.invocation_record(tmp_path, key)
+        if entry == "late":  # A second sender in the same process entered only after this one's lease ended.
+            assert emit(tmp_path, custody.START_HANDOFF, {**handoff, inv.CLAIM_SENDER: sender})
+        else:
+            assert misses == [key, key] and custody_owed.labels() == [key]
+        assert not skill_review._waiting_for_first_send(tmp_path, record)
+        assert custody_owed.drain() == 0
+    monkeypatch.setattr(custody, "emit", emit)
+    start = custody.invocation_record(tmp_path, key)
+    assert refused.value.engine_claim == "unknown" and start["state"] == "pending" and start[CLAIM] is None
+    assert start["handoff"] == (HANDOFF_UNSENT if entry == "reserved" else inv.HANDOFF_ENTERED)
+    assert refused.value.code == ("review_continuation_handoff_unrecorded" if entry == "lost-handoff-ack"
+                                  else "review_subject_unavailable")
+    if entry not in {"own", "own-read-gap"}:
+        assert inv.CLAIM_RETURNED not in start and custody.ENGINE_CLAIM_RETURNED not in writes
+        assert custody.START_UNSENT not in writes
+        return
+    assert writes == [custody.START_HANDOFF, custody.START_UNSENT, custody.ENGINE_CLAIM_RETURNED]
+    requested, returned = [row for row in custody.custody_rows(tmp_path)
+                           if row["type"] in {custody.START_REQUESTED, custody.ENGINE_CLAIM_RETURNED}]
+    assert returned["request_event_id"] == requested["event_id"] and returned[inv.CLAIM_SENDER] == sender
+    assert start[inv.CLAIM_RETURNED] is True
+    assert skill_review._waiting_for_first_send(tmp_path, record) == skill_review.CONTINUATION_RETRY
+    engine = ClaimEngine(tmp_path, store="store")
+    monkeypatch.setattr(review_operation, "controller_identity", lambda: {**sender, "session": "next"})
+    monkeypatch.setattr(review_operation, "controller_state", lambda _: "alive")
+    with engine.gateway() as gateway:
+        saved = {**start, "invocation_id": key}
+        _, held = claims.settle_saved(tmp_path, gateway, saved, decide=False)
+        assert held["action"] == "invocation_retained"
+        _, read = claims.settle_saved(tmp_path, gateway, saved)
+    assert read["action"] == "invocation_closed" and not engine.claim_requests
 
 
 def test_remote_continuation_only_first_handoff_enters_remote_staging(tmp_path, monkeypatch):
@@ -502,6 +767,35 @@ def test_remote_continuation_only_first_handoff_enters_remote_staging(tmp_path, 
     assert custody.invocation_record(tmp_path, "seat") == entered
     assert sum(row["type"] == custody.START_HANDOFF and row.get("invocation_id") == "seat"
                for row in custody.custody_rows(tmp_path)) == 1
+
+
+@pytest.mark.parametrize("replay, closed", [(True, True), (False, False), (False, True)])
+def test_staging_stop_proves_only_a_first_send_with_a_closed_permission(replay, closed):
+    from ouroboros.gateways.claudexor import ClaudexorUnavailable
+    from ouroboros.review_execution import ReviewRouteUnavailable, _submit_review_wire
+
+    class Gateway:
+        stages_workspace = True
+
+        def start_run(self, request, *, idempotency_key, before_post, author_check, recovering=False):
+            assert recovering is replay
+            try:
+                before_post()
+            except ClaudexorUnavailable as exc:
+                exc.unsent = closed
+                raise
+            pytest.fail("the send was not stopped")
+
+    def stop():
+        raise ReviewRouteUnavailable("stopped", code="review_continuation_author_fenced")
+
+    with pytest.raises(ReviewRouteUnavailable) as denied:
+        _submit_review_wire(Gateway(), None, {}, "seat", replay, None, {}, author_check=stop)
+    if replay or not closed:
+        assert denied.value.code == review_session_custody.REVIEW_START_LOOKUP_ONLY
+        assert not getattr(denied.value, "unsent", False)
+    else:
+        assert denied.value.code == "review_continuation_author_fenced" and denied.value.unsent
 
 
 def test_start_held_wrapper_keeps_claim_and_original_failure_distinct(tmp_path):
@@ -581,3 +875,34 @@ def test_read_only_lookup_and_admitted_claim_settlement_are_different_steps(tmp_
     own = reconstruct_task_cost("buyer", fields=True, drive_root=tmp_path)
     assert own["cost_custody"]["closed_unpriced_invocation_ids"] == ["key"]
     assert not own["cost_final"] and own["accounted_upper_bound_usd"] is None
+
+
+def test_an_empty_route_is_not_a_receipt_of_a_local_refusal():
+    for observed in ({"route": ""}, {"route": "", "source": "requested"}, {"route": "agent_session", "source": "requested"}):
+        assert review_cost_facts(0.0, route="agent_session", observed=observed) == {
+            "cost_kind": "subscription", "cost_usd": 0.0}
+
+
+def test_a_local_zero_and_a_measured_zero_have_different_wave_coverage():
+    from ouroboros.review_records import ReviewActorRecord, ReviewRouteKind
+    from ouroboros.review_session_usage import claim_usage, review_wave_cost, seat_operation_cost
+    from ouroboros.reviewer_slot_config import reviewer_slot_execution_rows
+
+    slot = ReviewSlot("s", "fake-small", route=ReviewRouteKind.AGENT_SESSION)
+    actor = ReviewActorRecord("s", slot.model, "not_dispatched", operation_state="not_dispatched",
+                              usage=claim_usage("unsent", None))
+    row = reviewer_slot_execution_rows("skill", [actor], {"s": slot})["s"]
+    assert (row["effective"], seat_operation_cost(row)) == ({"route": "", "model": ""}, {"kind": "usd", "usd": 0.0})
+    unsent = {**row, "operation_id": "local", "operation_state": actor.operation_state}
+    measured = {"operation_id": "sent", "operation_state": "settled", "cost_kind": "measured", "cost_usd": 0.0}
+    included = {"operation_id": "included", "operation_state": "settled", "cost_kind": "subscription"}
+    unknown = {"operation_id": "debt", "operation_state": "settled", "cost_kind": "unknown"}
+
+    def wave(current, *prior):
+        return review_wave_cost([{**current, "prior_operations": list(prior)}], [seat_operation_cost(current)])
+
+    assert wave(unsent) == {"usd": 0.0, "seats": {"usd": 1, "subscription": 0, "unknown": 0}}
+    assert wave(included, unsent) == wave(included)
+    assert wave(included, measured) == wave(measured)
+    assert wave(unsent, unknown) == wave(unknown) == {"usd": None, "seats": {"usd": 0, "subscription": 0, "unknown": 1}}
+    assert wave(measured, unknown) == {"usd": 0.0, "seats": {"usd": 0, "subscription": 0, "unknown": 1}, "partial": True}

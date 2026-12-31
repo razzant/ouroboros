@@ -27,6 +27,7 @@ import pytest
 from ouroboros import desktop_notifications as dn
 from ouroboros import launcher_background as lb
 from ouroboros import launcher_tray
+from tests._desktop_bridge import native_file_api
 
 REPO = pathlib.Path(__file__).resolve().parents[1]
 
@@ -78,16 +79,17 @@ def test_the_bridge_exposes_the_alert_methods_and_hides_its_background():
     assert pywebview_exposed(api) == ["notify_owner", "open_local_context_report", "panic_stop", "request_attention",
                                      "request_native_notifications", "request_windows_hosting_approval",
                                      "set_interface_size", "set_native_appearance", "shell_info",
-                                     "show_native_notification"]  # no rooms, requests or report on this bridge
+                                     "show_native_notification", "window_preview_ticket"]
+    api._background.window = SimpleNamespace(get_current_url=lambda: f"http://{lb.DESKTOP_HOST}:8765/")
+    assert api.window_preview_ticket("task", 0, 1, "a" * 32) == ""  # no private launcher pipe
     assert api.notify_owner(True, "Task finished", "", False) == {"ok": True, "args": (True, "Task finished", "", False)}
 
 
 def test_launcher_main_api_inherits_the_bridge():
-    source = (REPO / "launcher.py").read_text(encoding="utf-8")
-    main_api = source[source.index("class MainApi("):]
-    assert main_api.startswith("class MainApi(DesktopApi):"), "the frozen launcher must expose the bridge"
-    assert "_background = background" in main_api.split("def ", 1)[0]
-    assert "def request_attention" not in main_api, "one definition: launcher_background.DesktopApi"
+    behind = Recorder()
+    api, _digest = native_file_api(1, background=behind)
+    assert isinstance(api, lb.DesktopApi) and api._background is behind, "the frozen launcher must expose the bridge"
+    assert "request_attention" not in vars(type(api)), "one definition: launcher_background.DesktopApi"
 
 
 def test_shell_info_is_the_apps_own_facts():

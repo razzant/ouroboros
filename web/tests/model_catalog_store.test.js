@@ -4,6 +4,28 @@
 // a lead take, and the settings document's connections read once.
 import assert from 'node:assert/strict';
 import test from 'node:test';
+
+test('a scoped engine read with no accounts withdraws that source only', () => {
+    const store = createModelCatalogStore();
+    const descriptors = { store_id: 'engine', model_sources_complete: true,
+        model_sources: [{ id: 'claude' }, { id: 'codex' }] };
+    const claude = { source: 'claude', accounts: [{ credentialProfileId: 'claude-work' }] };
+    const codex = { source: 'codex', accounts: [{ credentialProfileId: 'codex-work' }] };
+    store.adoptEngine(descriptors);
+    const scoped = (source, account_catalogs) => store.adoptEngine({ source, store_id: 'engine', read: {
+        items: [], ...(account_catalogs && { account_catalogs }),
+    } });
+    scoped('claude', [claude]);
+    assert.deepEqual(store.catalog().current.account_catalogs, [claude]);
+    scoped('claude', []);
+    assert.equal(store.catalog().current.account_catalogs, undefined);
+    assert.equal(store.catalog().account_catalogs, undefined);
+    scoped('claude', [claude]);
+    scoped('codex', [codex]);
+    scoped('claude');
+    assert.deepEqual(store.catalog().current.account_catalogs, [codex]);
+    assert.deepEqual(store.catalog().account_catalogs, [codex]);
+});
 import { describeRoute } from '../modules/chat_model_routes.js';
 import { apiConnectionOf, createModelCatalogStore, dropTransport, revisionIn } from '../modules/model_catalog_store.js';
 
@@ -272,6 +294,27 @@ test('the tiers come with the state body or a settings document; whether a role\
     assert.deepEqual(store.tiers(), { main: 'standard', default: '' });
     store.adoptSettings({ OUROBOROS_MODEL_PROCESSING_PREFERENCES: '{not json' });
     assert.deepEqual(store.tiers(), { main: '', default: '' });
+});
+
+test('a settings document that withholds Main\'s Fast or Ultrafast never puts it back over the server\'s blank; a confirmed one shows', () => {
+    const store = createModelCatalogStore();
+    const document = (tier, meta) => ({ OUROBOROS_MODEL_PROCESSING_PREFERENCES: { main: tier }, ...(meta && { _meta: meta }) });
+    for (const [tier, held, confirmed] of [
+        ['fast', { role_fast_withheld: ['light', 'main'] }, { role_fast_withheld: ['light'] }],
+        ['ultrafast', { role_fast_withheld: [], main_ultrafast_withheld: true }, { role_fast_withheld: [], main_ultrafast_withheld: false }],
+    ]) {
+        store.adoptTiers({ main: '', default: '' });  // `/api/state`: nothing accelerates Main now
+        store.adoptSettings(document(tier, held));
+        assert.deepEqual(store.tiers(), { main: '', default: '' }, `${tier} withheld`);
+        assert.equal(store.tierPriced('main'), false, `${tier} withheld: no price of another tier`);
+        store.adoptSettings(document(tier, confirmed));
+        assert.deepEqual(store.tiers(), { main: tier, default: '' }, `${tier} confirmed`);
+        store.adoptSettings(document(tier));
+        assert.deepEqual(store.tiers(), { main: tier, default: '' }, `${tier}: a server that says nothing of withholding`);
+    }
+    // Each fact is about its own tier only.
+    store.adoptSettings(document('economy', { role_fast_withheld: ['main'], main_ultrafast_withheld: true }));
+    assert.deepEqual(store.tiers(), { main: 'economy', default: '' });
 });
 
 test('the index keeps the catalog\'s own price whatever the tiers; whoever says a row decides whether its context pays it', async () => {

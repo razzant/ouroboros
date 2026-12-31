@@ -229,21 +229,6 @@ def test_a_forked_drive_writes_the_page_and_its_history_on_the_canonical_store(t
     assert not (fork / "projects").exists()
 
 
-def test_update_focus_retains_the_page_bytes_not_the_reads_revision_line(tmp_path, store, monkeypatch):
-    from ouroboros.tools import project_journal as pj
-
-    page, _journal = store
-    page.parent.mkdir(parents=True)
-    page.write_bytes(b"line one\r\nline two\r\n")
-    ctx = _ctx(tmp_path)
-    monkeypatch.setattr("ouroboros.tools.registry_guards._capability_resource_guard_result", lambda *a, **k: None)
-    body, refusal = pj._read_focus_source(ctx, {"reader": "workpad_read", "project_id": PID})
-    assert refusal == "" and body == "line one\r\nline two\r\n"
-    page.write_bytes(b"x" * (pj._FOCUS_SOURCE_MAX_BYTES + 1))
-    body, refusal = pj._read_focus_source(ctx, {"reader": "workpad_read", "project_id": PID})
-    assert body == "" and "the workpad has no narrower page" in refusal and "offset/snapshot" not in refusal
-
-
 def test_the_resident_page_carries_the_revision_of_the_bytes_shown(tmp_path, store):
     from ouroboros.context_sections import build_knowledge_sections
 

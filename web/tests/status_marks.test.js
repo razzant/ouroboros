@@ -128,7 +128,7 @@ function code(source) {
 const css = (source) => source.replace(/\/\*[\s\S]*?\*\//g, (comment) => ' '.repeat(comment.length));
 
 function sources() {
-    const scripts = ['app.js', 'theme.js', ...readdirSync(new URL('modules/', WEB)).filter((name) => name.endsWith('.js'))
+    const scripts = ['app.js', 'theme.js', 'early_looks.js', ...readdirSync(new URL('modules/', WEB)).filter((name) => name.endsWith('.js'))
         .map((name) => `modules/${name}`)];
     const sheets = readdirSync(WEB).filter((name) => name.endsWith('.css'));
     return {

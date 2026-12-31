@@ -254,16 +254,13 @@ def deliver_owner_event(ctx: Any, evt: Dict[str, Any], *, retain_dialogue: bool 
     def _record_main_delivery(mode: str) -> None:
         if is_a2a_chat_id(evt.get("chat_id")):
             return
-        from ouroboros.project_dialogue import ROOM_FIXED_ROW_TYPES
         from ouroboros.projects_registry import project_thread_name
         from ouroboros.tool_access import canonical_data_root
 
         kind = evt.get("type")
         owner_visible_kind = kind in (*_LOCAL_ROW_FRAMES, "send_message", "send_quiz")
-        fixed_room = evt.get("system_type") in ROOM_FIXED_ROW_TYPES or (
-            kind == "send_quiz" and bool(evt.get("presence_contact")))
         try:
-            if fixed_room:
+            if kind == "send_quiz" and evt.get("presence_contact"):
                 chat = evt.get("chat_id")
                 project_name = (None if chat == WEB_UI_CHAT_ID or is_a2a_chat_id(chat)
                                 else project_thread_name(canonical_data_root(ctx), chat))
@@ -294,6 +291,8 @@ def deliver_owner_event(ctx: Any, evt: Dict[str, Any], *, retain_dialogue: bool 
         _record_main_delivery(mode)
         if retain_dialogue:
             _retain_dialogue(ctx, evt, mode, reply_end=reply_end)
+        if (sources and explicit_reply) or (ordinary_answer and mode == "live"):
+            _record_attachment_answer(usage, ctx, sources, live=mode == "live", whole=ordinary_answer and not keyed_pending)
         return mode
 
     def _deferred() -> str:
@@ -305,6 +304,22 @@ def deliver_owner_event(ctx: Any, evt: Dict[str, Any], *, retain_dialogue: bool 
 
     stamp_lineage(ctx, evt)
     reply_end = _live_reply_end(ctx, evt, reply_revision) if retain_dialogue else None
+    usage = getattr(ctx, "_accumulated_usage", None)
+    meta = evt["progress_meta"] if isinstance(evt.get("progress_meta"), dict) else {}
+    explicit_reply = evt.get("system_type") == "relay_reply" and bool(meta.get("answers_owner_rows"))
+    ordinary_answer = (type(reply_end) is int and reply_end > 0 and evt.get("system_type") == "proactive_message"
+                       and not meta.get("about_work_task_id") and presence_caller_binding(ctx) is None)
+    keyed_pending = ordinary_answer and any(relay.get("work_reply") is True
+                                           for relay in (getattr(ctx, "_open_relays", None) or {}).values())
+    sources = set()
+    if explicit_reply and meta.get("attachment_access"):
+        sources.update(meta.get("answers_owner_rows") or ())  # frozen before outbox registration
+    elif ordinary_answer:
+        sources = _answer_sources(ctx, usage, evt, end=reply_end)
+        if access := _attachment_meta(ctx, usage, getattr(ctx, "_execution_trace", None), sources):
+            evt["progress_meta"] = {**meta, **access}
+        else:
+            sources.clear()
     if is_a2a_chat_id(evt.get("chat_id")):
         if evt.get("type") in _LOCAL_ROW_FRAMES:
             from ouroboros.tool_access import canonical_data_root
@@ -348,6 +363,8 @@ def _live_reply_end(ctx: Any, evt: Dict[str, Any], reply_revision: int | None) -
     if (evt.get("type") != "send_message" or evt.get("is_progress") or evt.get("text") in (None, "")
             or not isinstance(getattr(ctx, "messages", None), list) or is_a2a_chat_id(evt.get("chat_id"))):
         return None
+    if evt.get("system_type") == "relay_reply" and (evt.get("progress_meta") or {}).get("answers_owner_rows"):
+        return None  # the keyed answer names its one Reply, never a prefix of unrelated owner input
     meta = getattr(ctx, "task_metadata", {}) or {}
     attribution = row_class({**evt, "direction": "system" if evt.get("role") == "system" else "out",
                              "delegation_role": "subagent" if evt.get("parent_task_id") else meta.get(
@@ -379,6 +396,8 @@ def _answering(ctx: Any, evt: Dict[str, Any], reply_end: int | str | None) -> Di
     from ouroboros.loop_messages import _owner_rows
 
     meta = evt.get("progress_meta") if isinstance(evt.get("progress_meta"), dict) else {}
+    if "answers_owner_rows" in meta:
+        return evt  # the exact Reply's source was frozen before outbox registration
     start = int(getattr(ctx, "_owner_reply_revision", None) or 0)
     rows: list | None = None if reply_end == _AUDIENCE_UNREAD else []
     owed = _owner_rows(ctx)[start:reply_end] if isinstance(reply_end, int) else ()
@@ -390,17 +409,104 @@ def _answering(ctx: Any, evt: Dict[str, Any], reply_end: int | str | None) -> Di
     return {**evt, "progress_meta": {**meta, "answers_owner_rows": rows}}
 
 
+def _attachment_meta(ctx, usage, trace, sources, *, task=None, **answer) -> dict:
+    from ouroboros.attachment_access import answer_meta
+    from ouroboros.dialogue_provenance import presence_caller_binding
+
+    if not sources or presence_caller_binding(ctx) is not None:
+        return {}
+    return answer_meta(task, usage, trace, ctx, source_matches=sources.__contains__, **answer)
+
+
+def work_reply_attachment_meta(ctx, relay: dict) -> dict:
+    """Freeze a keyed answer's one source and its public receipt before creating the outbox debt. A forced wrap-up
+    writes its keyed answers itself, beside a retained final too, so they name what its own request carried."""
+    if relay.get("work_reply") is not True:
+        return {}
+    from ouroboros.attachment_access import KEY
+
+    address = relay["source"]["address"]  # already resolved in the sender, in the Reply's own room
+    usage = getattr(ctx, "_accumulated_usage", None)
+    if isinstance(own := getattr(ctx, "_forced_attachment_access", None), dict):
+        usage = {**(usage or {}), KEY: own}
+    return {"answers_owner_rows": [address], **_attachment_meta(
+        ctx, usage, getattr(ctx, "_execution_trace", None), {address})}
+
+
+def _answer_sources(ctx, usage, evt, *, end=None) -> set[str]:
+    """Unshown file receipts of this room's answer. A keyed Reply has its own delivery instead."""
+    from ouroboros.attachment_access import KEY
+    from ouroboros.chat_chain import format_address
+    from ouroboros.loop_messages import _owner_rows
+
+    state = (usage or {}).get(KEY) or {}
+    if not state.get("files") and not getattr(ctx, "_attachment_files", None):
+        return set()
+    if (evt.get("progress_meta") or {}).get("about_work_task_id"):
+        return set()
+    try:
+        room, project_name = _resolved_room(ctx, evt)
+    except Exception:
+        return set()  # no witness to join a staged file to this audience
+    if not _is_owner_audience(ctx, room, project_name):
+        return set()
+    excluded = set(state.get("reported_sources") or ()) | set(getattr(ctx, "_answered_reply_rows", None) or ())
+    excluded.update(relay["source"]["address"] for relay in (getattr(ctx, "_open_relays", None) or {}).values()
+                    if relay.get("work_reply") is True and (relay.get("source") or {}).get("address"))
+    sources = {"opening"}  # attached to the admitted work itself, and moves with it
+    for row in _owner_rows(ctx)[:end]:
+        if str(row.get("chat_id")) == str(room):
+            try:
+                sources.add(format_address(row))
+            except (KeyError, TypeError, ValueError):
+                pass  # no producer identity to join an attachment to this answer
+    return sources - excluded
+
+
+def stamp_final_attachment_receipt(task, usage, trace, ctx, event) -> None:
+    """The ordinary model final's single receipt, frozen for both its outbox and its result fallback: what the request
+    that wrote these words received, kept by the answer the loop released (``delivery_facts.release_candidate``)."""
+    if event.get("terminal_origin") != "model_final":
+        return
+    from ouroboros.terminal_outbox import attachment_answer_record
+
+    if access := _attachment_meta(ctx, usage, trace, _answer_sources(ctx, usage, event), task=task,
+                                  receipt=getattr(ctx, "_answer_file_receipt", None)):
+        event.setdefault("progress_meta", {}).update(access)
+        usage["_terminal_attachment_access"] = attachment_answer_record(event)
+
+
+def _record_attachment_answer(usage, ctx, sources: set[str], *, live: bool, whole: bool) -> None:
+    """This live answer (or a keyed Reply's already owed answer) owns the shown copy. Only live advances media."""
+    from ouroboros.attachment_access import KEY, answered_occurrences
+    from ouroboros.tools.vision_media import mark_media_answered
+
+    if not isinstance(usage, dict):
+        return
+    occurrences = set()
+    if sources:
+        state = usage.setdefault(KEY, {})
+        files = [*(state.get("files") or {}).values(), *(getattr(ctx, "_attachment_files", None) or {}).values()]
+        matching = [fact for fact in files if (fact.get("source") or fact.get("message")) in sources]
+        matched = {fact.get("source") or fact.get("message") for fact in matching}
+        state["reported_sources"] = sorted(set(state.get("reported_sources") or ()) | matched)
+        occurrences = answered_occurrences(usage, matching)
+    if live and (whole or occurrences):
+        mark_media_answered(usage, occurrences=None if whole else occurrences)
+
+
 def _resolved_room(ctx: Any, evt: Dict[str, Any]) -> tuple[Any, Any]:
     """``(chat, Project name or None)`` the supervisor will pick for a stamped frame; a peer has no Project.
 
     A place room shares the Project id range, so the registry decides, never the number. Unreadable sources raise.
     """
     from ouroboros.contracts.chat_id_policy import is_a2a_chat_id
+    from ouroboros.project_dialogue import ROOM_FIXED_ROW_TYPES
     from ouroboros.projects_registry import project_thread_name
     from ouroboros.tool_access import canonical_data_root
 
     root = canonical_data_root(ctx)
-    chat = _delivery_chat(root, evt)
+    chat = evt.get("chat_id") if evt.get("system_type") in ROOM_FIXED_ROW_TYPES else _delivery_chat(root, evt)
     return chat, (None if is_a2a_chat_id(chat) else project_thread_name(root, chat))
 
 
@@ -410,15 +516,19 @@ def _audience(ctx: Any, evt: Dict[str, Any]) -> bool | None:
     (``dialogue_store.OWNER_ROOMS``: an owner transport chat such as a bridge's), so never the hidden task record,
     a peer chat or a correspondent's place room. A place's local room is not one; a destination that is no room
     number answers False; an unreadable one answers None."""
-    from ouroboros.contracts.chat_id_policy import WEB_UI_CHAT_ID
-    from ouroboros.dialogue_provenance import presence_caller_binding
-    from ouroboros.dialogue_store import OWNER_ROOMS
-
     try:
         chat, name = _resolved_room(ctx, evt)
     except Exception:
         log.debug("delivery room unread for task %s", evt.get("task_id"), exc_info=True)
         return None
+    return _is_owner_audience(ctx, chat, name)
+
+
+def _is_owner_audience(ctx, chat, name) -> bool:
+    from ouroboros.contracts.chat_id_policy import WEB_UI_CHAT_ID
+    from ouroboros.dialogue_provenance import presence_caller_binding
+    from ouroboros.dialogue_store import OWNER_ROOMS
+
     return name is not None or type(chat) is int and (chat == WEB_UI_CHAT_ID or (
         OWNER_ROOMS[0] <= chat <= OWNER_ROOMS[1] and presence_caller_binding(ctx) is None))
 
@@ -506,7 +616,7 @@ def shown_material(name: Any, data: Any = None, *, b64: str = "") -> Dict[str, A
 def show_record(ctx: Any, mode: str, material: Any) -> str:
     """The host's line for a send of produced material: what was accepted or queued for delivery, and which reviews
     on record name those exact bytes (``_reviews_naming``), a negative stated in the scope it was read in: this task's
-    recent records, never a helper's. A fact on the existing receipt, never a gate: nothing waits or is refused, and
+    own records, never a helper's. A fact on the existing receipt, never a gate: nothing waits or is refused, and
     every review mode stays as it is. No line for a frame that carries no material or did not go out, nor when task
     review is Off (no result review runs there to name anything). A card can defer resolving its material until
     those checks pass. Its unresolved media is separate from reviews of the bytes it could resolve."""
@@ -530,23 +640,19 @@ def show_record(ctx: Any, mode: str, material: Any) -> str:
     named = [(path_for_prose(str(item.get("name") or "")), str(item["sha256"]), item.get("size")) for item in items]
     found = _reviews_naming(ctx, {digest: name for name, digest, _size in named})
     shown = "; ".join(f"{name}, sha256 {digest[:12]}, {size} B" for name, digest, size in named)
-    reviews = "unknown" if found is None else "; ".join(found) or "none in this task's recent records"
+    reviews = "unknown" if found is None else "; ".join(found) or "none in this task's own records"
     return (f"Host fact: {'accepted' if mode == 'live' else 'queued'} for delivery: {shown}. "
             f"Reviews on record naming these bytes: {reviews}." + (" Other card media bytes: unknown." if unresolved else ""))
 
 
-# The newest result-review rows of the review ledger's hot index one receipt reads (``recent_records``).
-_REVIEW_ROWS = 50
-
-
 def _reviews_naming(ctx: Any, digests: Dict[str, str]) -> Any:
-    """Records of this task that name any of ``digests`` (sha256 -> name), read only: its result reviews among the
-    ledger's newest ``_REVIEW_ROWS`` hot rows, whose retained subject lists each produced file by sha256
-    (``result_material.answer_text``; a helper's records are its own, and archived rows are not read), and its plan
-    asks, which keep each attachment's sha256. ``None`` (unknown) when this task or any of its records could not be
-    read, and on a miss if the bounded read came back full or had a parse gap."""
-    from ouroboros import review_ledger as ledger
+    """Records of this task that name any of ``digests`` (sha256 -> name), read only: its own result reviews
+    (``review_history.task_rows``; a helper's records are its own), whose retained subject lists each produced file by
+    sha256 (``result_material.answer_text``), and its plan asks, which keep each attachment's sha256. ``None``
+    (unknown) when this task or any of its records could not be read, and on a miss beside a gap in the index."""
     from ouroboros.plan_record import load_plan_record
+    from ouroboros.review_history import task_rows
+    from ouroboros.review_ledger import ledger_root
     from ouroboros.tools.review_result import _retained_subject_text
 
     task_id = str(getattr(ctx, "task_id", "") or "")
@@ -557,13 +663,9 @@ def _reviews_naming(ctx: Any, digests: Dict[str, str]) -> Any:
         return label + (" for " + ", ".join(digests[digest] for digest in hashes) if len(digests) > 1 else "")
 
     found = []
-    gaps: set[str] = set()
     try:
-        rows = ledger.recent_records(ledger.ledger_root(ctx), task_id, limit=_REVIEW_ROWS, hot_only=True,
-                                     surface="result", gap_reasons=gaps)
+        rows, gaps = task_rows(ledger_root(ctx), task_id, surface="result")
         for row in rows:
-            if row.get("task_id") != task_id:
-                continue  # a descendant's record: its subject is retained in that task's own store
             text = _retained_subject_text(ctx, str((row.get("subject") or {}).get("diff_sha") or ""))
             if not text:
                 return None
@@ -580,7 +682,7 @@ def _reviews_naming(ctx: Any, digests: Dict[str, str]) -> Any:
     except Exception:
         log.debug("records naming shown bytes unreadable for task %s", task_id, exc_info=True)
         return None
-    return found if found or (not gaps and len(rows) < _REVIEW_ROWS) else None
+    return found if found or not gaps else None
 
 
 def _named_receipt(ctx: Any, evt: Dict[str, Any], mode: str, noun: str) -> str:

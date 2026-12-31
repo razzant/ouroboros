@@ -511,7 +511,7 @@ def test_a_held_wait_set_of_any_supported_size_carries_one_bounded_flag_and_only
 _FRAME = {"window": 200_000, "reserve": 16_000}  # Astra's R2 frame: the supported wait arrives shortened
 
 
-def _held_children(tmp_path, monkeypatch, count):
+def _held_children(tmp_path, monkeypatch, count, *, drive=None):
     """``count`` held children behind the real readers (the task store stubbed, as in the R1 probe), and a root
     whose results reach its transcript through the loop's own measured delivery (``process_tool_results``).
 
@@ -523,7 +523,7 @@ def _held_children(tmp_path, monkeypatch, count):
     from ouroboros.tools.registry import ToolContext
     from ouroboros.tools.tool_result import _TOOL_RESULT_ATTR
 
-    ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="root-1")
+    ctx = ToolContext(repo_dir=tmp_path, drive_root=drive or tmp_path, task_id="root-1")
     ctx.task_attempt, ctx.root_task_id, ctx.budget_drive_root, ctx.task_metadata = 1, "root-1", tmp_path, {}
     ctx._loop_mailbox_seen_ids = set()
     setattr(ctx, _TOOL_RESULT_ATTR, None)
@@ -549,7 +549,7 @@ def _identities(rows):
     return {tid: row["current_stop"]["identity"] for tid, row in rows.items()}
 
 
-def _waited(ctx, rows, select=None):
+def _waited(ctx, rows, select=None, *, frame=_FRAME):
     """``wait_tasks`` over every child (or ``select``), delivered at the frame: its text, the transcript and the
     call's trace row."""
     from ouroboros.tools import control_task_results as readers
@@ -561,7 +561,7 @@ def _waited(ctx, rows, select=None):
     text = readers._wait_for_tasks(ctx, ids, timeout_sec=0)
     messages, trace = _deliver(ctx, [_row("wait", "wait_tasks", text, args={"task_ids": ids, "timeout_sec": 0},
                                           meta={"tool_result_meta": dict(getattr(ctx, _TOOL_RESULT_ATTR).meta)})],
-                               measured_fit(**_FRAME))
+                               measured_fit(**frame))
     return text, messages, trace["tool_calls"][0]
 
 
@@ -570,7 +570,7 @@ def _key(ref):
     return f"{ref['path']}|{ref['sha256']}"
 
 
-def _read(ctx, args, *, messages=None, fit=None, error=False):
+def _read(ctx, args, *, messages=None, fit=None, error=False, after_open=None):
     """One ``read_file`` call delivered as the loop delivers it; returns the transcript and the call's trace row."""
     from ouroboros.tools.core import _read_file
     from ouroboros.tools.tool_result import _TOOL_RESULT_ATTR
@@ -578,8 +578,11 @@ def _read(ctx, args, *, messages=None, fit=None, error=False):
     from tests.test_tool_result_delivery import _deliver, _row
 
     text = _read_file(ctx, **args)
-    messages, trace = _deliver(ctx, [_row(f"read-{len(messages or ())}", "read_file", text, args=args, is_error=error,
-                                          meta={"tool_result_meta": dict(getattr(ctx, _TOOL_RESULT_ATTR).meta)})],
+    row = _row(f"read-{len(messages or ())}", "read_file", text, args=args, is_error=error,
+               meta={"tool_result_meta": dict(getattr(ctx, _TOOL_RESULT_ATTR).meta)})
+    if after_open is not None:
+        after_open(row)
+    messages, trace = _deliver(ctx, [row],
                                fit or measured_fit(**_FRAME), messages=messages)
     return messages, trace["tool_calls"][0]
 
@@ -652,6 +655,132 @@ def test_only_what_was_delivered_of_that_exact_source_shows_a_shortened_hold(tmp
     assert ctx._held_dependencies_seen == _identities(rows), "the head and tail it was shown, then the middle"
     assert "early_return" not in json.loads(readers._wait_for_tasks(ctx, list(rows), timeout_sec=0)), \
         "the same wait now waits"
+
+
+@pytest.mark.parametrize("owed", [False, True], ids=["tool_result", "owed_result"])
+def test_a_shortened_hold_is_read_on_the_drive_that_kept_it(tmp_path, monkeypatch, owed):
+    """An ordinary wait keeps its cut in execution storage; an owed wait keeps it in canonical storage."""
+    from pathlib import Path
+
+    from ouroboros import budget_pause, loop
+    from ouroboros.artifacts import task_artifact_dir_path
+    from ouroboros.native_task_wait import deliver_owed
+    from ouroboros.tools import control_task_results as readers
+    from tests._tool_result_delivery_shared import measured_fit
+
+    execution = tmp_path / "state" / "headless_tasks" / "root-1" / "data"
+    execution.mkdir(parents=True)
+    ctx, rows = _held_children(tmp_path, monkeypatch, 32, drive=execution)
+    if owed:
+        ctx.owner_wait_callback = lambda *_args: "owner_text"
+        monkeypatch.setattr("ouroboros.task_results.load_task_result", lambda _r, task, **_kw: rows.get(task, {}))
+        stops = {tid: row.pop("current_stop") for tid, row in rows.items()}
+        assert json.loads(readers._wait_for_tasks(ctx, list(rows), sleep_mode="warm"))["reason"] == "sleep_armed"
+        for tid, stop in stops.items():
+            rows[tid]["current_stop"] = stop
+        ctx._model_sleep, ctx._owner_wait_requested = None, ""
+        fit = measured_fit(**_SLEEP_FRAME)
+        monkeypatch.setattr(loop, "_measure_tool_result_batch", lambda _ctx, *a, **_kw: fit(*a))
+        monkeypatch.setattr(budget_pause, "_hold_control_reason", lambda _ctx: "cancelled")
+        limit = SimpleNamespace(tools=SimpleNamespace(_ctx=ctx), messages=[], llm_trace={}, accumulated_usage={},
+                                owner_msg_seen=set(), round_idx=1, tool_schemas=[])
+        assert deliver_owed(limit) and limit.llm_trace["task_wait_deliveries"][0]["partial"]
+    else:
+        _, _, shown = _waited(ctx, rows, frame=_SLEEP_FRAME)
+        assert shown["result_partial"]
+
+    (ref,) = ctx._held_dependency_sources.values()
+    near, far = (tmp_path, execution) if owed else (execution, tmp_path)
+    kept = (task_artifact_dir_path(near, ctx.task_id, create=False) / ref["path"]).resolve()
+    assert kept.is_file() and not (task_artifact_dir_path(far, ctx.task_id, create=False) / ref["path"]).exists()
+    half = ref["size"] // 2
+    for start, end in ((0, half), (half, ref["size"])):
+        assert not _read(ctx, _page(ref, start, end))[1].get("result_partial")
+        assert Path(ctx.last_read_view["target"]).resolve() == kept
+        repeated = json.loads(readers._wait_for_tasks(ctx, list(rows), timeout_sec=0))
+        if not start:
+            assert repeated["early_return"]["reason"] == "dependency_held"
+        else:
+            assert "early_return" not in repeated and ctx._held_dependency_sources == {}
+            assert ctx._held_dependencies_seen == _identities(rows)
+
+
+def _keep_hold_source(ctx, root, owner):
+    from ouroboros.artifacts import store_actor_source_bytes, task_artifact_dir_path
+
+    data = b'{"reason": "dependency_held", "held": [{"task_id": "kid", "identity": "stop-1"}]}'
+    ref = store_actor_source_bytes(root, owner, category="tool_results", source_id="held", data=data, extension="txt")
+    ctx._held_dependency_sources = {_key(ref): {**ref, "order": 1}}
+    return ref, task_artifact_dir_path(root, owner, create=False) / ref["path"], data
+
+
+@pytest.mark.parametrize("case,proven", [("own_layout", True), ("recorded", True), ("retried", True),
+                                         ("unrecorded", False), ("rowless", False), ("one_sided_retry", False)])
+def test_a_hold_source_on_a_former_drive_needs_its_own_placement_proof(tmp_path, monkeypatch, case, proven):
+    from pathlib import Path
+
+    from ouroboros.task_results import write_task_result
+
+    ctx, _ = _held_children(tmp_path, monkeypatch, 0)
+    owner = ctx.task_id
+    former = tmp_path / "task_drives" / "first"
+    write_task_result(tmp_path, ctx.task_id, "running", root_task_id=ctx.task_id, chat_id=0)
+    if case == "own_layout":
+        former = tmp_path / "state" / "headless_tasks" / owner / "data"
+    elif case in {"retried", "one_sided_retry"}:
+        former, owner = tmp_path, "first"
+        write_task_result(tmp_path, owner, "interrupted", root_task_id=owner, chat_id=0,
+                          retry_task_id=ctx.task_id if proven else "another")
+        write_task_result(tmp_path, ctx.task_id, "running", timeout_retry_from=owner, original_task_id=owner)
+    elif case != "unrecorded":
+        write_task_result(tmp_path, ctx.task_id, "running", child_drive_root=str(former))
+    if case in {"recorded", "unrecorded"}:
+        former.mkdir(parents=True)
+        write_task_result(former, owner, "running", root_task_id=ctx.task_id, chat_id=0)
+    ref, kept, _ = _keep_hold_source(ctx, former, owner)
+    page = _page(ref, 0, ref["size"])
+    _read(ctx, page)
+    if proven:
+        assert Path(ctx.last_read_view["target"]).resolve() == kept.resolve()
+    else:
+        assert ctx.last_read_view is None, "the artifact reader cannot resolve this placement"
+        _read(ctx, {**page, "root": "runtime_data", "path": str(kept)})
+        assert Path(ctx.last_read_view["target"]).resolve() == kept.resolve(), "the raw read really opened the file"
+    assert (getattr(ctx, "_held_dependencies_seen", None) or {}) == ({"kid": "stop-1"} if proven else {})
+    assert bool(ctx._held_dependency_sources) is not proven
+
+
+def test_a_copied_changed_lost_or_masked_hold_source_does_not_count(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    from ouroboros.artifacts import task_artifact_dir_path
+
+    execution = tmp_path / "state" / "headless_tasks" / "root-1" / "data"
+    execution.mkdir(parents=True)
+    ctx, _ = _held_children(tmp_path, monkeypatch, 0, drive=execution)
+    ref, kept, data = _keep_hold_source(ctx, tmp_path, ctx.task_id)
+    page = _page(ref, 0, ref["size"])
+    stranger = task_artifact_dir_path(tmp_path, "stranger", create=False) / ref["path"]
+    stranger.parent.mkdir(parents=True)
+    for other in (kept.with_name("copy.txt"), stranger):
+        other.write_bytes(data)
+        _read(ctx, {**page, "root": "runtime_data", "path": str(other)})
+        assert Path(ctx.last_read_view["target"]).resolve() == other.resolve()
+        assert ctx._held_dependency_sources and not getattr(ctx, "_held_dependencies_seen", None)
+
+    changed = data.replace(b"stop-1", b"stop-2")
+    kept.write_bytes(changed)
+    _read(ctx, page)
+    assert ctx.last_read_view is None and ctx._held_dependency_sources
+    for after_open in (lambda row: row.update(result=row["result"].replace("stop-1", "******")),
+                       lambda _row: kept.write_bytes(changed), lambda _row: kept.unlink()):
+        kept.write_bytes(data)
+        _read(ctx, page, after_open=after_open)
+        assert Path(ctx.last_read_view["target"]).resolve() == kept.resolve()
+        assert ctx._held_dependency_sources and not getattr(ctx, "_held_dependencies_seen", None)
+    kept.write_bytes(data)
+    _read(ctx, page)
+    assert ctx._held_dependencies_seen == {"kid": "stop-1"} and ctx._held_dependency_sources == {}
 
 
 def test_a_saved_continuation_keeps_a_shortened_hold_views_source_and_a_new_process_reads_it_again(

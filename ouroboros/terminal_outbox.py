@@ -32,6 +32,15 @@ TERMINAL_MESSAGE_ID = re.compile(r"(?:final|cancel|cascade):(?P<task>[^:]+):(?P<
 FIRST_SEND_UNCONFIRMED = "first_send_unconfirmed"
 
 
+def delivery_id_for(task_id: str, text: str) -> str:
+    """Stable terminal identity: ``final:<tid>:<sha256[:16]>``.
+
+    Callers hash task/status framing and core answer, excluding mutable custody
+    disclosures. Replay can refresh those notes without owing a second answer."""
+    digest = hashlib.sha256(str(text or "").encode("utf-8")).hexdigest()[:16]
+    return f"final:{task_id}:{digest}"
+
+
 class InvalidAnswerSource(ValueError):
     """A ref or its readable bytes disagree with the sender's exact receipt."""
 
@@ -223,11 +232,11 @@ def read_emitted_answer(root: Any, task_id: str, receipt: dict) -> dict:
 
 
 def registered_answer(root: Any, task_id: str, *, attempt: int | None = None, registry: Any = None) -> dict:
-    """Outbox custody, never result prose. Unknown evidence still refuses a second generation. ``registry`` is
-    the wake's one shared read; an owed ID without a readable row for this task also leaves it a reading gap."""
+    """Outbox custody, never result prose. Unknown evidence still refuses a second generation. ``registry`` is the
+    caller's one shared read; where it proves no answer, an owed ID without a readable row is a reading gap."""
     from ouroboros.project_completion_facts import recorded_attempt
     from ouroboros.task_finalization import HOST_AUTHORED_TERMINAL_ORIGINS
-    from supervisor.terminal_delivery import delivery_id_for, terminal_answer_receipts
+    from supervisor.terminal_delivery import terminal_answer_receipts
 
     def decided(source):
         # The registered decided end (``task_finalization.ended_by_event``) counts only for this exact attempt.
@@ -250,9 +259,6 @@ def registered_answer(root: Any, task_id: str, *, attempt: int | None = None, re
 
     receipts = terminal_answer_receipts(root, task_id, **({"registry": registry} if registry is not None else {}))
     if receipts.get("registry") == "unreadable":
-        return witness("", "unreadable")
-    if registry is not None and set(receipts["owed_delivery_ids"]).difference(
-            row["delivery_id"] for row in receipts["owed"]):
         return witness("", "unreadable")
     unverified = [str(did) for did in receipts.get("unverified_delivery_ids", ())]
     unverified_outbox = {}
@@ -297,13 +303,15 @@ def registered_answer(root: Any, task_id: str, *, attempt: int | None = None, re
         if record.get("terminal_origin") == "model_final" and not identity:
             continue  # legacy or malformed sender evidence proves no selected model answer
         return carried(record, "delivered")
+    if registry is not None and set(receipts["owed_delivery_ids"]).difference(
+            row["delivery_id"] for row in receipts["owed"]):
+        return witness("", "unreadable")  # no answer above, and a debt nobody can read
     return unverified_outbox or (witness(unverified[-1]) if unverified else {})
 
 
 def recovered_answer_identity(row: dict, recovery: dict) -> tuple[str, str, str, int] | None:
     """The exact recovered model answer that a sender receipt can prove; a send given up on can still return."""
     from ouroboros.project_completion_facts import recorded_attempt
-    from supervisor.terminal_delivery import delivery_id_for
 
     text, tid = row.get("result"), row.get("task_id")
     if (row.get("status") != "failed" or row.get("reason_code") != "finalization_incomplete"
@@ -321,6 +329,54 @@ def recovered_answer_identity(row: dict, recovery: dict) -> tuple[str, str, str,
             or did != delivery_id_for(tid, text)):
         return None
     return tid, did, hashlib.sha256(text.encode("utf-8")).hexdigest(), attempt
+
+
+def attachment_answer_record(event: dict) -> dict:
+    """The public file receipt bound to the selected answer, for recovery without an outbox row."""
+    return {"delivery_id": event["delivery_id"], "task_attempt": event.get("task_attempt"),
+            "attachment_access": event["progress_meta"]["attachment_access"]}
+
+
+def stored_answer_attachment_meta(row: dict, task_id: str) -> dict:
+    """Project only the current authored answer's exact receipt; retained results can outlive their attempt."""
+    from ouroboros.attachment_access_rows import stored
+    from ouroboros.terminal_time import source_task_attempt
+    from supervisor.terminal_delivery import delivery_id_for
+
+    receipt = row.get("answer_attachment_receipt")
+    if (row.get("terminal_origin") == "model_final" and isinstance(receipt, dict)
+            and receipt.get("task_attempt") == source_task_attempt(row, recovered=True)
+            and isinstance(text := row.get("result"), str) and receipt.get("delivery_id") == delivery_id_for(task_id, text)
+            and (access := stored(receipt.get("attachment_access")))):
+        return {"attachment_access": access}
+    return {}
+
+
+def mirrored_attachment_meta(row: dict, emitted_row: dict | None) -> dict:
+    """The emitted row owns its receipt; absent, the selected result can name the same answer's receipt."""
+    from ouroboros.attachment_access_rows import stored
+
+    if emitted_row is None:
+        return stored_answer_attachment_meta(row, row["task_id"])
+    access = stored(emitted_row.get("attachment_access"))
+    return {"attachment_access": access} if access else {}
+
+
+def delivered_answer_row(root, task_id: str, answer_id: str, *, kept_copy: bool) -> dict | None:
+    """One uniquely saved final by delivery id, never a custody companion or a row across an import gap."""
+    from ouroboros import dialogue_store as ds
+
+    key = f"final:{task_id}:" if kept_copy else answer_id
+    with ds.transaction(root, write=False) as conn:
+        found = conn.execute("SELECT seq, json_extract(body, '$.delivery_id') FROM dialogue INDEXED BY dialogue_task WHERE "
+                             "stream='chat' AND task_id=? AND substr(json_extract(body, '$.delivery_id'), 1, ?)=? "
+                             "AND instr(substr(json_extract(body, '$.delivery_id'), ?), ':')=0 LIMIT 2",
+                             (task_id, len(key), key, len(key) + 1)).fetchall()
+        # Pending imports can still contain another copy; evaluate in the same snapshot as the lookup.
+        missing = "" if len(found) > 1 else ds._unimported(conn, root, "chat", 0, ds._bound(None))
+    ds._raise_unimported(missing)
+    seq = found[0][0] if len(found) == 1 and found[0][1] == answer_id else None
+    return None if seq is None else ds.rows_at(root, "chat", [seq])[seq].row
 
 
 def matches_recovered_receipt(item: dict, identity: tuple[str, str, str, int], row: dict) -> bool:
@@ -535,12 +591,22 @@ def retire_answer_bindings(root: Any, applied: dict[str, dict]) -> None:
 
 
 def _read_registry(drive_root: Any) -> Dict[str, Any]:
-    from ouroboros.utils import read_json_dict
-    path = pathlib.Path(drive_root) / "state" / "terminal_deliveries.json"
-    data = read_json_dict(path) if path.is_file() else {}
-    if data is None:
-        raise ValueError("registry file is malformed or is not an object")
-    return data
+    from ouroboros.utils import read_json_strict
+
+    return read_json_strict(pathlib.Path(drive_root) / "state" / "terminal_deliveries.json") or {}
+
+
+def answered_registry(drive_root: Any) -> Dict[str, Any]:
+    """``_read_registry`` for whoever can ask again: any failure but a damaged file is no answer yet, also a "no such
+    file" of a link whose volume is away (a list never written reads as empty)."""
+    from ouroboros.utils import JsonDamaged
+
+    try:
+        return _read_registry(drive_root)
+    except JsonDamaged:
+        raise
+    except Exception as exc:
+        raise OSError("the terminal delivery registry cannot answer now") from exc
 
 
 def _delivered_rows(current: Dict[str, Any], *, strict: bool = False) -> List[str]:
@@ -666,6 +732,29 @@ def owed_row(event: Dict[str, Any]) -> Dict[str, Any]:
         row["dispatch_attempts"] = 0
     row.pop("type", None)
     return row
+
+
+def stop_as_owed(root: Any, event: Dict[str, Any]) -> Dict[str, Any]:
+    """A Stop receipt built again under its id is sent as first owed: that row's time, room, words, notice and
+    Wrap up row. Its replay then repeats the send it follows and finds that send's chat row, never stores a second one.
+    With nothing owed, or an unreadable registry, the event stays as built: a live send never waits on this read."""
+    if event.get("system_type") != "cancel_receipt":
+        return event
+    from ouroboros.owner_stop_receipt import EVENT_FIELD
+
+    try:
+        registry = _read_registry(root)
+    except (OSError, ValueError):
+        return event
+    did = event.get("delivery_id")
+    owed = _mapping_rows(registry, "pending").get(did) or _mapping_rows(registry, "exhausted").get(did)
+    if not isinstance(owed, dict):
+        return event
+    sent = ("ts", "chat_id", "text", "progress_meta", EVENT_FIELD)  # what the sender reads of a Stop's own build
+    projected = {**event, **{key: owed[key] for key in sent if key in owed}}
+    if "progress_meta" not in owed and projected.get("text") != event.get("text"):
+        projected.pop("progress_meta", None)  # a rebuild can name only the same English, never different owed words
+    return projected
 
 
 def evict_over_cap(pending: Dict[str, Any], exhausted: Dict[str, Any]) -> List[Dict[str, Any]]:

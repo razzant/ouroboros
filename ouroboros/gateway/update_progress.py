@@ -1,4 +1,6 @@
-"""The retained observation of the existing managed-update executor.
+"""Keeps how far the last update came: managed_update_attempt in state/state.json.
+
+The retained observation of the existing managed-update executor.
 
 Presentation state, never update or recovery authority: nothing here decides,
 retries, schedules or recovers an update. Only the synchronous executor that
@@ -42,7 +44,7 @@ _BOOT_OUTCOMES = frozenset({"applied", "not_applied", "rolled_back", "failed"})
 # A later boot's conclusion replaces an earlier boot's, its failure detail included.
 _BOOT_DETAIL = {"error": "", "reason": "", "stash_note": "", "blockers": []}
 _FIELDS = ("operation_id", "generation", "stage", "started_at", "stage_started_at", "active", "result",
-           "error", "restart_required", "outcome", "outcome_at", "concluded_by", "reason", "blockers",
+           "error", "restart_required", "outcome", "outcome_at", "concluded_by", "reason", "blockers", "active_writers",
            "work_stop", "base_sha", "target_sha", "tx_attempt_id", "keep_branch", "stash_note", "generation_facts")
 
 
@@ -347,17 +349,40 @@ def advance(stage: str) -> None:
 
 def link(tx: dict, *, keep_branch: str = "") -> None:
     """Bind this executor's attempt to its transaction BEFORE that transaction is written."""
+    _note(tx_attempt_id=str(tx.get("attempt_id") or ""), **({"keep_branch": str(keep_branch)} if keep_branch else {}))
+
+
+def writer_summary(writers: dict) -> str:
+    """Also identify the turns for readers of the plain refusal, including vcs_rollback. A turn registers the chat
+    it came from. Its card may since have moved to another room, so the text says source."""
+    labels = []
+    for task_id, row in writers.items():
+        kind = {"presence": "Presence", "direct_chat": "Chat"}.get(row["kind"], "Work")
+        if row.get("executor") == "inline_call":
+            kind = "Live call"
+        room = f" from source room {row['chat_id']}" if "chat_id" in row else ""
+        executor = f", {row['executor']}" if "executor" in row else ""
+        labels.append(f"{kind}{room} ({task_id}{executor})")
+    return "Active at timeout: " + ", ".join(labels) + "."
+
+
+def refuse(reason: str, blockers: list[str]) -> None:
+    """Save why this executor's attempt did not land BEFORE its stopped work goes back: that work may be the mind that
+    asked, reading its next context before ``_finish`` completes this same record."""
+    _note(outcome="not_applied", reason=reason, blockers=list(blockers))
+
+
+def _note(**facts) -> None:
+    """Retain facts of this executor's own running attempt before its conclusion."""
     try:
         with _lock:
             if not _current.get("active") or _current.get("owner_thread") != threading.get_ident():
                 return
-            _current["tx_attempt_id"] = str(tx.get("attempt_id") or "")
-            if keep_branch:
-                _current["keep_branch"] = str(keep_branch)
+            _current.update(facts)
             record = {key: value for key, value in _current.items() if key != "owner_thread"}
         _persist(record)
     except Exception:
-        log.debug("Could not bind the update attempt", exc_info=True)
+        log.debug("Could not retain a fact of the update attempt", exc_info=True)
 
 
 def _executor_outcome(body: dict, code: int, error: Exception | None, mutating: bool) -> str:
@@ -394,6 +419,7 @@ def _finish(response, error: Exception | None) -> None:
                 active=False, result=result, error=failure, outcome=outcome,
                 restart_required=bool(body.get("restart_required") or result == "restart_required"),
                 reason=str(body.get("reason") or ""), blockers=[str(item) for item in body.get("blockers") or []],
+                **({"active_writers": body["active_writers"]} if body.get("active_writers") else {}),
                 stash_note=str(body.get("stash_note") or ""),
                 **({"keep_branch": str(body["keep_branch"])} if body.get("keep_branch") else {}),
                 **({"outcome_at": utc_now_iso(), "concluded_by": "executor"} if outcome else {}),

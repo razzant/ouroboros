@@ -45,6 +45,9 @@ function ouroWidgetFrameBridge(config) {
     const post = (message) => port.postMessage({ ...message, nonce });
     let resolveReady = () => {};
     const ready = new Promise((resolve) => { resolveReady = resolve; });
+    // The object the message's card carries for this widget, or null (the Widgets page, a card without one).
+    let resolveInput = () => {};
+    const input = new Promise((resolve) => { resolveInput = resolve; });
     const abortError = () => new DOMException('The operation was aborted.', 'AbortError');
     const onDispose = (fn) => {
         if (typeof fn !== 'function') return;
@@ -112,6 +115,8 @@ function ouroWidgetFrameBridge(config) {
         if (msg.type === 'ouro-widget-ready') {
             // A route page learns its skill's route prefix here; resourceUrl maps absolute route URLs from then on.
             if (route && typeof msg.routeBase === 'string') routeBase = msg.routeBase;
+            // The tag, not the prototype: the value comes from the parent's realm.
+            resolveInput(Object.prototype.toString.call(msg.input) === '[object Object]' ? msg.input : null);
             resolveReady(true);
             return;
         }
@@ -370,6 +375,16 @@ function ouroWidgetFrameBridge(config) {
         event.preventDefault();
         openExternal(target, true).catch((error) => fault('error', error.message, '', 0));
     };
+    // Escape and ⌘[ (Ctrl+[) pressed in this document do not reach the app: one the widget leaves unused, asked after
+    // all its own listeners, is said to the app, which goes one step back as for its own key.
+    window.addEventListener('keydown', (event) => {
+        const bracket = event.key === '[' && (event.metaKey || event.ctrlKey) && !event.altKey && !event.shiftKey;
+        if (event.key === 'Escape' || bracket) window.addEventListener('keydown', (heard) => {
+            if (heard !== event || event.defaultPrevented || event.isComposing || window.document.querySelector('dialog[open]')) return;
+            event.preventDefault();
+            post({ type: 'ouro-widget-back', reason: bracket ? 'shortcut' : 'escape' });
+        }, { once: true });
+    }, true);
     if (!route) {
         window.open = (url) => {
             openExternal(url).catch((error) => fault('error', error.message, '', 0));
@@ -389,7 +404,7 @@ function ouroWidgetFrameBridge(config) {
         return parsed.href;
     };
     window.OuroborosWidget = { fetch: request, onEvent, onTheme, download, openExternal: (url) => openExternal(url),
-        resourceBase, resourceUrl, ready };
+        resourceBase, resourceUrl, input, ready };
     // The proof the parent checks: a module frame's nonce lives only in its srcdoc; a route page's lease lives only
     // in its own URL path, which neither a redirect nor a navigation carries to another document.
     window.parent.postMessage({ type: 'ouro-widget-hello', ...(route ? { lease } : { nonce }) }, '*', [channel.port2]);

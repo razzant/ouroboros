@@ -14,6 +14,7 @@ import {
     sessionModelContexts,
 } from '../modules/route_editor_primitives.js';
 import { rowStatus, sessionRouteVerdict } from '../modules/subagent_status_primitives.js';
+import { overlaid } from './helpers/overlay_page.js';
 import {
     agentName, availableSubagentRowMarkup, availableSubagentsSavePayload, validateAvailableSubagentsSetting,
 } from '../modules/subagents_settings.js';
@@ -1041,6 +1042,8 @@ test('a marked reviewer whose work goes to another engine reviews here: its wind
     const view = contextFacet(reviewer, facetState(answered(), { computers }));
     assert.equal(view.state, 'offered');
     assert.match(view.note, /Reviews here; Build box checks its other runs\.$/);
+    const { asked } = overlaid(() => `<p>${contextFacet(reviewer, facetState(answered(), { computers })).note}</p>`);
+    assert.ok(asked.includes('Reviews here; {computer} checks its other runs.') && asked.length === 2, 'its name is a value; the sentence before it is asked for by itself');
     assert.equal(contextFacet(helper, facetState(answered(), { computers })).state, 'away', 'a helper there says nothing of a reviewer');
     const pinnedThere = { ...reviewer, subagent_id: 'there' };
     assert.equal(contextFacet(pinnedThere, facetState(answered(), { computers: { ...computers, agents: { there: 'vps' } } })).state, 'away',

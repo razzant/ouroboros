@@ -57,18 +57,22 @@ PROJECT_TOMBSTONED = "tombstoned"
 PROJECT_LIFECYCLES = frozenset({PROJECT_ACTIVE, PROJECT_DELETING, PROJECT_TOMBSTONED})
 
 
+class InvalidProjectRegistry(ValueError):
+    """A value read from the registry violates its schema or reservations."""
+
+
 def read_document(source) -> dict:
     def unique_object(pairs):
         result = {}
         for key, value in pairs:
             if key in result:
-                raise ValueError(f"Duplicate registry member: {key}")
+                raise InvalidProjectRegistry(f"Duplicate registry member: {key}")
             result[key] = value
         return result
 
     data = json.load(source, object_pairs_hook=unique_object)
     if not isinstance(data, dict) or not isinstance(data.get("projects"), list):
-        raise ValueError("Project registry must contain a projects array")
+        raise InvalidProjectRegistry("Project registry must contain a projects array")
     return data
 
 
@@ -78,10 +82,10 @@ def read_bytes(raw: bytes) -> dict:
 
 def routing_row(raw: Any, *, identity_only: bool = False) -> dict:
     if not isinstance(raw, dict):
-        raise ValueError("Project registry contains a non-object row")
+        raise InvalidProjectRegistry("Project registry contains a non-object row")
     pid = raw.get("id")
     if not isinstance(pid, str) or not pid or sanitize_project_id(pid) != pid:
-        raise ValueError("Project registry contains an invalid id")
+        raise InvalidProjectRegistry("Project registry contains an invalid id")
     row = {"lifecycle": PROJECT_ACTIVE, "routing_generation": 0,
            "chat_id": project_chat_id(pid), "working_dir": "", **raw}
     if type(row["chat_id"]) is not int or row["chat_id"] <= 0 or not identity_only and (
@@ -90,19 +94,19 @@ def routing_row(raw: Any, *, identity_only: bool = False) -> dict:
             or not isinstance(row["working_dir"], str)
             or any(key in row and (not isinstance(row[key], str) or not row[key])
                    for key in ("routing_incarnation", "created_at"))):
-        raise ValueError(f"Project {pid!r} has malformed routing authority")
+        raise InvalidProjectRegistry(f"Project {pid!r} has malformed routing authority")
     return row
 
 
 def validated_registry(data: dict, *, identity_only: bool = False, preserve_raw: bool = False) -> dict:
     version = data.get("_schema_version", 0)
     if type(version) is not int or not 0 <= version <= SCHEMA_VERSION:
-        raise ValueError("Unknown Project registry schema")
+        raise InvalidProjectRegistry("Unknown Project registry schema")
     rows, seen, chats = [], set(), set()
     for raw in data["projects"]:
         row = routing_row(raw, identity_only=identity_only)
         if row["id"] in seen or row["chat_id"] in chats:
-            raise ValueError("Project registry contains a duplicate id or chat reservation")
+            raise InvalidProjectRegistry("Project registry contains a duplicate id or chat reservation")
         seen.add(row["id"])
         chats.add(row["chat_id"])
         rows.append(raw if preserve_raw else row)

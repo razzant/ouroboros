@@ -18,6 +18,7 @@ from ouroboros.pricing import (
     infer_api_key_type,
     infer_model_category,
 )
+from tests._safety_fixtures import settings_install as settings_install
 
 
 def _forget_prices():
@@ -346,8 +347,12 @@ def test_spend_coverage_follows_the_tier_each_group_is_dispatched_with():
     assert not {"Fallback", "Agents", "Main"} & set(spend_coverage(settings, [row])[0])
     authored = spend_coverage({**settings, "OUROBOROS_MODEL_PROCESSING_PREFERENCES": {"fallback": ["fast"]}}, [row])[0]
     assert "Fallback" in authored and "Main" not in authored  # the compatible proxy submits no tier
+    # Both the fallback and the helper leave the compatible proxy's payment source.
     inherited = spend_coverage(fast_main, [row])[0]
-    assert "Fallback" in inherited and "Agents" in inherited and "Main" not in inherited
+    assert not {"Fallback", "Agents", "Main"} & set(inherited)
+    same = spend_coverage({**fast_main, "OUROBOROS_MODEL": "openai::gpt-x",
+                           "OUROBOROS_MODEL_LIGHT": "openai-compatible::m"}, [row])[0]
+    assert {"Fallback", "Agents", "Main"} <= set(same)
     assert "Agents" in spend_coverage(settings, [{**row, "processing_preference": "fast"}])[0]
     # A helper with no tier of its own started from work running on ``fallback:0`` asks that entry's tier, even where
     # its own resolution is the global Standard (``subagent_runtime.run_processing``); an explicit Standard on the row
@@ -360,12 +365,39 @@ def test_spend_coverage_follows_the_tier_each_group_is_dispatched_with():
     assert "Agents" not in spend_coverage({**settings, "OUROBOROS_PROCESSING_PREFERENCE": "standard"}, [row])[0]
 
 
+@pytest.mark.parametrize("primary,role,chosen,sent", [
+    ("openai::primary", "main", "fast", "fast"),
+    ("openai::primary", "main", "ultrafast", ""),  # confirmed for one destination
+    ("openai@work::primary", "main", "fast", ""),
+    ("openai@work::primary", "consciousness", "fast", ""),
+    ("openai@work::primary", "consciousness", "economy", "economy"),
+])
+def test_spend_coverage_follows_the_primary_tier_on_the_fallback_connection(monkeypatch, primary, role, chosen, sent):
+    from ouroboros.model_slots import send_processing_preference
+    from ouroboros.pricing import spend_coverage
+    from ouroboros.route_choice import live_route_scope
+
+    fallback = "openai::reserve"
+    tiers = {"main": "standard", "light": "standard", "consciousness": "standard"}
+    tiers[role] = chosen
+    settings = {**_NO_SEARCH, "OPENAI_API_KEY": "fixture", "OUROBOROS_MODEL": primary,
+                "OUROBOROS_CONNECTIONS": [{"kind": "openai", "name": "work", "api_key": "fixture-work"}],
+                "OUROBOROS_MODEL_FALLBACKS": fallback, "OUROBOROS_MODEL_PROCESSING_PREFERENCES": tiers,
+                "OUROBOROS_MANUAL_PRICING": dict.fromkeys((primary, fallback), _RATES),
+                "OUROBOROS_SAFETY_MODE": "off", "OUROBOROS_CONSCIOUSNESS_SAFETY_MODE": "off"}
+    # Dropping an authored Fast on another connection must not bring back a retired Fast.
+    monkeypatch.setenv("OUROBOROS_PROCESSING_PREFERENCE", "fast")
+    with live_route_scope(read_only_settings=settings):
+        assert send_processing_preference({"model_role": role}, fallback, False, "fallback:0") == sent
+    assert ("Fallback" in spend_coverage(settings, live=True)[0]) is bool(sent)
+
+
 def test_spend_coverage_names_the_tier_a_safety_walk_asks_on_a_chain_entry(monkeypatch):
     """While a Safety mode asks the Supervisor it walks the fallback chain too (``safety._safety_routes``), its
-    entry send asking the tier ``llm.chat``'s ``model_waitable`` bind resolves — the entry's own, else the default
-    beneath it — so the flat tariff prices no Fast walk and Fallback is named. Both modes off, an explicit
-    Standard on the entry, or the entry the walk has already sent as its own route keep the ordinary answer."""
+    entry send asking the entry's own tier, else the operator's launch default. A stored global Fast has no
+    payment source. Both modes off, an explicit Standard or a route already sent keep the ordinary answer."""
     from ouroboros import search_routes
+    from ouroboros.model_slots import resolve_processing_preference
     from ouroboros.pricing import spend_coverage
 
     monkeypatch.setattr(search_routes, "resolve_web_search_route", lambda **_kw: {"legs": []})
@@ -377,16 +409,68 @@ def test_spend_coverage_names_the_tier_a_safety_walk_asks_on_a_chain_entry(monke
                 "OUROBOROS_SAFETY_MODE": "off", "OUROBOROS_CONSCIOUSNESS_SAFETY_MODE": "off"}
     assert "Fallback" not in spend_coverage(ordinary)[0]  # no Safety mode walks the chain
     asked = {**ordinary, "OUROBOROS_SAFETY_MODE": "light", "OUROBOROS_PROCESSING_PREFERENCE": "fast"}
-    assert "Fallback" in spend_coverage(asked)[0]  # the walk's send on the entry asks the retired Fast
+    assert not resolve_processing_preference("fallback:0", settings=asked, model="openai::gpt-x")
+    assert "Fallback" not in spend_coverage(asked)[0]
+    monkeypatch.setenv("OUROBOROS_PROCESSING_PREFERENCE", "fast")
+    asked.pop("OUROBOROS_PROCESSING_PREFERENCE")
+    assert resolve_processing_preference("fallback:0", settings=asked, model="openai::gpt-x", allow_env_fallback=True) == "fast"
+    assert "Fallback" in spend_coverage(asked, live=True)[0]
     explicit = {**asked, "OUROBOROS_MODEL_PROCESSING_PREFERENCES": {"main": "standard", "consciousness": "standard",
                                                                     "fallback": ["standard"]}}
-    assert "Fallback" not in spend_coverage(explicit)[0]  # the entry's own Standard stays Standard
+    assert "Fallback" not in spend_coverage(explicit, live=True)[0]  # the entry's own Standard stays Standard
     sent = {**asked, "OUROBOROS_MODEL_SAFETY": "openai::gpt-x",
             "OUROBOROS_MODEL_PROCESSING_PREFERENCES": {"main": "standard", "consciousness": "standard",
                                                        "safety": "standard"}}
-    assert "Fallback" not in spend_coverage(sent)[0]  # the walk's first route is never sent again as an entry
-    monkeypatch.setenv("OUROBOROS_PROCESSING_PREFERENCE", "fast")  # an old operator's environment
-    assert "Fallback" in spend_coverage({**ordinary, "OUROBOROS_SAFETY_MODE": "light"}, live=True)[0]
+    assert "Fallback" not in spend_coverage(sent, live=True)[0]  # the walk's first route is never sent again as an entry
+
+
+@pytest.mark.parametrize("main,own,retired,counted", [
+    ("fast", "", "", True),
+    ("standard", "fast", "", False),
+    ("standard", "", "fast", True),  # no payer for a saved retired choice
+    ("fast", "standard", "fast", True),
+])
+def test_spend_coverage_uses_the_second_safety_checks_own_tier(monkeypatch, main, own, retired, counted):
+    from ouroboros.model_slots import resolve_processing_preference
+    from ouroboros.pricing import spend_coverage
+
+    model = "openai::gpt-x"
+    settings = {
+        **_NO_SEARCH, "OPENAI_API_KEY": "fixture", "OUROBOROS_MODEL": model, "OUROBOROS_MANUAL_PRICING": {model: _RATES},
+        "OUROBOROS_MODEL_PROCESSING_PREFERENCES": {"main": main, "consciousness": "standard"},
+        "OUROBOROS_PROCESSING_PREFERENCE": retired, "OUROBOROS_SAFETY_MODE": "light",
+        "OUROBOROS_MODEL_SAFETY_RECHECK": model, "OUROBOROS_MODEL_SAFETY_RECHECK_PROCESSING": own}
+    gaps, _ = spend_coverage(settings)
+    assert ("Safety second check" not in gaps) is counted
+    assert ("Main" in gaps) is (main == "fast")
+    if retired and not own:
+        assert not resolve_processing_preference("safety_recheck", model=model, settings=settings)
+        monkeypatch.setenv("OUROBOROS_PROCESSING_PREFERENCE", settings.pop("OUROBOROS_PROCESSING_PREFERENCE"))
+        assert resolve_processing_preference("safety_recheck", model=model, settings=settings, allow_env_fallback=True) == "fast"
+        assert "Safety second check" in spend_coverage(settings, live=True)[0]
+
+
+@pytest.mark.parametrize("confirmed", [False, True])
+def test_costs_follow_main_chat_and_second_checks_effective_fast(settings_install, confirmed):
+    from ouroboros.model_slots import resolve_processing_preference
+    from ouroboros.pricing import spend_coverage
+    from ouroboros.safety_config import resolve_safety_second_check
+    from tests._task_settings_helpers import save_role_choices
+
+    model = "openai::priced"
+    settings = {**_NO_SEARCH, "OPENAI_API_KEY": "fixture", "OUROBOROS_MODEL": model,
+                "OUROBOROS_MODEL_PROCESSING_PREFERENCES": {"main": "fast", "light": "standard"},
+                "OUROBOROS_SAFETY_MODE": "light", "OUROBOROS_MODEL_SAFETY_RECHECK": model,
+                "OUROBOROS_MODEL_SAFETY_RECHECK_PROCESSING": "fast", "OUROBOROS_MANUAL_PRICING": {model: _RATES}}
+    settings_install.write_text(json.dumps(settings))
+    if confirmed:
+        save_role_choices(dict.fromkeys(("main", "safety_recheck"), (model, False)))
+    assert resolve_processing_preference("main", model=model, options={}) == ("fast" if confirmed else "")
+    assert resolve_safety_second_check(settings)["processing"] == ("fast" if confirmed else "")
+    row = {"subagent_id": "helper", "route": {"kind": "api_model", "target_id": model}}
+    gaps, _ = spend_coverage(settings, [row], live=True)
+    for group in ("Main", "Agents", "Safety second check"):
+        assert (group in gaps) is confirmed, group
 
 
 def test_manual_coverage_uses_the_deployments_own_safety_routes_and_tier(monkeypatch):
@@ -433,10 +517,8 @@ def test_manual_coverage_uses_the_deployments_own_safety_routes_and_tier(monkeyp
 
 
 def test_spend_coverage_keeps_a_switched_off_catalogs_rows_independent_reviewers(monkeypatch):
-    """A structured catalog switched off cannot run its rows as helpers, so no work's tier reaches them: an
-    enabled row without a tier of its own keeps the ordinary tariff's answer even under a Fast Main, while its
-    own Fast — or the retired Fast beneath its sends — still leaves Agents uncounted. A legacy list's rows and
-    an enabled catalog's helpers keep the inheritance."""
+    """Only an enabled helper can take the work's tier, and only on its payment source.
+    A named reviewer's own Fast can still cost extra while delegation is off."""
     from ouroboros import search_routes
     from ouroboros.pricing import spend_coverage
 
@@ -452,9 +534,41 @@ def test_spend_coverage_keeps_a_switched_off_catalogs_rows_independent_reviewers
     own = spend_coverage(settings, {"enabled": False, "items": [{**row, "processing_preference": "fast"}]})[0]
     assert "Agents" in own  # a reviewer with its own Fast still sends it
     retired = spend_coverage({**settings, "OUROBOROS_PROCESSING_PREFERENCE": "fast"}, off)[0]
-    assert "Agents" in retired  # the retired Fast beneath its sends is still its own ask
-    assert "Agents" in spend_coverage(settings, [row])[0]  # a legacy list's row stays a helper
-    assert "Agents" in spend_coverage(settings, {"enabled": True, "items": [row]})[0]  # an enabled catalog's too
+    assert "Agents" not in retired
+    same = {**settings, "OUROBOROS_MODEL": "openai::helper"}
+    assert "Agents" not in spend_coverage(same, off)[0]
+    for enabled in ([row], {"enabled": True, "items": [row]}):
+        assert "Agents" not in spend_coverage(settings, enabled)[0]
+        assert "Agents" in spend_coverage(same, enabled)[0]
+
+
+def test_live_costs_follow_an_agents_confirmed_api_revision(monkeypatch):
+    from ouroboros.pricing import spend_coverage
+    from ouroboros.remote_placement import bind_agent_fast
+    from tests._helper_owner_words_shared import _api_row, _settings
+
+    model, revision = "openai::helper", "a" * 32
+    settings = {**_settings({**_api_row("reader", model), "processing_preference": "fast"}),
+                "OPENAI_API_KEY": "fixture", "OUROBOROS_MANUAL_PRICING": {model: _RATES},
+                "OUROBOROS_MODEL": model, "OUROBOROS_MODEL_PROCESSING_PREFERENCES": {"main": "standard"},
+                "OUROBOROS_WEBSEARCH_BACKEND": "ddgs"}
+    monkeypatch.setattr("ouroboros.route_health.live_connection_revision_key", lambda _: "api:openai#" + revision)
+    assert "Agents" not in spend_coverage(settings, live=True)[0]  # bare Fast from an older writer
+    bind_agent_fast(settings, "reader", {"before": {}, "after": {"openai": revision}}, confirmed_connection="openai")
+    assert "Agents" in spend_coverage(settings, live=True)[0]
+    revision = "b" * 32
+    assert "Agents" not in spend_coverage(settings, live=True)[0]
+
+
+def _confirm_chat_fast(monkeypatch, model):
+    """Use a saved Fast word and its synthetic API revision."""
+    from ouroboros import provider_connections
+
+    name = provider_connections.api_connection_for_model(model, False)
+    revision = f"api:{name}#" + "a" * 32
+    monkeypatch.setattr(provider_connections, "live_connection_account",
+                        lambda route: revision if provider_connections.api_connection_for_model(route, False) == name else "")
+    return "fast@" + json.dumps([model, False, provider_connections.processing_revision(revision)])
 
 
 def test_spend_coverage_reads_the_main_chats_tier_and_only_the_work_that_runs(monkeypatch):
@@ -481,6 +595,8 @@ def test_spend_coverage_reads_the_main_chats_tier_and_only_the_work_that_runs(mo
 
     assert gaps(settings) == {"Vision"}
     fast_chat = {**settings, "OUROBOROS_MAIN_CHAT_PROCESSING": "fast"}
+    assert gaps(fast_chat) == {"Vision"}  # a legacy chip cannot identify the payer
+    fast_chat["OUROBOROS_MAIN_CHAT_PROCESSING"] = _confirm_chat_fast(monkeypatch, "openai::test-model")
     assert gaps(fast_chat) == {"Vision", "Main", "Fallback", "Agents"}
     assert "Agents" not in gaps(fast_chat, [{**row, "processing_preference": "standard"}])
     # The chat's own priced model is Main's work at Fast; a proxy that submits no tier keeps it ordinary, and the
@@ -502,7 +618,7 @@ def test_spend_coverage_reads_the_main_chats_tier_and_only_the_work_that_runs(mo
     ("openai::chat", {}, "fast", {"Main", "Fallback", "Agents"}),  # the chat's own model: lead at the retired Fast
     ("openai::primary", {}, "fast", {"Main", "Fallback", "Agents"}),  # Main's model: still the chat's work, not Main's
     ("openai::chat", {"fallback": ["standard"]}, "fast", {"Main", "Agents"}),  # an entry's own tier answers there
-    ("", {"fallback": ["standard"]}, "fast", {"Agents"}),  # only the independent reviewer takes the legacy tier
+    ("", {"fallback": ["standard"]}, "fast", set()),  # an independent reviewer has no recorded payer
     ("", {"vision": "fast"}, "", set()),  # only Vision is Fast: no work and no helper sends at its tier
     ("openai::chat", {}, "", set()),
 ])
@@ -574,16 +690,20 @@ def test_the_main_label_separates_the_chats_own_model_from_mains_authored_tier(m
 
     assert gaps(settings) == {"Vision"}  # the chat chip at Default: its own model, the lead role's default tier
     assert gaps({**settings, "OUROBOROS_MAIN_CHAT_PROCESSING": "standard"}) == {"Vision"}
-    assert gaps({**settings, "OUROBOROS_MAIN_CHAT_PROCESSING": "fast"}) == {"Vision", "Main"}
+    assert gaps({**settings, "OUROBOROS_MAIN_CHAT_PROCESSING": "fast"}) == {"Vision"}
+    fast = _confirm_chat_fast(monkeypatch, "openai::chat-model")
+    assert gaps({**settings, "OUROBOROS_MAIN_CHAT_PROCESSING": fast}) == {"Vision", "Main"}
     # An empty table leaves the display as it was: the chat's unpriced model never joins Main's catalog-priced route.
     empty = {**settings, "OUROBOROS_MODEL": "openrouter::vendor/model", "OPENROUTER_API_KEY": "fixture-key"}
     empty.pop("OUROBOROS_MANUAL_PRICING")
     assert not gaps(empty)
     priced = {**empty, "OUROBOROS_MANUAL_PRICING": {"openai::chat-model": _RATES},
-              "OUROBOROS_MAIN_CHAT_PROCESSING": "fast"}
+              "OUROBOROS_MAIN_CHAT_PROCESSING": fast}
     assert gaps(priced) == {"Main"}  # the owner's tariff for the chat's model brings its Fast chip under Main
     reported = {**empty, "AIMLAPI_API_KEY": "fixture", "OUROBOROS_MAIN_CHAT_MODEL": "aimlapi::vendor/chat"}
     assert spend_coverage(reported) == ([], [{"name": "Main", "condition": "reported"}])
+    assert spend_coverage({**reported, "OUROBOROS_MAIN_CHAT_RULES": True}) == spend_coverage(reported)
+    assert gaps({**priced, "OUROBOROS_MAIN_CHAT_RULES": True}) == gaps(priced)
 
 
 # What the limits can count of AI/ML API spend: a call counts only when its reply states its own price.
@@ -600,6 +720,47 @@ _NO_SEARCH = {"OUROBOROS_WEBSEARCH_BACKEND": "ddgs"}  # the free backend carries
 
 def _api_helper(target_id, ident="helper"):
     return {"subagent_id": ident, "enabled": True, "route": {"kind": "api_model", "target_id": target_id}}
+
+
+def _routing_price_settings(*, evaluator, lead, tool):
+    return {**_NO_SEARCH, "OUROBOROS_MODEL": "claudexor::codex=fixture", "OPENAI_API_KEY": "fixture",
+            "AIMLAPI_API_KEY": _AIMLAPI_KEY, "OUROBOROS_SAFETY_MODE": "off",
+            "OUROBOROS_CONSCIOUSNESS_SAFETY_MODE": "off", "OUROBOROS_MAIN_CHAT_RULES": True,
+            "OUROBOROS_MODEL_ROUTING": {
+                "policy": {"router": "test-skill:route", "rules": "Choose a lead", "reads": [],
+                           "evaluator": {"model": evaluator, "use_local": False}, "default": "lead",
+                           "options": [{"id": "lead", "name": "Lead", "model": lead, "use_local": False},
+                                       {"id": "local", "name": "Local", "model": "local-fixture", "use_local": True}]},
+                "tool_models": {"test-skill": {"model": tool, "use_local": False, "reads": []}},
+            }}
+
+
+def test_spend_coverage_lists_configured_routing_and_tool_models_without_claiming_use():
+    from ouroboros.pricing import spend_coverage
+
+    settings = _routing_price_settings(evaluator="openai::fixture/evaluator", lead=_SONNET,
+                                       tool="openai::fixture/tool")
+    # The settings snapshot has neither approvals nor an installed plugin. This is price coverage, not readiness.
+    assert spend_coverage(settings) == (["Configured router model", "Configured plugin tool models"],
+                                        [{"name": "Configured lead options", "condition": _REPORTED}])
+    profile = settings["OUROBOROS_MODEL_ROUTING"]
+    assert spend_coverage({**settings, "OUROBOROS_MODEL_ROUTING": {**profile, "policy": None}}) == (
+        ["Configured plugin tool models"], [])
+    assert spend_coverage({**settings, "OUROBOROS_MODEL_ROUTING": {**profile, "tool_models": []}}) == (
+        ["Configured router model"], [{"name": "Configured lead options", "condition": _REPORTED}])
+
+
+def test_spend_coverage_tracks_the_rules_rooms_tier_only_on_its_lead(monkeypatch):
+    from ouroboros.pricing import spend_coverage
+
+    route = "openai::priced-fixture"
+    settings = _routing_price_settings(evaluator=route, lead=route, tool=route)
+    settings["OUROBOROS_MANUAL_PRICING"] = {route: _RATES}
+    assert spend_coverage(settings) == ([], [])
+    assert spend_coverage({**settings, "OUROBOROS_MAIN_CHAT_PROCESSING": "fast"}) == ([], [])
+    fast = _confirm_chat_fast(monkeypatch, route)
+    assert spend_coverage({**settings, "OUROBOROS_MAIN_CHAT_PROCESSING": fast}) == (
+        ["Configured lead options"], [])
 
 
 def test_a_role_on_aimlapi_is_partly_counted_never_hidden_and_never_not_counted():
@@ -2421,7 +2582,8 @@ def test_text_parts_of_a_real_history_are_text_and_media_anywhere_in_it_is_not()
     assert has_nontext_usage({**usage, "thinking_tokens": 3})  # an axis of its own (Realtime, Live)
 
 
-def test_a_role_the_flat_tariff_cannot_price_is_not_counted_on_it():
+def test_a_role_the_flat_tariff_cannot_price_is_not_counted_on_it(monkeypatch):
+    from ouroboros.model_slots import resolve_processing_preference
     from ouroboros.pricing import spend_coverage
 
     settings = {"OUROBOROS_MANUAL_PRICING": {"openai-compatible::m": _RATES, "openai::m": _RATES},
@@ -2431,5 +2593,11 @@ def test_a_role_the_flat_tariff_cannot_price_is_not_counted_on_it():
     fast = {**settings, "OUROBOROS_PROCESSING_PREFERENCE": "fast"}  # a compatible route sends no tier: still text
     assert spend_coverage(fast, {"items": []})[0] == ["Vision"]
     native = {**fast, "OPENAI_API_KEY": "fixture", "OUROBOROS_MODEL": "openai::m", "OUROBOROS_MODEL_VISION": ""}
-    assert "all model roles" in spend_coverage(native, {"items": []})[0]  # OpenAI sends that preference as a tier
-    assert "Main" not in spend_coverage({**native, "OUROBOROS_PROCESSING_PREFERENCE": ""}, {"items": []})[0]
+    assert not resolve_processing_preference("main", settings=native, model="openai::m")
+    # The key also enables OpenAI search on Auto. Its tool charge falls outside the text tariff.
+    assert spend_coverage(native, {"items": []})[0] == ["Vision", "Web search"]
+    assert spend_coverage({**native, **_NO_SEARCH}, {"items": []})[0] == ["Vision"]
+    monkeypatch.setenv("OUROBOROS_PROCESSING_PREFERENCE", native.pop("OUROBOROS_PROCESSING_PREFERENCE"))
+    assert spend_coverage(native, {"items": []})[0] == ["Vision", "Web search"]
+    assert resolve_processing_preference("main", settings=native, model="openai::m", allow_env_fallback=True) == "fast"
+    assert spend_coverage(native, {"items": []}, live=True)[0] == ["all model roles", "Web search"]

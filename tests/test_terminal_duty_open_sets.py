@@ -460,6 +460,80 @@ def test_completed_history_does_not_add_duty_reads(env, monkeypatch, history):
                       'summary_rows': 10, 'dirty_rows': 5}
 
 
+@pytest.mark.parametrize("appears", ["a kept answer", "an operation", "a host refusal", "nothing"])
+def test_a_call_nobody_can_answer_costs_its_task_one_read(env, monkeypatch, appears):
+    """The process died before the engine named the operation. The pass is due every 20 seconds and read the task's whole
+    result, twice, to say again that there is no answer. It says it once; what can answer is still found by the next."""
+    from ouroboros import claudexor_daemon, store
+    from ouroboros.observability import persist_call, update_call_manifest_metadata
+    from ouroboros.terminal_cost_reconciliation import _LAST_UNRESOLVED
+
+    monkeypatch.setitem(_LAST_UNRESOLVED, (str(env.root.resolve()), "attempt"),
+                        {"observed": {}, "published": None, "fault": None, "close": None})
+    _terminal(env)
+    reservation = _attempt(env, provider="claudexor")
+    persist_call(env.root, task_id="child", call_id=f"{reservation.attempt_id}_model_request", keep_raw=True,
+                 call_type="llm_claudexor_request", payload={}, manifest={"invocation_id": reservation.attempt_id})
+    bodies, asked = [], []
+    body = store.Txn.body_text
+    monkeypatch.setattr(store.Txn, "body_text", lambda txn, tid: bodies.append(tid) or body(txn, tid))
+    monkeypatch.setattr(claudexor_daemon, "read_owned_gateway", lambda: SimpleNamespace(
+        get_model_operation=lambda operation_id, **_kw: asked.append(operation_id) or {
+            "id": operation_id, "state": "cancelled", "dispatch": {"state": "unknown"}}, close=lambda: None))
+    reconcile_abandoned_usage(env.root)
+    assert "child" in bodies and _final(env, reservation)["state"] == "dispatched"
+    reconcile_abandoned_usage(env.root)  # the first pass also projected the task's cost
+    bodies.clear()
+    for _pass in range(3):
+        reconcile_abandoned_usage(env.root)
+    assert bodies == [] and asked == []
+    published = [row for line in (env.root / "logs/supervisor.jsonl").read_text(encoding="utf-8").splitlines()
+                 if (row := json.loads(line)).get("type") == "duty_unresolved" and row["subject"] == "attempt"]
+    assert [row["reasons"] for row in published] == [
+        {reservation.attempt_id: "receipt_or_terminal_custody_unavailable"}], "said once, and it stands"
+
+    if appears == "a kept answer":
+        _remote_receipt(env, reservation, "operation")
+    elif appears == "an operation":
+        update_call_manifest_metadata(env.root, task_id="child", call_id=f"{reservation.attempt_id}_model_request",
+                                      metadata={"operation_id": "operation"})
+    elif appears == "a host refusal":
+        monkeypatch.setattr("ouroboros.claudexor_model_recovery.host_refused_create", lambda *_a: True)
+    reconcile_abandoned_usage(env.root)
+    row = _final(env, reservation)
+    assert asked == (["operation"] if appears == "an operation" else [])
+    assert (row["state"], row.get("cost_usd")) == {
+        "a kept answer": ("settled", 0.4), "an operation": ("settled", None),
+        "a host refusal": ("released", None), "nothing": ("dispatched", None)}[appears]
+
+
+def test_a_failed_look_at_one_call_stops_neither_the_others_nor_the_costs(env, monkeypatch):
+    """The short look stands before the part of the pass that keeps one attempt's fault to that attempt."""
+    from ouroboros import claudexor_model_recovery as recovery
+    from ouroboros.terminal_cost_reconciliation import _LAST_UNRESOLVED
+
+    state = {"observed": {}, "published": None, "fault": None, "close": None}
+    monkeypatch.setitem(_LAST_UNRESOLVED, (str(env.root.resolve()), "attempt"), state)
+    _terminal(env)
+    broken, later = _attempt(env, provider="claudexor"), _attempt(env, provider="claudexor")
+    reconcile_abandoned_usage(env.root)
+    assert state["observed"] == dict.fromkeys((broken.attempt_id, later.attempt_id), "receipt_or_terminal_custody_unavailable")
+    read = recovery.read_json_dict
+
+    def denied(path):
+        if broken.attempt_id in str(path):
+            raise PermissionError(13, "denied", str(path))
+        return read(path)
+
+    monkeypatch.setattr(recovery, "read_json_dict", denied)
+    _remote_receipt(env, later, "operation")
+    reconcile_abandoned_usage(env.root)
+    assert (_final(env, later)["state"], _final(env, later)["cost_usd"]) == ("settled", 0.4)
+    assert state["observed"] == {broken.attempt_id: "recovery_failed:PermissionError:EACCES"}
+    with usage_store.read(env.root) as txn:
+        assert "child" not in dict(txn.dirty_owners()), "the task's cost is projected in the same pass"
+
+
 def test_one_inflight_probe_per_attempt(env, monkeypatch):
     import threading
 

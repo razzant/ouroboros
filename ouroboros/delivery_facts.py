@@ -1,7 +1,7 @@
 """One-shot facts at the finish door and the answer they returned (leaf of ``loop_delivery``).
 
 The pre-delivery notice, a red check, children's results and a result review's outcome each return an answer once.
-Like an owner follow-up they leave the next answer fresh: prose after them is delivered as written, without a
+Like an owner follow-up they leave the next answer fresh: prose after them is a whole answer of its own, without a
 selection only ``finish_task`` could make (on the stand Qwen3.5-9B repeated its report instead, and its turn never
 ended). Three rules keep that honest for every model:
 
@@ -24,10 +24,12 @@ import logging
 import re
 from typing import Any, Dict, List
 
+from ouroboros.attachment_access import file_receipt
+
 log = logging.getLogger(__name__)
 
 FACTS_NOTED_CONTROL = "delivery_facts_noted"
-FACTS_NOTED_LINE = "Your next answer is delivered as written, so make it the whole answer."
+FACTS_NOTED_LINE = "Your next answer needs no separate selection: write the whole answer."
 # After a silent selection: the next prose inherits that silence (owed replies aside); told first (review 8).
 FACTS_NOTED_QUIET = (" You chose silence, so it stays unspoken, except that prose may be sent if your human awaits a "
                      "reply; finish_task without silent speaks.")
@@ -105,12 +107,10 @@ def show_replaced_answer(prior: Any, was_noted: bool, current: Any, emit_progres
     _loop()._emit_round_progress(text, {"content": text}, emit_progress, llm_trace)
 
 
-def select_answer(tools: Any, ctx: Any, trace: dict, text: str, request: dict, emit_progress: Any, *,
-                  draft: bool = False) -> Any:
-    """Select the offer before reading its writer or display proof. A refused draft supplies its own writer even
-    beside an equal kept answer. Only a kept answer or whole held response can already have been checked. A new
-    literal is this call's own words. The kept unshown answer and the refused draft can name their own send
-    (``_drafted_by``); other hashes select bytes but name no send, so those words are checked without a paid repair."""
+def select_answer(tools: Any, ctx: Any, trace: dict, text: str, request: dict, emit_progress: Any) -> Any:
+    """Select the offer before reading its writer or display proof. Only a kept answer or whole held response can
+    already have been checked. A new literal is this call's own words. The kept unshown answer can name its own send
+    (``_drafted_by``); other hashes select bytes but name no send, so those words are checked without a paid repair. Each offer keeps its own file receipt."""
     from ouroboros.mermaid_repair import written_by as is_authoring_route
 
     tool_ctx, literal = tools._ctx, "answer" in request
@@ -118,29 +118,30 @@ def select_answer(tools: Any, ctx: Any, trace: dict, text: str, request: dict, e
     was_noted = noted(prior)
     proof, named = getattr(tool_ctx, "_display_checked", None) or {}, request.get("answer_sha256")
     by_hash = not literal and prior is not None and named == prior.content_sha256
-    offered = (getattr(tool_ctx, "_completion_offered", None) or {}) if draft else {}
-    if draft or not literal:
-        author = offered.get("author")
-        if by_hash and not draft:
-            author = _author_record(tool_ctx, prior.content_sha256).get("route")
+    if not literal:
+        author = _author_record(tool_ctx, prior.content_sha256).get("route") if by_hash else None
         request["_drafted_by"] = dict(author) if is_authoring_route(author) else {}
-    again = not draft and not literal and bool(
+    again = not literal and bool(
         offer_checked(tool_ctx, prior) if by_hash  # the resolver takes the kept answer before an equal held response
         else named and named == getattr(tool_ctx, "_completion_held_sha256", "") == proof.get("held"))
     evidence = _loop()._delivery_evidence_state(tools, ctx, trace) if by_hash else None
     if by_hash and prior.finalization_control != evidence_notice_control(*evidence):
         candidate = prior  # selection names the old answer, including its old evidence
+        prior.chosen_again(*evidence)
         candidate.finalization_control = "selected"
         tool_ctx._delivery_control_required = False
     else:  # full bytes, or a repeated selection after the changed evidence was shown
         candidate = _loop()._replace_delivery_candidate(tools, ctx, trace, text, control="selected")
     candidate.quiet = bool(request.get("wake_silent"))
-    if draft or not by_hash:
+    if by_hash:
+        candidate.file_receipt = prior.file_receipt
+    else:
+        candidate.file_receipt = (request.get("_file_receipt") if literal else
+                                  getattr(tool_ctx, "_completion_held_file_receipt", None))
         from ouroboros.loop_completion_schema import written_by
 
-        attempt = offered.get("attempt") if draft else written_by(tool_ctx, request, "answer") if literal else None
-        route = request.get("_drafted_by") if draft else request.get("_answer_route") if literal else None
-        note_author(tool_ctx, candidate.content_sha256, attempt, route=route)
+        note_author(tool_ctx, candidate.content_sha256, written_by(tool_ctx, request, "answer") if literal else None,
+                    route=request.get("_answer_route") if literal else None)
     note_checked(tool_ctx, text, checked=again, kept=True)
     _loop()._publish_delivery_candidate(tools, candidate, trace)
     if emit_progress is not None:
@@ -163,11 +164,11 @@ def forced_selection(tool_ctx: Any, request: dict | None, candidate: Any, *, ret
     ``consume_completion_request``'s does, and its writers are named as ``select_answer`` and ``accepted_completion``
     name a staged one's. The forced call is this attempt's own act (``_staged_by``, though nothing was staged), so a
     literal and a summary it carries are its words unless the ceiling fixed them (``written_by``), even when the
-    kept answer has the same bytes; an offered draft it chose names its offer's writer. Only the kept answer the host
-    returned (``retained``: chosen by its digest, or kept where no request selected) keeps the record its candidate
-    left (``loop_delivery._replace_delivery_candidate``). The latest whole held response chosen by its digest names
-    no writer, as in ``select_answer``, and neither does fresh forced prose without a request, even with the bytes an
-    earlier attempt wrote: equal bytes do not record which send wrote them."""
+    kept answer has the same bytes. Only the kept answer the host returned (``retained``: chosen by its digest, or kept
+    where no request selected) keeps the record its candidate left (``loop_delivery._replace_delivery_candidate``). The
+    latest whole held response chosen by its digest names no writer, as in ``select_answer``, and neither does fresh
+    forced prose without a request, even with the bytes an earlier attempt wrote: equal bytes do not record which send
+    wrote them."""
     from ouroboros.loop_completion_schema import written_by
 
     if not isinstance(request, dict):
@@ -179,21 +180,21 @@ def forced_selection(tool_ctx: Any, request: dict | None, candidate: Any, *, ret
         return
     if type(attempt := getattr(tool_ctx, "authoring_attempt", None)) is int:
         request["_staged_by"] = attempt
-    offered = getattr(tool_ctx, "_completion_offered", None) or {}
-    if request.get("_requires_offered_source") and offered.get("answer") == candidate.full_text:
-        note_author(tool_ctx, candidate.content_sha256, offered.get("attempt"))
-    elif "answer" in request:
+    if "answer" in request:
         note_author(tool_ctx, candidate.content_sha256, written_by(tool_ctx, request, "answer"))
     elif not retained:  # the latest whole held response, chosen by its digest: nothing recorded which send wrote it
+        candidate.file_receipt = getattr(tool_ctx, "_completion_held_file_receipt", None)
         note_author(tool_ctx, candidate.content_sha256, None)
 
 
 def retained_author(tool_ctx: Any, candidate: Any, *, fresh: bool, quiet: bool = False) -> None:
-    """A new candidate's writer: prose this attempt wrote now (``fresh``) is its own; other bytes keep a record that
-    already names exactly them (a forced or stale preserve of the same answer), else none."""
+    """A new candidate's writer: prose this attempt wrote now (``fresh``) is its own, with what this round's request
+    received of the owner's files; other bytes keep a record that already names exactly them (a forced or stale
+    preserve of the same answer), else none."""
     if fresh:
         from ouroboros import mermaid_check, mermaid_repair
 
+        candidate.file_receipt = file_receipt(tool_ctx)
         unshown_diagram = quiet and mermaid_check.names_mermaid(candidate.full_text)
         route = mermaid_repair.authoring_route(tool_ctx) if unshown_diagram else None
         note_author(tool_ctx, candidate.content_sha256, getattr(tool_ctx, "authoring_attempt", None), route=route)
@@ -213,16 +214,36 @@ def author_of(tool_ctx: Any, text: Any, *, answer_sha256: str = "") -> int | Non
     return attempt if type(attempt) is int and attempt >= 0 else None
 
 
+SETTLED = "settled_messages"  # usage key: my human's messages that an accepted finish named (``settled``)
+
+
+def settled(ctx: Any, names: Any) -> List[str]:
+    """Of my human's messages this run holds (``owner_quote_handles``), those a finish names as settled
+    (``finish_task(told=…)``, by the ``#…`` that ends an address or the whole address), each by that code. Anything else
+    in ``names`` closes nothing, and never holds the finish."""
+    from ouroboros.owner_citation import opening_address
+
+    if not (said := {str(name).strip() for name in (names if isinstance(names, (list, tuple)) else ())}):
+        return []
+    held = getattr(ctx, "_held_owner_messages", None)
+    codes = {address: "#" + address.rpartition("#")[2] for address in (*(held if isinstance(held, dict) else ()), *opening_address(ctx))}
+    return sorted({code for address, code in codes.items() if said & {address, code}})
+
+
 def accepted_completion(tool_ctx: Any, usage: Dict[str, Any]) -> None:
     """What an accepted selection, ordinary or forced, leaves on the run's usage: its gist, with the attempt that
     staged or forced that sentence (``wake_summary_own``, proven own only beside the terminal's owner:
     ``task_finalization``; none for a bound one), the work it answers, its fold and the sends that already spoke."""
-    from ouroboros.loop_completion_schema import written_by
+    from ouroboros.loop_completion_schema import fixed_arguments, written_by
 
     selected = getattr(tool_ctx, "_completion_selected", None) or {}
     for key, value in selected.items():
         if (key in {"wake_summary", "about_work_task_id"} and value) or (key == "fold_read" and value is True):
             usage[key] = value
+    usage.pop(SETTLED, None)
+    if selected.get("told") and not fixed_arguments(
+            tool_ctx, str(selected.get("source") or "finish_task"), {"action", "summary", "told"}):
+        usage[SETTLED] = selected["told"]  # the mind's own names, never the ceiling's
     if selected.get("wake_summary"):
         usage.pop("wake_summary_own", None)
         if (by := written_by(tool_ctx, selected, "summary")) is not None:
@@ -230,6 +251,33 @@ def accepted_completion(tool_ctx: Any, usage: Dict[str, Any]) -> None:
     for flag in ("owner_message_sent", "main_message_sent", "main_message_sent_latest"):
         if getattr(tool_ctx, f"_{flag}", False):
             usage[flag] = True
+
+
+def spoke_elsewhere(root: Any, task_id: Any) -> bool:
+    """Whether a run that ends silent here told someone something in another place: a confirmed send or a released reply
+    of its own (``consciousness_view.first_reply_at``), one indexed read at its finish. Unread, it claims nothing."""
+    from ouroboros.consciousness_view import first_reply_at
+
+    try:
+        return first_reply_at(root, str(task_id or "")) is not None
+    except Exception:
+        log.debug("replies of %s elsewhere unread", task_id, exc_info=True)
+        return False
+
+
+def silence_facts(row: Dict[str, Any]) -> Dict[str, bool]:
+    """A settled row's silence as its card, its notices and Main read it (``quiet_finish``) and, beside it, the fact its
+    label alone needs: the work answered someone elsewhere, so the label never says that nobody was told."""
+    from ouroboros.task_finalization import quiet_finish
+
+    return {"quiet_effective": quiet_finish(row),
+            **({"spoke_elsewhere": True} if row.get("spoke_elsewhere") is True else {})}
+
+
+def told_nobody(row: Dict[str, Any]) -> bool:
+    """Whether a settled row's label may say that no one was told (``silence_facts``); page twin: ``toldNobody``."""
+    facts = silence_facts(row)
+    return facts["quiet_effective"] and "spoke_elsewhere" not in facts
 
 
 def own_summary(staged_by: Any, prior: Dict[str, Any]) -> Dict[str, Any]:
@@ -252,7 +300,7 @@ def _digest(text: str) -> str:
 def offer_checked(ctx: Any, answer: Any) -> bool:
     """Whether the kept ``answer`` of this very version showed its words with their diagrams checked (``note_checked``):
     a selection of that offering again, or of the held response that showed them, checks nothing. Another emission of
-    equal words (an offered draft, words kept unspoken, a new literal) proves nothing (``loop._finalize_loop_candidate``)."""
+    equal words (words kept unspoken, a new literal) proves nothing (``loop._finalize_loop_candidate``)."""
     proof = getattr(ctx, "_display_checked", None)
     return (isinstance(proof, dict) and answer is not None
             and [proof.get("revision"), proof.get("sha256")] == [answer.revision, answer.content_sha256])
@@ -279,6 +327,21 @@ def unposted_record(tools: Any) -> bool:
     from ouroboros.place_reply import _focus_turn, records_only_now
 
     return _focus_turn(getattr(tools._ctx, "task_metadata", None)) and records_only_now(tools._ctx)
+
+
+def note_held(ctx: Any, raw: str, *, private: bool, kept: Any = None) -> None:
+    """The latest whole held response a digest can select ("" for a private control body) and what its writer received
+    of the owner's files: the ``kept`` answer's own record when these are its words, else this round's."""
+    ctx._completion_held_sha256 = "" if private else _digest(raw)
+    ctx._completion_held_file_receipt = (None if private else kept.file_receipt
+                                         if getattr(kept, "full_text", None) == raw else file_receipt(ctx))
+
+
+def release_candidate(ctx: Any) -> None:
+    """The kept answer leaves the loop; what its writer received of the owner's files stays for the final that sends it
+    (``owner_delivery.stamp_final_attachment_receipt``)."""
+    ctx._answer_file_receipt = getattr(getattr(ctx, "_delivery_candidate", None), "file_receipt", None)
+    ctx._delivery_candidate, ctx._delivery_control_required = None, False
 
 
 def _rewrite_held(ctx: Any, old: str, new: str) -> None:
@@ -463,7 +526,9 @@ def ask_as_given_with_digest(ctx: Any, *, prev_ask_sha256: str = "") -> tuple[li
         objective = _flat_text(contract.get("objective")) if isinstance(contract, dict) else ""
         expected = _flat_text(contract.get("expected_output")) if isinstance(contract, dict) else ""
         init_row = next((row for row in rows if row.get("source") == "initial_text"), None)
-        has_own_owner_open = any(row.get("source") == "initial_user" and not row.get("carried") for row in rows)
+        # Below stand the words of the message that opened this work, or the whole of what it forwarded.
+        has_own_owner_open = any(row.get("source") == "initial_user" and not row.get("carried") or row.get("source") == "owner_forward"
+                                 and _flat_text(row.get("content")) == objective for row in rows)
         init_txt = _flat_text(init_row.get("content")) if init_row else ""
         place_txt = "\n\n".join(t for row in rows if row.get("source") == "place_confirmed" and (t := _flat_text(row.get("content"))))
         if place_txt:

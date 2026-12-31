@@ -10,6 +10,7 @@ import urllib.parse
 
 import pytest
 
+from tests.settings_section_helpers import extensions_door
 from tests.test_subscription_setup_browser import subscription_ui  # noqa: F401  pytest fixture: the real SPA over a static server
 from tests.test_ui_smoke_playwright import direct_server_with_data as _direct_server_with_data
 
@@ -977,7 +978,8 @@ def test_ui_smoke_widgets_page_has_a_typed_address_and_one_nav_landmark(
                 page.goto(f"{url}/#widgets", wait_until="domcontentloaded", timeout=30_000)
                 page.wait_for_selector("nav#primary-sidebar", timeout=15_000)
                 page.wait_for_selector("#page-widgets.active", timeout=15_000)
-                assert page.locator('[data-nav-page="widgets"].active').count() == 1
+                # A place chooses no row of the sidebar it lies over: its window says its name.
+                assert page.get_by_role("dialog", name="Widgets", exact=True).count() == 1
             finally:
                 browser.close()
     except PlaywrightError as exc:
@@ -1233,7 +1235,7 @@ def test_ui_smoke_beautiful_context_reads_the_selected_attempt(
                 extensions = context.new_page()
                 extensions.set_default_timeout(15_000)
                 extensions.goto(f"{url}/#skills", wait_until="domcontentloaded", timeout=30_000)
-                extensions.locator('#page-skills [data-extensions-open="browse"]').click()
+                extensions_door(extensions, "extensions/browse").click()
                 hub = extensions.get_by_role("dialog", name="How should skills from the Ouroboros hub install?")
                 hub.get_by_role("button", name="Later").click()
                 expect(hub).to_have_count(0)
@@ -1668,7 +1670,8 @@ def test_ui_smoke_beautiful_context_reads_the_selected_attempt(
 
                 # Turned off with the switch on its Installed card, the card leaves the board that stays open ...
                 phase[0] = "disable"
-                extensions.locator('#page-skills [data-extensions-open="installed"]').click()
+                extensions.locator('#page-settings > .app-page-header [data-shell-back]').click()  # Browse lies over Extensions
+                extensions_door(extensions, "extensions/skills").click()
                 switch = extensions.locator(f'.skills-installed-card[data-skill="{skill}"] input.skills-toggle')
                 press = extensions.locator(f'.skills-installed-card[data-skill="{skill}"] label.ui-switch')
                 expect(switch).to_be_checked()

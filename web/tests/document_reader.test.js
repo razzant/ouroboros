@@ -16,6 +16,7 @@ import { stampNodeTimestamp } from '../modules/chat_activity.js';
 import { syncQuestionMaterials } from '../modules/result_files.js';
 import { SHELL_ICONS } from '../modules/page_icons.js';
 import { uploadView } from './helpers/attachment_views.js';
+import { shellStack } from './helpers/shell_stack.js';
 import { sharedClose, wayOut } from './helpers/way_out.js';
 import { FLUENT } from '../modules/fluent_glyphs.js';
 
@@ -457,6 +458,27 @@ test('the reader closes with the message that opened it and with its chat', asyn
     }
 });
 
+test('the reader is one layer over the chat: Back closes it to its card, and no way out leaves a layer', (t) => {
+    const layers = shellStack(t);
+    const fx = readerFixture();
+    t.after(fx.restore);
+    const [a, b] = ['a.txt', 'b.txt'].map((name) => fx.item(name));
+    const open = ({ node, card, file }) => {
+        fx.reader.open(file, { owner: node, returnFocus: card });
+        assert.deepEqual([layers.size(), layers.get(layers.top())?.el === fx.dialog()], [1, true]);
+    };
+    open(a);
+    open(b);  // another file takes its place, and its layer's
+    layers.back('host-back');
+    assert.deepEqual([fx.dialog(), layers.size(), fx.doc.activeElement === b.card], [null, 0, true]);
+    for (const leave of [() => fx.dialog().querySelector('[data-reader-action="close"]').click(),
+        () => fx.dialog().dispatch('keydown', { key: 'Escape' }), () => fx.reader.release(fx.chat), () => fx.reader.destroy()]) {
+        open(a);
+        leave();
+        assert.deepEqual([fx.dialog(), layers.size()], [null, 0]);
+    }
+});
+
 test('a read that outlasts its bound says so, waits for Retry, and close clears its timer', async () => {
     const timers = boundTimers();
     const fx = readerFixture();
@@ -805,6 +827,14 @@ test('an image opens fitted, zooms through scene controls, and returns focus wit
         assert.equal(press({ key: '+' }), true);
         const zoomed = scale();
         assert.notEqual(zoomed, fitted, 'a plain + zooms the picture');
+        // A question over the picture has its own keys: its select's arrows and what is typed in it never move the picture.
+        const question = fx.doc.createElement('div'), choice = fx.doc.createElement('select');
+        question.setAttribute('aria-modal', 'true');
+        question.append(choice);
+        fx.dialog().append(question);
+        assert.deepEqual(['ArrowDown', '+', '0'].map((key) => choice.dispatch('keydown', { key }).defaultPrevented), [false, false, false]);
+        assert.equal(scale(), zoomed);
+        question.remove();
         // Zoomed in, ⌘− and Ctrl− (the window's smaller size) would zoom it out if they were the picture's.
         assert.deepEqual([{ key: '-', metaKey: true }, { key: '-', ctrlKey: true }].map(press), [false, false]);
         assert.equal(scale(), zoomed, 'the window\'s − leaves the picture as it is');
@@ -884,6 +914,8 @@ test('a phone image scene toggles existing chrome without changing the image, wh
         stage.dispatch('click', { detail: 1 });
         assert.deepEqual([head.hidden, dialog.classList.contains('is-scene-chrome-hidden'), images[0].getAttribute('src')],
             [true, true, ARTIFACT_PNG]);
+        // Its heading hidden, the dialog is named by its file: that name is the file's, while the words inside it translate.
+        assert.deepEqual([dialog.getAttribute('aria-label'), dialog.dataset.i18nSkipAttrs], ['chart.png', '']);
         stage.dispatch('pointerdown', { pointerId: 2, pointerType: 'touch', clientX: 20, clientY: 20, isPrimary: true });
         stage.dispatch('pointermove', { pointerId: 2, pointerType: 'touch', clientX: 40, clientY: 20 });
         stage.dispatch('pointerup', { pointerId: 2, pointerType: 'touch', clientX: 40, clientY: 20, isPrimary: true });
@@ -991,7 +1023,7 @@ test('a delivered photo tile previews in the chat; Open stays explicit; the tile
     const outside = [];
     globalThis.window = {
         open: (...args) => outside.push(['window.open', ...args]),
-        pywebview: { api: { open_file_with_default_app: async (url, name) => { outside.push(['bridge', url, name]); return { ok: true }; } } },
+        pywebview: { api: { show_file() {}, open_file_with_default_app: async (url, name) => { outside.push(['bridge', url, name]); return { ok: true, edited: true, path: `/data/${name}` }; } } },
     };
     try {
         const photo = (second, extra = {}) => ({ type: 'photo', role: 'assistant', task_id: 'task-p', mime: 'image/png',
@@ -1016,6 +1048,7 @@ test('a delivered photo tile previews in the chat; Open stays explicit; the tile
         reader.querySelector('[data-reader-action="open"]').click();
         await settle();
         assert.deepEqual(outside, [['bridge', '/api/tasks/task-p/artifacts/chat-media-2.png', 'image.png']], "the reader's Open goes out on purpose");
+        assert.equal(reader.querySelector('.toast-action')?.textContent, 'Show file', 'its notice stands in the reader with the way to the copy');
         fx.media.release(bubbles[1]);
         assert.ok(fx.reader(), 'the emptied bubble that never reached the feed owns nothing');
         fx.media.release(wrapper);

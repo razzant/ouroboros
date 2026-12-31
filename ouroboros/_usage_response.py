@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import Any, Dict, Iterator, List, NamedTuple, Optional, Tuple
 
-from ouroboros.credit_admission_evidence import HOST_USAGE_FIELDS
+from ouroboros.credit_admission_evidence import drop_host_facts
 from ouroboros.manual_pricing import StreamTiers, stream_tier, tier_reports
 from ouroboros.provider_models import aimlapi_reply_meta
 
@@ -104,10 +104,7 @@ def _received_failure_body(response: Any) -> Any:
 
 
 def provider_cost_value(value: Any) -> Optional[float]:
-    """One cost parser for the attempt ledger and the loop. A reported zero is real;
-    booleans (``float(True)`` would bill $1), malformed, non-finite, overflowing and
-    negative amounts stay unknown, never a fabricated charge or an exception.
-    """
+    """The ledger and loop accept finite, nonnegative amounts, including zero. A boolean cannot bill $1."""
     if isinstance(value, bool):
         return None
     try:
@@ -122,11 +119,8 @@ BYOK_COST_BASIS = "byok_gateway_plus_upstream"
 
 
 def consumed_cost_value(usage: Any) -> Any:
-    """Raw usage only: add the provider's share to the gateway charge only for BYOK.
-    Without that share a BYOK bill is unknown. Other OpenRouter replies repeat the charge
-    in the upstream field (recorded wire); normalized usage already carries the sum in
-    ``cost`` (``cost_basis``). Adding either again would double count.
-    """
+    """Raw BYOK needs both the gateway fee and the upstream share. On retail OpenRouter repeats the charge
+    upstream, and normalized BYOK already includes it in ``cost`` (``cost_basis``). Adding either would count twice."""
     charge = usage.get("cost") if isinstance(usage, dict) else None
     if not isinstance(usage, dict) or usage.get("is_byok") is not True or provider_cost_value(charge) is None:
         return charge
@@ -135,12 +129,16 @@ def consumed_cost_value(usage: Any) -> Any:
     return None if upstream is None else provider_cost_value(charge) + upstream
 
 
-def reported_price(usage: Dict[str, Any], *fallbacks: Any) -> Tuple[Optional[float], bool, str]:
-    """``(price, invalid, cost_basis)`` of one reply: the first trustworthy amount among what
-    it consumed, its total and the envelope's fallbacks. ``invalid`` = amounts were
-    reported but none is trustworthy. The ledger and loop lanes share it so they cannot fork."""
+def reported_price(usage: Dict[str, Any], *fallbacks: Any, envelope=None) -> Tuple[Optional[float], bool, str]:
+    """Ledger and loop take the first usable charge, total or envelope amount, then the retail alias if allowed.
+    Return (amount, invalid, basis). Invalid means prices were reported but none was usable."""
     consumed = consumed_cost_value(usage)
     candidates = (consumed, usage.get("total_cost"), usage.get("total_cost_usd"), *fallbacks)
+    if envelope is not None and (alias := usage.get("cost_usd")) is not None and not any(
+            node.get("is_byok") is True for carrier in (envelope, *_metadata_carriers(envelope))
+            for node in (carrier, carrier.get("usage"), usage) if isinstance(node, dict)):
+        if provider_cost_value(alias) != 0 or not any(value is not None for value in candidates):
+            candidates += (alias,)  # Only a total can confirm zero beside an unreadable charge.
     cost = next((number for value in candidates if (number := provider_cost_value(value)) is not None), None)
     byok = usage.get("is_byok") is True and cost is not None and provider_cost_value(consumed) is not None
     return cost, cost is None and any(value is not None for value in candidates), BYOK_COST_BASIS if byok else ""
@@ -154,22 +152,17 @@ class _RefusalPrice(NamedTuple):
     malformed: bool
     partial_wallet: bool
 
-    @property
-    def basis(self) -> str:
-        return BYOK_COST_BASIS if None not in self.byok_parts else ""
-
 
 def _byok_subtotal(parts: tuple[Optional[float], Optional[float]]) -> float:
     return float(sum(Decimal(str(part)) for part in parts if part is not None))
 
 
-def _refusal_price(usage: Any, *fallbacks: Any, byok_known: bool = False, meta: Any = None) -> _RefusalPrice:
+def _refusal_price(usage: Any, *fallbacks: Any, byok_known: bool = False, meta: Any = None, use_alias=True) -> _RefusalPrice:
     """Read agreeing totals and their wallet bounds. The route's meta backs only an absent or malformed total."""
     usage = usage if isinstance(usage, dict) else {}
     charge = usage.get("cost")
-    charge_reported = charge is not None
     details = usage.get("cost_details")
-    upstream = details.get("upstream_inference_cost") if isinstance(details, dict) else usage.get("upstream_inference_cost")
+    upstream = (details if isinstance(details, dict) else usage).get("upstream_inference_cost")
     upstream_cost = provider_cost_value(upstream)
     parts, unlabelled_min, malformed = (None, None), upstream_cost or 0.0, upstream is not None and upstream_cost is None
     labelled = usage.get("is_byok") is True
@@ -179,26 +172,23 @@ def _refusal_price(usage: Any, *fallbacks: Any, byok_known: bool = False, meta: 
         # An unlabelled charge may repeat the gateway fee or the whole bill; it only bounds a reported total.
         parts, unlabelled_min = ((gateway, upstream_cost), 0.0) if labelled else ((None, upstream_cost), gateway or 0.0)
         charge = _byok_subtotal(parts) if None not in parts else None
-    prices = [provider_cost_value(raw) for raw in (
-        charge, usage.get("total_cost"), usage.get("total_cost_usd"), *fallbacks) if raw is not None]
+    prices = {provider_cost_value(raw) for raw in (
+        charge, usage.get("total_cost"), usage.get("total_cost_usd"), *fallbacks) if raw is not None}
+    if meta is not None and not prices - {None}:
+        prices.add(provider_cost_value(meta))
+    if use_alias and not (labelled or byok_known) and usage.get("cost_usd") is not None:
+        prices.add(provider_cost_value(usage["cost_usd"]))
     malformed |= None in prices
-    totals = {amount for amount in prices if amount is not None}
-    total = next(iter(totals)) if len(totals) == 1 else None
-    if not totals and meta is not None:
-        total = provider_cost_value(meta)
-        malformed |= total is None
-    disagreement = len(totals) > 1 or (total is not None and total < max(unlabelled_min, _byok_subtotal(parts)))
+    prices.discard(None)
+    total = next(iter(prices), None)
+    disagreement = len(prices) > 1 or (total is not None and total < max(unlabelled_min, _byok_subtotal(parts)))
     return _RefusalPrice(total if not disagreement else None, parts, unlabelled_min, disagreement, malformed,
-                         (labelled or byok_known) and (charge_reported or upstream is not None))
+                         (labelled or byok_known) and (usage.get("cost") is not None or upstream is not None))
 
 
 def normalize_go_price(usage: Dict[str, Any]) -> Tuple[Optional[float], bool]:
-    """Only ``usage.cost`` is cash (or explicitly a BYOK estimate) on this exact route.
-
-    https://opencode.ai/docs/console/api/inference/#cost: list price, plan allowance
-    and billed-token split are different units, not substitute prices or the
-    OpenAI-compatible prompt's token count.
-    """
+    """Only usage.cost gives Go cash or a BYOK estimate. List price, allowance and billed-token splits
+    have their own units (https://opencode.ai/docs/console/api/inference/#cost)."""
     raw = usage.get("cost")
     cost = provider_cost_value(raw)
     opencode = usage.get("opencode")
@@ -221,7 +211,8 @@ def update_snapshot(target: dict, update: dict) -> None:
             target[key] = copy.deepcopy(value)
 
 
-_PRICE_AMOUNTS = ("cost", "total_cost", "total_cost_usd")
+_STANDARD_AMOUNTS = ("cost", "total_cost", "total_cost_usd")
+_PRICE_AMOUNTS = (*_STANDARD_AMOUNTS, "cost_usd")
 _PRICE_REPORT = (*_PRICE_AMOUNTS, "is_byok", "cost_details", "cost_basis")
 
 
@@ -238,9 +229,16 @@ def merge_usage_reports(previous: Any, latest: Any, *, previous_total: Any = Non
     if reported_price(latest)[0] is not None:
         source = latest
     elif reported_price(previous, previous_total)[0] is None:
-        # Keep the latest unusable amount for diagnosis. A counters-only frame cannot erase it.
+        # Keep the latest unusable amount for diagnosis across counters-only frames.
         if any(latest.get(key) is not None for key in _PRICE_AMOUNTS) or not any(key in previous for key in _PRICE_REPORT):
             source = latest
+        if latest.get("cost_usd") is not None or previous.get("cost_usd") is not None:
+            def priority(raw):  # Preserve actual shares, then wallet labels, ahead of any retail alias.
+                details, labelled = raw.get("cost_details"), raw.get("is_byok") is True
+                share = (details if isinstance(details, dict) else raw).get("upstream_inference_cost") is not None
+                return (share or labelled and raw.get("cost") is not None, labelled,
+                        provider_cost_value(raw.get("cost_usd")) is not None, raw is source)
+            source = max((latest, previous), key=priority)
     counters.update({key: copy.deepcopy(source[key]) for key in _PRICE_REPORT if key in source})
     return counters
 
@@ -622,21 +620,20 @@ class ChatUsageReceipt:
         self.attempt_id = attempt_id
         self.counts: dict | None = None
         self.last_work_report = -1  # Billing-report position of the most recent work evidence.
+        self.outer_byok = False  # Disqualifies a retail alias even on another frame. It supplies no wallet share.
         self.tiers = StreamTiers(provider)  # Chat frame evidence for failed sends and a priced manual pin
 
     def observe_frame(self, frame: Any, report_index: int) -> None:
         """Read error detail before the frame's own usage, and mark later work on the same report axis."""
         if not isinstance(frame, dict):
             return
-        ordered_counters = self.tiers.provider in {"aimlapi", "zai"}
+        self.outer_byok |= frame.get("is_byok") is True
         previous_completion = (self.counts or {}).get("completion_tokens", 0)
         for source in (frame.get("error"), frame):
             if isinstance(source, dict) and isinstance(usage := source.get("usage"), dict):
-                if self.counts is None:
-                    self.counts = {}
-                self.counts.update(provider_token_counts(_reported_token_usage(usage)))
+                self.counts = (self.counts or {}) | provider_token_counts(_reported_token_usage(usage))
         # Ordered settlement reads each stream's high-water counters instead of this public snapshot.
-        if not ordered_counters and (self.counts or {}).get("completion_tokens", 0) > previous_completion:
+        if self.tiers.provider not in {"aimlapi", "zai"} and (self.counts or {}).get("completion_tokens", 0) > previous_completion:
             self.last_work_report = report_index
 
     def for_attempt(self, attempt_id: str) -> dict | None:
@@ -795,21 +792,16 @@ def usage_from_response(response: Any, *, payload=_UNREAD_PAYLOAD, provider: str
             payload = response.json()
         except Exception:
             payload = None
-    usage: Any = payload.get("usage") if isinstance(payload, dict) else getattr(response, "usage", None)
-    usage = _plain(usage)
+    usage = _plain(payload.get("usage") if isinstance(payload, dict) else getattr(response, "usage", None))
     witnessed_usage = isinstance(usage, dict)
     if not witnessed_usage:
         usage = {}
-    native_cache_read = _reported_token_count(usage, "cache_read_input_tokens")
     cache_read = cache_read_count(usage)
     split = cache_write_split(usage)
     cache_write, invalid_write = cache_write_total(usage, split)
-    native_cache_write = cache_write if usage.get("cache_creation_input_tokens") is not None else None
     input_tokens = _reported_token_count(usage, "input_tokens")
     prompt = _reported_token_count(usage, "prompt_tokens")
-    if usage.get("prompt_tokens") is None and any(  # a malformed prompt count is not rebuilt from other fields
-        value is not None for value in (input_tokens, native_cache_read, native_cache_write)
-    ):
+    if usage.get("prompt_tokens") is None and input_tokens is not None:  # No cache-only or malformed prompt.
         if "input_tokens_details" in usage or (isinstance(payload, dict) and payload.get("object") == "response"):
             prompt = input_tokens  # Responses already includes cache reads and writes.
         elif (isinstance(payload, dict) and payload.get("type") == "message") or any(
@@ -826,14 +818,12 @@ def usage_from_response(response: Any, *, payload=_UNREAD_PAYLOAD, provider: str
     }
     # Tariff validation needs the counts as reported, before normalization reads a malformed one as unknown.
     # Keep only token fields; never accept a provider-supplied witness under this internal key.
-    reported = _reported_token_usage(usage)
     if witnessed_usage:
-        normalized["_reported_token_usage"] = copy.deepcopy(reported)
-    # Candidate facts and validated engine reports come from their host owners, never arbitrary extensions inside a
-    # provider's token-usage block: the reply's own outer label is set below (``reply_upstream``), physical timings
-    # reach the ledger at settlement (``physical_timing_fields``), native session receipts enter through
-    # ``model_operation_usage`` and only ``stream_tier`` observes a send's disagreeing tiers.
-    for host_fact in (*HOST_USAGE_FIELDS, "effort", "effort_resolution", "response_provider", "duration_ms", "ttft_ms", "processing",
+        normalized["_reported_token_usage"] = copy.deepcopy(_reported_token_usage(usage))
+    # Host facts come from reply_upstream, physical_timing_fields at settlement, model_operation_usage for
+    # native sessions and stream_tier for tier disagreements. A usage extension cannot assert these facts.
+    drop_host_facts(normalized)
+    for host_fact in ("effort", "effort_resolution", "response_provider", "duration_ms", "ttft_ms", "processing", "cost_invalid",
                       "service_tier_reports", "provider_reported_cost_only", "cache_write_tokens_invalid", "_failure_price_disputed", "interrupted_batch_end_attempt_id"):
         normalized.pop(host_fact, None)
     if invalid_write:
@@ -842,8 +832,7 @@ def usage_from_response(response: Any, *, payload=_UNREAD_PAYLOAD, provider: str
     if provider != "anthropic":
         normalized.pop("service_tier", None)
     if isinstance(payload, dict):
-        upstream = reply_upstream(payload, provider)
-        if upstream is not None:  # the upstream that served the call; the accounting provider stays the route's
+        if upstream := reply_upstream(payload, provider):  # The accounting provider stays the route's.
             normalized["response_provider"] = upstream
         if has_reported_service_tier(response, payload):
             normalized["service_tier"] = payload["service_tier"]
@@ -851,21 +840,16 @@ def usage_from_response(response: Any, *, payload=_UNREAD_PAYLOAD, provider: str
             stream_tier(normalized, None, stated)
     creation = usage.get("cache_creation")
     if isinstance(creation, dict):
-        ttl_bins = {
-            tier: count
-            for key, tier in _CACHE_TTL_BINS.items()
-            if (count := _reported_token_count(creation, key)) is not None and count > 0
-        }
+        ttl_bins = {tier: count for key, tier in _CACHE_TTL_BINS.items()
+                    if (count := _reported_token_count(creation, key)) is not None and count > 0}
         if ttl_bins:
             normalized["cache_write_tokens_by_ttl"] = ttl_bins
     if opencode_go:
-        cost, final = normalize_go_price(normalized)
-        return normalized, cost, final
+        return normalized, *normalize_go_price(normalized)
     cost, invalid, basis, disputed = response_reported_price(payload, usage, response, provider=provider)
     if disputed:
         normalized["_failure_price_disputed"] = True
-    normalized.pop("cost_invalid", None)  # Derive from provider prices, never trust their marker.
-    if invalid:
+    if invalid:  # Derive from provider prices, never trust their marker.
         normalized["cost_invalid"] = True
     if basis or provider == "aimlapi" or getattr(response, "stream_reply_price", None) is not None:
         normalized.pop("cost_basis", None)
@@ -932,6 +916,9 @@ _ANSWER_CODE_KEYS = ("code", "type", "provider_code", "provider_error_code", "er
 _ANSWER_WALK_LIMIT = 400  # nodes and JSON scans of one answer: a parser bound, never a judgment
 _SSE_FRAME = re.compile(r"(?:^|\n)[ \t]*(?:(?:data|event|id|retry)[ \t]*:|:)[^\n]*")
 _CITATION_MARKER = re.compile(r"previous (?:response|diagnostic)\s*:", re.I)
+_PYDANTIC_LOC = re.compile(
+    r"^\[\{['\"]type['\"]:\s*['\"](?P<kind>extra_forbidden|string_type|value_error)['\"],\s*['\"]loc['\"]:\s*\((?P<loc>[^()]{1,200})\)"
+    r"""(?:,\s*['"]msg['"]:\s*(?P<quote>['"])(?P<msg>(?:\\.|[^\\])*?)(?P=quote))?""")
 
 
 def _wire_envelope(prefix: str) -> bool:
@@ -956,8 +943,7 @@ class AnswerObject:
 
 @dataclass(frozen=True)
 class ProviderAnswer:
-    """What each party in a provider's answer said (``provider_answer``): the current path outermost first, then
-    earlier upstream attempts of the same request (``history``)."""
+    """Provider testimony: current path outermost first, then earlier upstream attempts of this request (``history``)."""
 
     status: Optional[int] = None  # the integer ``error.code`` of a top-level error object: an HTTP 200 body's status
     said: Tuple[Tuple[str, str, bool], ...] = ()  # (speaker, sentence, history)
@@ -965,18 +951,18 @@ class ProviderAnswer:
 
     objects: Tuple[AnswerObject, ...] = field(default=(), repr=False, compare=False)  # structural fields, read once with the sentences
     walk_complete: bool = field(default=True, repr=False, compare=False)  # the bounded walk did not exhaust its budget
+    validator_echo: bool = field(default=False, repr=False, compare=False)
 
     def own_codes(self) -> List[str]:
         return [code for _speaker, code, history in self.codes if not history]
 
     def innermost(self) -> Tuple[str, str]:
-        """``(speaker, sentence)`` of the deepest party on the current path: an upstream's words, not its wrapper's."""
+        """Deepest current speaker and its first sentence, ahead of its wrapper."""
         own = [(speaker, text) for speaker, text, history in self.said if not history]
         return next((row for row in own if row[0] == own[-1][0]), ("", ""))
 
     def recognized_subtree(self, speaker: str, sentence: str, code: str) -> List[int]:
-        """Indices of the quoted current object (the one ``speaker`` said ``sentence`` in, else the one carrying
-        ``code``) and its subtree, excluding sibling diagnostics and earlier attempts."""
+        """Current object speaking the sentence (else carrying the code) and its descendants, excluding siblings/history."""
         root = next((i for i, obj in enumerate(self.objects) if not obj.history and obj.speaker == speaker
                      and (sentence in obj.sentences if sentence else code in obj.codes)), None)
         if root is None:
@@ -1004,10 +990,8 @@ class ProviderAnswer:
         return path in ([], [""], ["error", ""], ["raw", "metadata"], ["error", "raw", "metadata"])
 
     def facts(self, quoted: Tuple[str, str] = ("", ""), **recognition: Any) -> Dict[str, Any]:
-        """This answer for the owner line and the mind that continues, sanitized: the quoted ``speaker`` and
-        ``sentence`` (the one that carried a recognition, else the innermost party's own; uncut, the arithmetic
-        reads it), every sentence as ``[speaker, sentence, history]`` (``said``), the current path's typed values
-        as ``[speaker, value]`` (``codes``) and what recognised it (``recognition``); only what it has."""
+        """Sanitized owner/mind facts: recognized or innermost speaker and uncut sentence (for arithmetic),
+        ``said`` triples including history, current ``codes`` pairs, and recognition; omit empty facts."""
         from ouroboros.utils import sanitize_tool_result_for_log
 
         def clean(text: str) -> str:
@@ -1020,23 +1004,26 @@ class ProviderAnswer:
         return {key: value for key, value in facts.items() if value}
 
 
-def provider_answer(source: Any, *, exclude_attempt_history: bool = False) -> ProviderAnswer:
-    """Read one provider answer structurally; no gateway is named and no phrase matched.
-
-    ``source`` is an exception (its received body, then its explicit causes') or a body. Every error object at
-    any depth is read. A sentence is any string with a space, under any key (a ``message`` also as one word); JSON
-    inside a string is opened (the string itself, SSE ``data:`` lines, an object with words around it, whose words
-    stay a sentence); an explicit citation tail after ``previous response:`` / ``previous diagnostic:`` (#3858) is
-    not part of this answer. Codes are ``code``/``type`` and a gateway's typed metadata fields, never ``param``.
-    ``provider_name`` names who speaks below it. A list holds earlier attempts (history) only where its own
-    document also states a sentence outside lists; otherwise the list is the answer. An engine-typed problem
-    (``problem``) keeps its typed attributes only (``typed_values``): its message is the engine's, its body private.
-    Effort repair excludes explicit attempt histories even when the current refusal has no prose.
+def provider_answer(source: Any, *, exclude_attempt_history: bool = False,
+                    include_request_echoes: bool = False) -> ProviderAnswer:
+    """Read one reply or explicit exception causes by structure, independent of gateway name.
+    Read prose (any nonempty ``message``) and objects from bare, SSE or inline JSON. Skip citation tails (#3858)
+    and validator echoes, but keep their sibling diagnostics. ``provider_name`` names the speaker; typed codes
+    include metadata, not ``param``. Lists are history beside prose; callers can always exclude explicit history.
+    Engine ``problem`` wrappers speak via ``typed_values``; only the conservative work/billing check walks echoes.
     """
-    said: List[Tuple[str, str, bool]] = []
-    codes: List[Tuple[str, str, bool]] = []
-    objects = []
-    left = [_ANSWER_WALK_LIMIT]
+    objects, left, validator_echo = [], [_ANSWER_WALK_LIMIT], False
+
+    def fields(node: dict):
+        nonlocal validator_echo
+        for key, value in node.items():
+            if key == "input" and not include_request_echoes and isinstance(node.get("loc"), list) and isinstance(node.get("msg", node.get("type")), str):
+                validator_echo = True
+                continue
+            if not include_request_echoes and key in ("", "message", "detail", "error") and isinstance(value, str) and (match := _PYDANTIC_LOC.match(value)):
+                validator_echo = True
+                value = match["msg"] or ""
+            yield key, value
 
     def opened(text: str) -> Tuple[List[Tuple[Any, bool]], str]:
         found, kept, index, decoder = [], [], 0, json.JSONDecoder()
@@ -1049,30 +1036,26 @@ def provider_answer(source: Any, *, exclude_attempt_history: bool = False) -> Pr
                 value, end = None, start + 1
             document = isinstance(value, dict) and bool(value)
             segment = text[index:start] if document else text[index:end]
-            if not cited and (marker := _CITATION_MARKER.search(segment)):
-                kept.append(segment[:marker.start()])
-                cited = True
-            elif not cited:
-                kept.append(segment)
-            if document:
-                inline = inline or not _wire_envelope(segment)
-                if not cited:
+            if not cited:
+                marker = _CITATION_MARKER.search(segment)
+                kept.append(segment[:marker.start()] if marker else segment)
+                cited = marker is not None
+                if document and not cited:
+                    inline = inline or not _wire_envelope(segment)
                     found.append((value, inline))
             index = end
-        tail = text[index:]
         if not cited:
-            marker = _CITATION_MARKER.search(tail)
-            kept.append(tail[:marker.start()] if marker else tail)
+            marker = _CITATION_MARKER.search(text, index)
+            kept.append(text[index:marker.start() if marker else None])
             cited = marker is not None
         raw_words = "".join(kept)
-        words = "" if (found and not inline and not cited and _wire_envelope(raw_words)) else " ".join(raw_words.split())
-        return found, words
+        return found, "" if found and not inline and not cited and _wire_envelope(raw_words) else " ".join(raw_words.split())
 
     def states(node: Any) -> bool:
         return isinstance(node, dict) and any(
             states(value) or (isinstance(value, str) and key not in _ANSWER_CODE_KEYS and key != "provider_name"
                               and " " in opened(value)[1])
-            for key, value in node.items())
+            for key, value in fields(node))
 
     def walk(node: Any, speaker: str, history: bool, lists_are_history: bool, parent: int = -1,
              inline: bool = False, via: str = "") -> None:
@@ -1083,20 +1066,18 @@ def provider_answer(source: Any, *, exclude_attempt_history: bool = False) -> Pr
             for item in node:
                 walk(item, speaker, history or lists_are_history, lists_are_history, parent, inline, "[]")
             return
-        if isinstance(node, str):
-            node = {"": node}
-        if not isinstance(node, dict):
+        if not isinstance(node, (dict, str)):
             return
-        index, said_start, code_start = len(objects), len(said), len(codes)
-        if isinstance(node.get("provider_name"), str) and node["provider_name"].strip():
-            speaker = node["provider_name"].strip()
-        inner, error_text, message = [], [], ""
-        for key, value in sorted(node.items(), key=lambda item: item[0] != "message"):  # its message leads
+        node = {"": node} if isinstance(node, str) else node
+        name = node.get("provider_name")
+        speaker = (name.strip() or speaker) if isinstance(name, str) else speaker
+        index, inner, sentences, codes, error_text, message = len(objects), [], [], [], [], ""
+        for key, value in sorted(fields(node), key=lambda item: item[0] != "message"):  # its message leads
             if exclude_attempt_history and key in ("previous_errors", "attempts", "history"):
                 continue
             if key in _ANSWER_CODE_KEYS:
                 if isinstance(value, (str, int)) and not isinstance(value, bool) and str(value).strip():
-                    codes.append((speaker, str(value).strip(), history))
+                    codes.append(str(value).strip())
             elif isinstance(value, str) and key != "provider_name":
                 documents, words = opened(value)
                 if key == "message":
@@ -1104,38 +1085,44 @@ def provider_answer(source: Any, *, exclude_attempt_history: bool = False) -> Pr
                 elif words and key in ("", "detail", "raw"):
                     error_text.append((key, words))
                 if " " in words or (words and key == "message"):  # a ``message`` is a sentence even as one word
-                    said.append((speaker, words, history))
+                    sentences.append(words)
                 inner.extend((document, None, embedded, key) for document, embedded in documents)
             elif isinstance(value, (dict, list)):
                 inner.append((value, lists_are_history, inline, key))
-        objects.append(AnswerObject(node, parent, speaker, history,
-                                    tuple(row[1] for row in said[said_start:]),
-                                    tuple(row[1] for row in codes[code_start:]), message, inline, via, tuple(error_text)))
+        objects.append(AnswerObject(node, parent, speaker, history, tuple(sentences), tuple(codes),
+                                    message, inline, via, tuple(error_text)))
         for value, rule, embedded, key in inner:  # an opened document applies the history rule to itself
             walk(value, speaker, history, states(value) if rule is None else rule, index, inline or embedded, key)
 
-    def read(payload: Any) -> Optional[int]:
+    raised, status = isinstance(source, BaseException), None
+    for item in ((source, source.__cause__, getattr(source.__cause__, "__cause__", None)) if raised else (source,)):
+        if raised and (item is None or isinstance(getattr(item, "problem", None), dict)):
+            continue
+        payload = provider_failure_payload(item) if raised else item
         top = payload["error"] if isinstance(payload, dict) and isinstance(payload.get("error"), (dict, str)) else payload
+        prior_echo, validator_echo = validator_echo, False
         walk(top, "", False, states(top))
-        code = top.get("code") if isinstance(top, dict) else None
-        return code if type(code) is int and 100 <= code <= 599 else None
-
-    status = None
-    if isinstance(source, BaseException):
-        for error in (source, source.__cause__, getattr(source.__cause__, "__cause__", None)):  # explicit causes only
-            if error is not None and not isinstance(getattr(error, "problem", None), dict):
-                read(provider_failure_payload(error))
-    else:
-        status = read(source)
-    for rows in (said, codes):
-        rows.sort(key=lambda row: row[2])  # the current path first, then earlier attempts
-    return ProviderAnswer(status, tuple(dict.fromkeys(said)), tuple(dict.fromkeys(codes)), tuple(objects), left[0] > 0)
+        if top is not payload:
+            # A sibling can state another reason without changing the error's own code or fields.
+            sibling = {k: payload[k] for k in (*_ANSWER_CODE_KEYS, "message", "detail")
+                       if k in payload and (validator_echo or k == "detail" and isinstance(payload[k], str))}
+            if isinstance(meta := payload.get("metadata"), dict) and (typed := {k: meta[k] for k in _ANSWER_CODE_KEYS if k in meta}):
+                sibling["metadata"] = typed
+            if sibling:
+                walk(sibling, "", False, states(sibling))
+            top = top if isinstance(top, dict) and "code" in top else sibling
+        validator_echo |= prior_echo
+        if not raised and isinstance(top, dict) and type(code := top.get("code")) is int and 100 <= code <= 599:
+            status = code
+    ordered = sorted(objects, key=lambda obj: obj.history)  # the current path first, then earlier attempts
+    said = tuple(dict.fromkeys((o.speaker, text, o.history) for o in ordered for text in o.sentences))
+    codes = tuple(dict.fromkeys((o.speaker, code, o.history) for o in ordered for code in o.codes))
+    return ProviderAnswer(status, said, codes, tuple(objects), left[0] > 0, validator_echo)
 
 
 def refusal_failure_payload(error: BaseException) -> Any:
     """Keep the full received provider error for accounting when the SDK exposes only its inner error."""
-    response = getattr(error, "response", None)
-    if response is None:
+    if (response := getattr(error, "response", None)) is None:
         return provider_failure_payload(error)
     body = _plain(getattr(error, "body", None))
     if _unread_native_reply(response):
@@ -1192,22 +1179,40 @@ class _FailureBill(NamedTuple):
     partial_wallet: bool = False
 
 
-def _reconcile_failure_price(reports, terminal_count, *, routing=(), provider="", prefer_standard=False, strict_wallet=False):
+def _reconcile_failure_price(reports, terminal_count, *, routing=(), provider="", prefer_standard=False,
+                             strict_wallet=False, success_zero=None, receipt=None):
     """Terminal bills agree; older snapshots can be lower. Only AI/ML API can fill a missing bill from metadata."""
-    hints = [node for meta in (*routing, *(m for body, _, _ in reports for m in _metadata_carriers(body)))
-             for node in (meta, meta.get("usage")) if isinstance(node, dict)]
-    has_byok = (any(node.get("is_byok") is True for node in hints)
+    hints = [(node, nested) for meta in (*routing, *(m for body, _, _ in reports for m in _metadata_carriers(body)))
+             for node, nested in ((meta, False), (meta.get("usage"), True)) if isinstance(node, dict)]
+    has_byok = (any(node.get("is_byok") is True for node, _ in hints)
                 or any(body.get("is_byok") is True or raw.get("is_byok") is True for body, _, raw in reports))
+    # Choose sources for the entire reply. A standard bill displaces AI/ML meta after finish, even on a cut.
+    # On success only, either source displaces the retail alias. A zero must qualify in its own phase.
+    retail = not (strict_wallet or has_byok or receipt and receipt.outer_byok)
+    use_alias = retail and any(u.get("cost_usd") is not None for _, _, u in reports)
+    if use_alias and (success_zero or prefer_standard):
+        for i, (body, sdk, raw) in enumerate(reports):
+            meta = aimlapi_reply_meta(body, provider, "usage", "usd_spent") if success_zero else None
+            amount = reported_price(raw, body.get("total_cost_usd"), sdk, meta)[0]
+            if amount is not None and (amount > 0 or (success_zero(i) if success_zero else i < terminal_count)):
+                use_alias = not success_zero
+                break
+        else:
+            prefer_standard = False
     chosen, basis, confirmed_zero = None, "", False
     meta_amounts = {provider_cost_value(aimlapi_reply_meta(body, provider, "usage", "usd_spent"))
                     for body, _, _ in reports[:terminal_count]} - {None} if provider == "aimlapi" else set()
     gateway_min = upstream_min = unlabelled_min = 0.0
     malformed = partial_wallet = False
     conflict = _FailureBill(invalid=True, disputed=True)
-    for index, (body, sdk_total, raw) in enumerate([*reports, *((None, None, node) for node in hints)]):
+    sources = [(*report, use_alias) for report in reports]
+    sources.extend((None, None, node, retail and nested and not success_zero) for node, nested in hints)
+    for index, (body, sdk_total, raw, alias) in enumerate(sources):
         total = body.get("total_cost_usd") if body is not None else None
         meta = aimlapi_reply_meta(body, provider, "usage", "usd_spent") if not prefer_standard else None
-        price = _refusal_price(raw, total, sdk_total, byok_known=has_byok, meta=meta)
+        if success_zero and use_alias:  # An unlabelled retail upstream quote is no wallet bound.
+            raw = {k: raw[k] for k in _PRICE_AMOUNTS if k in raw}
+        price = _refusal_price(raw, total, sdk_total, byok_known=has_byok, meta=meta, use_alias=alias)
         if price.disagreement:
             return conflict
         gateway, upstream = price.byok_parts
@@ -1218,18 +1223,20 @@ def _reconcile_failure_price(reports, terminal_count, *, routing=(), provider=""
         if price.total is None or body is None:
             unlabelled_min = max(unlabelled_min, price.total or 0.0)  # Metadata bounds, never supplies a bill.
             continue
+        split = None not in price.byok_parts
         if index < terminal_count and price.total == 0:
-            confirmed_zero |= bool(price.basis) or any(provider_cost_value(v) == 0 for v in (
+            confirmed_zero |= split or any(provider_cost_value(v) == 0 for v in (
                 total, sdk_total, raw.get("total_cost"), raw.get("total_cost_usd")))
-        if chosen is None or (strict_wallet and not basis and index < terminal_count and price.basis and price.total == chosen[0]):
-            chosen, basis = (price.total, index), price.basis
+        if chosen is None or (strict_wallet and not basis and index < terminal_count and split and price.total == chosen[0]):
+            chosen, basis = (price.total, index), BYOK_COST_BASIS if split else ""
         elif price.total != chosen[0] and not (index >= terminal_count and price.total < chosen[0]):
             return conflict
     minimum = max(unlabelled_min, _byok_subtotal((gateway_min, upstream_min)))
     if chosen is not None and chosen[0] < minimum:
         return conflict
     if prefer_standard and (chosen is None or chosen[0] == 0 and chosen[1] >= terminal_count):
-        bill = _reconcile_failure_price(reports, terminal_count, routing=routing, provider=provider)
+        bill = _reconcile_failure_price(reports, terminal_count, routing=routing, provider=provider,
+                                        success_zero=success_zero, receipt=receipt)
         if bill.chosen is not None and bill.chosen[0] == 0 and bill.chosen[1] >= terminal_count:
             # The provisional zero cannot settle the fee or discharge the missing wallet share.
             return _FailureBill(invalid=True, disputed=partial_wallet)
@@ -1255,7 +1262,7 @@ def reply_upstream(payload: Any, provider: str = "") -> Optional[str]:
 
 def response_reported_price(payload: Any, usage: dict, response: Any = None, *, provider: str = ""):
     """The ledger and loop price the original reply before any lossy Chat projection."""
-    from ouroboros.llm_stream import AssembledResponse
+    from ouroboros.llm_stream import AssembledResponse, response_price_snapshot
 
     if isinstance(response, AssembledResponse) and (price := getattr(response, "stream_reply_price", None)) is not None:
         return price
@@ -1263,16 +1270,18 @@ def response_reported_price(payload: Any, usage: dict, response: Any = None, *, 
     prior = getattr(response, "stream_prior_usage", ()) if isinstance(response, AssembledResponse) else ()
     failed = _response_failed(payload)
     ordinary = not prior and not failed
-    if ordinary and provider != "aimlapi":
-        total = payload.get("total_cost_usd") if isinstance(payload, dict) else None
-        return (*reported_price(usage, total, sdk_total), False)
+    body = payload if isinstance(payload, dict) else {}
+    if not failed and provider != "aimlapi":
+        price = reported_price(usage, body.get("total_cost_usd"), sdk_total, envelope=body if ordinary else None)
+        if ordinary or price[0] is not None and not any(response_price_snapshot(frame, usage_keys=_STANDARD_AMOUNTS)
+                                                        for frame in prior):
+            return (*price, False)
     # A usable completion's error sidecar is not its bill. SDK usage can exist without a body.
-    reports = ([(payload if isinstance(payload, dict) else {}, sdk_total, usage)] if ordinary
-               else _billing_reports(((payload, sdk_total),)))
+    reports = [(body, sdk_total, usage)] if ordinary else _billing_reports(((payload, sdk_total),))
     terminal_count = len(reports)
     reports.extend(_billing_reports((frame, None) for frame in reversed(prior)))
-    bill = _reconcile_failure_price(reports, terminal_count, provider=provider,
-                                    prefer_standard=ordinary and provider == "aimlapi")
+    bill = _reconcile_failure_price(reports, terminal_count, provider=provider, prefer_standard=ordinary and provider == "aimlapi",
+                                    success_zero=None if failed else lambda i: i < terminal_count)
     if bill.chosen is None:
         return None, bill.invalid, "", bill.disputed
     cost, selected = bill.chosen
@@ -1334,12 +1343,15 @@ def _content_or_usage_shows_work(body: dict, raw: dict) -> bool:
                 message = choice.get("message") or choice.get("delta")
                 if isinstance(message, dict) and any(value for key, value in message.items() if key != "role"):
                     return True
-    return provider_tool_work(raw) or not _reported_usage_empty(raw, _reported_token_usage(raw))
+    # A completion charge or unreadable amount vetoes retry without pricing the attempt.
+    return (any((amount := details.get("upstream_inference_completions_cost")) is not None and provider_cost_value(amount) != 0
+                for node in (body, raw) if isinstance(details := node.get("cost_details"), dict))
+            or provider_tool_work(raw) or not _reported_usage_empty(raw, _reported_token_usage(raw)))
 
 
-def _reply_shows_work(body: dict, *, quoted=None, for_zero=False) -> bool:
+def _reply_shows_work(body: dict, *, provider: str = "", quoted=None, for_zero=False) -> bool:
     reports = _billing_reports(((body, None),))
-    bill = _reconcile_failure_price(reports, len(reports))
+    bill = _reconcile_failure_price(reports, len(reports), provider=provider)
     return bill.invalid or bool(bill.chosen and bill.chosen[0] > 0) or any(
         _routing_shows_work(node) or _content_or_usage_shows_work(node, raw)
         or for_zero and (raw.get("is_byok") is True or node.get("is_byok") is True
@@ -1355,8 +1367,7 @@ def _reply_shows_work(body: dict, *, quoted=None, for_zero=False) -> bool:
 
 def quoted_replies(raw: Any, limit: int = _ANSWER_WALK_LIMIT) -> Optional[list]:
     """The replies a gateway quotes (``metadata.raw``): a JSON document or list, or SSE frames (the gateway can quote
-    only the frame data, omitting its final blank line); [] for plain words. None when the quote is not read whole:
-    malformed, past ``limit`` replies, an SSE frame of another event type, or SSE events with no frame but [DONE]."""
+    frame data without the final blank line); [] for prose, None if malformed, over ``limit``, wrong SSE event, or only [DONE]."""
     try:
         if isinstance(raw, str) and raw.lstrip().startswith(("{", "[")):
             raw = json.loads(raw)
@@ -1376,15 +1387,14 @@ def quoted_replies(raw: Any, limit: int = _ANSWER_WALK_LIMIT) -> Optional[list]:
     return replies if 0 < len(replies) <= limit and all(isinstance(reply, dict) for reply in replies) else None
 
 
-def refusal_body_conflicts(body: Any, status: Optional[int] = None, *, for_zero: bool = False, validate_rejection=None) -> bool:
+def refusal_body_conflicts(body: Any, status: Optional[int] = None, *, provider: str = "", for_zero: bool = False,
+                           validate_rejection=None) -> bool:
     if not isinstance(body, dict):
         return False
-    error = body.get("error", body)
-    error = error if isinstance(error, dict) else {}
-    metadata = error.get("metadata")
-    quoted = isinstance(metadata, dict) and metadata.get("raw")
+    error = node if isinstance(node := body.get("error", body), dict) else {}
+    quoted = isinstance(metadata := error.get("metadata"), dict) and metadata.get("raw")
     # An attributed quote may prove a refused dispatch, but cannot establish a free one.
-    if _reply_shows_work(body, quoted=metadata if quoted and not for_zero else None, for_zero=for_zero):
+    if _reply_shows_work(body, provider=provider, quoted=metadata if quoted and not for_zero else None, for_zero=for_zero):
         return True
     code = error.get("code")
     body_status = error.get("status_code", code if type(code) is int and 100 <= code <= 599 else None)
@@ -1393,17 +1403,16 @@ def refusal_body_conflicts(body: Any, status: Optional[int] = None, *, for_zero:
     if not quoted:
         return bool(validate_rejection and not validate_rejection(status or body_status, error))
     # Read each quoted JSON/SSE reply, not just the recognizable objects in a diagnostic excerpt.
-    replies = quoted_replies(quoted)
     try:
-        answer = provider_answer({"raw": replies}) if replies else None
+        if not (replies := quoted_replies(quoted)) or not (answer := provider_answer(
+                {"raw": replies}, include_request_echoes=True)).walk_complete:
+            return True
     except (ValueError, RecursionError):
-        return True
-    if answer is None or not answer.walk_complete:
         return True
     outer_status = status or body_status
     rejected = False
     for obj in answer.objects[1:]:  # skip the synthetic root; its direct children are the quoted frames
-        if _reply_shows_work(obj.value):
+        if _reply_shows_work(obj.value, provider=provider):
             return True
         native = obj.value.get("error")
         if obj.parent == 0 and obj.value != {"type": "ping"} and not (
@@ -1502,8 +1511,7 @@ def processing_refusal_reason(provider, mode, status, body: Any) -> str:
 
 
 def typed_values(exc: Any, answer: ProviderAnswer) -> List[str]:
-    """Every typed value on a failure's current path, first seen first: the exception's ``code``/``type``, each
-    party's codes outermost first, then its capture's. An engine-typed problem speaks through the first alone."""
+    """Current codes, first seen first: exception (alone for engine problems), outer-to-inner replies, then capture."""
     capture = getattr(exc, "physical_attempt_capture", None)
     values = (getattr(exc, "code", None), getattr(exc, "type", None), *answer.own_codes(),
               getattr(capture, "provider_code", None), getattr(capture, "provider_error_type", None))

@@ -51,6 +51,22 @@ test('Project row delegation preserves the actual producer metadata and terminal
     }, frame, '', {});
 });
 
+test('the Main mirror uses the authored answer and its file receipt together', () => {
+    const access = [{ n: 1, name: 'clip.mp4', kind: 'video', access: 'original' }];
+    const completion = { system_type: 'project_completion_summary', project_id: 'p', attachment_access: access };
+    const reply = { address: 'row:1@example#123456789abc' };
+    appendProjectRow((text, role, _markdown, _ts, _progress, opts) => {
+        assert.equal(text, 'What I saw');
+        assert.equal(role, 'assistant');
+        assert.deepEqual(opts.reply, { ...reply, attachment_access: access });
+    }, { ...completion, completion_answer: 'What I saw' }, 'Project · Done', { reply });
+    appendProjectRow((text, role, _markdown, _ts, _progress, opts) => {
+        assert.equal(text, 'Project · Done');
+        assert.equal(role, 'system');
+        assert.deepEqual(opts.reply, reply);
+    }, completion, 'Project · Done', { reply });
+});
+
 // The terminal frame shape a soft-stopped task actually publishes: best_effort
 // execution (the generic warn trigger) plus the typed owner-requested reason.
 const softStop = {

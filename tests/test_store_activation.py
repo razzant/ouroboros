@@ -336,13 +336,13 @@ def test_startup_recovery_waits_for_the_publication_before_its_first_write(tmp_p
     monkeypatch.setattr(store_switch, "wait_ready", lambda root, timeout=None: order.append(("wait", root)) or {"status": "published"})
     monkeypatch.setattr(server_maintenance, "_startup_live_task_ids",
                         lambda root, **kw: order.append(("read", root)) or (_ for _ in ()).throw(RuntimeError("stop here")))
-    report = server_maintenance._run_startup_task_recovery(tmp_path, REPO, skip_live_data=False, prior_worker_pids=set())
+    report = server_maintenance._run_startup_task_recovery(tmp_path, REPO, skip_live_data=False, prior_worker_pids={})
     assert order == [("wait", tmp_path), ("read", tmp_path)]
     assert report["errors"] == ["startup_ownership_unconfirmed: RuntimeError"]
     assert server_maintenance._run_startup_task_recovery(tmp_path, REPO, skip_live_data=True)["errors"] == []
     assert order == [("wait", tmp_path), ("read", tmp_path)]  # the skipped live-data path waits on nothing
     monkeypatch.setattr(store_switch, "wait_ready", lambda root, timeout=None: {"status": "failed", "error": "x"})
-    report = server_maintenance._run_startup_task_recovery(tmp_path, REPO, skip_live_data=False, prior_worker_pids=set())
+    report = server_maintenance._run_startup_task_recovery(tmp_path, REPO, skip_live_data=False, prior_worker_pids={})
     assert report["errors"] == ["store_not_published"] and order[-1] == ("read", tmp_path)  # deferred: no read, no write
 
 
@@ -791,9 +791,19 @@ def test_rollback_door_records_the_switch_for_a_store_less_target(tmp_path, monk
     monkeypatch.setattr(control, "_acquire_repo_mutation_lock", lambda: (None, None))
     monkeypatch.setattr(control, "_release_repo_mutation_lock", lambda fh: None)
     quiesced, restarts = [], []
+    probes, read = [], store_switch.read_target_files
+
+    def observe(directory, sha, paths):
+        assert (directory, sha) == (repo, old) and not quiesced
+        probes.append(sorted(paths))
+        return read(directory, sha, paths)
+
+    monkeypatch.setattr(store_switch, "read_target_files", observe)
     monkeypatch.setattr(control, "_quiesce_repo_writers", lambda reason: quiesced.append(reason) or [])
     status, payload = control.rollback_through_door(old, door=door, request_restart=lambda: restarts.append(1) or True)
     assert status == 200 and payload["status"] == "ok" and payload["switch_deferred"] is True and payload["restarting"]
+    assert probes == [sorted("ouroboros/" + name + ".py" for name in (
+        "store", "usage_store", "evidence_packs", "dialogue_store", "store_bindings", "delegate_restart_records"))]
     assert quiesced == ["manual_rollback"] and restarts == [1]  # writers stopped first, the restart requested after
     intent = store_switch.read_switch_intent(root)
     assert intent["target_sha"] == old and intent["door"] == door and intent["target_ref"] == old

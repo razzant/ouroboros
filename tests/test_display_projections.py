@@ -817,7 +817,7 @@ def test_the_restart_census_takes_the_last_pass_before_the_store_switch(tmp_path
     the switch; a pass that ended lets the switch run. No pass starts after the census either way."""
     import server
     from ouroboros import server_control, store_switch
-    from tests._workspace_git import git_repository
+    from tests._workspace_git import git_repository, stub_switch_target
 
     root = tmp_path / "data"
     root.mkdir()
@@ -860,7 +860,7 @@ def test_the_restart_census_takes_the_last_pass_before_the_store_switch(tmp_path
         waited = time.monotonic() - started
         assert cleanup["display_pass_alive"] is stands
         assert waited < 3.0 and (waited >= 1.4 if stands else ctx.budget_projection_dirty is False)
-        monkeypatch.setattr(store_switch, "switch_needs", lambda *a: {"handles": False, "money": False, "facts": False})
+        stub_switch_target(monkeypatch)
         monkeypatch.setattr(store_switch, "rev_parse", lambda *a: "example-target")
         switches = []
         monkeypatch.setattr(store_switch, "switching_owner",

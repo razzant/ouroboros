@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import types
 from ouroboros import cancel_intents as ci, delegate_custody as dc
+from ouroboros.headless_status import CAPTURE_GAP_NOT_SAVED_AT_STOP
 from ouroboros.task_results import (
     STATUS_CANCELLED,
     STATUS_COMPLETED,
@@ -116,8 +117,7 @@ def test_cancel_of_a_task_with_no_durable_result_never_fabricates_completed(qenv
     # AR2-9 (§8-A4: провал capture = failed, не missing): the capture was OWED —
     # a RUNNING workspace task was killed — and could not run; that is a capture
     # FAILURE, never an honest "nothing was ever due".
-    assert stored["artifact_status"] == "failed"
-    assert "owed" in str(stored.get("artifact_error") or "")
+    assert (stored["artifact_status"], stored["workspace_capture_gap"]) == ("failed", CAPTURE_GAP_NOT_SAVED_AT_STOP)
 
 def test_cascade_over_a_settled_root_with_live_children_still_delivers(qenv, monkeypatch):
     """A-F6, the incident's exact ending: root dead on budget, children live,
@@ -143,8 +143,8 @@ def test_cascade_over_a_settled_root_with_live_children_still_delivers(qenv, mon
     (row,) = delivered
     from supervisor.terminal_delivery import lineage_chat_id
     assert lineage_chat_id(qenv.drive, row["task"], row["task_id"]) == 77
-    # A-F21: the root's REAL status, never "cancelled" over a failed root.
-    assert "failed" in row["outcome"]
+    # A-F21: the root's REAL ending, the word its own card says, never "stopped" by this cascade.
+    assert row["outcome"] == "already settled as stopped before the stop (result preserved)"
 
 def test_cascade_mints_child_intents_and_records_scope(qenv, monkeypatch):
     """A-F9: a crash mid-cascade leaves every live descendant fenced, and the

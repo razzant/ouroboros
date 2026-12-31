@@ -26,7 +26,7 @@ withdrawn while that part acts (``already_folded``). Only the mind corrects, and
 original wherever the record is shown, signed and dated (``_interpret``); it never
 replaces the record's words.
 
-An ``account`` is the mind's own text connecting experience of several rooms. It names
+An ``account`` is the mind's own text over records of one room or many. It names
 the exact versions of the records it is based on (``sources``: id, the revision the mind
 read, the body's sha256, and a draft's status then); that relation is provenance, never
 ownership: it seals no row, folds nothing, moves no room head, and the same source may
@@ -64,7 +64,7 @@ import os
 import pathlib
 import sqlite3
 import uuid
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from contextvars import ContextVar
 from operator import itemgetter
 from typing import Any, Callable, Dict, Hashable, Iterable, List, Mapping, Optional, Tuple
@@ -79,8 +79,8 @@ from ouroboros.chronicle_records import (ACTING_PAGES as _ACTING_PAGES, PAGE_VIE
                                         acting_page_text, backfill_page_views, decode_record_page as _decode_record_page,
                                         store_page_view)
 from ouroboros.chronicle_rules import (AUTHOR_KINDS, CORRECTABLE, DELEGATED_FOCUS_ROLES,  # noqa: F401  (the store's import surface)
-                                       DRAFTABLE, KINDS, LATE_REVIEW_OPERATION, ChronicleWriteUnconfirmed, PublishResult, RecordRules,
-                                       is_late_review_mark, mapping, offers, refuse)
+                                       DRAFTABLE, HEAD_KINDS, KINDS, LATE_REVIEW_OPERATION, ChronicleBusy, ChronicleWriteUnconfirmed, PublishResult,
+                                       RecordRules, is_late_review_mark, mapping, offers, refuse, seal_rooms)
 from ouroboros.context_timing import counted, timed
 from ouroboros.platform_layer import (acquire_exclusive_file_lock, kernel_file_locks_enforced,
                                       release_exclusive_file_lock)
@@ -89,9 +89,6 @@ from ouroboros.utils import append_jsonl, assert_test_data_path, utc_now_iso
 SCHEMA_VERSION = 5
 # What a story reader lists by default. A telling is listed where it is asked for by kind, as the view asks.
 STORY_KINDS = ("page", "part", "note", "legacy", "gap", "account")
-# An account or its selection changes the common view, not what one room's story says: neither moves a room head.
-# A telling moves its home room's, as a page does (a conversation page's too, whose rows lie in other rooms).
-HEAD_KINDS = ("page", "part", "note", "correction", "decision", "legacy", "gap", "telling")
 _SOURCE_FIELDS = ("id", "kind", "room_id", "revision", "sha256")  # what an account freezes of each source
 _NO_BLOCK = float("inf")
 
@@ -294,25 +291,6 @@ _SNAPSHOT_SQL = ("SELECT json_group_array(json_array(member_id,part_id)) FROM fo
 _TAIL_SCOPES = {"all": False, "terminal": True, "none": None}  # a view's tail: every row, terminal rows only, none
 
 
-def _page_refs(record: Mapping[str, Any]) -> List[Tuple[str, str, str]]:
-    """``(room, page id, row ref)`` of a page's seal: each row in its room, a conversation page's in each room of its
-    ``covers.rooms``, every other page's in its own room."""
-    covers = record["covers"]
-    rooms = covers.get("rooms") if isinstance(covers.get("rooms"), dict) else {record["room_id"]: covers["rows"]}
-    return [(str(room), str(record["id"]), str(ref)) for room, refs in rooms.items() for ref in refs]
-
-
-def _claims(record: Mapping[str, Any]) -> Tuple[List[Tuple[str, str, str]], List[Tuple[str, str]]]:
-    """What an acting record takes: ``(room, holder id, row ref)`` of the rows it seals and ``(member id, holder id)``
-    of the records it holds. A page seals its rows (``_page_refs``); a telling seals ``over.rooms`` and holds
-    ``over.tellings``."""
-    if record["kind"] != "telling":
-        return _page_refs(record), []
-    over, holder = record["over"], str(record["id"])
-    return ([(str(room), holder, str(ref)) for room, refs in over["rooms"].items() for ref in refs],
-            [(str(ref["id"]), holder) for ref in over["tellings"]])
-
-
 def _member_ids(folded: Any, held: Any) -> List[str]:
     """The ids a part's ``covers.member_ids`` and a telling's ``over.tellings`` name, in their own order."""
     return [str(member) for member in folded or ()] + [str(ref["id"]) for ref in held or ()]
@@ -450,7 +428,7 @@ _CAPTURE: ContextVar[Optional[Tuple[str, _Snapshot, bool]]] = ContextVar("chroni
 
 @contextmanager
 def capture(data_root: Any, *, tail: str = "all", read_only: bool = False, view_plan=None, compact_pages=False):
-    """One state of this installation's chronicle for every reader inside the block (one capture).
+    """One state of this installation's chronicle (given by root or store) for every reader inside the block.
 
     The index is read once (``_read_snapshot``: page by page its records and the stored tail facts its view
     reads, in one read transaction closed before any reader runs, so a publisher never waits on a capture's readers) and
@@ -461,7 +439,7 @@ def capture(data_root: Any, *, tail: str = "all", read_only: bool = False, view_
     It yields its memo (``capture_memo``), or None without a journal. Passive captures suppress reader-driven
     tail publication and index catch-up, including inside nested ordinary reads.
     """
-    store = ChronicleStore(data_root)
+    store = data_root if isinstance(data_root, ChronicleStore) else ChronicleStore(data_root)
     snapshot = store._pinned()
     if snapshot is None:
         if not store.log_path.exists():
@@ -522,9 +500,11 @@ def capture_memo(data_root: Any, key: Hashable, compute: Callable[[], Any]) -> A
 class ChronicleStore(RecordRules):
     """One installation's derived pages, parts, tellings, accounts, notes, corrections, decisions and marks."""
 
+    WRITE_SEC = 10
     _exact_pages = True
 
-    def __init__(self, data_root: Any):
+    def __init__(self, data_root: Any, *, wait=None):
+        self._wait = wait  # one tool call's allowance, shared by activation, locked reads and publications
         self.data_root = pathlib.Path(data_root)
         self.directory = self.data_root / "memory" / "chronicle"
         self.log_path = self.data_root / "memory" / "chronicle" / "records.jsonl"
@@ -541,8 +521,8 @@ class ChronicleStore(RecordRules):
 
     def journal_size(self) -> int:
         """The size of ``records.jsonl`` the reads reflect: the file's, or the size a pinned capture indexed."""
-        snapshot = self._pinned()
-        return snapshot.state("offset", 0) if snapshot is not None else self.log_path.stat().st_size
+        size = self.stored_state()
+        return size if size is not None else self.log_path.stat().st_size
 
     def stored_state(self) -> Optional[int]:
         """The journal size whose records a pinned capture reads; ``None`` outside one."""
@@ -553,80 +533,98 @@ class ChronicleStore(RecordRules):
 
     @contextmanager
     def _index(self, *, read_only: bool = False):
-        """A reader's projection. While the index holds every authority byte (its ``offset`` equals the size
-        of ``records.jsonl`` within one read snapshot) it is read on a read-only connection with no lock file,
-        no schema script and no catch-up: SQLite's own locks order the read against a publisher's commit.
-        Otherwise, and where kernel locks are not enforced (the name tier), the publisher's locked catch-up."""
+        """While the index offset equals the size of records.jsonl, SQLite orders one read-only snapshot against
+        commits without a lock file, schema script or catch-up. A waiting writer retries a busy probe read-only.
+        A stale index or a system without enforced kernel locks (the name tier) needs locked catch-up."""
         read_only = read_only or self._passive_capture()
-        current = self._current(probe_lock=False) if read_only else self._current()
-        if current is not None:
-            store_timing.count("chronicle.read")
-        elif read_only:
+        current = self._current(probe_lock=False, passive=True) if read_only else self._retry(self._current)
+        if current is None and read_only:
             raise OSError("The chronicle index is not current")
-        with (closing(current) if current is not None else self._publishing()) as db:
-            yield db
+        with ExitStack() as locked:
+            if current is None:
+                yield self._retry(lambda: locked.enter_context(self._publishing()))
+            else:
+                store_timing.count("chronicle.read")
+                yield locked.enter_context(closing(current))
 
-    def _current(self, *, probe_lock: bool = True, any_offset: bool = False) -> Optional[sqlite3.Connection]:
+    def _current(self, *, probe_lock: bool = True, any_offset: bool = False,
+                 passive: bool = False) -> Optional[sqlite3.Connection]:
         # The platform layer keeps each directory's decided lock tier; an undecided probe is asked again.
         if not self.index_path.exists() or not kernel_file_locks_enforced(self.lock_path, probe=probe_lock):
             return None
+        db, current = None, False
+        retry = self._wait and probe_lock
+        seconds = 5 if passive else self.WRITE_SEC + 1
         try:
             if not probe_lock and store._read_header(self.index_path)[18:20] != b"\x01\x01":
-                # A WAL reader may create -wal/-shm. The Chronicle writer uses rollback mode.
-                return None
-            # Counted like every store connection: a raw read of this file never closes a descriptor under the
-            # snapshot (POSIX drops this process's locks on any close; ``store._borrow``).
-            db = store.counted_connect(f"{self.index_path.absolute().as_uri()}?mode=ro", self.index_path, uri=True)
-        except (sqlite3.Error, OSError):  # an index removed meanwhile is the locked path's to rebuild
-            return None
-        try:
-            db.execute("BEGIN")  # the version, the offset and every read after them: one snapshot
-            if (db.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION and (any_offset or self._state(db, "offset", 0)
-                    == (self.log_path.stat().st_size if self.log_path.exists() else 0))):
-                return db
-        except (sqlite3.Error, OSError, ValueError):
-            pass
-        db.close()
-        return None
+                return None  # A passive reader must not create WAL sidecars. The writer uses rollback mode.
+            # Count the open so a raw read cannot drop this snapshot's POSIX locks on close (store._borrow).
+            uri = f"{self.index_path.absolute().as_uri()}?mode=ro"
+            db = store.counted_connect(uri, self.index_path, uri=True, timeout=0 if retry else seconds)
+            db.execute("BEGIN")
+            current = db.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION and (any_offset or
+                self._state(db, "offset", 0) == (self.log_path.stat().st_size if self.log_path.exists() else 0))
+        except (sqlite3.Error, OSError, ValueError) as exc:
+            if retry and store.busy(exc, exact=True):
+                raise ChronicleBusy("chronicle index busy") from exc
+        finally:
+            if db is not None and not current:
+                db.close()
+        return db if current else None
 
-    @contextmanager
-    def _publishing(self, wait_sec: float = 10):
-        assert_test_data_path(self.directory)
-        self.directory.mkdir(parents=True, exist_ok=True)
-        fd = acquire_exclusive_file_lock(self.lock_path, timeout_sec=wait_sec, stale_sec=90, owner_aware_stale=True)
-        if fd is None:
-            raise TimeoutError("chronicle publication lock unavailable")
-        store_timing.count("chronicle.locked")  # every locked open; a lock-free read counts "chronicle.read"
-        db = None
-        try:
+    def _retry(self, attempt):
+        """Only an identified lock refusal, after closing the index and releasing the publication lock."""
+        return self._wait.retry(attempt) if self._wait else attempt()
+
+    def _open_projection(self, seconds):
+        """Only SQLite's verdict on the file warrants one rebuild. An I/O error or busy open preserves it."""
+        for rebuild in (True, False):
+            db = None
             try:
-                db = store.counted_connect(str(self.index_path), self.index_path, timeout=wait_sec)
+                db = store.counted_connect(str(self.index_path), self.index_path, timeout=seconds)
                 db.executescript(_SCHEMA)
-            except sqlite3.DatabaseError as exc:
+                return db
+            except BaseException as exc:
                 if db is not None:
                     db.close()
-                if store.busy(exc):  # a reader's lock is contention, never a corrupt index to delete
-                    raise TimeoutError("chronicle index busy") from exc
-                if isinstance(exc, store.StoreOpenUnavailable):
-                    raise  # no SQLite page was inspected by the failed native open
-                # This is only an index. Preserve the authority and reconstruct it.
+                if not rebuild or not isinstance(exc, sqlite3.DatabaseError) or isinstance(exc, store.StoreOpenUnavailable):
+                    raise
+                code = (getattr(exc, "sqlite_errorcode", None) or 0) & 255  # no codes on Python 3.10
+                damaged = code in (11, 26) or not code and type(exc) is sqlite3.DatabaseError and (
+                    "malformed" in str(exc) or "not a database" in str(exc))
+                incompatible = code in (0, 1, 24) and (
+                    str(exc) == "unsupported file format" or db is not None and str(exc).startswith("no such column: "))
+                if not (damaged or incompatible):
+                    raise
                 self.index_path.unlink(missing_ok=True)
-                db = store.counted_connect(str(self.index_path), self.index_path, timeout=wait_sec)
-                db.executescript(_SCHEMA)
-            if db.execute("PRAGMA user_version").fetchone()[0] != SCHEMA_VERSION:
-                # Reset leaves no older records to fill; replay projects each page with its record.
-                db.executescript("BEGIN; " + _RESET + PAGE_VIEW_RESET + "COMMIT;")
-            self._catch_up(db)
-            backfill_page_views(db)
-            yield db
-        except sqlite3.OperationalError as exc:  # lock-free readers hold SQLite's read locks: past ``wait_sec``, busy
-            if not store.busy(exc):
-                raise
-            raise TimeoutError("chronicle index busy") from exc
-        finally:
-            if db is not None:
-                db.close()
-            release_exclusive_file_lock(self.lock_path, fd)
+
+    @contextmanager
+    def _publishing(self, wait_sec: Optional[float] = None):
+        assert_test_data_path(self.directory)
+        wait = self._wait if wait_sec is None else None  # tail work always supplies its own wait
+        seconds = wait.check() if wait else self.WRITE_SEC if wait_sec is None else wait_sec
+        fd = acquire_exclusive_file_lock(self.lock_path, timeout_sec=0 if wait else seconds, stale_sec=90, owner_aware_stale=True,
+                                         outcome=(lock := {}), confirm_contention=wait is not None)
+        if fd is None:  # a live holder lets go in time; a refused or unreadable lock is no contention
+            raise (ChronicleBusy if lock.get("reason") == "contention" else TimeoutError)("chronicle publication lock unavailable")
+        with ExitStack() as locked:
+            locked.callback(release_exclusive_file_lock, self.lock_path, fd)
+            store_timing.count("chronicle.locked")  # a lock-free read counts "chronicle.read"
+            try:
+                db = locked.enter_context(closing(self._open_projection(wait.remaining() if wait else seconds)))
+                if db.execute("PRAGMA user_version").fetchone()[0] != SCHEMA_VERSION:
+                    if wait:
+                        wait.narrow(db)
+                    db.executescript("BEGIN; " + _RESET + PAGE_VIEW_RESET + "COMMIT;")
+                for prepare in (self._catch_up, backfill_page_views):
+                    if wait:
+                        wait.narrow(db)
+                    prepare(db)
+                yield db
+            except sqlite3.DatabaseError as exc:
+                if not store.busy(exc, exact=True):
+                    raise
+                raise ChronicleBusy("chronicle index busy") from exc
 
     @staticmethod
     def _state(db, key, default=None):
@@ -717,7 +715,7 @@ class ChronicleStore(RecordRules):
             elif kind == "mark_release":
                 db.execute("DELETE FROM active_marks WHERE id=?", (record["target_id"],))
             elif kind in ("page", "telling") and not record.get("metadata", {}).get("candidate"):
-                self._claim(db, {**record, "id": record_id})
+                self._claim(db, record)
             elif kind == "part":
                 db.executemany("INSERT INTO folded VALUES (?,?)",
                                [(str(member), record_id) for member in record["covers"]["member_ids"]])
@@ -739,12 +737,39 @@ class ChronicleStore(RecordRules):
 
     @staticmethod
     def _claim(db, record):
-        """Project what an acting page or telling takes; a row or record another holds is an integrity error."""
-        rows, members = _claims(record)
-        db.executemany("INSERT INTO page_rows VALUES (?,?,?)", rows)
-        db.executemany("INSERT INTO held_by VALUES (?,?)", members)
+        """Seal (room, holder id, row ref) in a page's own room or each room of its ``covers.rooms``. A telling
+        seals ``over.rooms`` and holds (member id, holder id) for ``over.tellings``. Competing claims fail integrity."""
+        holder = str(record["id"])
+        rooms = seal_rooms(record)
+        if record["kind"] == "telling":
+            db.executemany("INSERT INTO held_by VALUES (?,?)", [(str(ref["id"]), holder) for ref in record["over"]["tellings"]])
+        db.executemany("INSERT INTO page_rows VALUES (?,?,?)",
+                       [(str(room), holder, str(ref)) for room, refs in rooms.items() for ref in refs])
 
     # --- publication -------------------------------------------------------------------------------
+
+    def _publish(self, transaction: Callable[[sqlite3.Connection], PublishResult], quotes: Any = (),
+                 quote_resolver: Optional[QuoteResolver] = None) -> PublishResult:
+        """Verify ``quotes`` once, before any lock, then run ``transaction(db)`` under the publication lock. Only
+        contention known to come before the append (``ChronicleBusy``) is tried again, as ``_wait`` allows: between
+        tries both locks are free, and each try reads every precondition anew."""
+        if (refusal := verify_quotes(quotes, quote_resolver)) is not None:
+            return refusal
+
+        def attempt():
+            db = None
+            try:
+                with self._publishing() as db:
+                    return transaction(db)
+            except (OSError, sqlite3.Error, ValueError) as exc:
+                # Even a late failure closing the index or releasing the lock belongs to this one append.
+                if outcome := getattr(db, "_chronicle_append", None):
+                    if outcome.get("write_attempted", True):
+                        raise ChronicleWriteUnconfirmed(outcome["records"]) from exc
+                    raise OSError("chronicle transaction append failed before writing") from exc
+                raise
+
+        return self._retry(attempt)
 
     def publish(self, records: List[Dict[str, Any]], *, scan_state: Optional[Dict[str, Any]] = None) -> PublishResult:
         """Append records and a scan-state delta in ONE durable transaction.
@@ -754,8 +779,7 @@ class ChronicleStore(RecordRules):
         repeated activation returns the existing receipt. ``record`` is the
         batch's last record with its ``sequence``.
         """
-        with self._publishing() as db:
-            return self._commit(db, records, scan_state)
+        return self._publish(lambda db: self._commit(db, records, scan_state))
 
     def room_head(self, room_id: Any) -> int:
         with self._reading() as look:
@@ -773,11 +797,8 @@ class ChronicleStore(RecordRules):
                   "covers": {"room_id": room, **covers} if isinstance(covers, dict) else covers,
                   **({"quotes": quotes} if quotes else {}), **({"host_stamp": host_stamp} if host_stamp is not None else {}),
                   **({"id": str(record_id)} if record_id else {})}
-        if (refusal := verify_quotes(quotes, quote_resolver)) is not None:
-            return refusal
-        with self._publishing() as db:
-            return self._commit(db, [record], quotes_verified=True,
-                                pre=lambda: self._head_refusal(db, room, expected_sequence))
+        return self._publish(lambda db: self._commit(
+            db, [record], quotes_verified=True, pre=lambda: self._head_refusal(db, room, expected_sequence)), quotes, quote_resolver)
 
     def publish_part(self, *, room_id: Any, text: str, member_ids: List[str], author: Dict[str, Any],
                      expected_sequence: Optional[int], quotes: Iterable[Dict[str, Any]] = (),
@@ -791,20 +812,18 @@ class ChronicleStore(RecordRules):
         """
         room = str(room_id)
         quotes = list(quotes or ())
-        if (refusal := verify_quotes(quotes, quote_resolver)) is not None:
-            return refusal
-        with self._publishing() as db:
+
+        def transaction(db):
             if expected_sequence is None:
                 return refuse("revision_required", "a part folds revisable records: pass expected_sequence, "
                               "the room head its text is based on", current_head=self._head(db, room))
             record = {"kind": "part", "room_id": room, "text": text, "author": author,
-                      "covers": self._part_covers(db, member_ids), "metadata": metadata or {}}
-            if quotes:
-                record["quotes"] = quotes
-            if host_stamp is not None:
-                record["host_stamp"] = host_stamp
+                      "covers": self._part_covers(db, member_ids), "metadata": metadata or {},
+                      **({"quotes": quotes} if quotes else {}), **({"host_stamp": host_stamp} if host_stamp is not None else {})}
             return self._commit(db, [record], quotes_verified=True,
                                 pre=lambda: self._head_refusal(db, room, expected_sequence))
+
+        return self._publish(transaction, quotes, quote_resolver)
 
     def write_note(self, *, room_id: Any, task_id: str, text: str, author: Dict[str, Any],
                    metadata: Optional[Dict[str, Any]] = None) -> PublishResult:
@@ -823,9 +842,8 @@ class ChronicleStore(RecordRules):
         are the words it keeps verbatim, verified as a page's are, of any room's rows.
         """
         quotes = list(quotes or ())
-        if (refusal := verify_quotes(quotes, quote_resolver)) is not None:
-            return refusal
-        with self._publishing() as db:
+
+        def transaction(db):
             refs = []
             for given in sources if isinstance(sources, (list, tuple)) else ():
                 frozen, refusal = self._source_version(db, given)
@@ -833,10 +851,11 @@ class ChronicleStore(RecordRules):
                     return refusal
                 refs.append(frozen)
             record = {"kind": "account", "room_id": str(room_id), "text": text, "author": author, "sources": refs,
-                      "metadata": metadata or {}, **({"quotes": quotes} if quotes else {})}
-            if record_id:
-                record["id"] = str(record_id)
+                      "metadata": metadata or {}, **({"quotes": quotes} if quotes else {}),
+                      **({"id": str(record_id)} if record_id else {})}
             return self._commit(db, [record], quotes_verified=True)
+
+        return self._publish(transaction, quotes, quote_resolver)
 
     def publish_telling(self, *, room_id: Any, text: str, author: Dict[str, Any],
                         rooms: Optional[Mapping[str, Iterable[Any]]] = None, tellings: Iterable[Any] = (),
@@ -858,11 +877,10 @@ class ChronicleStore(RecordRules):
         and the telling over them are appended together or not at all. A row or record another acting record holds
         refuses the whole telling with the holders' ids. A repeat of the same record under ``record_id`` is ``unchanged``.
         """
-        quotes = list(quotes or ())
-        if (refusal := verify_quotes(quotes, quote_resolver)) is not None:
-            return refusal
-        ident, taken = str(record_id or uuid.uuid4().hex), [str(offer) for offer in accept or ()]
-        with self._publishing() as db:
+        quotes, tellings, cite = list(quotes or ()), list(tellings or ()), list(cite or ())
+        ident, taken = str(record_id or uuid.uuid4().hex), dict.fromkeys(str(offer) for offer in accept or ())
+
+        def transaction(db):
             decisions = []
             for offer in taken:
                 target = self._get(db, offer)
@@ -872,85 +890,78 @@ class ChronicleStore(RecordRules):
                                   "target_id": target["id"], "accepted": True, "reason": accept_reason, "author": author})
             frozen: Dict[str, List[Dict[str, Any]]] = {"tellings": [], "cite": []}
             for name, given in (("tellings", tellings), ("cite", cite)):
-                for each in list(given or ()):
+                for each in given:
                     ref, refusal = self._source_version(db, each)
                     if refusal is not None:
                         return refusal
                     # An offer taken here is accepted by the time the telling over it is checked and stored.
                     frozen[name].append({**ref, "status": "accepted"} if name == "tellings" and ref["id"] in taken else ref)
-            held = [ref["id"] for ref in frozen["tellings"]]
-            if set(taken) - set(held):
-                return refuse("invalid", "accept names offers among the records this telling stands over",
-                              conflict_ids=tuple(offer for offer in taken if offer not in held))
+            held = dict.fromkeys(ref["id"] for ref in frozen["tellings"])
+            if stray := tuple(offer for offer in taken if offer not in held):
+                return refuse("invalid", "accept names offers among the records this telling stands over", conflict_ids=stray)
             offered = offers(author, (self._get(db, member) for member in held))
+            told = (("left", left), ("request", request), ("through_gist", through_gist), ("scope", scope))
             over = {"rooms": {str(room): list(refs) if isinstance(refs, (list, tuple)) else refs
                               for room, refs in mapping(rooms).items()},
-                    "tellings": frozen["tellings"], **({"left": left} if left is not None else {}),
-                    **({"request": request} if request is not None else {}),
-                    **({"through_gist": through_gist} if through_gist is not None else {}),
-                    **({"scope": scope} if scope is not None else {})}
+                    "tellings": frozen["tellings"], **{name: value for name, value in told if value is not None}}
             record = {"id": ident, "kind": "telling", "room_id": str(room_id), "text": text, "author": author, "over": over,
                       "metadata": {**(metadata or {}), **({"candidate": True} if offered else {})},
                       **({"cite": frozen["cite"]} if frozen["cite"] else {}), **({"quotes": quotes} if quotes else {}),
                       **({"host_stamp": host_stamp} if host_stamp is not None else {})}
             return self._commit(db, [*decisions, record], quotes_verified=True)
 
+        return self._publish(transaction, quotes, quote_resolver)
+
     def select_account(self, account_id: str, *, replaces: Iterable[Any], author: Dict[str, Any], reason: str,
-                       shown: bool = True) -> PublishResult:
+                       shown: bool = True, metadata: Optional[Dict[str, Any]] = None) -> PublishResult:
         """The mind's choice of the common view: show the account (or withdraw it) in place of the named records."""
-        with self._publishing() as db:
+        replaces = [str(r) for r in (replaces or ())]
+
+        def transaction(db):
             target = self._get(db, account_id)
             if target is None:
                 return refuse("target_missing", conflict_ids=(str(account_id),))
             record = {"kind": "selection", "room_id": target["room_id"], "target_id": target["id"],
-                      "replaces": [str(r) for r in (replaces or ())], "shown": shown, "reason": reason, "author": author}
-            return self._commit(db, [record])
+                      "replaces": replaces, "shown": shown, "reason": reason, "author": author}
+            return self._commit(db, [{**record, **({"metadata": metadata} if metadata else {})}])
+
+        return self._publish(transaction)
 
     def correct(self, target_id: str, text: str, author: Dict[str, Any], *,
                 expected_revision: Optional[str] = None, expected_sequence: Optional[int] = None) -> PublishResult:
         """The mind's correction beside the original; it acts at once and moves the target room's head."""
         if not isinstance(author, dict) or author.get("kind") != "mind":
             return refuse("invalid", "only the mind corrects a record")
-        with self._publishing() as db:
+
+        def transaction(db):
             target = self._get(db, target_id)
             if target is None:
                 return refuse("target_missing", conflict_ids=(str(target_id),))
-            room = target["room_id"]
+            record = {"kind": "correction", "room_id": target["room_id"], "target_id": target["id"],
+                      "text": text, "author": author}
+            return self._commit(db, [record], pre=lambda: self._correction_refusal(
+                db, target, expected_sequence, expected_revision))
 
-            def pre():
-                refusal = self._head_refusal(db, room, expected_sequence)
-                if refusal is not None or target["kind"] not in CORRECTABLE:
-                    return refusal
-                current = self._revisions(db, target["id"])[-1]
-                if expected_revision is None and current != target["id"]:
-                    return refuse("revision_required", "the target already has a correction: pass "
-                                  "expected_revision", current_revision=current)
-                if expected_revision is not None and expected_revision != current:
-                    return refuse("revision_conflict", current_revision=current)
-                return None
-
-            return self._commit(db, [{"kind": "correction", "room_id": room, "target_id": target["id"],
-                                      "text": text, "author": author}], pre=pre)
+        return self._publish(transaction)
 
     def decide(self, draft_id: str, accepted: bool, author: Dict[str, Any], reason: str) -> PublishResult:
         """Accept a helper draft or offer, or withdraw a draft, own or accepted page, part or telling, with a reason."""
-        with self._publishing() as db:
+        def transaction(db):
             target = self._get(db, draft_id)
             if target is None:
                 return refuse("target_missing", conflict_ids=(str(draft_id),))
             return self._commit(db, [{"kind": "decision", "room_id": target["room_id"], "target_id": target["id"],
                                       "accepted": bool(accepted), "reason": reason, "author": author}])
 
+        return self._publish(transaction)
+
     def mark(self, target_ref: Dict[str, Any], text: str, author: Dict[str, Any], *, room_id: Any,
              scope: str = "room", quote: Optional[str] = None, record_id: Optional[str] = None,
              anchor: Optional[Dict[str, Any]] = None) -> PublishResult:
-        record = {"kind": "mark", "room_id": str(room_id), "target_ref": target_ref, "text": text,
-                  "author": author, "scope": scope, "quote": quote, "visibility": "full"}
-        if anchor is not None:
-            record["anchor"] = anchor  # the action the mark's words meet once per task (``mark_anchors.anchored_note``)
-        if record_id:
-            record["id"] = str(record_id)
-        return self.publish([record])
+        # ``anchor``: the action the mark's words meet once per task (``mark_anchors.anchored_note``)
+        return self.publish([{"kind": "mark", "room_id": str(room_id), "target_ref": target_ref, "text": text,
+                              "author": author, "scope": scope, "quote": quote, "visibility": "full",
+                              **({"anchor": anchor} if anchor is not None else {}), **({"id": str(record_id)} if record_id else {})}])
 
     def set_mark_view(self, mark_id: str, visibility: str, author: Dict[str, Any], reason: str) -> PublishResult:
         return self._mark_decision("mark_view", mark_id, author, reason, visibility=visibility)
@@ -959,21 +970,20 @@ class ChronicleStore(RecordRules):
         return self._mark_decision("mark_release", mark_id, author, reason)
 
     def _mark_decision(self, kind, mark_id, author, reason, **fields):
-        with self._publishing() as db:
+        def transaction(db):
             active = db.execute("SELECT room FROM active_marks WHERE id=?", (str(mark_id),)).fetchone()
-            room = active[0] if active else ""
-            return self._commit(db, [{"kind": kind, "room_id": room, "target_id": str(mark_id),
+            return self._commit(db, [{"kind": kind, "room_id": active[0] if active else "", "target_id": str(mark_id),
                                       "author": author, "reason": reason, **fields}])
+
+        return self._publish(transaction)
 
     def _commit(self, db, records, scan_state=None, *, quotes_verified=False, pre=None) -> PublishResult:
         if scan_state is not None and not isinstance(scan_state, dict):
             return refuse("invalid", "scan_state is an object merged by top-level key")
         if not isinstance(records, (list, tuple)) or not all(isinstance(r, dict) for r in records):
             return refuse("invalid", "records is a list of objects")
-        if any(r.get("kind") == "activation" for r in records):
-            active = self._state(db, "activation")
-            if active:
-                return PublishResult(True, "unchanged", self._get(db, active["id"]) or active)
+        if any(r.get("kind") == "activation" for r in records) and (active := self._state(db, "activation")):
+            return PublishResult(True, "unchanged", self._get(db, active["id"]) or active)
         identities = {}
         for supplied in records:
             record = json.loads(_json(supplied))
@@ -994,25 +1004,27 @@ class ChronicleStore(RecordRules):
         if not new and (scan_state is None or {**scan, **scan_state} == scan):
             return PublishResult(True, "unchanged", self._get(db, last["id"]) if last else None)
         if not db.in_transaction:  # lock-free readers drain BEFORE the authority append: busy refuses here, not after it
+            if self._wait:
+                self._wait.narrow(db)
             db.execute("BEGIN EXCLUSIVE")
         refusal = (pre() if pre is not None and new else None) or self._trial(db, new, quotes_verified)
         if refusal is not None:
             return refusal
-        tx, outcome = {"kind": "transaction", "schema": 1, "records": new, "scan_state": scan_state}, {}
-        try:
-            if not append_jsonl(self.log_path, tx, ensure_record_boundary=True, require_lock=True, outcome=outcome):
-                raise OSError("chronicle transaction append failed")
-            with self.log_path.open("ab") as stream:
-                os.fsync(stream.fileno())
-            self._project(db, tx)
-            self._set_state(db, "offset", self.log_path.stat().st_size)
-            db.commit()
-            saved = self._get(db, last["id"]) if last else None
-            head = self._head(db, saved["room_id"]) if saved and saved["kind"] in HEAD_KINDS else None
-        except (OSError, sqlite3.Error, ValueError) as exc:
-            if outcome.get("write_attempted"):
-                raise ChronicleWriteUnconfirmed(new) from exc
-            raise
+        if (check := getattr(self, "coverage_refusal", None)) and (refusal := check(db)):
+            return refusal
+        if self._wait is not None:
+            self._wait.check()  # Stop or the deadline may have won while BEGIN EXCLUSIVE was waiting
+        tx = {"kind": "transaction", "schema": 1, "records": new, "scan_state": scan_state}
+        db._chronicle_append = {"records": new}
+        if not append_jsonl(self.log_path, tx, ensure_record_boundary=True, require_lock=True, outcome=db._chronicle_append):
+            raise OSError("chronicle transaction append failed")
+        with self.log_path.open("ab") as stream:
+            os.fsync(stream.fileno())
+        self._project(db, tx)
+        self._set_state(db, "offset", self.log_path.stat().st_size)
+        db.commit()
+        saved = self._get(db, last["id"]) if last else None
+        head = self._head(db, saved["room_id"]) if saved and saved["kind"] in HEAD_KINDS else None
         revision = saved["id"] if saved and saved["kind"] in CORRECTABLE | {"correction"} else None
         return PublishResult(True, "saved", saved, current_revision=revision, current_head=head)
 
@@ -1068,20 +1080,6 @@ class ChronicleStore(RecordRules):
 
     def _head(self, db, room) -> int:
         return _lookups(db).head(room)
-
-    def _head_refusal(self, db, room, expected) -> Optional[PublishResult]:
-        if expected is None:
-            return None
-        head = self._head(db, room)
-        if type(expected) is not int or expected < 0:
-            return refuse("invalid", "expected_sequence is the room head (an integer) the text is based on",
-                          current_head=head)
-        if expected == head:
-            return None
-        newer = tuple(rid for (rid,) in db.execute(
-            "SELECT id FROM records WHERE room=? AND sequence>? AND kind IN (%s) ORDER BY sequence"
-            % ",".join("?" * len(HEAD_KINDS)), (room, expected, *HEAD_KINDS)))
-        return refuse("revision_conflict", "the room changed since that head", current_head=head, conflict_ids=newer)
 
     def _revisions(self, db, record_id) -> List[str]:
         """The record's own id, then each correction's, in publication order: every revision it ever had."""

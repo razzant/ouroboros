@@ -161,6 +161,29 @@ def test_a_return_in_time_sends_the_answered_start_again(main_call, monkeypatch,
     assert after["read"] > before["tokens"] * 0.99
 
 
+def test_a_kept_start_takes_back_where_its_cached_rows_end_and_its_form(main_call, monkeypatch, tmp_path):
+    """The new loop's slot begins with what the last answered request left there; a new start begins with nothing."""
+    seen = []
+
+    def cached(work):
+        answer = work.provider.answer
+
+        def noted(*args, **kwargs):
+            slot = work.world.tools._ctx.model_turn_state
+            seen.append((slot.boundary, slot.layouts))
+            slot.boundary, slot.layouts = (len(seen), "digest"), {"": "split", "vps": "unsplit"}
+            return answer(*args, **kwargs)
+
+        monkeypatch.setattr(work.provider, "answer", noted)
+        return work
+
+    work = cached(Sleeper(main_call, monkeypatch, tmp_path))
+    work.sleeps()
+    work.wakes()
+    assert work.returned()[0]["start_lease"] == "kept" and seen[0] == (None, {})
+    assert seen[1:] == [((at, "digest"), {"": "split", "vps": "unsplit"}) for at in range(1, len(seen))]
+
+
 def test_a_work_that_sleeps_again_keeps_the_same_start(main_call, monkeypatch, tmp_path):
     work = Sleeper(main_call, monkeypatch, tmp_path, parts=4)
     work.sleeps()
@@ -171,8 +194,8 @@ def test_a_work_that_sleeps_again_keeps_the_same_start(main_call, monkeypatch, t
     assert {row["class"] for row in work.rows()[1:]} == {"append"}
     last = [_text(row) for row in work.sent[-1][1][1:]]
     assert sum("You slept" in row for row in last) == 2
-    for standing in ("[CAPABILITY_OMISSION_MANIFEST", "[INDEPENDENT_ROOTS]"):  # what did not change is not said again
-        assert sum(standing in row for row in last) == 1, standing
+    assert sum("[CAPABILITY_OMISSION_MANIFEST" in row for row in last) == 1  # what did not change is not said again
+    assert not any("[INDEPENDENT_ROOTS]" in row for row in last)  # the start and its return's row say all of the roster
 
 
 @pytest.mark.parametrize("by_hand", [False, True], ids=["its time came", "resumed by hand"])
@@ -203,32 +226,23 @@ def test_a_sleepers_own_row_reads_through_its_job_once_granted_and_its_grant_ope
                                                                                                tmp_path, by_hand):
     """On the row the queue itself holds, at the moment a worker builds the return's start (the grant issued, the loop
     not yet at it): the view comes from a job, told to read with that row's grant. Asleep without a grant the job is
-    told nothing; and the grant of a sleep opens no Pause of the owner's, pressed after the look."""
-    import time
-
-    from ouroboros import budget_pause, memory_view as mv, memory_view_job as job, owner_pause
+    told nothing; and the grant of a sleep opens no Pause of the owner's."""
+    from ouroboros import budget_pause, owner_pause
+    from tests._memory_view_context import start_view_facts
 
     class Done(Exception):
         pass
 
-    def held(task, *, look_saw_open=False):
-        with monkeypatch.context() as patch:
-            patch.setattr(job, "JOBS_SINCE", time.time())
-            patch.setattr(job, "LAST_JOB", {})
-            if look_saw_open:
-                patch.setattr(job, "_paused", lambda *_a: False)
-            return vars(job.held_view(work.root, task, mv.view_spec_for_task(task, work.root))).get("_job") or {}
-
     work, seen = Sleeper(main_call, monkeypatch, tmp_path), {}
     work.sleeps()
     asleep = {"id": "task-one", "type": "task", "chat_id": 0, "root_task_id": "task-one"}
-    assert "captured_here" in held(asleep), "asleep, no grant: no job reads"
+    assert "captured_here" in start_view_facts(monkeypatch, work.root, asleep), "asleep, no grant: no job reads"
 
     def meanwhile():
         row = dict(work.workers.PENDING[0])
-        seen["granted"] = held(row)
-        owner_pause.install_fence(work.root, "task-one", request_id="pause-after-the-look")
-        seen["paused"] = held(row, look_saw_open=True)
+        seen["granted"] = start_view_facts(monkeypatch, work.root, row)
+        owner_pause.install_fence(work.root, "task-one", request_id="pause")
+        seen["paused"] = start_view_facts(monkeypatch, work.root, row)
         raise Done
 
     try:
@@ -322,6 +336,8 @@ def test_a_form_chosen_after_a_kept_return_is_drawn_from_the_new_capture(main_ca
     assert work.returned()[0]["start_lease"] == "kept"
     [listed] = [json.loads(wl._unmarked(row)["content"]) for row in work.sent[back + 2][1][-4:] if row.get("role") == "tool"]
     assert listed["memory_view_status"].startswith("captured_at_return") and listed["inventory"]["by_kind"]["memory"]["units"]
+    table = listed["ordinary_memory"]  # the memory in view is of a capture this process never held: no weights of another
+    assert (table["status"], table["reason"]) == ("unavailable", "different_core") and "rooms" not in table
     before, after = _text(work.request(back + 2)[1]), _text(work.request(back + 3)[1])
     assert NEW_CAPTURE.strip() not in before and NEW_CAPTURE.strip() in after
     core, mode, facts = _seen(slot)
@@ -350,7 +366,7 @@ def test_a_start_refreshed_where_it_stands_keeps_what_its_return_told(main_call,
     from ouroboros.live_works import live_works_present
     from tests.test_peer_roster_changes import _roster
 
-    roster, read = _roster(peer_roster.ROSTER_NOTE_CAP + 30), peer_roster.independent_roots
+    roster, read = _roster(70), peer_roster.independent_roots
     monkeypatch.setattr(peer_roster, "independent_roots", lambda root: {**read(root), **copy.deepcopy(roster)})
     monkeypatch.setattr(context_sections, "_live_works_if_readable",  # as a live Supervisor's queue snapshot answers
                         lambda root, exclude="": live_works_present(root, exclude=exclude))
@@ -761,7 +777,7 @@ def test_a_mark_changed_during_the_sleep_is_told_once_at_the_end(main_call, monk
 
 
 def test_a_work_that_began_during_the_sleep_is_told_as_a_change(main_call, monkeypatch, tmp_path):
-    """The roster told before the sleep still stands in the sent rows, so the end names only what changed since."""
+    """The start that stays lists the works from before the sleep, so the return's row alone names what reads otherwise."""
     from ouroboros import peer_roster
     from tests.test_peer_roster_changes import _roster
 
@@ -773,9 +789,9 @@ def test_a_work_that_began_during_the_sleep_is_told_as_a_change(main_call, monke
     roster["roots"].append({**roster["roots"][0], "task_id": "peer-new", "title": "Begun meanwhile"})
     work.wakes()
     [back] = work.returns
-    heard, meanwhile = [text for row in work.request(back)[3] if "[INDEPENDENT_ROOTS]" in (text := _text(row))]
-    assert "peer-07" in heard and "peer-new" in meanwhile
-    assert not any(f"peer-{i:02}" in meanwhile for i in range(18))
+    [heard] = [text for row in work.request(back)[3] if "[INDEPENDENT_ROOTS]" in (text := _text(row))]
+    works = _news(work.request(back)[3])[1]["Runtime context"]["live_works_present"]["works"]
+    assert "peer-07" in heard and set(works) == {"peer-07", "peer-new"}
 
 
 def _merged(was, change):
@@ -790,12 +806,12 @@ def _merged(was, change):
 def _facts(name, text):
     """A section's facts as its reader has them: works under their ids, from the object or from the lines after it."""
     from ouroboros.live_works import WORKS_LINES_HEADING
-    from tests.test_live_works_line_form import _parse
+    from tests.test_live_works_line_form import _read
 
     facts, end = json.JSONDecoder().raw_decode(text, text.index("{", text.rindex(f"## {name}\n")))
     if isinstance((facts.get("live_works_present") or {}).get("works"), str):
         lines = text[end:].split(WORKS_LINES_HEADING, 1)[1].split("\n\n", 1)[0].split("\n")[1:]
-        facts["live_works_present"]["works"] = dict(map(_parse, lines))
+        facts["live_works_present"]["works"] = _read(lines)
 
     def by_id(value):
         if isinstance(value, dict):
@@ -817,14 +833,17 @@ def _news(rows):
 
 @pytest.mark.parametrize("shape,shorter", [(lambda work, plan: plan, False), (_narrowed, True)], ids=["whole", "shorter"])
 def test_the_start_and_the_row_after_it_say_what_a_new_start_would(main_call, monkeypatch, tmp_path, shape, shorter):
-    """What the host reports either binds the start or is told once it reads otherwise: a work on no page of the roster's
-    own note, a number that went away, an entry of the tree's shared notes, a warning."""
+    """What the host reports either binds the start or is told once it reads otherwise: a work's state, a number that went away, an entry of the tree's shared notes, a warning."""
     from ouroboros import context, context_sections, peer_roster
     from ouroboros.live_works import WORKS_LINES_HEADING
     from ouroboros.task_tree_ledger import tree_ledger_append
+    from tests._live_works_fixture import TOGETHER, pause
     from tests.test_peer_roster_changes import _roster
 
-    roster, read = _roster(peer_roster.ROSTER_NOTE_CAP + 5), peer_roster.independent_roots
+    roster, read = _roster(45), peer_roster.independent_roots
+    held = {row["task_id"]: row for row in roster["roots"][20:23]}  # one word stops two before the sleep and one meanwhile
+    pause(held["peer-20"], 20)
+    pause(held["peer-21"], 21)
     other = [{"work_id": f"ended-{i}", "title": f"Ended {i}", "root_status": "completed", "helpers_running": 1, "tails": []}
              for i in range(3)]
     money = {"status": "available", "total_usd": 100.0, "remaining_usd": 60.0, "per_task_tree_room_usd": 4.0}
@@ -841,8 +860,11 @@ def test_the_start_and_the_row_after_it_say_what_a_new_start_would(main_call, mo
 
     note("EARLY_NOTE")
     work.sleeps(shape=shape)
-    far = max(roster["roots"], key=lambda row: row["title"])  # the note lists by title, and its page ends before this one
+    far = max(roster["roots"], key=lambda row: row["title"])
     far["status"] = "pending"
+    pause(held["peer-22"], 22)
+    for key in ("stop", "waiting", "release", "refusal"):
+        del held["peer-21"][key]
     ended = roster["roots"].pop(3)["task_id"]
     roster["roots"].append({**roster["roots"][0], "task_id": "peer-new", "title": "Begun meanwhile"})
     other[1]["helpers_running"], other[2]["root_status"] = 0, "failed"
@@ -863,12 +885,13 @@ def test_the_start_and_the_row_after_it_say_what_a_new_start_would(main_call, mo
             assert _merged(_facts(name, start), told.get(name, {})) == _facts(name, part.operative_view if shorter else part.full_text)
     runtime = told["Runtime context"]
     works = runtime["live_works_present"]["works"]
-    assert set(works) == {far["task_id"], ended, "peer-new"}  # of the others not a word
+    assert set(works) == {far["task_id"], ended, "peer-new", "peer-21", "peer-22"}  # of the others not a word
+    assert TOGETHER in str(works["peer-22"]) and start.count(TOGETHER) == (1 if shorter else 4)
     assert works[far["task_id"]] == {"state": "pending"} and works[ended] is None and works["peer-new"]["title"] == "Begun meanwhile"
-    assert far["task_id"] not in "".join(_text(row) for row in added if "[INDEPENDENT_ROOTS]" in _text(row))
     assert runtime["budget"] == {"total_usd": 120.0, "remaining_usd": 35.0, "per_task_tree_room_usd": None}
     assert "LATE_NOTE" in row and "EARLY_NOTE" in start and "EARLY_NOTE" not in row
     assert health[0] in start and f"## Health Invariants\n\n{health[1]}" in row
+    assert "[INDEPENDENT_ROOTS]" not in _text(added), "a work's change stands once, in the return's row"
 
 
 def test_a_report_that_shrank_or_went_away_is_told_whole(main_call, monkeypatch, tmp_path):
@@ -1278,7 +1301,7 @@ def test_each_doubt_about_the_saved_state_captures_the_start_again(main_call, mo
             why(reason, pause={"sleep_ready": {"reason": reason}})
         why("saved without the record", saved={start_lease.LEASE_KEY: None})
         record = state[start_lease.LEASE_KEY]
-        why("saved by a body that carried less", saved={start_lease.LEASE_KEY: {key: record[key] for key in record if key != "reach"}})
+        why("saved by a body that carried less", saved={start_lease.LEASE_KEY: {key: record[key] for key in record if key != "layouts"}})
         why("my context mode changed", mode="low")
         why("the mode it ran in is not allowed now", mode=None)
         why("another model is chosen", route="another/model")
@@ -1475,6 +1498,6 @@ def test_only_a_chosen_cold_sleep_saves_the_record(main_call, monkeypatch, tmp_p
         assert bool(start_lease.lease_record(slot, plan)) is saved, sleep
     record = start_lease.lease_record(slot, plan)
     assert json.loads(json.dumps(record)) == record and set(record[start_lease.LEASE_KEY]) == {
-        "run", "authority", "words", "marks_at", "roster", "drawn_from", "memory_facts", "memory_line", "witnesses",
-        "book_placement", "reports", "reach", "skills"}
+        "run", "authority", "words", "marks_at", "drawn_from", "memory_facts", "memory_line", "witnesses",
+        "book_placement", "reports", "reach", "skills", "boundary", "layouts"}
     assert start_lease.lease_record(slot, SimpleNamespace(core=SimpleNamespace())) == {}  # a sleep is never refused for it

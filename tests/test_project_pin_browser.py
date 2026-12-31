@@ -18,7 +18,8 @@ from starlette.testclient import TestClient
 
 from ouroboros.gateway.router import collect_routes
 from ouroboros import projects_registry as registry, room_messages
-from tests.test_subscription_setup_browser import PREVIEW_SCOPE, PROFILE_FRAME, subscription_ui  # noqa: F401
+from tests._project_list_requests import is_full, is_page
+from tests._subscription_browser_shared import PREVIEW_SCOPE, PROFILE_FRAME, subscription_ui  # noqa: F401
 from tests.test_ui_smoke_playwright import direct_server_with_data  # noqa: F401
 from tests._shared import producer_evidence_dir
 from tests._work_projection_shared import with_work_fields
@@ -67,6 +68,7 @@ def pins_ui(request, monkeypatch, tmp_path):
                "writes": [], "unread": set(), "activities": [], "message_times": {},
                "fail_lookup": False, "hold_lookups": False,
                "held_lookups": [], "fail_list": False, "hold_lists": False, "held_lists": [],
+               "page_reads": [], "full_reads": 0, "expected_full": 0,
                "shared_cursors": False, "null_project_count": False, "sent": [], "sockets": [],
                # A page made while these are set boots with that language payload, Main's revision and its read cursor.
                "i18n": None, "main_revision": None, "main_seen": None}
@@ -82,7 +84,9 @@ def pins_ui(request, monkeypatch, tmp_path):
             route.fulfill(status=response.status_code, content_type="application/json", body=response.text)
 
         def respond(route, language=None):
-            path = urlparse(route.request.url).path
+            request = route.request
+            url = urlparse(request.url)
+            path = url.path
             if path == "/api/state":
                 rows = registry.projects_summary(root, include_pinned=True, by_message=True)  # as gateway/state.py
                 for project in rows:
@@ -105,8 +109,27 @@ def pins_ui(request, monkeypatch, tmp_path):
                     control["held"].append((route, json.dumps(state)))
                     return
                 route.fulfill(content_type="application/json", body=json.dumps(state))
-            elif path.startswith("/api/projects/") and route.request.method == "POST":
-                body = route.request.post_data_json
+            elif is_page(request) or is_full(request):
+                # A page is a read, even under POST. Capture a held answer from the registry at request time.
+                headers = {}
+                if is_page(request):
+                    assert request.method == "POST"
+                    headers["content-type"] = request.headers["content-type"]
+                    control["page_reads"].append(request.post_data_json)
+                else:
+                    assert request.method == "GET"
+                    control["full_reads"] += 1
+                if control["fail_list"]:
+                    route.fulfill(status=503, json={"error": "Synthetic list outage"})
+                    return
+                response = client.request(request.method, path + (f"?{url.query}" if url.query else ""),
+                                          content=request.post_data_buffer, headers=headers)
+                if control["hold_lists"] and response.status_code == 200:
+                    control["held_lists"].append((route, response.text))
+                else:
+                    route.fulfill(status=response.status_code, content_type="application/json", body=response.text)
+            elif path.startswith("/api/projects/") and request.method == "POST":
+                body = request.post_data_json
                 control["writes"].append(body)
                 if control["fail"]:
                     route.fulfill(status=503, content_type="application/json", body='{"error":"Synthetic write outage"}')
@@ -115,26 +138,21 @@ def pins_ui(request, monkeypatch, tmp_path):
                 else:
                     forward(route, path, body)
             elif path == "/api/projects":
-                query = parse_qs(urlparse(route.request.url).query)
+                query = parse_qs(url.query)
                 if "id" in query and control["fail_lookup"]:
                     route.fulfill(status=503, content_type="application/json", body='{"error":"Synthetic lookup outage"}')
                 elif "id" in query and control["hold_lookups"]:
                     control["held_lookups"].append(route)
-                elif query.get("all") == ["1"] and control["fail_list"]:
-                    route.fulfill(status=503, content_type="application/json", body='{"error":"Synthetic list outage"}')
-                elif query.get("all") == ["1"] and control["hold_lists"]:
-                    response = client.get('/api/projects?all=1')
-                    control["held_lists"].append((route, response.text))
                 else:
                     forward_get(route)
             elif path in ("/api/ui/i18n", "/api/ui/i18n/missing") and language is not None:
                 route.fulfill(json=language if path == "/api/ui/i18n" else {"ok": True})
-            elif path == "/api/ui/preferences" and control["main_seen"] is not None and route.request.method == "GET":
+            elif path == "/api/ui/preferences" and control["main_seen"] is not None and request.method == "GET":
                 route.fulfill(json={"main_seen_revision": control["main_seen"]})
             elif path == "/api/ui/preferences" and control["shared_cursors"]:
                 # The real shared read cursors, for a case where another client reads a room.
-                if route.request.method == "POST":
-                    forward(route, path, route.request.post_data_json)
+                if request.method == "POST":
+                    forward(route, path, request.post_data_json)
                 else:
                     forward_get(route)
             else:
@@ -171,6 +189,8 @@ def pins_ui(request, monkeypatch, tmp_path):
             # Stop route callbacks and polling before their TestClient drive closes.
             for page in pages:
                 page.close()
+        # Count failures too, across all windows, from boot through the final poll.
+        assert control["full_reads"] == control["expected_full"], "unexpected full Project list request"
 
 
 def open_drawer(page, width):

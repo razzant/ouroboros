@@ -101,7 +101,7 @@ def test_a_stop_and_a_work_that_cannot_answer_are_never_held_and_an_unknown_send
 
 def _stale_forced(tmp_path, monkeypatch, body, *, stop=False, evidence=None, literal=False):
     """Reply arrives after retention; optionally change the child observation while the model answers."""
-    from ouroboros import outcomes, task_tree_ledger
+    from ouroboros import task_tree_ledger
     from ouroboros.cancel_intents import request_cancel
     from ouroboros.task_results import write_task_result
 
@@ -121,20 +121,10 @@ def _stale_forced(tmp_path, monkeypatch, body, *, stop=False, evidence=None, lit
     if evidence:
         write_child("Child result as retained.")
         write_confirmed_disposition_fixture(tmp_path, child_id="relay-child", disposition="integrated", rationale="Read it.")
-    receipt_samples = []
-    if evidence == "final_receipt_gap":
-        def receipts(_ctx, _task_id, **_kwargs):
-            candidate = getattr(registry._ctx, "_delivery_candidate", None)
-            preserved = getattr(candidate, "finalization_control", "").startswith("forced_stale_preserve:")
-            missing = preserved and candidate.acceptance_binding.get("stale_evidence") is True
-            if preserved:
-                receipt_samples.append(not missing)
-            # An unreadable receipt store returns [], after the first publication observed this receipt.
-            return [] if missing else [{"status": "pass", "check": "fixture only"}]
-
-        monkeypatch.setattr(outcomes, "read_context_verification_receipts", receipts)
     stale = loop._replace_delivery_candidate(registry, ctx, trace, "Pre-Reply draft.", control="candidate")
     old_revision = stale.evidence_revision
+    if evidence == "after_a_restart":  # mail recovered after a restart moves the shared clock and nothing else
+        registry._ctx._delivery_evidence_revision += 1
     for rid, source, source_addr, mine in ((r1, row, addr, True), (rtell, row_tell, addr_tell, False)):
         write_relay(tmp_path, tid, relay_id=rid, note="" if mine else "teller note", chat_id=1,
                     teller_task_id="" if mine else "teller", quotes=[owner_quote(tmp_path, source, address=source_addr)],
@@ -174,34 +164,35 @@ def _stale_forced(tmp_path, monkeypatch, body, *, stop=False, evidence=None, lit
     sent = [(e["progress_meta"]["reply_to"]["address"], e["text"]) for e in
             iter(lambda: ctx.event_queue.get_nowait() if not ctx.event_queue.empty() else None, None)
             if e.get("type") == "send_message" and e.get("system_type") == "relay_reply"]
-    if evidence == "final_receipt_gap":
-        assert receipt_samples == [True, False], "the two publications must observe different receipt evidence"
     if evidence == "recovers" and sent:
         assert out["forced_finalization"]["current_evidence_revision"] == old_revision
     return text, usage, out, sent, registry._ctx, (r1, rtell, addr)
 
 
-def test_a_stale_retained_selection_never_drops_words_keyed_to_a_late_reply(tmp_path, monkeypatch):
-    """The late Reply stales the old final, not the answer written to it: the keyed words go out through the ordinary
-    send, the stale final stays the fallback and is not the answer to anything."""
+def test_the_kept_answer_chosen_beside_words_for_a_late_reply_is_current_and_both_go_out(tmp_path, monkeypatch):
+    """The one forced request carried the late Reply. The author kept the earlier final by its hash and answered the Reply
+    beside it: the final is current, having been chosen after reading, and the keyed words go out through the ordinary
+    send."""
     text, usage, out, sent, ctx, (r1, _rtell, addr) = _stale_forced(
         tmp_path, monkeypatch, lambda r1, _t: {r1: "Answer to the late Reply"})
     assert sent == [(addr, "Answer to the late Reply")] and not ctx._open_relays.keys() & {r1}
     assert out["forced_work_replies"] == [{"relay_id": r1, "status": "ok", "code": "OK",
                                            "delivery_id": f"relay-return:{r1}", "delivery_state": "owed"}]
-    assert "Pre-Reply draft." in text and usage["terminal_origin"] != "model_final" and usage["owner_message_sent"] is True
+    assert text == "Pre-Reply draft." and usage["terminal_origin"] == "model_final" and usage["owner_message_sent"] is True
+    assert out["forced_completion_request"]["status"] == "selected" and out["delivery_candidate"]["owner_source_current"] is True
 
 
 @pytest.mark.parametrize("case", ["selection_only", "unknown_and_foreign", "stop"])
 def test_a_stale_selection_alone_foreign_ids_and_a_direct_stop_send_nothing(tmp_path, monkeypatch, case):
     """No keyed words: the retained result is not sent on a guessed association. An unknown id or another work's relay
-    is blocked by id, and a direct Stop sends nothing even with valid keyed words; the Reply stays open for its owner."""
+    is blocked by id, and a direct Stop sends nothing even with valid keyed words: the answer chosen after the Reply was
+    read is handed over, and the Reply stays open for its owner."""
     text, usage, out, sent, ctx, (r1, rtell, _addr) = _stale_forced(
         tmp_path, monkeypatch,
         lambda r1, rtell: {"selection_only": {}, "unknown_and_foreign": {"work-reply:unknown": "x", rtell: "y"},
                            "stop": {r1: "Must not send on Stop"}}[case], stop=case == "stop")
     assert not sent and r1 in ctx._open_relays
-    assert ("owner stopped this chat turn" in text) if case == "stop" else "Pre-Reply draft." in text
+    assert text == "Pre-Reply draft."
     if case == "unknown_and_foreign":
         assert [(row["relay_id"], row["status"], row["reason_code"]) for row in out["forced_work_replies"]] == [
             ("work-reply:unknown", "blocked", "RELAY_RETURN_UNRESOLVED"), (rtell, "blocked", "RELAY_RETURN_UNRESOLVED")]
@@ -209,39 +200,41 @@ def test_a_stale_selection_alone_foreign_ids_and_a_direct_stop_send_nothing(tmp_
         assert "forced_work_replies" not in out
 
 
-@pytest.mark.parametrize("evidence", ["same", "changed", "decision_gap", "capture_failure", "recovers",
-                                     "recovers_changed", "final_receipt_gap"])
-def test_owner_only_staleness_returns_keyed_reply_only_on_a_complete_material_match(tmp_path, monkeypatch, evidence):
+@pytest.mark.parametrize("evidence", ["same", "after_a_restart", "changed", "decision_gap", "capture_failure", "recovers",
+                                      "recovers_changed"])
+def test_a_kept_answer_chosen_after_a_late_reply_stands_only_on_a_complete_material_match(tmp_path, monkeypatch, evidence):
+    """The author read the late Reply and kept the earlier final. Its words are read either way; what can still make it
+    old is the material it was prepared on. Only a complete match sends it as current, with the keyed answer."""
     text, usage, out, sent, ctx, (rid, _foreign, address) = _stale_forced(
         tmp_path, monkeypatch, lambda rid, _: {rid: ANSWER}, evidence=evidence)
-    assert text == "Pre-Reply draft." and usage["terminal_origin"] != "model_final"
-    assert out["forced_completion_request"]["reason"] == "stale_evidence" and "task_completion" not in out
+    assert text == "Pre-Reply draft." and "task_completion" not in out
     assert out["delivery_candidate"]["acceptance_binding"]["authoritative"] is False
-    assert out["delivery_candidate"]["owner_source_current"] is False
-    assert out["forced_finalization"]["evidence_current"] is False
-    if evidence in {"same", "recovers"}:
+    assert out["delivery_candidate"]["owner_source_current"] is True
+    if evidence in {"same", "recovers", "after_a_restart"}:
+        assert out["forced_completion_request"]["status"] == "selected" and usage["terminal_origin"] == "model_final"
         assert sent == [(address, ANSWER)] and rid not in ctx._open_relays
         assert out["forced_work_replies"][0]["delivery_state"] == "owed" and usage["owner_message_sent"] is True
-        assert "earlier completion observation" in usage["terminal_host_notice"]
+        assert out["forced_finalization"]["evidence_current"] is True and not usage.get("terminal_host_notice")
         assert out["delivery_candidate"]["evidence_current"] is True and not out["child_result_dispositions"].get("unavailable")
     else:
+        assert out["forced_completion_request"]["reason"] == "stale_evidence" and usage["terminal_origin"] != "model_final"
+        assert out["forced_finalization"]["evidence_current"] is False
         assert not sent and rid in ctx._open_relays and "forced_work_replies" not in out
         assert "owner_message_sent" not in usage and ctx._forced_work_replies_pending is None
         notice = usage["terminal_host_notice"]
         if evidence in {"changed", "recovers_changed"}:
-            assert "current task evidence differs from the record" in notice
+            assert "rests on changed after it was written" in notice
             assert not out["child_result_dispositions"].get("unavailable")
         else:
-            assert "could no longer read" in notice and "newer task evidence" not in notice
+            assert "could not be read, so" in notice and "rests on changed" not in notice
             assert out["child_result_dispositions"].get("unavailable") == {
-                "decision_gap": ["relay-child"], "capture_failure": True, "final_receipt_gap": None,
+                "decision_gap": ["relay-child"], "capture_failure": True,
             }[evidence]
         assert out["delivery_candidate"]["evidence_current"] is False
 
 
 @pytest.mark.parametrize("receipt_gap", [False, True], ids=["same-material", "publication-mismatch"])
-@pytest.mark.parametrize("repeat_nomination", [False, True], ids=["ingress-only", "same-nomination"])
-def test_a_keyed_reply_survives_recovery_at_the_first_final_scope_read(tmp_path, monkeypatch, receipt_gap, repeat_nomination):
+def test_a_keyed_reply_survives_recovery_at_the_first_final_scope_read(tmp_path, monkeypatch, receipt_gap):
     from ouroboros import outcomes, task_tree_ledger
     from ouroboros.finalization_timing import finalization_pass_active
     from ouroboros.task_results import write_task_result
@@ -269,7 +262,7 @@ def test_a_keyed_reply_survives_recovery_at_the_first_final_scope_read(tmp_path,
 
     monkeypatch.setattr(outcomes, "read_context_verification_receipts", read_receipts)
     retained = loop._replace_delivery_candidate(registry, ctx, trace, LOCAL, control="candidate")
-    original_binding = retained.evidence_revision, retained.evidence_fingerprint, retained.owner_source_sha256
+    original_binding = retained.evidence_revision, retained.evidence_fingerprint
     assert trace["delivery_candidate"]["evidence_current"] is True
     [(row, address)] = _replies(tmp_path, "Late Reply")
     rid, missing = f"work-reply:{address}", "work-reply:missing"
@@ -290,13 +283,9 @@ def test_a_keyed_reply_survives_recovery_at_the_first_final_scope_read(tmp_path,
         nonlocal replied
         assert not replied, "the forced consumer must not retry the model"
         assert "children_disposition_unavailable=1: relay-child [completed]" in str(messages)
-        source = tool_ctx._acceptance_observation["owner_source_sha256"]
-        assert source != retained.owner_source_sha256 and source in str(messages)
+        assert tool_ctx._completion_observation["owner_source_sha256"] != retained.owner_source_sha256
         replied = True
-        subject = {"owner_source_sha256": source}
-        if repeat_nomination:
-            subject["material_tool_indices"] = []  # the existing default, explicitly repeated during the gap
-        return _forced_reply_json(answer_sha256=retained.content_sha256, acceptance_subject=subject,
+        return _forced_reply_json(answer_sha256=retained.content_sha256,
                                   relay_replies={rid: ANSWER, missing: "No addressed destination."}), 0.0
 
     monkeypatch.setattr(task_tree_ledger, "child_result_disposition_row", disposition)
@@ -310,10 +299,10 @@ def test_a_keyed_reply_survives_recovery_at_the_first_final_scope_read(tmp_path,
     assert child_reads[-1:] == [True] and child_reads.count(True) == 1 and False in child_reads
     assert receipt_samples == [True, not receipt_gap]
     assert text == LOCAL and tool_ctx._delivery_candidate is retained
-    assert (retained.evidence_revision, retained.evidence_fingerprint, retained.owner_source_sha256) == original_binding
-    assert tool_ctx._acceptance_ack_source_sha256 == tool_ctx._acceptance_observation["owner_source_sha256"]
+    assert (retained.evidence_revision, retained.evidence_fingerprint) == original_binding
+    assert (retained.owner_source_sha256 == tool_ctx._acceptance_ack_source_sha256
+            == tool_ctx._completion_observation["owner_source_sha256"]), "chosen again by a request that carried the Reply"
     assert out["forced_completion_request"]["reason"] == "stale_evidence" and "task_completion" not in out
-    assert out["forced_acceptance_subject"] == {"applied": True, "reason": ""}
     assert out["forced_finalization"]["source"] == "retained_candidate"
     assert out["delivery_candidate"]["evidence_current"] is (not receipt_gap)
     assert tool_ctx._forced_work_replies_pending is None

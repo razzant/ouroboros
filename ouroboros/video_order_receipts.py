@@ -621,7 +621,7 @@ def settle_raised_create(reservation, exc, transition, settlement_fields, return
                     txn.record_evidence(attempt, {"physical_failure": facts}, expected_revision=current["revision"])
         except Exception:
             log.exception("Failed to retain video create failure evidence: %s", attempt)
-    if release_pre_dispatch_attempt(reservation, exc):
+    if release_pre_dispatch_attempt(reservation, exc) == "released":
         return_claim(attempt)
         return "released"
     try:

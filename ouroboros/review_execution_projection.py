@@ -1,4 +1,6 @@
-"""Tiny public read-side projections from review actor records.
+"""Says how each reviewer really worked, `api`, `harness` or `native`, and which model answered.
+
+Tiny public read-side projections from review actor records.
 
 This leaf owns the cross-surface presentation wire: execution receipts and the
 bounded finding rows. It deliberately imports no review engine: callers pass
@@ -120,6 +122,30 @@ def ledger_seat_model(seat: Dict[str, Any]) -> str:
     else:
         model = seat.get("reported_model")
     return model.strip() if isinstance(model, str) and model.strip() != "unknown" else ""
+
+
+def ledger_execution_fields(seat: dict, execution: dict) -> dict:
+    """Project a seat's own execution receipt independently of whether its answer has arrived."""
+    requested = seat["requested"]
+    effective = dict(execution.get("effective") or {})
+    # An explicit empty route proves the send was released. Only a legacy row can omit the key.
+    fields = {"effective": {
+        "route": str(effective.get("route", requested["route"]) or ""),
+        "model": str(effective.get("model") or ""),
+        "effort": str(execution.get("effort") or requested["effort"]),
+        "profile": str(effective.get("profile_id") or ""),
+        "delivery": requested["delivery"],
+        "verdict_method": str(effective.get("verdict_method") or ""),
+        "source": "reviewer_slot_last_execution",
+        **({"provider": effective["provider"]} if "provider" in effective else {}),
+    }}
+    if execution.get("capability_delta"):
+        fields["capability_delta"] = list(execution["capability_delta"])
+    if effective.get("physical_dispatch_observed") is True:
+        fields["physical_dispatch_observed"] = True
+    if seat.get("usd") == execution.get("cost_usd") and execution.get("cost_kind") in {"measured", "unknown"}:
+        fields["cost_kind"] = execution["cost_kind"]  # this operation's classified amount, including zero or a gap
+    return fields
 
 
 _PREFLIGHT_WORDS = {"performed": "sent", "not_performed": "not performed", "skipped": "skipped",
@@ -352,6 +378,26 @@ def ledger_seat_for_read(seat: Dict[str, Any]) -> Dict[str, Any]:
                 "verdict_method": "", "source": "requested"}}
 
 
+def seat_marks(seat: Dict[str, Any]) -> Dict[str, bool]:
+    """What a reader of a seat's verdict is told beside it, only when true. ``read_by_light``: it answered, and the verdict is
+    the Light model's reading of the reviewer's story, not the reviewer's own form. ``author_wrote_to_it``: the work it
+    checks wrote to the reviewer while it worked (``delegate_message_store.author_wrote_to``)."""
+    marks = {"read_by_light": (seat.get("effective") or {}).get("verdict_method") == "light_model_extraction"
+             and seat.get("status") in {"responded", "partial"},
+             "author_wrote_to_it": any(isinstance(delta, dict) and delta.get("author_wrote_to_it")
+                                       for delta in seat.get("capability_delta") or [])}
+    return {mark: True for mark, holds in marks.items() if holds}
+
+
+def seat_marks_said(seats: Any) -> List[str]:
+    """One line an author reads for each mark that seats carry, from a record's rows or their projection."""
+    seats = [{**seat, **seat_marks(seat)} for seat in seats]
+    return [f"{said}: {names}." for mark, said in (
+        ("read_by_light", "Verdict read by the Light model from the reviewer's own story, kept in the review record"),
+        ("author_wrote_to_it", "The work under review wrote to this reviewer while it was checking, so its answer may not be independent of those words"),
+    ) if (names := ", ".join(str(seat.get("seat_id") or seat.get("slot_id") or "?") for seat in seats if seat.get(mark)))]
+
+
 def ledger_seat_executions(seat: Dict[str, Any]) -> List[Dict[str, str]]:
     """What actually ran for one seat, when the reviewer row's own last execution proved it
     (``review_ledger._apply_execution``); a requested route alone proves nothing, and an
@@ -449,6 +495,10 @@ def _reviewer_verb(surface: str, phase: str, actor: Any) -> str:
     return "returned an unreadable verdict" if getattr(actor, "parse_status", "") == "malformed" else "answer received, verdict being read"
 
 
+def reviewer_name(surface: str, model: str) -> str:
+    return f"{_SURFACE_LABELS.get(surface) or surface.replace('_', ' ') + ' reviewer'} {model or 'not specified'}"
+
+
 def review_actor_progress_text(surface: str, phase: str, slot: Any, actor: Any = None) -> str:
     """One owner sentence per reviewer row: who it is (the frozen route display name),
     what it was asked for at start, and at settlement whether it answered, how it ran
@@ -456,9 +506,8 @@ def review_actor_progress_text(surface: str, phase: str, slot: Any, actor: Any =
     or that this was not reported) or why it did not
     (the engine's reported sentence, quoted; a spent window's reset instant). No code,
     id or custody state reaches the row; the record keeps them."""
-    label = _SURFACE_LABELS.get(surface) or f"{surface.replace('_', ' ')} reviewer"
     verb = _reviewer_verb(surface, phase, actor)
-    text = f"{label} {getattr(slot, 'model', '') or 'not specified'} {verb}"
+    text = f"{reviewer_name(surface, getattr(slot, 'model', ''))} {verb}"
     usage = getattr(actor, "usage", {}) or {} if actor is not None else {}
     reset_at = str(getattr(actor, "reset_at", "") or "") if actor is not None else ""
     if verb == "started":

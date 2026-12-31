@@ -3,12 +3,15 @@ import pathlib
 import pytest
 
 from ouroboros.onboarding_wizard import build_onboarding_html, prepare_onboarding_settings
+from ouroboros.settings_defaults import SETTINGS_DEFAULTS
 from ouroboros.settings_setup_contract import (
+    GENERATED_SUBAGENTS_FIELD,
+    LEFT_OUT_FIELD,
     SKIP_SUBSCRIPTION_PRESETS_FIELD,
     SUBSCRIPTIONS_CONNECTED_FIELD,
-    build_setup_bootstrap,
     build_setup_contract,
 )
+from ouroboros.setup_bootstrap import build_setup_bootstrap
 
 
 REPO = pathlib.Path(__file__).resolve().parents[1]
@@ -50,7 +53,7 @@ def test_prepare_onboarding_settings_requires_runnable_config():
     prepared, error = prepare_onboarding_settings(_base_payload(), {})
 
     assert prepared == {}
-    assert error == "Connect Codex, an API provider, or a local model before continuing."
+    assert error == "Connect ChatGPT, an API provider, or a local model before continuing."
 
 
 def test_prepare_onboarding_settings_accepts_openai_only_setup():
@@ -65,7 +68,7 @@ def test_prepare_onboarding_settings_accepts_openai_only_setup():
     assert prepared["TOTAL_BUDGET"] == 10.0
     assert prepared["OUROBOROS_PER_TASK_COST_USD"] == 20.0
     assert "OUROBOROS_REVIEW_ENFORCEMENT" not in prepared, "the retired key is never written"
-    assert prepared["OUROBOROS_MODEL_CONSCIOUSNESS"] == ""
+    assert "OUROBOROS_MODEL_CONSCIOUSNESS" not in prepared, "a role the draft leaves out is no blank choice"
     # Onboarding no longer manages auto-grant; the global SSOT default applies.
     assert "OUROBOROS_AUTO_GRANT_REVIEWED_SKILLS" not in prepared
 
@@ -302,6 +305,20 @@ def test_the_bootstrap_carries_a_legacy_address_without_moving_it(saved, profile
     assert state["openaiKey"] == ("***set***" if saved.get("OPENAI_API_KEY") else "")
 
 
+@pytest.mark.parametrize("saved, relay, kinds", [
+    ({}, "", []),
+    # The shipped addresses, which a loaded document carries, are the vendors' own.
+    ({key: SETTINGS_DEFAULTS[key] for key in ("CLOUDRU_FOUNDATION_MODELS_BASE_URL", "GIGACHAT_BASE_URL", "OPENAI_BASE_URL")}, "", []),
+    ({"CLOUDRU_FOUNDATION_MODELS_BASE_URL": "https://proxy.example.invalid/v1"}, "", ["cloudru"]),
+    ({"GIGACHAT_BASE_URL": "https://giga.example.invalid/v1", "OPENAI_BASE_URL": "http://127.0.0.1:8080/v1"}, "", ["openai", "gigachat"]),
+    ({}, "https://relay.example.invalid/v1", ["openrouter"]),  # its address is a line of our source, not a setting
+])
+def test_the_bootstrap_names_the_providers_whose_key_goes_to_an_address_of_the_installs_own(saved, relay, kinds, monkeypatch):
+    if relay:
+        monkeypatch.setattr("ouroboros.openrouter_attribution.OPENROUTER_BASE_URL", relay)
+    assert sorted(build_setup_bootstrap(saved, "web")["initialState"]["ownAddressKinds"]) == sorted(kinds)
+
+
 def test_a_finish_that_edits_nothing_keeps_the_legacy_pair_exactly():
     """CLIENT_CONTRACT §4's mapping, by a client that does not know the additive field, and the
     builtin draft that also carries the address: completion keeps the saved pair as saved, whatever
@@ -336,7 +353,7 @@ def test_prepare_onboarding_settings_accepts_openai_compatible_setup():
 
     assert error is None
     assert prepared["OPENAI_COMPATIBLE_BASE_URL"] == "http://localhost:11434/v1"
-    assert prepared["OPENAI_COMPATIBLE_API_KEY"] == ""
+    assert "OPENAI_COMPATIBLE_API_KEY" not in prepared
     assert prepared["OUROBOROS_MODEL"] == "openai-compatible::llama3"
 
 
@@ -368,7 +385,7 @@ def test_setup_saves_the_compatible_consent_as_the_id_of_the_address_it_names():
     assert moved[key] == consent_token(other) and moved[key] != consent_token(address)
     # A consent alone connects nothing.
     alone, refused = prepare_onboarding_settings({**_base_payload(), key: address}, {})
-    assert alone == {} and refused == "Connect Codex, an API provider, or a local model before continuing."
+    assert alone == {} and refused == "Connect ChatGPT, an API provider, or a local model before continuing."
     # The setup state starts without one, so a client that maps the contract sends none.
     state = build_setup_bootstrap({}, "web")["initialState"]
     assert state["compatibleContinueUnconfirmed"] == ""
@@ -443,7 +460,7 @@ def test_prepare_onboarding_settings_rejects_openai_compatible_key_without_base_
     prepared, error = prepare_onboarding_settings(payload, {})
 
     assert prepared == {}
-    assert error == "Connect Codex, an API provider, or a local model before continuing."
+    assert error == "Connect ChatGPT, an API provider, or a local model before continuing."
 
 
 def test_onboarding_frontend_uses_base_url_first_compatible_validation():
@@ -513,24 +530,6 @@ def test_reopened_wizard_shows_the_saved_vision_choice_and_defaults_only_a_missi
     assert missing["visionModel"] == "zai::glm-5.3-flash"
 
 
-def test_onboarding_steps_and_stylesheet_keep_their_owner_facing_shape():
-    contract = build_setup_contract("web")
-    titles = {step["title"] for step in contract["steps"]}
-    rails = {step["railCopy"] for step in contract["steps"]}
-    css = (REPO / "web" / "onboarding.css").read_text(encoding="utf-8")
-
-    assert {"Connect your accounts", "Choose models", "Choose access", "Review limits"} <= titles
-    assert {"Subscriptions + API", "model slots"} <= rails
-    # The rail names each step by one short word, so seven fit one line; the step heads keep their titles.
-    assert [step["railTitle"] for step in contract["steps"]] == [
-        "Accounts", "Models", "Access", "Consciousness", "Skills", "Limits", "Review"]
-    assert all(" " not in step["railTitle"] for step in contract["steps"])
-    # A phone's rail shows the current pill alone with «N of M» (no sideways rail of clipped pills).
-    phone = css.split("@media (max-width: 720px)", 1)[1].split("\n}\n", 1)[0]
-    assert ".wizard-step {\n    display: none;" in phone and ".wizard-step.active {" in phone and ".wizard-step-of {" in phone
-    assert "scroll-snap-type" not in phone
-
-
 def test_setup_contract_exports_active_model_slots_only():
     contract = build_setup_contract("web")
     setting_keys = {slot["settingKey"] for slot in contract["modelSlots"]}
@@ -546,35 +545,27 @@ def test_setup_contract_exports_active_model_slots_only():
 # --------------------------------------------------------------------------
 
 
-def test_agents_share_accounts_in_the_seven_step_onboarding():
-    """Subscriptions and API access share the first step, then the same role editors; Consciousness (owner decision
-    2026-11-20) and Skills (owner 2026-11-21) are their own steps between access and limits, each only where setup
-    offers it."""
+def test_setup_is_four_steps_and_offers_skills_only_where_the_ticks_count():
+    """Four steps under ids a client already knows; the models, the access and Consciousness have no step of their own.
+    The Consciousness offer still comes with the bootstrap: the Limits step draws its switch from it."""
     contract = build_setup_contract("web")
     ids = [step["id"] for step in contract["steps"]]
-    assert ids == ["accounts", "models", "review_mode", "consciousness", "skills", "budget", "summary"]
+    assert ids == ["accounts", "skills", "budget", "summary"]
+    assert [step["railTitle"] for step in contract["steps"]] == ["Sign in", "Skills", "Limits", "Review"]
     assert build_setup_bootstrap({}, "web")["stepOrder"] == ids
     assert build_setup_bootstrap({}, "web", starter_choice=False)["stepOrder"] == [i for i in ids if i != "skills"]
-    assert build_setup_bootstrap({}, "web", starter_choice=False, consciousness_first_state=False)["stepOrder"] == [
-        "accounts", "models", "review_mode", "budget", "summary"]
+    later = build_setup_bootstrap({}, "web", starter_choice=False, consciousness_first_state=False)
+    assert later["stepOrder"] == ["accounts", "budget", "summary"] and later["consciousnessOffer"]["offered"] is False
+    assert build_setup_bootstrap({}, "web")["consciousnessOffer"]["offered"] is True
     assert "coding agent" not in repr(contract).lower()
-    assert contract["steps"][0]["title"] == "Connect your accounts"
 
 
 def test_wizard_declares_the_subscription_intent_the_endpoint_expects():
-    """The completion payload carries exactly the two declarations the shared
-    setup contract names, and the owner's explicit escape hatch has a button."""
-    source = (REPO / "web/modules/onboarding_wizard.js").read_text(encoding="utf-8")
-
-    assert f"{SUBSCRIPTIONS_CONNECTED_FIELD}: state.agentsConnected.length > 0" in source
-    assert f"{SKIP_SUBSCRIPTION_PRESETS_FIELD}: state.skipSubscriptionPresets" in source
-    assert 'id="skip-presets-btn"' in source
-    assert "Skip agent defaults" in source and "Use Main for reviewers" not in source
-    recovery = source.split("async function prepareMainReviewers", 1)[1].split("async function saveWizard", 1)[0]
-    assert "await agentsStep?.setSkipPresets(true, { replaceReviewers: true })" in recovery
-    assert "render()" in recovery and "completeOnboardingAtomically" not in recovery
-    save = source.split("async function saveWizard", 1)[1]
-    assert "setSkipPresets(true)" not in save
+    """The bootstrap serves the names the endpoint reads. What the page sends under them, and that the way on without
+    helpers saves nothing before Start, is observed on its real requests in web/tests/onboarding_core.test.js."""
+    contract = build_setup_bootstrap({}, "web")["contract"]
+    assert {row["payloadKey"] for row in contract["subscriptionFields"]} == {
+        SUBSCRIPTIONS_CONNECTED_FIELD, SKIP_SUBSCRIPTION_PRESETS_FIELD, LEFT_OUT_FIELD, GENERATED_SUBAGENTS_FIELD}
 
 
 def test_build_onboarding_html_accepts_web_host_mode():
@@ -585,9 +576,8 @@ def test_build_onboarding_html_accepts_web_host_mode():
 
 
 def test_setup_contract_groups_rarely_used_providers():
-    """The provider-field ``group`` column drives the onboarding layout:
-    Cloud.ru and both OpenAI-compatible fields collapse under "More options"
-    while OpenRouter stays pinned at index 0 of the always-visible group."""
+    """The provider-field ``group`` column orders setup's menu of keys: OpenRouter first among the "primary" kinds,
+    Cloud.ru and both OpenAI-compatible fields among the rest."""
     contract = build_setup_contract("web")
     fields = contract["providerFields"]
 
@@ -846,7 +836,7 @@ def _launcher_hosts_onboarding_on_the_live_server() -> bool:
     return all(marker in source for marker in (
         "has_startup_ready_provider(settings)",
         "prepare_onboarding_settings(data, settings)",
-        "def present_first_run_onboarding(",
+        "def first_run_page(",
     ))
 
 _LAUNCHER_HOSTS_ONBOARDING = _launcher_hosts_onboarding_on_the_live_server()
@@ -856,13 +846,13 @@ _LAUNCHER_HOSTS_ONBOARDING = _launcher_hosts_onboarding_on_the_live_server()
     reason="launcher.py does not host onboarding (may be an older bundle or post-refactor version)",
 )
 def test_launcher_points_first_run_onboarding_at_the_live_server():
-    """The desktop setup window loads the SAME served page a browser owner sees,
+    """The desktop's main window shows the SAME served setup a browser owner sees,
     at the authoritative loopback port — not a detached pre-server document."""
     source = (REPO / "ouroboros" / "launcher_onboarding.py").read_text(encoding="utf-8")
     launcher_source = (REPO / "launcher.py").read_text(encoding="utf-8")
 
-    assert "_present_first_run_onboarding(" in launcher_source
-    assert 'url=f"http://127.0.0.1:{port}/onboarding"' in source
+    assert "_first_run_page(" in launcher_source
+    assert 'path="/onboarding"' in source
     assert "has_startup_ready_provider(settings)" in source
     assert "prepare_onboarding_settings(data, settings)" in source
     # The desktop bridge is window lifecycle + the disclosed legacy save only.
@@ -950,85 +940,19 @@ def test_the_launcher_onboarding_module_authors_no_onboarding_settings():
     assert "save_settings(" not in source
 
 
-def test_wizard_rejects_a_newly_typed_short_key():
-    """The length check still guards a credential the owner actually authored."""
+@pytest.mark.parametrize("stored", [{}, {"OPENAI_API_KEY": "sk-openai-1234567890"}], ids=["new", "replaced"])
+def test_setup_takes_a_key_as_it_was_typed_whatever_its_length(stored):
+    """A length says nothing about a key: its provider does, asked by the wizard before Continue
+    (web/modules/onboarding_key_check.js), and a page without that check saves what was typed."""
     payload = _base_payload()
     payload["OPENAI_API_KEY"] = "short"
-
-    prepared, error = prepare_onboarding_settings(payload, {})
-
-    assert prepared == {}
-    assert error == "OpenAI API key looks too short."
-
-
-def test_wizard_is_not_deadlocked_by_a_short_key_already_on_disk():
-    """A stored too-short key must not veto the save that replaces it.
-
-    build_initial_setup_state prefills every provider field from disk, so an
-    untouched field posts the stored value back. Rejecting it discards the WHOLE
-    payload — including the replacement typed in the same form — which makes the
-    offending value the one value the wizard can never overwrite.
-
-    The stored fixture deliberately carries ONLY the short key: a stored
-    OPENAI_COMPATIBLE_BASE_URL would make has_startup_ready_provider() true and
-    the wizard would never open for this install in the first place.
-    """
-    stored = {
-        "OPENAI_COMPATIBLE_API_KEY": "ollama",
-    }
-
-    # 1. An unrelated change saves even though the short key rides along untouched.
-    payload = _base_payload()
     payload["OPENAI_COMPATIBLE_API_KEY"] = "ollama"
     payload["OPENAI_COMPATIBLE_BASE_URL"] = "http://127.0.0.1:4000/v1"
-    payload["OPENAI_API_KEY"] = "sk-openai-1234567890"
 
     prepared, error = prepare_onboarding_settings(payload, stored)
 
     assert error is None
-    assert prepared["OPENAI_COMPATIBLE_API_KEY"] == "ollama"
-
-    # 2. The owner can replace the short key with a real one.
-    payload["OPENAI_COMPATIBLE_API_KEY"] = "sk-replacement-key-1234"
-
-    prepared, error = prepare_onboarding_settings(payload, stored)
-
-    assert error is None
-    assert prepared["OPENAI_COMPATIBLE_API_KEY"] == "sk-replacement-key-1234"
-
-
-def test_wizard_still_rejects_shortening_a_stored_key():
-    """Editing a stored key DOWN to a too-short value is authorship, not a prefill."""
-    stored = {"OPENAI_API_KEY": "sk-openai-1234567890"}
-    payload = _base_payload()
-    payload["OPENAI_API_KEY"] = "sk-short"
-
-    prepared, error = prepare_onboarding_settings(payload, stored)
-
-    assert prepared == {}
-    assert error == "OpenAI API key looks too short."
-
-
-def test_onboarding_frontend_exempts_unchanged_prefilled_keys_from_length_check():
-    """The client-side mirror of the length check carries the same authorship rule.
-
-    validateProvidersStep() runs the identical <10 rule against state prefilled
-    from disk and blocks Next/Save BEFORE the payload reaches the server, so the
-    server-side exemption alone leaves the wizard deadlocked. The JS must skip
-    the length check for a value equal to its INITIAL_STATE prefill — and only
-    for that value, so a newly typed short key is still rejected client-side.
-    """
-    source = (REPO / "web/modules/onboarding_wizard.js").read_text(encoding="utf-8")
-
-    assert "value.length < 10 && value !== trim(INITIAL_STATE[field.stateKey])" in source
-
-    # The exemption is now load-bearing for EVERY configured install, not just
-    # legacy short keys: a prefilled field holds the configured-marker, which is
-    # shorter than the minimum. Without the exemption the wizard would refuse to
-    # advance on any install that already has a provider key.
-    from ouroboros.settings_setup_contract import CONFIGURED_SECRET_PLACEHOLDER
-
-    assert len(CONFIGURED_SECRET_PLACEHOLDER) < 10
+    assert (prepared["OPENAI_API_KEY"], prepared["OPENAI_COMPATIBLE_API_KEY"]) == ("short", "ollama")
 
 
 def test_browser_render_smoke_fixture_is_the_live_bootstrap():
@@ -1037,21 +961,21 @@ def test_browser_render_smoke_fixture_is_the_live_bootstrap():
     The fixture must be byte-for-byte the bootstrap the server injects for a
     fresh desktop install, so the browser smoke walks the real step order and
     field lists; regenerate it with
-    ``python -c 'import json; from ouroboros.settings_setup_contract import
-    build_setup_bootstrap; print(json.dumps(build_setup_bootstrap({}, "desktop"),
-    indent=2, sort_keys=True))'`` when the contract changes."""
+    ``python -c 'import json; from ouroboros.setup_bootstrap import
+    build_setup_bootstrap; print(json.dumps(build_setup_bootstrap({}, "desktop",
+    fresh_install=True), indent=2, sort_keys=True))'`` when the contract changes."""
     import json
     import pathlib
 
-    from ouroboros.settings_setup_contract import build_setup_bootstrap
+    from ouroboros.setup_bootstrap import build_setup_bootstrap
 
     fixture_path = (
         pathlib.Path(__file__).resolve().parents[1]
         / "web" / "tests" / "fixtures" / "onboarding_bootstrap.json"
     )
-    live = json.dumps(build_setup_bootstrap({}, "desktop"), indent=2, sort_keys=True) + "\n"
+    live = json.dumps(build_setup_bootstrap({}, "desktop", fresh_install=True), indent=2, sort_keys=True) + "\n"
     assert fixture_path.read_text(encoding="utf-8") == live, (
-        "web/tests/fixtures/onboarding_bootstrap.json drifted from build_setup_bootstrap({}, 'desktop')"
+        "web/tests/fixtures/onboarding_bootstrap.json drifted from build_setup_bootstrap({}, 'desktop', fresh_install=True)"
     )
 
 
@@ -1094,7 +1018,7 @@ def test_onboarding_rejects_malformed_connection_draft_without_partial_settings(
 ])
 def test_named_connection_needs_an_enabled_endpoint_for_remote_access(row):
     prepared, error = prepare_onboarding_settings({**_base_payload(), "OUROBOROS_CONNECTIONS": [row]}, {})
-    assert prepared == {} and error == "Connect Codex, an API provider, or a local model before continuing."
+    assert prepared == {} and error == "Connect ChatGPT, an API provider, or a local model before continuing."
 
 
 def test_onboarding_seeds_a_new_openai_key_on_responses_and_keeps_an_existing_choice():
@@ -1107,7 +1031,7 @@ def test_onboarding_seeds_a_new_openai_key_on_responses_and_keeps_an_existing_ch
     assert error is None and prepared["OPENAI_API_SURFACE"] == "responses"
     assert derive_provider_profile(prepared) == "openai-responses"
     prepared, error = prepare_onboarding_settings(payload, {"OPENAI_API_KEY": "sk-openai-1234567890"})
-    assert error is None and prepared["OPENAI_API_SURFACE"] == ""
+    assert error is None and "OPENAI_API_SURFACE" not in prepared
     assert derive_provider_profile(prepared) == "openai"
     kept, error = prepare_onboarding_settings(payload, {"OPENAI_API_KEY": "sk-openai-1234567890",
                                                         "OPENAI_API_SURFACE": "responses"})

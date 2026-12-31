@@ -22,8 +22,10 @@ import re
 import stat
 import subprocess
 import uuid
+from datetime import datetime
 from typing import TYPE_CHECKING, Callable, Iterator, Optional
 
+from ouroboros.review_copy_write import TIME_OVER, TIME_WORDS, CopyWatch, copy_git, write_files
 from ouroboros.tools.review_binary_context import StagedDiffUnavailable
 from ouroboros.work_domain_commands import checkpoint, command_owner
 
@@ -31,7 +33,6 @@ if TYPE_CHECKING:
     from ouroboros.tools.review_subject import FrozenSubject
 
 CHECKOUT_MARKER = "checkout.json"
-_OWNED_STOP_EXIT = 0x4F55524F  # a Stop of this writer ends its Windows Job with it: measured as stopped, never Git's
 log = logging.getLogger(__name__)
 
 
@@ -39,6 +40,17 @@ class CheckoutPreparationUnconfirmed(StagedDiffUnavailable):
     """The isolated checkout was not prepared and what is at its path is kept as it is, unread: a preparation's
     end no wave confirmed, or a checkout Git would not unregister. No reviewer reads it; the message says what
     this process observed there."""
+
+
+class CheckoutTimeOver(CheckoutPreparationUnconfirmed):
+    """The time of the work that prepares the checkout was over while it was being written."""
+
+
+def preparation_ended() -> tuple:
+    """For ``except``: a Stop or the ended time during a preparation goes up as it is; no wave is left to run anywhere."""
+    from ouroboros.tools.shell_process import CommandStopped
+
+    return CommandStopped, CheckoutTimeOver
 
 
 def _git_run(repo_dir, args, *, timeout=300) -> subprocess.CompletedProcess:
@@ -53,33 +65,45 @@ def _git_bytes(repo_dir, args):
     return review_subject._git_bytes(repo_dir, args)
 
 
-def _checkout_git(repo, args, *, timeout=300):
+def _checkout_git(repo, args, *, timeout=300, env=None, stop=None):
     """A review-checkout writer returns only after a measured local or backend tree exit; the Windows Job end of its
-    ordinary Stop (even at publication) carries ``_OWNED_STOP_EXIT``, not a Git refusal or a Panic receipt."""
-    from ouroboros import work_domain
+    ordinary Stop (even at publication) carries ``OWNED_STOP_EXIT``, not a Git refusal or a Panic receipt."""
     from ouroboros.git_observation import host_git_env
-    from ouroboros.tools.shell_process import CommandAdmissionClosed, CommandStopped
-    from supervisor.git_ops import _run_git_process_bounded
 
-    owner = command_owner()
-    stop = owner.stopped if owner else None
+    if stop is None and (owner := command_owner()):
+        stop = owner.stopped
+    return copy_git(["git", *args], cwd=repo, env=host_git_env() if env is None else env, timeout=timeout, stop=stop)
 
-    def local(cmd, *, cwd, env, timeout, capture_output):
-        with owner.watch_local() if owner else contextlib.nullcontext():
-            try:
-                code, out, err = _run_git_process_bounded(cmd, cwd=cwd, env=env, timeout=timeout, text=False,
-                                                         require_settled=True, raise_start_failure=True,
-                                                         stop_code=_OWNED_STOP_EXIT, stop=stop)
-            except CommandAdmissionClosed as exc:
-                if stop is not None and stop():
-                    ended = CommandStopped(cmd, "", "", exit_observed=True)
-                    ended.process_not_started = True
-                    raise ended from exc
-                raise work_domain.WorkDomainRefused(str(exc)) from exc
-        return subprocess.CompletedProcess(cmd, code, out, err)
 
-    return work_domain.run(["git", *args], cwd=str(repo), env=host_git_env(),
-                           timeout=timeout, capture_output=True, local_run=local, stop=stop)
+def checkout_watch(data_root, task_id: str, ctx=None, *, closes: Optional[datetime] = None) -> CopyWatch:
+    """The shared copy's writer stops with its command's owner, at the end of the window it serves (``closes``), and
+    with whatever the turn that prepares it hears while it waits for a reviewer's answer: a Stop, Wrap up, its deadlines
+    and its running time (``TaskModelWait.control_reason``, which leaves the letter to the turn), in the pool too. The
+    supervisor's clock began before the wait's: its letter about a spent time names that time (``control_cause``). A
+    call without such a wait has its task's deadline."""
+    from ouroboros.deadline_utils import deadline_expired, utc_now
+
+    owner, waiter = command_owner(), getattr(ctx, "model_wait_context", None)
+
+    def control() -> Optional[str]:
+        if owner is not None and owner.stopped():
+            return "stopped"
+        if closes is not None and closes <= utc_now():
+            return "execution_deadline"
+        if waiter is not None:
+            reason, letter = waiter.control_reason(), getattr(waiter, "control_cause", "")
+            return letter if reason == "finalize_requested" and letter in TIME_WORDS else reason
+        return "deadline" if ctx is not None and deadline_expired(ctx) else None
+
+    return CopyWatch("The reviewers' shared code copy", data_root=data_root, task_id=task_id, control=control,
+                     progress=getattr(ctx, "emit_progress_fn", None),
+                     refusal=lambda watch: CheckoutTimeOver(f"{TIME_WORDS[watch.cause]} while the reviewed copy was being "
+                                                            "written; nothing was sent, its unfinished copy is kept"))
+
+
+def _ended_by(watch: Optional[CopyWatch], exc: BaseException) -> BaseException:
+    """Whose time ended a Git command that ``watch`` stopped: the watch's own refusal, or the Stop as it is."""
+    return watch.refusal() if watch is not None and watch.ended == TIME_OVER else exc
 
 
 def _checkout_domain(root: str, checkout: pathlib.Path) -> bool:
@@ -401,10 +425,12 @@ def _owner_gate(data_root: pathlib.Path, owner: str) -> Iterator[str]:
 
 
 def _discard_checkout(root: str, checkout_root: pathlib.Path, checkout: pathlib.Path, *, task_id: str = "",
-                      git_dir: str = "", retired: bool = False, own: Optional[dict] = None, on_effect=None) -> str:
+                      git_dir: str = "", retired: bool = False, own: Optional[dict] = None, on_effect=None,
+                      watch: Optional[CopyWatch] = None) -> str:
     """Record intent before removal, under the Keep of the task the marker names (``_owner_gate``), which a release
     and every other remover take too. After a failed preparation, let Git remove owned files and rmdir the empty
-    shell (``_removed``). An unconfirmed writer, including a remover, keeps everything."""
+    shell (``_removed``). An unconfirmed writer, including a remover, keeps everything. With a preparation's ``watch``
+    Git removes until a Stop or that time ends it, else five minutes."""
     try:
         judged = _checkout_marker(checkout_root)
     except (OSError, ValueError) as exc:
@@ -423,7 +449,7 @@ def _discard_checkout(root: str, checkout_root: pathlib.Path, checkout: pathlib.
         except (OSError, ValueError) as exc:
             return f"cannot record worktree removal: {exc!r}"
         return _removed(root, checkout_root, checkout, removal, task_id=task_id, git_dir=git_dir, retired=retired,
-                        own=own, on_effect=on_effect)
+                        own=own, on_effect=on_effect, watch=watch)
 
 
 def _override_initializing(marker: dict, *, failed: bool, ended: bool, retired: bool) -> bool:
@@ -435,7 +461,8 @@ def _lock_prevents_removal(state: str, override: bool) -> bool:
 
 
 def _removed(root: str, checkout_root: pathlib.Path, checkout: pathlib.Path, marker: Optional[dict], *,
-             task_id: str, git_dir: str, retired: bool, own: Optional[dict], on_effect) -> str:
+             task_id: str, git_dir: str, retired: bool, own: Optional[dict], on_effect,
+             watch: Optional[CopyWatch] = None) -> str:
     """Remove linked files only through Git, under Keep. Once Git may have touched a copy it never becomes readable
     again. Retry a measured failure through the same registration, not whatever replaced it at that path."""
     from ouroboros import work_domain
@@ -543,7 +570,7 @@ def _removed(root: str, checkout_root: pathlib.Path, checkout: pathlib.Path, mar
             checkpoint()  # after the final identity/Keep checks, before the command can change files
             try:
                 with _observe_removal(on_effect):
-                    result = _checkout_git(root, argv, timeout=timeout)
+                    result = _checkout_git(root, argv, timeout=None if watch else timeout, stop=watch)
             except BaseException as exc:
                 stopped = getattr(exc, "tree_ended", False) is True
                 unknown, touched = unknown or not (_never_started(exc) or stopped), touched or stopped
@@ -799,10 +826,15 @@ def _retained_checkout_proof(checkout: pathlib.Path, subject: dict, marker: dict
 
 
 def _materialize_checkout(root: str, checkout_root: pathlib.Path, checkout: pathlib.Path,
-                          frozen: FrozenSubject, *, task_id: str = "", prior_owner: str = "") -> None:
+                          frozen: FrozenSubject, *, task_id: str = "", prior_owner: str = "",
+                          watch: Optional[CopyWatch] = None) -> None:
     """Make the frozen subject's checkout at its path; the shared body of ``isolated_checkout`` and a restore, whose
-    docstring says what each refusal leaves."""
+    docstring says what each refusal leaves. A Stop (``CommandStopped``) or the ended time that ``watch`` hears while Git
+    works, or when Git has just failed, removes nothing: the marker records that this writer ended, so the same task's
+    next preparation replaces the partial copy."""
     from ouroboros import work_domain
+    from ouroboros.git_observation import host_git_env
+    from ouroboros.tools.shell_process import CommandStopped
     from ouroboros.utils import utc_now_iso
     from ouroboros.worktree_removal import directory_identity, worktree_registration_identity
 
@@ -832,6 +864,9 @@ def _materialize_checkout(root: str, checkout_root: pathlib.Path, checkout: path
     def step(failure: str, run: Callable[[], subprocess.CompletedProcess], *, first: bool = False) -> bytes:
         try:
             ended = run()
+        except CommandStopped as exc:
+            settle_interrupted(exc, first)
+            raise _ended_by(watch, exc)  # no new Git during unwinding
         except Exception as exc:  # an executor's RuntimeError that started nothing is a refusal, never unknown
             if first and _never_started(exc):
                 raise refused(f"{failure}: {exc!r}", made=False) from exc
@@ -839,13 +874,8 @@ def _materialize_checkout(root: str, checkout_root: pathlib.Path, checkout: path
                 raise unconfirmed(f"{failure}: {exc!r}") from exc
             reason = repr(exc)
         except BaseException as exc:
-            if _never_started(exc) or getattr(exc, "tree_ended", False) is True:
-                try:
-                    settle_preparation(first and _never_started(exc))
-                except Exception:
-                    log.warning("Could not record the interrupted checkout preparation; its intent stays held",
-                                exc_info=True)
-            raise  # no new Git during unwinding
+            settle_interrupted(exc, first)
+            raise
         else:
             if getattr(ended, "backend_settled", True) is False:
                 raise unconfirmed(f"{failure}: the work domain did not confirm the writer ended")
@@ -860,6 +890,15 @@ def _materialize_checkout(root: str, checkout_root: pathlib.Path, checkout: path
 
     def unconfirmed(reason: str) -> CheckoutPreparationUnconfirmed:
         return CheckoutPreparationUnconfirmed(f"{reason}; its end is not confirmed, so it is " + _left_facts(root, checkout))
+
+    def settle_interrupted(exc: BaseException, first: bool) -> None:
+        if _never_started(exc) or getattr(exc, "tree_ended", False) is True:
+            try:  # an add that Git itself refused made no registration, as one that never started
+                # A signal can end an add after it registered the folder. Only a positive Git refusal disowns it.
+                refused_add = (getattr(exc, "returncode", None) or 0) > 0
+                settle_preparation(first and (_never_started(exc) or refused_add))
+            except Exception:
+                log.warning("Could not record the interrupted checkout preparation; its intent stays held", exc_info=True)
 
     def settle_preparation(nonstart: bool = False) -> dict:
         common_dir = pathlib.Path(common[0])
@@ -880,6 +919,7 @@ def _materialize_checkout(root: str, checkout_root: pathlib.Path, checkout: path
                                                  + _left_facts(root, checkout)) from exc
         raise refused(reason, own=settled)
 
+    watch = watch or checkout_watch(None, task_id)
     try:
         _checkout_domain(root, checkout)
     except work_domain.WorkDomainRefused as exc:
@@ -895,8 +935,12 @@ def _materialize_checkout(root: str, checkout_root: pathlib.Path, checkout: path
         "repo" if checkout.name == "repo.noindex" else "repo.noindex"))
     if unread := next((state for state in registrations if state.startswith("unknown")), ""):
         raise CheckoutPreparationUnconfirmed(f"isolated checkout registration could not be read: {unread}")
-    if (present or any(state != "not listed" for state in registrations)) and (
-            kept := _discard_checkout(root, checkout_root, checkout, task_id=prior_owner or task_id)):
+    try:
+        kept = (present or any(state != "not listed" for state in registrations)) and _discard_checkout(
+            root, checkout_root, checkout, task_id=prior_owner or task_id, watch=watch)
+    except CommandStopped as exc:
+        raise _ended_by(watch, exc)
+    if kept:
         raise CheckoutPreparationUnconfirmed(
             f"isolated checkout could not be replaced: {kept}; " + _left_facts(root, checkout))
     try:
@@ -923,7 +967,7 @@ def _materialize_checkout(root: str, checkout_root: pathlib.Path, checkout: path
         raise refused(f"isolated checkout could not be created: checkout.json not written ({exc!r})", made=False) from exc
     # The domain check above guarantees Git and the checkout share one domain. Populate only the frozen tree.
     step("isolated checkout could not be created", lambda: _checkout_git(
-        root, ["worktree", "add", "--detach", "--no-checkout", str(checkout), frozen.parent_sha]),
+        root, ["worktree", "add", "--detach", "--no-checkout", str(checkout), frozen.parent_sha], stop=watch),
         first=True)
     if "writer_boot" in writing:  # an add whose registration was never recorded cannot confer ownership on reboot
         try:
@@ -932,10 +976,11 @@ def _materialize_checkout(root: str, checkout_root: pathlib.Path, checkout: path
             writing = registered
         except (OSError, ValueError) as exc:
             settled_refusal(f"isolated checkout registration could not be recorded ({exc!r})")
-    step("isolated checkout files could not be written", lambda: _checkout_git(checkout,
-        ["read-tree", "--reset", "-u", "--no-recurse-submodules", "--no-sparse-checkout", frozen.tree_sha]))
+    step("isolated checkout files could not be written", lambda: write_files(
+        lambda args, **options: _checkout_git(checkout, args, **options), frozen.tree_sha, watch,
+        env=host_git_env(), checkout=checkout, parallel=not work_domain.is_work(checkout)))
     applied_tree = step("isolated checkout tree could not be written",
-                        lambda: _checkout_git(checkout, ["write-tree"])).decode("ascii", "replace").strip()
+                        lambda: _checkout_git(checkout, ["write-tree"], stop=watch)).decode("ascii", "replace").strip()
     if applied_tree != frozen.tree_sha:
         settled_refusal(f"isolated checkout tree {applied_tree[:12]} is not the frozen subject tree {frozen.tree_sha[:12]}")
     try:  # the preparation ended with the frozen tree: from here a rerun may read or replace it

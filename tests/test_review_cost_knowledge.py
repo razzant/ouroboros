@@ -73,6 +73,86 @@ def test_missing_amount_changes_cost_knowledge_not_verdict_or_free_reuse(tmp_pat
     assert (free["review_wave_id"], free["wave_cost"]) == ("wave-1", {"usd": 1.25, "unknown": True})
 
 
+def test_failed_direct_drain_returns_detach_and_loss_without_an_unseen_execution(tmp_path, monkeypatch):
+    from ouroboros.review_substrate import ReviewCoordinator, ReviewRequest, ReviewSlot
+
+    ctx = SimpleNamespace(task_id="buyer", drive_root=tmp_path, _last_review_slot_executions={"old": {}})
+    left = {"slot_id": "first", "operation_id": "op-first", "reason": "owner_pause"}
+
+    def fail(*, usage_ctx, **kwargs):
+        usage_ctx._review_detached_operations.append(left)
+        usage_ctx._review_custody_lost = True
+        usage_ctx._last_review_slot_executions["second"] = {"cost_kind": "measured", "cost_usd": 0.37}
+        raise RuntimeError("no drain result")
+
+    monkeypatch.setattr("ouroboros.review_custody.run_custodied_review_slots", fail)
+    request = ReviewRequest(surface="result_review", task_id=ctx.task_id, goal="review")
+    with pytest.raises(RuntimeError, match="no drain result"):
+        ReviewCoordinator(drive_root=tmp_path, usage_ctx=ctx, llm=object()).run(
+            request, [ReviewSlot("first", "test/a"), ReviewSlot("second", "test/b")])
+    assert ctx._review_detached_operations == [left] and ctx._review_custody_lost
+    assert ctx._last_review_slot_executions == {}
+
+
+def test_lost_credit_reply_keeps_its_execution_and_unknown_price_through_the_panel(
+    tmp_path, monkeypatch, provider_catalog_offline,
+):
+    """The API receipt lives on the wave. The compact response no longer carries full usage."""
+    from ouroboros import delegate_custody_usage, review_custody
+    from ouroboros.review_projection import ledger_record_panel
+    from ouroboros.tools import review
+    from ouroboros.triad_review import parse_seat_answers
+    from ouroboros.utils import utc_now_iso
+
+    model = "claudexor::codex=exact-model"
+    receipt = {"model": model, "provider": "claudexor", "state": "unresolved", "credit_operation_id": "op",
+               "credit_admissions": [{"client": "review", "harnessId": "codex", "profileId": "work", "payerId": "payer"}]}
+    sent = []
+
+    def chat(**kwargs):
+        sent.append(kwargs["model"])
+        if kwargs["model"] == model:
+            error = TimeoutError("lost after dispatch")
+            error.physical_attempt_capture = SimpleNamespace(attempt_id="charged", **receipt)
+            raise error
+        return {"content": "[]\nNO_FINDINGS"}, {"cost": 0.25, "cost_final": True, "reported_model": "peer"}
+
+    monkeypatch.setattr("ouroboros.reviewer_slot_config._last_execution_path", lambda: tmp_path / "last.json")
+    monkeypatch.setattr(review, "LLMClient", lambda: SimpleNamespace(chat=chat))
+    monkeypatch.setattr(review_custody, "_NO_RESEND", {})
+    receipts = {"charged": receipt}
+    monkeypatch.setattr(delegate_custody_usage, "_review_attempt_rows", lambda ids: {key: receipts[key] for key in ids})
+    ctx = SimpleNamespace(task_id="task-1", drive_root=tmp_path, pending_events=[])
+    seats = ["lost", "answered"]
+    started = utc_now_iso()
+    panel = json.loads(review._handle_multi_model_review(
+        ctx, content="change", prompt="review", models=[model, "example/peer"], layer="core",
+        row_plan={"slot_ids": seats, "retrieves": [False, False]}))
+    parsed = parse_seat_answers(panel, {sid: ["change"] for sid in seats})
+    raw = [actor.to_dict() for actor in parsed.actor_records]
+    assert sorted(sent) == sorted([model, "example/peer"])
+    assert raw[0]["late_result_pending"] and raw[0]["operation_state"] == "custody_lost"
+    assert raw[0]["outcome"]["usage_ref"]["ledger_attempt_ids"] == ["charged"]
+    assert review_custody._NO_RESEND[raw[0]["recovery_binding"]["request_key"]] == raw[0]["operation_id"]
+    assert set(ctx._last_review_slot_executions) == set(seats) and ctx._review_custody_lost
+    facts = _facts(raw, slot_executions=ctx._last_review_slot_executions, panel={"pool": seats}, lost_seat_terminal=True)
+    facts["structured"]["started_ts"] = started
+    wave = review_ledger.build_wave_record(facts, surface="change", drive_root=tmp_path)
+    review_ledger.write_record(tmp_path, wave)
+    for _ in range(2):
+        record = review_ledger.load_record(tmp_path, wave.record_id)
+        lost, answered = record["rows"]
+        assert (record["state"], lost["status"], answered["status"]) == ("settled", "error", "responded")
+        assert lost["operation_id"] == raw[0]["operation_id"] and lost["physical_dispatch_observed"]
+        assert (lost["cost_kind"], lost["usd"]) == ("unknown", None)
+        card = ledger_record_panel(record)
+        assert card["actors"][0]["executions"] == [{"kind": "api", "model": model}]
+        assert card["actors"][0]["cost"] == {"kind": "unknown", "usd": None}
+        assert card["cost"] == {"usd": 0.25, "seats": {"usd": 1, "subscription": 0, "unknown": 1}}
+        read = review_result(record, reused=True)
+        assert read["cost"] == {"usd": 0.0, "unknown": False} and read["wave_cost"] == {"usd": 0.25, "unknown": True}
+
+
 @pytest.mark.parametrize("first_final", [True, False])
 def test_packet_retry_books_the_empty_reply_and_the_answer_once(tmp_path, monkeypatch, first_final):
     from ouroboros import usage_accounting as ua, usage_store

@@ -275,6 +275,97 @@ test('a mounted diagram redraws from its parked source, in the new ink', async (
     } finally { dom.restore(); }
 });
 
+test('a skill\'s stylesheet moves a diagram\'s ink within one theme; a repaint that moved none of it draws nothing again', async () => {
+    const dom = installDom();
+    const mermaid = installMermaid();
+    const { enhanceChatMarkdown } = await import(`../modules/chat_markdown.js?look=${Date.now()}`);
+    const shipped = TOKENS.dark['--diagram-primary'];
+    try {
+        const dispose = enhanceChatMarkdown(mountRoot(dom, mermaidFence('graph TD; A-->B')));
+        await flush();
+        for (const colour of ['#1d2229', '#1d2229', shipped]) {
+            TOKENS.dark['--diagram-primary'] = colour;
+            dom.announce();
+            await flush();
+        }
+        assert.deepEqual(mermaid.inits, [shipped, '#1d2229', shipped]);
+        assert.equal(mermaid.renders.length, 3);
+        dispose();
+    } finally { TOKENS.dark['--diagram-primary'] = shipped; dom.restore(); }
+});
+
+test('a colour Mermaid cannot read reaches it as the pixel the browser paints, else as the shipped one', async () => {
+    const dom = installDom();
+    const mermaid = installMermaid();
+    const { enhanceChatMarkdown } = await import(`../modules/chat_markdown.js?pixel=${Date.now()}`);
+    const shipped = TOKENS.dark['--diagram-primary'];
+    const take = mermaid.initialize;
+    mermaid.initialize = (config) => {  // khroma, Mermaid's colour reader
+        if (!/^(#|rgb|hsl)/.test(config.themeVariables.primaryColor)) throw new Error('Unsupported color format');
+        take(config);
+    };
+    const pixels = { '#212223': [33, 34, 35, 255], 'oklch(0.5 0.1 200 / 20%)': [0, 114, 124, 51] };
+    const create = document.createElement;
+    document.createElement = (tag) => Object.assign(create(tag), { getContext: () => {
+        let fill, painted;
+        return { set fillStyle(value) { fill = pixels[value] ?? fill; },  // a canvas ignores a colour it cannot read
+            fillRect() { painted = fill; }, getImageData: () => ({ data: painted ?? [0, 0, 0, 0] }) };
+    } });
+    try {
+        TOKENS.dark['--diagram-primary'] = 'oklch(0.5 0.1 200 / 20%)';
+        const root = mountRoot(dom, mermaidFence('graph TD; A-->B'));
+        const dispose = enhanceChatMarkdown(root);
+        await flush();
+        TOKENS.dark['--diagram-primary'] = 'no colour at all';
+        dom.announce();
+        await flush();
+        assert.deepEqual(mermaid.inits, ['rgba(0, 114, 124, 0.2)', 'rgba(33, 34, 35, 1)']);
+        assert.deepEqual([root.childNodes[0].textContent, mermaid.renders.length], ['<svg/>', 2]);
+        dispose();
+    } finally { TOKENS.dark['--diagram-primary'] = shipped; dom.restore(); }
+});
+
+test('a redraw keeps the scroller and the link the keyboard was on; one Mermaid cannot be set up for leaves the drawing', async () => {
+    const dom = installDom();
+    const mermaid = installMermaidNames();
+    const render = mermaid.render;
+    mermaid.render = async (...args) => ({ ...await render(...args), bindFunctions: (node) => {
+        const link = new El('a');
+        link.focus = () => { document.activeElement = link; };
+        node.childNodes[0].append(link);
+    } });
+    const { enhanceChatMarkdown } = await import(`../modules/chat_markdown.js?in-place=${Date.now()}`);
+    const shipped = TOKENS.dark['--diagram-primary'];
+    try {
+        const root = mountRoot(dom, mermaidFence('graph TD; A-->B'));
+        const disposers = [enhanceChatMarkdown(root)];
+        await flush(20);
+        const [node] = root.childNodes, held = node.querySelector('.md-mermaid-scroll'), first = held.querySelector('a');
+        first.focus();
+        const moved = async (colour) => {
+            TOKENS.dark['--diagram-primary'] = colour;
+            dom.announce();
+            await flush(20);
+            assert.ok(root.childNodes[0] === node && node.querySelector('.md-mermaid-scroll') === held);
+            return held.querySelector('a');
+        };
+        const second = await moved('#1d2229');
+        assert.notEqual(second, first, 'it is another drawing');
+        assert.equal(document.activeElement, second);
+
+        const take = mermaid.initialize;
+        mermaid.initialize = () => { throw new Error('Unsupported color format'); };
+        assert.equal(await moved('#2a1d29'), second, 'the drawing on the page stays');
+        const late = mountRoot(dom, mermaidFence('graph TD; C-->D'));
+        disposers.push(enhanceChatMarkdown(late));
+        await flush(20);
+        assert.ok(asCode(late.childNodes[0]) && late.childNodes[0].textContent.includes('graph TD; C-->D'), 'a new one reads as its source');
+        mermaid.initialize = take;
+        assert.notEqual(await moved('#2a1d2a'), second, 'the next move of the ink sets it up again');
+        disposers.forEach((dispose) => dispose());
+    } finally { TOKENS.dark['--diagram-primary'] = shipped; dom.restore(); }
+});
+
 test('diagrams drawn at once each keep their own drawing under their own name', async () => {
     const dom = installDom();
     const mermaid = installMermaidNames();

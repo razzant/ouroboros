@@ -12,9 +12,15 @@
  * status_mark.js draws the two together.
  */
 import { paintCardModel } from './card_model.js';
+import { noteRouting } from './model_routing.js';
+import { noteRun } from './helper_facts.js';
+import { memberWords } from './helper_words.js';
 import { adoptCardAttempt, selectCardAttempt } from './settled_card.js';
+import { ownLiveActionsEl } from './chat_render_batch.js';
 import { syncStandardRetry } from './standard_retry.js';
+import { onFace } from './tool_steps.js';
 import { catalogChrome, fmt, tr, tx } from './i18n.js';
+import { returnClause } from './limit_words.js';
 import { isTerminalTaskDetail, taskPresentation, taskTerminalPhase } from './log_events.js';
 import { startingStatus } from './host_starting_status.js';
 import { activeModelWaits } from './model_wait.js';
@@ -26,11 +32,11 @@ import {
     ACTION_FINALIZE, ACTION_HURRY, ACTION_PAUSE, ACTION_RESUME, ACTION_STOP_EARLIER, ACTION_STOP_NOW, REUSABLE_TASK_IDS,
     TASK_CONTROL_TRIGGER_LABEL, createTaskResumeButton, createTaskCloseButton, closeExpiredOffer, deadlineExpiredWord,
     hurryTaskAction, isRootTaskRow, openTaskControlMenu, openTaskControls, requestStop, requestStopAll, resumePending, resumeTaskAction,
-    taskCloseLabel, taskControlActions, taskControlBusy, taskResumeLabel,
+    helperStopLabel, taskCloseLabel, taskControlActions, taskControlBusy, taskResumeLabel,
 } from './task_control_menu.js';
 
 // A known outcome keeps its word's tone, its dot beside it (status_mark.js): Done and Done with warnings succeed (the
-// word says the warnings), Stopped was someone's decision, the rest failed. An unfinished lifecycle (Finalizing…) is
+// word says the warnings), Stopped ended before a result, the rest failed. An unfinished lifecycle (Finalizing…) is
 // said beside it.
 export const OUTCOME_TONES = { done: 'done', warn: 'done', cancelled: 'stopped', error: 'failed', timeout: 'failed',
     lifecycle_error: 'failed' };
@@ -371,7 +377,8 @@ export function resumeAttemptWords(attempt) {
 /**
  * A work's line, said beside its word (the card's quieter line, the work-list row's, the sidebar's name after the word):
  * the current episode's own sentence (the owner's Pause with the time it was pressed), then what still runs beside
- * it, one sentence per tail, then its latest refused Resume with its time, joined " · ". The line never repeats
+ * it, one sentence per tail, then its latest refused Resume with its time, joined " · ". Work the monthly limit stopped says
+ * when it goes on by itself, while the server says that it will (`returnsOn`). The line never repeats
  * `word`: an answer wait's own words are compared by their code, in any language.
  */
 // What a Pause says of itself once its deadline has passed: who or what stopped it, dated. The instruction to wait
@@ -386,17 +393,34 @@ export function lineReason(work = {}) {
     return deadlineExpiredState(work) ? reasons.find((reason) => PAUSE_ATTRIBUTION.has(reason?.code)) : reasons[0];
 }
 
+/** When this work goes on by itself, '' while it waits for a person: a member's own `returns_on`, a work's as the member of
+ *  its live episode says it. */
+export const returnsOn = (work) => work?.returns_on || work?.members?.states?.[work.episode?.task_id]?.returns_on || '';
+
+// What stands beside the work's word: why it waits (nothing where that only says the word again) and, where the monthly
+// limit holds it, when it goes on by itself.
+function reasonBeside(word, work) {
+    const first = lineReason(work);
+    const returns = first?.code === 'spending_limit' && !deadlineExpiredState(work) ? returnClause(returnsOn(work)) : '';
+    const said = first?.code === 'owner_answer' && word === chipWord('ownerWait') ? ''
+        : returns ? tr('work.because.monthly_limit', 'Monthly limit reached') : reasonText(first);
+    return [said === word ? '' : said, returns];
+}
+
+// Why a helper stands, in words: what holds or queues it, '' for one that works. One nobody confirms gives no reason
+// (displayedMember).
+const standingCause = (member) => (member.activity === 'working' ? ''
+    : reasonBeside(activityWord(member), member).filter(Boolean).join(' · '));
+
 // `leave` the tails a root's subagent map says itself: its helpers on the fork and its Team door, its external runs on
 // the card's telemetry line (chat_activity.js renderLiveCardMeta; projectedCardView).
 const TEAM_TAILS = new Set(['helpers_running', 'delegated_running']), RUN_TAILS = new Set(['delegated_running']);
 const HELPER_TAILS = new Set(['helpers_running']);
 export function workLine(work = {}, word = activityWord(work), { leave = null } = {}) {
-    const first = lineReason(work);
-    const said = first?.code === 'owner_answer' && word === chipWord('ownerWait') ? '' : reasonText(first);
-    const sentence = said === word ? '' : said;
+    const [sentence, returns] = reasonBeside(word, work), first = lineReason(work);
     const pressed = sentence && first.code === 'paused_by_owner' ? clock(first.since) : '';
     const tails = list(work.tails).filter((tail) => !leave?.has(tail?.code));
-    return [sentence, pressed, ...tailWords(tails), resumeAttemptClause(work.last_resume)]
+    return [sentence, pressed, returns, ...tailWords(tails), resumeAttemptClause(work.last_resume)]
         .filter(Boolean).join(' · ');
 }
 
@@ -446,8 +470,8 @@ export const amberNote = (kind, tr = translateAmber) => (kind === 'question' ? t
 /**
  * The room's status in its bar: the server's room in short words, with the client's own facts on top. Tone is the
  * word's ink (live, queued, wait for the owner's own question, held, unknown, starting, offline, online); `mark` the
- * work's shape after it (the server's room mark under this module's four overlays; the transcript's typing bubble
- * shows while it is `moving`, whatever waits for the owner); `owner` whether something waits for the owner (the room's
+ * work's shape after it (the server's room mark under this module's five overlays; the transcript's typing bubble
+ * moves only while it does, whatever waits for the owner); `owner` whether something waits for the owner (the room's
  * turn: status_mark.js draws it amber, the word keeps its ink); `amber` what waits (roomAmber's kinds), said in
  * words where the word does not already say it. `stopping` is the owner's own Stop press on every working work of the
  * room ('finalize' | 'immediate'); until the host is `ready`, an idle room says its start in the words of the host's
@@ -507,6 +531,10 @@ export function ownStopPress(state, records) {
     return working.length && policies.size === 1 ? [...policies][0] : '';
 }
 
+/** A work's projected word (gateway/work_status.py `shown_outcome`) as the record the card's fold reads: its `failed`
+ *  is already a result that was checked and not accepted, never the bare lifecycle of work that was cut off. */
+export const shownOutcome = (word) => (word === 'failed' ? { status: word, outcome_axes: { objective: { status: 'fail' } } } : { status: word });
+
 /**
  * One work's row in the room's work list: its word (an outcome beside Finalizing…), its line beside it, the row's tone
  * (the word's ink), its `mark` (the work's shape as the server names it; the owner's own Stop press moves it), `owner`
@@ -521,9 +549,9 @@ export function workRowView(work = {}, { stopping = '' } = {}) {
         return { word: chipWord(stopping === 'finalize' ? 'finalizing' : 'cancelling'), secondary: '', tone: 'live',
             mark: 'moving', owner, outcome: '', focus: '' };
     }
-    // Only a settled lifecycle is worded beside Finalizing…; any other (`running`) is not known.
+    // Only a settled word is said beside Finalizing…; any other (`running`) is not known.
     const outcome = work.transition === 'finalizing' && isTerminalTaskDetail({ status: work.outcome })
-        ? taskPresentation(taskTerminalPhase({ status: work.outcome })) : null;
+        ? taskPresentation(taskTerminalPhase(shownOutcome(work.outcome))) : null;
     const word = outcome ? outcome.headline : activityWord(work);
     const secondary = [outcome ? chipWord('finalizing') : '', workLine(work, word)].filter(Boolean).join(' · ');
     const pausing = work.activity === 'working' && work.transition === 'pausing';
@@ -599,6 +627,7 @@ export function resayCardWorkView(record) {
     // Only translate an existing view. A census, a portal or an unconfirmed episode may own the chip instead.
     const view = record.workView && projectedCardView(source, record.isSubagent, false);
     applyCardWorkLook(record, source, view);
+    if (record.isSubagent && record.standingCause) record.standingCause = standingCause(source);
 }
 
 // What waits in the work, said as the room says it: the chip's name names that, never only "something".
@@ -622,8 +651,8 @@ export function applyPortalWorkView(record, work, census) {
 /**
  * Each room card's view from one state: the current episode speaks its status and turn, and its `lead` is painted
  * from the episode or the activity row. A portal's cross-room phase is applied separately, with no model fact.
- * A nested card speaks for its own member. A live frame accepted since a read began (`livePhaseAt`) outranks the
- * read's silence, not an explicit member state, a recorded hold or a failed read.
+ * A nested card speaks for its own member, its newest saved words and why it stands included. A live frame accepted since
+ * a read began (`livePhaseAt`) outranks the read's silence, not an explicit member state, a recorded hold or a failed read.
  */
 export function applyCardWorkViews(records, state) {
     let changed = false;
@@ -662,6 +691,8 @@ export function applyCardWorkViews(records, state) {
             }
             repaint = syncStandardRetry(record, live) || moved || repaint;
         }
+        // What the owner's model rules did for this work: its Agent model fact, and its face where they could not choose.
+        if (!child) repaint = noteRouting(record, work) || repaint;
         if (repaint) record.paintMeta?.();
         const lead = child || record.finished ? null : work?.lead || state?.leads?.get(id) || null;
         // An unconfirmed work offers nothing (cardControls): its fact stays, as plain text. So does the fact of a work
@@ -678,19 +709,22 @@ export function applyCardWorkViews(records, state) {
             subject = displayedMember(state.memberStates.get(id)) || UNKNOWN_MEMBER;
             if (subject.confirmed && record.censusPhase === 'unknown') record.parkedPhase = record.censusPhase = '';
             record.livePhaseAt = 0;  // the member's state now speaks for the card
+            noteRun(record, subject);
         }
         const view = child && subject ? projectedCardView(subject, true) : cardWorkView(work);
         // Before the look stores this view: a requeue is read against the view it replaces (task_phase_chip.js).
         const startChanged = child && observeChildMember(record, view);
         changed = applyCardWorkLook(record, subject, view) || changed;
+        const said = child && Boolean(subject) && memberWords(record, subject);
         // A root's telemetry says the external runs its line leaves to a standing map (chat_activity.js).
         if (!child) followRuns(record);
         if (child) {
             const desired = desiredLiveCardPhase(record);
-            if (setLiveCardPhase(record, desired.phase, desired.text, desired.className, desired.secondary) || startChanged) {
+            if (subject) record.standingCause = standingCause(subject);
+            if (setLiveCardPhase(record, desired.phase, desired.text, desired.className, desired.secondary) || startChanged || said) {
                 changed = true;
-                record.paintMeta?.();  // its line's clock reads the chip and attempt it moved (chat_activity.js clockLabel)
-            }
+                record.paintMeta?.();  // its line's clock reads the chip, the attempt and the words it moved (chat_activity.js clockLabel)
+            } else if (onFace(record)) record.paintMeta?.();  // the time, tokens and price at its head move with every body
         }
     }
     return changed;
@@ -904,15 +938,34 @@ export function cardControls(state, taskId, work = state?.episodes?.get(String(t
         ...(close ? { close } : {}) };
 }
 
+const HELPER_CONTROLS = new Set(['wrap_up', 'stop']);
+/**
+ * What a helper's own card offers: the Wrap up and Stop the server states for this very task, and the Close of a deadline
+ * that passed. Its member state is the only right to them: an older server states none, a control of another task counts for
+ * nothing, and a failed read or an outage leaves no member state behind. Shaped as `cardControls`, so the one menu, its guard
+ * and its request paths serve both cards.
+ */
+export function memberOffer(state, record) {
+    const id = String(record?.groupId || ''), member = record?.isSubagent && !record.finished ? memberState(state, id) : null;
+    const controls = member?.confirmed ? list(member.controls).filter((control) => control?.target === id && HELPER_CONTROLS.has(control.action)) : [];
+    const close = member?.close_expired?.target === id ? member.close_expired.close_expired : '';
+    return { ...(controls.length && { work: { episode: { task_id: id }, controls }, menu: true }), close };
+}
+
 /**
  * The cards whose work offer (`cardControls` menu or resume) differs between two bodies' states. Their Stop… and
- * Resume are re-synced: a finished card whose work has left the body drops the Stop… an earlier body gave it.
+ * Resume are re-synced: a finished card whose work has left the body drops the Stop… an earlier body gave it. A helper's
+ * offer is compared by what it says: every body is a new object, and most of them only move its tokens.
  */
 export function changedOffers(records, before, after) {
+    const said = (state, record) => {
+        const { work, close } = memberOffer(state, record);
+        return [close, ...list(work?.controls).map(({ action }) => action)].join();
+    };
     return [...(records?.values?.() || [])].filter((record) => record?.root
         && (cardControls(before, record.groupId).work !== cardControls(after, record.groupId).work
             || before.attempts?.get(record.groupId) !== after.attempts?.get(record.groupId)
-            || memberState(before, record.groupId)?.close_expired !== memberState(after, record.groupId)?.close_expired));
+            || record.isSubagent && said(before, record) !== said(after, record)));
 }
 
 // An ordinal from the state body owns projection and menu continuity, never the
@@ -1004,8 +1057,12 @@ function openCardControls(anchor, record, read, { stop, afterAction }) {
     const stopOne = (target, action) => target === record.groupId && !record.finished ? stop(action) : requestStop(target, action);
     if (!work) return legacy ? openTaskControls(anchor, record.groupId, { canAct, afterAction,
         stop: action => stopOne(record.groupId, action), actions: cardMenuActions(null, record, activity, work, stopOnly) }) : null;
-    return openWorkControls(anchor, work, { cancelPending, canAct, afterAction, stopOne });
+    return openWorkControls(anchor, work, { cancelPending, canAct, afterAction, stopOne, note: record.isSubagent ? HELPERS_STOP_TOO : '' });
 }
+
+// A Stop takes the whole tree under its task, those it starts while the menu stands open with it; on a helper's card only the
+// helper itself is in sight.
+const HELPERS_STOP_TOO = 'Its own subagents stop too, if it has any.';
 
 let cardNameSeq = 0;
 
@@ -1016,7 +1073,7 @@ export function resayWorkControls(record) {
         const words = label();
         if (button.textContent !== words) button.textContent = words;
     };
-    say(record?.cancelRunBtn, () => tx(TASK_CONTROL_TRIGGER_LABEL));
+    say(record?.cancelRunBtn, () => (record.isSubagent ? helperStopLabel() : tx(TASK_CONTROL_TRIGGER_LABEL)));
     say(record?.resumeRunBtn, taskResumeLabel);
     say(record?.closeRunBtn, taskCloseLabel);
 }
@@ -1053,7 +1110,8 @@ export function syncCardControls(record, { read, actionsOf, stop, afterAction })
     } else if (!resume && record.resumeRunBtn) {
         record.resumeRunBtn.remove(); record.resumeRunBtn = null; changed = true;
     }
-    const existing = record.root.querySelector('[data-cancel-run]');
+    // The card's own button: the cards of its helpers, theirs with them, lie inside it.
+    const existing = ownLiveActionsEl(record)?.querySelector('[data-cancel-run]');
     if (!menu && (offer.work || !legacy)) {
         if (existing) { existing.remove(); changed = true; }
         record.cancelRunBtn = null;
@@ -1092,7 +1150,7 @@ export function syncCardControls(record, { read, actionsOf, stop, afterAction })
  * Through that read the menu keeps its Stop enabled and offers no second Resume (`resumePending`).
  */
 export function openWorkControls(anchor, work, { cancelPending = false, canAct = () => true, stopOne = requestStop,
-    afterAction = null, withResume = false } = {}) {
+    afterAction = null, withResume = false, note = '' } = {}) {
     const grouped = workControls(work);
     const actions = workMenuActions(grouped, { cancelPending,
         resume: withResume && !resumePending(grouped.resume) });
@@ -1100,7 +1158,7 @@ export function openWorkControls(anchor, work, { cancelPending = false, canAct =
     const stopAll = (targets, action) => requestStopAll(targets, action, { stopOne });
     const reconcile = afterAction ? () => afterAction(ACTION_RESUME) : null;
     return openTaskControlMenu(anchor, {
-        actions, pauseTarget: grouped.pause, busy: taskControlBusy(grouped.pause || work?.episode?.task_id), canAct,
+        actions, note, pauseTarget: grouped.pause, busy: taskControlBusy(grouped.pause || work?.episode?.task_id), canAct,
         afterAction: afterAction && ((action) => (action === ACTION_RESUME ? undefined : afterAction(action))),
         onAction: (action) => {
             const target = actionTarget(grouped, action);

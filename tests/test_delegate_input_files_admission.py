@@ -177,10 +177,14 @@ def test_a_session_childs_selection_crosses_admission_snapshot_and_bootstrap_to_
     assert row["sha256"] == digest
     task = _admit(rt, event)
     assert "[SELECTED INPUT FILES]" in task["text"] and row["local"] in task["text"], "the nanny can read them too"
+    from ouroboros.task_results import load_task_result
+
+    # The scheduling choice the result's receipt line reads: on the stored row through admission, in no work order.
+    assert load_task_result(rt.drive, task["id"])["scheduled_folderless"] is folderless
+    assert "scheduled_folderless" not in event and "scheduled_folderless" not in task
     if folderless:
         assert event.get("resource_intent") == {"kind": "explicit_none"}
         assert task["metadata"].get("resource_intent") == {"kind": "explicit_none"}
-        from ouroboros.task_results import load_task_result
         assert load_task_result(rt.drive, task["id"])["resource_intent"] == {"kind": "explicit_none"}
     payload = _restore(rt)
     assert payload["prepared_input_files"] == [row]

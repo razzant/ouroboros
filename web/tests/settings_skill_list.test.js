@@ -9,6 +9,8 @@ import { getContributions } from '../modules/contributions.js';
 import '../modules/settings_extension_forms.js';
 import { searchEntries, searchSettings } from '../modules/settings_home.js';
 import { settingsPageFor } from '../modules/settings_pages.js';
+import { currentPayload, pendingMisses } from '../modules/i18n.js';
+import { ENGLISH, RUSSIAN, markupOf, overlaid, speak } from './helpers/overlay_page.js';
 import { Stub, settle, world } from './helpers/settings_dom.js';
 
 const section = (skill, title, id = 'config') => ({ skill, section_id: id, key: `${skill}:${id}`, title, render: { components: [] } });
@@ -21,11 +23,11 @@ async function mountList(t, answer) {
     const { env } = world(t);
     env.routes.set('/api/extensions', async () => answer());
     const opened = [];
-    const state = { activePage: 'skills', settingsPath: 'skill' };
+    const state = { activePage: 'settings', settingsPath: 'skill' };
     const container = new Stub('div');
     const page = settingsPageFor('skill');
     assert.equal(typeof page.title === 'function' ? page.title('skill') : page.title, 'Skill settings');
-    const handle = await page.mount(container, { path: 'skill', ctx: { openSettings: (path) => opened.push(path), state, onScreen: (path) => state.activePage === 'skills' && state.settingsPath === path } });
+    const handle = await page.mount(container, { path: 'skill', ctx: { openSettings: (path) => opened.push(path), state, onScreen: (path) => state.activePage === 'settings' && state.settingsPath === path } });
     await settle();
     return { env, container, opened, handle, state, doors: () => container.querySelectorAll('[data-setting-door]') };
 }
@@ -81,8 +83,8 @@ test('a skill changed by anyone redraws the list on screen: the server says so o
     state.activePage = 'chat';
     heard.get('extension_lifecycle')({ type: 'extension_lifecycle', skill: 'telegram', action: 'updated' });
     await settle();
-    assert.equal(reads(), before + 1, 'a hidden Extensions reads nothing');
-    state.activePage = 'skills';
+    assert.equal(reads(), before + 1, 'a hidden list reads nothing');
+    state.activePage = 'settings';
     // A skill's form is open over the list: the list under it reads nothing either.
     state.settingsPath = 'skill/telegram';
     heard.get('extension_lifecycle')({ type: 'extension_lifecycle', skill: 'telegram', action: 'updated' });
@@ -110,8 +112,8 @@ test('a skill form the owner types into is not redrawn by a read that was on its
     t.after(getContributions().attach({ ws: { on(type, fn) { heard.set(type, fn); return () => heard.delete(type); } }, target: env.window }));
     const container = new Stub('div');
     container.replaceChildren = (...nodes) => { container.textContent = ''; container.append(...nodes); };  // the stub lacks it
-    const state = { activePage: 'skills', settingsPath: 'skill/demo' };
-    handle = await settingsPageFor('skill/demo').mount(container, { path: 'skill/demo', ctx: { openSettings() {}, state, onScreen: (path) => state.activePage === 'skills' && state.settingsPath === path } });
+    const state = { activePage: 'settings', settingsPath: 'skill/demo' };
+    handle = await settingsPageFor('skill/demo').mount(container, { path: 'skill/demo', ctx: { openSettings() {}, state, onScreen: (path) => state.activePage === 'settings' && state.settingsPath === path } });
     await settle();
     const host = container.firstElementChild;
     const shown = () => host.querySelector('[name="chat_id"]')?.getAttribute('value');
@@ -165,9 +167,9 @@ test('a read on its way when the owner leaves or covers a skill form draws nothi
     t.after(getContributions().attach({ ws: { on(type, fn) { heard.set(type, fn); return () => heard.delete(type); } }, target: env.window }));
     const container = new Stub('div');
     container.replaceChildren = (...nodes) => { container.textContent = ''; container.append(...nodes); };  // the stub lacks it
-    // The section's fact (section_levels.js onScreen): Extensions is the place shown and this form its top level.
-    const state = { activePage: 'skills', settingsPath: 'skill/demo' };
-    const ctx = { openSettings() {}, state, onScreen: (path) => state.activePage === 'skills' && state.settingsPath === path };
+    // The shell's fact (section_levels.js onScreen): Settings is the place shown and this form its top level.
+    const state = { activePage: 'settings', settingsPath: 'skill/demo' };
+    const ctx = { openSettings() {}, state, onScreen: (path) => state.activePage === 'settings' && state.settingsPath === path };
     handle = await settingsPageFor('skill/demo').mount(container, { path: 'skill/demo', ctx });
     await settle();
     const host = container.firstElementChild;
@@ -192,8 +194,8 @@ test('a read on its way when the owner leaves or covers a skill form draws nothi
     await settle();
     assert.equal(reads(), before, 'a hidden form reads nothing');
     // Back: the shell says "shown" for this path, and the form is read and drawn.
-    state.activePage = 'skills';
-    env.window.dispatchEvent(new CustomEvent('ouro:settings-page-shown', { detail: { path: 'skill/demo', place: 'skills' } }));
+    state.activePage = 'settings';
+    env.window.dispatchEvent(new CustomEvent('ouro:settings-page-shown', { detail: { path: 'skill/demo' } }));
     await settle();
     assert.equal(shown(), 'second', 'shown again, it is read and drawn');
 
@@ -207,7 +209,7 @@ test('a read on its way when the owner leaves or covers a skill form draws nothi
     await settle();
     assert.equal(shown(), 'second', 'a read that lands under another level draws nothing');
     state.settingsPath = 'skill/demo';
-    env.window.dispatchEvent(new CustomEvent('ouro:settings-page-shown', { detail: { path: 'skill/demo', place: 'skills' } }));
+    env.window.dispatchEvent(new CustomEvent('ouro:settings-page-shown', { detail: { path: 'skill/demo' } }));
     await settle();
     assert.equal(shown(), 'third');
 });
@@ -231,9 +233,40 @@ test('search has a door to the list, by the names it had: Extension Settings, un
     const entries = searchEntries({ forms: [] });
     for (const words of ['Skill settings', 'extension settings', 'ADVANCED', 'Settings of skills']) {
         const hit = searchSettings(words, entries).find((entry) => entry.id === 'door:skill');
-        assert.deepEqual([hit?.to, hit?.row], ['skills:skill', ''], words);
+        assert.deepEqual([hit?.to, hit?.row], ['skill', ''], words);
     }
     // "Advanced" also names what moved to Host computer: both are offered, neither guessed.
     assert.ok(searchSettings('advanced', entries).some((entry) => entry.id === 'home:computer'));
     assert.ok(!searchSettings('extension settings', searchEntries({ forms: [], doors: [] })).length, 'the door is what answers');
+});
+
+test('a skill\'s name in the list and over its form stands as written; a form\'s own title translates', async (t) => {
+    const quill = { skills: [{ name: 'quill_box', title: 'Quill box' }, { name: 'live_conversation', title: 'Settings' }],
+        live: { settings_sections: [section('quill_box', '', 'bot'), section('quill_box', 'Proxy', 'proxy'), section('live_conversation', 'Call engine')] } };
+    const { container, env, handle } = await mountList(t, () => ok(quill));
+    speak({ ...RUSSIAN, entries: { ...RUSSIAN.entries, 'Call engine': { text: 'Движок звонков' } } });
+    t.after(() => speak(ENGLISH));
+    const { page, asked } = overlaid(() => markupOf(container), currentPayload());
+    assert.deepEqual([...page.querySelectorAll('[data-setting-row]')].map((row) => [row.querySelector('.ui-row-title').textContent, row.querySelector('.ui-row-meta').textContent]),
+        [['Quill box', ''], ['Движок звонков', 'Settings']]);
+    assert.deepEqual(asked.filter((said) => /quill/i.test(said)), []);
+    handle.unmount();
+
+    // The page of a form: titled by its skill's name (two sections, or a section with no title), it is named literally.
+    const titles = [], form = new Stub('div');
+    form.replaceChildren = (...nodes) => { form.textContent = ''; form.append(...nodes); };
+    env.routes.set('/api/ui/contributions', async () => ok({}));
+    const open = async (path) => {
+        const opened = await settingsPageFor(path).mount(form, { path, ctx: { openSettings() {}, onScreen: () => true, setLiteralTitle: (title) => titles.push(title) } });
+        await settle();
+        const markup = markupOf(form);
+        opened.unmount();
+        return [titles.at(-1), markup];
+    };
+    const [title, markup] = await open('skill/quill_box'), templates = pendingMisses(), drawn = overlaid(() => markup, currentPayload());
+    assert.equal(title, 'Quill box');
+    assert.match(drawn.page.textContent, /bot\s*from quill_box/);
+    assert.deepEqual(drawn.asked.filter((said) => /quill|^bot$/i.test(said)), []);
+    assert.ok(drawn.asked.includes('Proxy') && templates.includes('from {skill}'));
+    assert.equal((await open('skill/live_conversation'))[0], undefined, 'a form with a title of its own is a page of the interface');
 });

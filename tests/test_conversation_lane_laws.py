@@ -799,8 +799,9 @@ def test_admission_writes_the_fact_before_its_row_and_a_refused_one_leaves_none(
     assert seen == [{"accepting": True, "conversation_key": "owner:1", "pid": os.getpid(), "attempt": 1}]
     assert _intake(main.root, minted[0]["id"]) == seen[0]
 
-    if refusal == "gate_closed":
-        monkeypatch.setattr(worker_chat_lane, "owner_conversation_admitted", lambda *_a: False)
+    if refusal == "gate_closed":  # an update's: the words wait in the queue, and no reader stands for them meanwhile
+        monkeypatch.setattr(worker_chat_lane, "owner_conversation_gate_open", lambda *_a: False)
+        monkeypatch.setattr(worker_chat_lane, "_defer_chat_for_restart", lambda *_a, **_k: None)
     elif refusal == "restart_draining":
         monkeypatch.setattr("ouroboros.server_restart.agent_restart_draining", lambda: True)
         monkeypatch.setattr(worker_chat_lane, "_defer_chat_for_restart", lambda *_a, **_k: None)

@@ -393,7 +393,6 @@ class TestSealedFinalPackage:
             return {"content": '{"promote": false, "objective": ""}'}, {"cost": 0}
 
         monkeypatch.setattr(obs, "chat_observed", fake_chat_observed)
-        monkeypatch.setattr(post_task_evolution, "_active_campaign_objective", lambda: "")
 
         sealed = build_sealed_final_package(
             {"artifacts": [{"name": "report.pdf", "path": str(art / "report.pdf"),
@@ -562,16 +561,20 @@ class TestProjectLastResultPointer:
         from ouroboros.projects_registry import create_project
         from ouroboros.tools.project_journal import journal_tail_digest
 
-        monkeypatch.setattr(cfg, "DATA_DIR", tmp_path / "data")
+        from ouroboros.terminal_projection import settle_terminal_projection
+
+        monkeypatch.setattr(cfg, "DATA_DIR", tmp_path)
         create_project(tmp_path, "slime", name="Slime")
         words = "Rewrite the level editor in Rust\n\nKeep the save format byte-compatible with the old files."
         for tid, status in (("task42", "ok"), ("task43", "failed")):
-            pending: list = []
-            atp._record_project_letters_home(
-                SimpleNamespace(drive_root=tmp_path),
-                {"id": tid, "project_id": "slime", "objective": words, "text": words, "budget_drive_root": str(tmp_path)},
-                {"execution": {"status": status}}, pending)
-            assert [event["type"] for event in pending] == ["project_digest"]
+            task = {"id": tid, "type": "task", "project_id": "slime", "objective": words,
+                    "text": words, "budget_drive_root": str(tmp_path), "chat_id": 1}
+            row = atp._store_task_result(SimpleNamespace(drive_root=tmp_path, repo_dir=tmp_path),
+                task, "Report", {"rounds": 1}, {"tool_calls": [], "reasoning_notes": []},
+                loop_outcome={"outcome_axes": {"execution": {"status": status}}})
+            atp.write_task_result(tmp_path, tid, row["status"], root_phase_checkpoint={
+                **row["root_phase_checkpoint"], "post_task_synthesis": "completed"})
+            settle_terminal_projection(tmp_path, tid)
         tail = journal_tail_digest("slime")
         for kind, tid, status in (("done", "task42", "ok"), ("blocked", "task43", "failed")):
             assert (f"{kind}: Task finished ({status}): Rewrite the level editor in Rust. Result: "
@@ -599,6 +602,12 @@ class TestProjectLastResultPointer:
                 "project_id": "slime", "_is_direct_chat": True, "text": "how is it going?"}
         _emit(atp, env, memory, ctx, pending, task, queue.Queue(), text="Fine.")
 
+        from ouroboros.terminal_projection import settle_terminal_projection
+        row = atp.load_task_result(drive_root, "roomturn1")
+        assert not get_project(drive_root, "slime").get("last_task_result_id")
+        atp.write_task_result(drive_root, "roomturn1", row["status"], root_phase_checkpoint={
+            **row["root_phase_checkpoint"], "post_task_synthesis": "completed"})
+        settle_terminal_projection(drive_root, "roomturn1")
         assert get_project(drive_root, "slime")["last_task_result_id"] == "roomturn1"
         # Still NOT a letters-home task: no journal milestone, no digest.
         assert not [e for e in pending if e.get("type") == "project_digest"]

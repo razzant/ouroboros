@@ -711,7 +711,7 @@ def said_once(text: Any, parts: Any, findings: Mapping[str, Any]) -> tuple[Any, 
             raise ValueError("a number the letter's JSON would not give back exactly")
         return number
     try:
-        value = _whole_json(text, unique_keys=True, parse_float=exact) if isinstance(text, str) else None
+        value = _whole_json(text, parse_float=exact) if isinstance(text, str) else None
     except DecimalException:
         return None, 0
     blocks = dict(value) if isinstance(value, dict) else {next(iter(parts or ()), "change"): value}

@@ -99,7 +99,7 @@ def test_host_inject_uses_exact_loopback_url_for_valid_port(tmp_path, monkeypatc
     assert observed["url"] == "http://127.0.0.1:9123/chat/inject"
     assert observed["headers"] == {"X-Skill-Token": "skill-token"}
     assert observed["client_kwargs"] == {
-        "timeout": 60,
+        "timeout": httpx.Timeout(60, connect=1),  # an open door of this computer takes a connection at once
         "trust_env": False,
         "follow_redirects": False,
     }

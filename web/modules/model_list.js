@@ -1,20 +1,22 @@
 // The one list of models (docs/DESIGN.md "Composer owner controls"): a field and its suggestions, the body of the Model
 // sheet in a composer (composer_model.js) and on a work's card (card_model.js), model_sheet.js around both. Without a
 // query it shows Main where its scope can follow it (`mainRow`: a work's card, a room's or Main chat's
-// composer), a composer's one line (`lead`), the pinned models, the recent ones, then the sources that can lead a work
+// composer), the owner's model rules where a composer offers them (`rules`), a composer's one line (`lead`), the pinned
+// models, the recent ones, then the sources that can lead a work
 // (one source: its models at once; more: folded under `All sources`); typed words search every source; any id can be
 // used as typed. The catalog suggests and never admits (chat_model_routes.js).
 //
 // The list is a grid the field drives (a combobox over it, focus stays in the field): a row's first cell picks its
-// model, its second is its Pin. Arrows Up and Down move among rows, then Right and Left between that row's cells
-// (until then they move the caret), Enter presses the active cell; a pointer presses either. The active row is its
-// model's, not a place: a repaint (another window's Pin, a state read) keeps it on that model or clears it when the
-// model left the list. Main's row, where a list has one, is the one way to follow Main: a model row is always that
-// route, even the model Main runs on now. A Pin chooses nothing and leaves the list open.
+// model, its second is its Pin (the rules' is Edit, which opens their page). Arrows Up and Down move among rows, then
+// Right and Left between that row's cells (until then they move the caret), Enter presses the active cell; a pointer
+// presses either. The active row is its model's, not a place: a repaint (another window's Pin, a state read) keeps it
+// on that model or clears it when the model left the list. Main's row, where a list has one, is the one way to follow
+// Main: a model row is always that route, even the model Main runs on now. A Pin chooses nothing and leaves the list
+// open.
 import { fmt, tr } from './i18n.js';
 import { computerMarkHtml } from './computers.js';
 import { sourceMark } from './model_source_mark.js';
-import { SHELL_ICONS } from './page_icons.js';
+import { fluentIcon, SHELL_ICONS } from './page_icons.js';
 import { escapeHtmlAttr as esc } from './ui_primitives.js';
 import { describeRoute, routeKey, sameRoute, searchModels, typedRoute } from './chat_model_routes.js';
 import { bindScrollFade, revealPastFade } from './scroll_fade.js';
@@ -26,6 +28,9 @@ const remoteMark = (said) => computerMarkHtml(said.computer, { engines: [{ name:
 const sourceName = (entry) => (entry?.computer ? fmt('{source} on {computer}', { source: entry.label, computer: entry.computerLabel || entry.computer })
     : entry?.label || '');
 
+/** The rules' own mark, where a model's source wears its own: a list the owner wrote (the branch is Evolution's). */
+export const RULES_MARK = fluentIcon('task-list-ltr', 14);
+
 // How many suggestions one list shows; the rest wait for another letter.
 const LIST_ROWS = 60;
 // How many sources `All sources` names before `+ N`.
@@ -34,10 +39,14 @@ const NAMED_SOURCES = 2;
 // Words composed into lines the translation overlay leaves alone (they name models and sources): each is asked for
 // by its own code, the composed ones by their template. Words standing alone in the page are the overlay's.
 const payWords = (said) => tr(`model.pay.${said.payKind || said.lane}`, said.pay);
+const planWords = (said) => said.payKind !== said.lane ? payWords(said) : '';
+// A rate can replace the generic “paid by key”, but never a specific plan. Translate payment apart from the name.
+const sourceFacts = (said, typed = false) => [said.bareLabel,
+    planWords(said) || (!typed && !said.price ? payWords(said) : ''), typed ? '' : said.price];
 
 /** A route's facts in the owner's words: its source, how that source is paid, its window when one is known. */
 export function routeFacts(said) {
-    return [said.sourceLabel, said.price || payWords(said), said.window ? fmt('{window} window', { window: said.window }) : '']
+    return [...sourceFacts(said), said.window ? fmt('{window} window', { window: said.window }) : '']
         .filter(Boolean).join(' · ');
 }
 
@@ -61,7 +70,9 @@ export function modelSearchField(doc, listId) {
  * The list painted into `el` (the grid) and driven by `input`. `main()`, `current()` and `recents()` are the caller's
  * routes (Main's now, the chosen one, the recent ones to offer); `follows()` says whether the scope follows Main now.
  * `mainRow`: `follow` puts Main first as the way to follow it (its facts `mainFacts()`, used in both Project rooms
- * and the Main chat), false none. `lead()` gives the one line a composer says above its model rows, '' for none. `tierOf(route, { main,
+ * and the Main chat), false none. `rules()` is the row under it for the owner's model rules, `{ facts, selected, edit }`
+ * (null: not offered), pressed through `onRules()` and, where `edit` says so, its second cell through `onEditRules()`.
+ * `lead()` gives the one line a composer says above its model rows, '' for none. `tierOf(route, { main,
  * current })` is the processing tier a pick would run on here, and for the row `current` now the tier its scope's work
  * runs on: a catalog price is said only where that tier pays it. `onRoute(route)` takes a pick (null: follow Main),
  * `onPin(route, pinned)` a Pin, `onSettings()` the way to Settings › Accounts and keys where nothing but Main can lead,
@@ -69,8 +80,8 @@ export function modelSearchField(doc, listId) {
  * Returns `{ paint, destroy }`.
  */
 export function createModelList({ el, input, id, store, main, current, recents, follows = () => false, mainRow = 'follow',
-    mainFacts = null, lead = null, tierOf = () => undefined, onRoute, onPin = () => {}, onSettings = () => {},
-    onLeave = () => {}, onPaint = () => {} }) {
+    mainFacts = null, rules = null, lead = null, tierOf = () => undefined, onRoute, onPin = () => {}, onSettings = () => {},
+    onRules = () => {}, onEditRules = () => {}, onLeave = () => {}, onPaint = () => {} }) {
     // `key` is the active row's model (its data-row), `nav` whether the arrows made it active, `shown` the row and cell
     // last scrolled into view.
     const search = { query: '', only: '', sources: false, active: -1, key: '', cell: 0, nav: false, rows: [],
@@ -81,20 +92,23 @@ export function createModelList({ el, input, id, store, main, current, recents, 
     el.setAttribute('aria-label', 'Models');
     el.id ||= `${id}-list`;
 
+    const availabilityTag = (said) => said?.available === false ? '<span class="chat-model-row-tag">Unavailable</span>' : '';
     // One row: the mark, the model and its facts in the pick cell; its Pin in a cell of its own (none for Main's row,
     // a source or a door). A model whose catalog states a price its context pays says it where "paid by key" stood.
-    const rowMarkup = (key, said, { tag = '', selected = false, extra = '', facts = '', pin = null, kind = '', name = '' } = {}) => {
+    const rowMarkup = (key, said, { tag = '', selected = false, extra = '', facts = '', pin = null, kind = '', name = '', mark = '', edit = false } = {}) => {
         const pinned = pin === true;
-        const pinCell = pin === null ? '' : `<span role="gridcell" class="chat-model-gridcell chat-model-pin-cell"><button type="button"`
+        const pinCell = edit ? '<span role="gridcell" class="chat-model-gridcell chat-model-pin-cell"><button type="button"'
+            + ` class="chat-model-edit ui-hit-area" tabindex="-1" aria-label="Edit model rules">Edit</button></span>`
+            : pin === null ? '' : `<span role="gridcell" class="chat-model-gridcell chat-model-pin-cell"><button type="button"`
             + ` class="chat-model-pin ui-hit-area" tabindex="-1" data-pin="${esc(key)}" aria-pressed="${pinned}" data-i18n-authored`
             + ` aria-label="${esc(fmt('Pin {model}', { model: said?.id || name }))}" title="${esc(pinned ? tr('model.unpin', 'Unpin') : tr('model.pin', 'Pin'))}">`
             + `${SHELL_ICONS.pin}</button></span>`;
         return `<div role="row" class="chat-model-row${kind ? ` chat-model-${kind}` : ''}" data-row="${esc(key)}"`
             + ` aria-selected="${selected}"${pinned ? ' data-pinned="true"' : ''}><span role="gridcell" class="chat-model-gridcell chat-model-cell">`
-            + (said ? sourceMark(said) : SHELL_ICONS.search)
+            + (mark || (said ? sourceMark(said) : SHELL_ICONS.search))
             + `<span class="chat-model-row-id" data-i18n-skip>${esc(name || said.id)}</span>`
             + (tag ? `<span class="chat-model-row-tag">${esc(tag)}</span>` : '')
-            + `<span class="chat-model-row-facts" data-i18n-skip>${esc(facts || (said ? [said.window, said.sourceLabel, said.price || payWords(said)].filter(Boolean).join(' · ') : ''))}`
+            + `<span class="chat-model-row-facts" data-i18n-skip>${esc(facts || (said ? [said.window, ...sourceFacts(said)].filter(Boolean).join(' · ') : ''))}`
             // A route on a server engine names that computer whatever facts its row tells (Main's, a typed one's).
             + `${said?.computer ? ` · ${remoteMark(said)}` : ''}</span>${extra}</span>${pinCell}</div>`;
     };
@@ -114,11 +128,10 @@ export function createModelList({ el, input, id, store, main, current, recents, 
             if (shown.has(key)) return;
             shown.add(key);
             picks.set(key, { route });
-            const unavailable = said.available === false ? '<span class="chat-model-row-tag">Unavailable</span>' : '';
             parts.push(rowMarkup(key, said, { selected: here, ...options,
-                extra: unavailable, pin: store.isPinned(route) }));
+                extra: availabilityTag(said), pin: store.isPinned(route) }));
         };
-        const note = (words) => parts.push(`<p class="chat-model-note" role="presentation">${esc(words)}</p>`);
+        const note = (words, literal = false) => parts.push(`<p class="chat-model-note" role="presentation"${literal ? ' data-i18n-authored' : ''}>${esc(words)}</p>`);
         const section = (words, literal = false) => parts.push(`<p class="chat-model-section" role="presentation"${literal ? ' data-i18n-skip' : ''}>${esc(words)}</p>`);
         const listRows = (found) => {
             found.slice(0, LIST_ROWS).forEach((entry) => add(entry.route));
@@ -129,14 +142,21 @@ export function createModelList({ el, input, id, store, main, current, recents, 
                 // Main's row: the way to follow Main, for a work or a room.
                 const said = describe(mainRoute, { main: true });
                 picks.set('main', { main: true, route: mainRoute });
+                const scope = mainFacts?.() || fmt('Follows Main · {model}', { model: said.short });
                 parts.push(rowMarkup('main', said, { name: tr('model.row.main', 'Main'), selected: following, kind: 'main',
-                    facts: mainFacts?.() || fmt('Follows Main · {model}', { model: said.short }) }));
+                    facts: [scope, planWords(said)].filter(Boolean).join(' · '), extra: availabilityTag(said) }));
+            }
+            const ruled = rules?.();
+            if (ruled) {
+                picks.set('rules', { rules: true, edit: ruled.edit });
+                parts.push(rowMarkup('rules', null, { name: tr('model.row.rules', 'By my rules'), kind: 'rules', mark: RULES_MARK,
+                    facts: ruled.facts, selected: ruled.selected, edit: ruled.edit }));
             }
             // A composer's one line above its rows: composed (it may name an account), so the overlay leaves it.
             const leading = lead?.();
             // Its own class: `chat-model-note` is the list's passing word (a read in flight, nothing to offer).
             if (leading) parts.push(`<p class="chat-model-lead" role="presentation" data-i18n-skip>${esc(leading)}</p>`);
-            // A section heads only rows it adds: a pin already shown above (Main's own model) adds none.
+            // A section heads only rows it adds. Main's row above is no model row, so a pin of Main's own model stands here too.
             const pins = store.pins().filter((route) => !shown.has(routeKey(route)));
             if (pins.length) { section(tr('model.section.pinned', 'Pinned')); pins.forEach((route) => add(route)); }
             const recent = recents().filter((route) => !shown.has(routeKey(route)));
@@ -190,7 +210,7 @@ export function createModelList({ el, input, id, store, main, current, recents, 
                 const said = describe(typed);
                 picks.set(`typed:${said.key}`, { route: typed });
                 parts.push(rowMarkup(`typed:${said.key}`, said, { kind: 'typed', name: fmt('Use “{model}” as typed', { model: search.query }),
-                    facts: said.sourceLabel }));
+                    facts: sourceFacts(said, true).filter(Boolean).join(' · ') }));
             } else if (search.query && !typed && !found.length) {
                 note('No model matches. Choose a source to use a model as typed.');
             }
@@ -198,7 +218,7 @@ export function createModelList({ el, input, id, store, main, current, recents, 
             if (status.failed) note('The model catalog could not be read; earlier suggestions are kept.');
             else if (gaps.length) note(fmt('Could not read every list: {sources}.', { sources: gaps.map(sourceName).join(', ') }));
         }
-        if (!status.failed && !search.only) for (const problem of index.problems || []) note(problem);
+        if (!status.failed && !search.only) for (const problem of index.problems || []) note(problem, true);  // a read's own error text
         // A state read that changes nothing here writes nothing: the list keeps its scroll and its active row. The rows
         // scroll under the field that drives them and are never a Tab stop of their own (Tab leaves for the tier), even
         // where an engine would stop on a scroller whose rows hold none.
@@ -248,10 +268,11 @@ export function createModelList({ el, input, id, store, main, current, recents, 
             if (row && scroller) revealPastFade(scroller, row);
         }
     }
-    function pin(row) {
+    // A row's second cell: a model's Pin, the rules' Edit.
+    function second(row) {
         const act = search.picks.get(row?.dataset?.row);
-        if (!act?.route) return;
-        onPin(act.route, !store.isPinned(act.route));
+        if (act?.edit) onEditRules();
+        else if (act?.route) onPin(act.route, !store.isPinned(act.route));
     }
     function take(row) {
         const act = search.picks.get(row?.dataset?.row);
@@ -264,6 +285,7 @@ export function createModelList({ el, input, id, store, main, current, recents, 
             paint();
             return;
         }
+        if (act.rules) { onRules(); return; }
         onRoute(act.main ? null : act.route);
     }
     // A press on the list leaves the caret where it was (a pointer's press on a row never takes the field's focus away).
@@ -279,7 +301,7 @@ export function createModelList({ el, input, id, store, main, current, recents, 
     const onClick = (event) => {
         const row = event.target?.closest?.('.chat-model-row');
         if (!row) return;
-        if (event.target?.closest?.('.chat-model-pin')) { event.stopPropagation?.(); pin(row); return; }
+        if (event.target?.closest?.('.chat-model-pin') || event.target?.closest?.('.chat-model-edit')) { event.stopPropagation?.(); second(row); return; }
         take(row);
     };
     const onKey = (event) => {
@@ -296,7 +318,7 @@ export function createModelList({ el, input, id, store, main, current, recents, 
             setActive(search.active, event.key === 'ArrowRight' ? search.cell + 1 : Math.max(0, search.cell - 1));
         } else if (event.key === 'Enter') {
             // The active cell, else the first model when something was typed or a source chosen.
-            if (row && search.cell === 1) { pin(row); event.preventDefault(); return; }
+            if (row && search.cell === 1) { second(row); event.preventDefault(); return; }
             const first = search.query || search.only ? search.rows.find((made) => !made.matches('.chat-model-source, .chat-model-sources')) : null;
             const target = row || first;
             if (target) take(target);

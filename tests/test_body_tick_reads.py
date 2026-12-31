@@ -42,6 +42,7 @@ def runtime(tmp_path, monkeypatch):
     monkeypatch.setattr(body, "time", SimpleNamespace(monotonic=lambda: clock[0]))
     started = body.start_body_runtime(tmp_path, gateway_factory=_no_daemon)
     assert entered.wait(5)
+    started._compact_wait = False  # an engine known to have no shared wait: every owed run is a job of its own
 
     def step():
         """One tick, then every job it submitted to its end (a refused read included)."""
@@ -103,7 +104,7 @@ def test_only_a_run_that_owes_the_body_gets_a_job(tmp_path, monkeypatch, runtime
     _lay(tmp_path, 20)
     observed = []
     real = body.BodyRuntime._observe
-    monkeypatch.setattr(body.BodyRuntime, "_observe", lambda self, entry: observed.append(entry) or real(self, entry))
+    monkeypatch.setattr(body.BodyRuntime, "_observe", lambda self, entry, seen=None: observed.append(entry) or real(self, entry, seen))
     step()
     assert [entry.run_id for entry in observed] == ["open"], "the settled majority owes no observation"
     held = started._held_entries["open"].entry
@@ -141,7 +142,7 @@ def test_a_requested_run_is_read_afresh_and_jobs_get_their_own_entry(tmp_path, m
     reads = _count(monkeypatch, current, "run")
     handed = []
     real = body.BodyRuntime._observe
-    monkeypatch.setattr(body.BodyRuntime, "_observe", lambda self, entry: handed.append(entry) or real(self, entry))
+    monkeypatch.setattr(body.BodyRuntime, "_observe", lambda self, entry, seen=None: handed.append(entry) or real(self, entry, seen))
     step()
     assert ("open" in [args[1] for args in reads]), "an explicit request reads its run now, listed or not"
     assert handed and handed[-1] is not started._held_entries["open"].entry, "a job never mutates the held memory"

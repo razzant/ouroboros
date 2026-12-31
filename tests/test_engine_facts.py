@@ -143,6 +143,7 @@ def test_vitals_carry_the_row(tmp_path, monkeypatch):
 
 
 def test_schedule_result_carries_the_row_and_still_queues(tmp_path, monkeypatch):
+    from ouroboros.task_results import write_task_result
     from tests.test_available_subagents_runtime import _session_row, _settings
     from tests.test_supervisor_route_flow import root_context, schedule
 
@@ -159,6 +160,7 @@ def test_schedule_result_carries_the_row_and_still_queues(tmp_path, monkeypatch)
     ctx.workspace_root = str(project)
     assert f"requested: write root: {project} (parent workspace)" in schedule(ctx, write_surface="external_workspace")
     ctx.workspace_root = ""
+    write_task_result(ctx.drive_root, ctx.task_id, "running", root_task_id=ctx.task_id)  # it keeps the folder's address
     minted = schedule(ctx, write_surface="external_workspace")
     assert "(host-minted coop tree) — children write there" in minted and "pool:" in minted
 

@@ -155,8 +155,10 @@ def _row_timeout(send: Dict[str, Any]) -> Optional[float]:
     return send.get("timeout")
 
 
-def _client_timeout(send: Dict[str, Any]) -> Optional[float]:
-    return (send.get("client") or {}).get("timeout")
+def _phase_timeout(send: Dict[str, Any]) -> Optional[float]:
+    """The one time every socket phase of the request waits for, None when they differ."""
+    phases = set((send.get("timeout") or {}).values())
+    return phases.pop() if len(phases) == 1 else None
 
 
 def _openai_family(provider: str, model: str, env: Dict[str, str]) -> ProviderDriver:
@@ -194,7 +196,7 @@ PROVIDER_DRIVERS: Dict[str, ProviderDriver] = {
     "gigachat": ProviderDriver(
         "gigachat", model="gigachat::GigaChat-X",
         env={"GIGACHAT_CREDENTIALS": "gigachat-conformance-key"},
-        success_step=_GIGACHAT_SUCCESS, timeout_of=_client_timeout,
+        success_step=_GIGACHAT_SUCCESS, timeout_of=_phase_timeout,
     ),
     "claudexor": ProviderDriver(
         "claudexor", model="claudexor::codex=model-x", env={},

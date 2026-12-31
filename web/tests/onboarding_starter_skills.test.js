@@ -1,16 +1,18 @@
-// The wizard's Skills step (owner 2026-11-21): ticks = the maintainer's recommended marks, built-ins lead, one
-// categorized list of rows (not boxes) with the catalog's words, the rows arriving once per entry, one small sentence
-// under the list about where the hub's skills come from and how they install, Summary's one row back to the step, and
-// one payload the atomic Finish carries — nothing when the list could not be read or the step is not offered.
+// The Skills step of first-run setup (owner 2026-11-21): every skill in sight with its box, ticks = the maintainer's
+// recommended marks, built-ins first and those that need a key last, the rows arriving once per entry, one line under
+// the list that says what a row does or how the catalog's skills install, Review's rows back to the step, and one
+// payload the atomic Finish carries: nothing when the list could not be read or the step is not offered.
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import vm from 'node:vm';
 
-import { createStarterSkillsStep, needsText, normalizeStarterGroups, starterDraftHasKey } from '../modules/onboarding_starter_skills.js';
+import { createStarterSkillsStep, installWords, needsText, normalizeStarterGroups, starterDraftHasKey } from '../modules/onboarding_starter_skills.js';
 import { checkIdentity, normalizeConnection, pairingCode } from '../modules/onboarding_connection_card.js';
 import { qrSvg } from '../modules/qr_svg.js';
 import { applyPayload, setMissTransport } from '../modules/i18n.js';
+import { Element, installCardDom } from './helpers/card_dom.js';
+import { overlaid } from './helpers/overlay_page.js';
 
 // The vendored encoder as a page loads it: a classic script that defines the global `qrcodegen`.
 vm.runInThisContext(readFileSync(new URL('../vendor/qrcodegen/qrcodegen.js', import.meta.url), 'utf8'));
@@ -59,96 +61,65 @@ test('the prerequisite is the catalog’s own words; without them, the settings 
     assert.equal(needsText({ needs_keys: [] }), '');
 });
 
-test('the step: the contract’s header over one list of rows with titles, pitches and their fallbacks', async () => {
+test('the step: the contract’s title over one list of names, each with what it does and lacks in its accessible text', async () => {
     const step = createStarterSkillsStep({ read: async () => STARTER });
-    assert.match(step.html({ title: 'Skills', copy: 'Ouroboros starts with the ticked skills; clear any you do not want.' }),
-        /<h2 class="step-title">Skills<\/h2>[\s\S]*<p class="step-copy">Ouroboros starts with the ticked skills; clear any you do not want\.<\/p>[\s\S]*data-starter-skills="step"/);
+    assert.match(step.html({ title: 'What I start with', copy: 'Connect your phone, and untick what you don’t need.' }),
+        /<h2 class="step-title">What I start with<\/h2>[\s\S]*<p class="step-copy"[^>]*>Untick what you don’t need\.<\/p>[\s\S]*data-starter-skills="step"/, 'no phone is promised where no card is offered');
     await step.loading;
     const host = fakeHost();
     step.mount(host);
     const html = host.innerHTML;
-    assert.match(text(html), /^6 of 10 ticked Tick all · Untick all Built in unix_computer_use /);
-    // A group's head is its name, no count; the categories of one skill (Messaging, About Ouroboros, Writing & review
-    // here) close the list together as «More».
-    assert.deepEqual((html.match(/<h3[^>]*>[^<]*<\/h3>/g) || []).map((head) => text(head)), ['Built in', 'Documents', 'Search &amp; research', 'More']);
-    // One row: the box, the title, then what it gives and, in a few words, what it lacks; no box of its own. The
-    // whole sentence is read out in place of the mark. The catalog's words translate; a slug and an author's
-    // description keep their own words.
-    assert.match(rowOf(html, 'builtin/telegram'), /<strong>Telegram<\/strong>\s*<span class="skills-starter-pitch">Chat with Ouroboros from your phone<\/span>\s*<span class="skills-starter-needs" aria-hidden="true">· bot token<\/span><span class="skills-starter-sr">Needs a Telegram bot token<\/span><\/span>/);
+    assert.match(text(html), /^Skills 6 of 10 on Tick all · Untick all Built in unix_computer_use /);
+    assert.equal(step.rail(), '6 of 10 on');
+    // A group's head is its name; categories of one skill stand together as «More»; those that lack something close the list.
+    assert.deepEqual((html.match(/<h3 style[^>]*>[^<]*<\/h3>/g) || []).map((head) => text(head)), ['Built in', 'Documents', 'Search &amp; research', 'More', 'Need a key or an account']);
+    // The catalog's words translate; a slug and an author's description keep their own.
+    assert.match(rowOf(html, 'builtin/telegram'), /<strong>Telegram<\/strong>\s*<span class="skills-starter-pitch">Chat with Ouroboros from your phone<\/span>\s*<span class="skills-starter-needs">Needs a Telegram bot token<\/span>/);
     assert.match(rowOf(html, 'builtin/unix_computer_use'), /<strong data-i18n-authored>unix_computer_use<\/strong>[\s\S]*<span class="skills-starter-pitch" data-i18n-authored>Desktop control: screenshots/);
-    assert.doesNotMatch(rowOf(html, 'ouroboros/keenable'), /skills-starter-needs/, 'its key is optional: no line');
-    // Without the catalog's mark the row says «needs setup» and reads out what the skill reads.
-    assert.match(rowOf(html, 'ouroboros/slack-bridge'), /<span class="skills-starter-needs" aria-hidden="true">· needs setup<\/span><span class="skills-starter-sr" data-i18n-authored>Uses your Slack bot token and 1 more setting<\/span>/);
-    // A ticked row is the box alone: no card, no chosen fill.
+    assert.doesNotMatch(rowOf(html, 'ouroboros/keenable'), /skills-starter-needs/, 'its key is optional: no word of it');
+    assert.match(rowOf(html, 'ouroboros/slack-bridge'), /<span class="skills-starter-needs" data-i18n-authored>Uses your Slack bot token and 1 more setting<\/span>/);
     assert.match(rowOf(html, 'ouroboros/duckduckgo'), /^class="skills-starter-skill"[\s\S]*data-starter-item="ouroboros\/duckduckgo" checked/);
-    assert.doesNotMatch(html, /wizard-choice|skills-starter-skill active/);
-    // Where they come from is said once, never per row: the built-in group's head, the one sentence under the list.
-    assert.doesNotMatch(html, /data-mark="official"|skills-chip|skills-starter-marks|maintainer vouches/);
-    assert.equal((html.match(/Official skills from the Ouroboros hub/g) || []).length, 1);
-    assert.match(text(html), /Built in .* More Better writing /);
-    // Inside a group what works at once leads (recommended first) and what needs something comes last.
+    // Inside a group the recommended ones lead.
     const order = [...html.matchAll(/data-starter-skill="([^"]+)"/g)].map((match) => match[1]);
-    assert.deepEqual(order, ['builtin/unix_computer_use', 'builtin/telegram', 'ouroboros/pdf_tools', 'ouroboros/word_tools',
-        'ouroboros/duckduckgo', 'ouroboros/keenable', 'ouroboros/perplexity', 'ouroboros/anti-slop', 'ouroboros/memory-atlas', 'ouroboros/slack-bridge']);
-    // Where the hub's skills come from and how they install is one sentence under the list, in plain words; its
-    // choices open in place, in Settings' words.
-    assert.match(text(html), /Official skills from the Ouroboros hub install without a review; skills from the community are reviewed first\. Change$/);
-    assert.doesNotMatch(html, /data-starter-trust="|Without review|Review each/);
-    host.handlers.click({ target: target({ '[data-starter-trust-toggle]': {} }) });
-    assert.match(host.innerHTML, /data-starter-trust-toggle aria-expanded="true">Hide</);
-    assert.match(host.innerHTML, /<strong>Community skills<\/strong>[\s\S]*data-starter-trust="ouroboros-community" data-trust="review">Review each skill</);
-    assert.match(text(host.innerHTML), /Suggested choices apply until you choose\.$/);
-    assert.deepEqual(step.payload(), {
-        starter_skills: ['builtin/telegram', 'ouroboros/pdf_tools', 'ouroboros/word_tools', 'ouroboros/duckduckgo', 'ouroboros/memory-atlas', 'ouroboros/anti-slop'],
-        skill_source_trust: { ouroboros: 'trusted', 'ouroboros-community': 'review' },
-    });
+    assert.deepEqual(order, ['builtin/unix_computer_use', 'ouroboros/pdf_tools', 'ouroboros/word_tools', 'ouroboros/duckduckgo', 'ouroboros/keenable', 'ouroboros/anti-slop', 'ouroboros/memory-atlas',
+        'builtin/telegram', 'ouroboros/perplexity', 'ouroboros/slack-bridge']);
+    assert.match(text(html), /Official ones install at once, the community’s after a review\.$/);
+    assert.deepEqual(step.payload(), { starter_skills: ['builtin/telegram', 'ouroboros/pdf_tools', 'ouroboros/word_tools', 'ouroboros/duckduckgo', 'ouroboros/memory-atlas', 'ouroboros/anti-slop'] },
+        'no source is confirmed that nobody chose here');
 });
 
-test('Tick all, Untick all (an explicit empty choice), one box and the hub trust', async () => {
-    const step = createStarterSkillsStep({ read: async () => STARTER });
+test('how the catalog’s skills install is said as the sources stand now', () => {
+    const row = (part, trust, name = part) => ({ id: name, name, part, trust });
+    assert.equal(installWords([row('official', 'trusted'), row('community', 'trusted')]), 'Official ones and the community’s install at once.');
+    assert.equal(installWords([row('official', 'review'), row('community', 'review'), row('', 'review', 'Quill')]), 'Official ones, the community’s and those from Quill install after a review.');
+    assert.equal(installWords([]), '');
+});
+
+test('Tick all, Untick all (an explicit empty choice) and one box; the wizard hears of each', async () => {
+    let edits = 0;
+    const step = createStarterSkillsStep({ read: async () => STARTER, edited: () => { edits += 1; } });
     await step.loading;
     const host = fakeHost();
     step.mount(host);
     host.handlers.click({ target: target({ '[data-starter-all]': { dataset: { starterAll: '0' } } }) });
     assert.deepEqual(step.payload().starter_skills, []);
-    assert.match(text(host.innerHTML), /^0 of 10 ticked/);
+    assert.match(text(host.innerHTML), /^Skills 0 of 10 on/);
     host.handlers.click({ target: target({ '[data-starter-all]': { dataset: { starterAll: '1' } } }) });
     assert.equal(step.payload().starter_skills.length, 10);
     const box = { checked: false, dataset: { starterItem: 'ouroboros/keenable' }, closest: () => null };
     host.handlers.change({ target: { closest: (sel) => (sel === '[data-starter-item]' ? box : null) } });
     assert.ok(!step.payload().starter_skills.includes('ouroboros/keenable'));
-    assert.equal(host.count.textContent, '9 of 10 ticked', 'the count changes in place');
-    host.handlers.click({ target: target({ '[data-starter-trust-toggle]': {} }) });
-    host.handlers.click({ target: target({ '[data-starter-trust]': { dataset: { starterTrust: 'ouroboros', trust: 'review' } } }) });
-    assert.equal(step.payload().skill_source_trust.ouroboros, 'review');
-    assert.match(text(host.innerHTML), /Official skills from the Ouroboros hub and skills from the community are reviewed first\. Hide/);
-    host.handlers.click({ target: target({ '[data-starter-trust]': { dataset: { starterTrust: 'ouroboros-community', trust: 'trusted' } } }) });
-    assert.match(text(host.innerHTML), /Skills from the community install without a review; Official skills from the Ouroboros hub are reviewed first\./);
+    assert.equal(host.count.textContent, '9 of 10 on', 'the count changes in place');
+    assert.deepEqual([edits, step.rail()], [3, '9 of 10 on']);
 });
 
-test('a skill that is not Official gets no mark of its own either: the sentence speaks of the hub rows only', async () => {
-    const mixed = structuredClone(STARTER);
-    mixed.groups[0].items[1].official = false;  // a build's own starter id from another source
-    const step = createStarterSkillsStep({ read: async () => mixed });
-    await step.loading;
-    const host = fakeHost();
-    step.mount(host);
-    assert.doesNotMatch(rowOf(host.innerHTML, 'ouroboros/slack-bridge'), /Official|data-mark/);
-    assert.equal((host.innerHTML.match(/Official skills from the Ouroboros hub/g) || []).length, 1);
-    const unread = createStarterSkillsStep({ read: async () => ({ ...mixed, hub_rows: [] }) });
-    await unread.loading;
-    const bare = fakeHost();
-    unread.mount(bare);
-    assert.doesNotMatch(bare.innerHTML, /Official skills|skills-starter-trust/, 'no hub row, no sentence');
-});
-
-test('Summary’s one row: «N will install · Change», and Change returns to the step', async () => {
+test('Review’s row says how many are on, and its Change returns to the step', async () => {
     let opened = 0;
     const step = createStarterSkillsStep({ read: async () => STARTER, open: () => { opened += 1; } });
     await step.loading;
     const row = fakeHost('row');
     step.mount(row);
-    assert.equal(text(row.innerHTML), 'Skills 6 will install · Change');
+    assert.equal(text(row.innerHTML), 'Skills 6 of 10 on Change');
     assert.doesNotMatch(row.innerHTML, /data-starter-skill/);
     row.handlers.click({ target: target({ '[data-starter-change]': {} }) });
     assert.equal(opened, 1);
@@ -156,7 +127,7 @@ test('Summary’s one row: «N will install · Change», and Change returns to t
     step.mount(host);
     host.handlers.click({ target: target({ '[data-starter-all]': { dataset: { starterAll: '0' } } }) });
     step.mount(fakeHost('row'));
-    assert.deepEqual(step.payload().starter_skills, [], 'the cleared ticks survive the walk to Summary');
+    assert.deepEqual(step.payload().starter_skills, [], 'the cleared ticks survive the walk to Review');
 });
 
 test('the rows arrive once per entry: never on a re-render or a refresh, again after leaving and coming back', async () => {
@@ -166,7 +137,7 @@ test('the rows arrive once per entry: never on a re-render or a refresh, again a
     step.mount(first);
     assert.match(first.innerHTML, /<div class="skills-starter-list" data-arrive>/);
     assert.match(rowOf(first.innerHTML, 'ouroboros/slack-bridge'), /style="--arrive: 9"/);
-    assert.match(first.innerHTML, /<h3 style="--arrive: 2">Documents/, 'a group head arrives before its rows');
+    assert.match(first.innerHTML, /<h3 style="--arrive: 1">Documents/, 'a group head arrives before its rows');
     const rerendered = fakeHost();  // the wizard re-renders the step it is on: a new node, the same entry
     step.mount(rerendered);
     assert.match(rerendered.innerHTML, /<div class="skills-starter-list">/);
@@ -194,15 +165,15 @@ test('an unreadable list leaves the host defaults and says so; the Finish payloa
     assert.doesNotMatch(host.innerHTML, /data-arrive/);
     const row = fakeHost('row');
     step.mount(row);
-    assert.match(text(row.innerHTML), /^Skills The recommended set · Change The list couldn’t be read \(offline\)/);
+    assert.match(text(row.innerHTML), /^Skills The recommended set The list couldn’t be read \(offline\).* Change$/);
     assert.deepEqual(step.payload(), {});
     const empty = createStarterSkillsStep({ read: async () => ({}) });
     await empty.loading;
     assert.deepEqual(empty.payload(), {});
 });
 
-test('a step the server does not offer shows no ticks; Summary keeps where skills change and the hub trust choices', async () => {
-    const step = createStarterSkillsStep({ offered: false, read: async () => STARTER });
+test('a step the server does not offer shows no ticks; Review says where skills change, and Finish hears nothing', async () => {
+    const step = createStarterSkillsStep({ offered: false, read: async () => withCard() });
     await step.loading;
     assert.equal(step.offered(), false);
     const stepHost = fakeHost('step');
@@ -210,18 +181,8 @@ test('a step the server does not offer shows no ticks; Summary keeps where skill
     assert.equal(stepHost.innerHTML, '', 'no step, so no tick Finish would ignore');
     const row = fakeHost('row');
     step.mount(row);
-    assert.doesNotMatch(row.innerHTML, /data-starter-item|data-starter-change|will install/);
-    assert.match(text(row.innerHTML), /^Skills Add or remove them in Extensions › Skills Official skills from the Ouroboros hub install without a review; skills from the community are reviewed first\. Change$/);
-    // The trust choices stay editable and ride Finish alone: returning installs still honor them.
-    row.handlers.click({ target: target({ '[data-starter-trust-toggle]': {} }) });
-    row.handlers.click({ target: target({ '[data-starter-trust]': { dataset: { starterTrust: 'ouroboros-community', trust: 'trusted' } } }) });
-    assert.deepEqual(step.payload(), { skill_source_trust: { ouroboros: 'trusted', 'ouroboros-community': 'trusted' } });
-    // Offered, the row is the step's own again.
-    const offered = createStarterSkillsStep({ read: async () => STARTER });
-    await offered.loading;
-    const back = fakeHost('row');
-    offered.mount(back);
-    assert.match(text(back.innerHTML), /^Skills \d+ will install · Change/);
+    assert.equal(text(row.innerHTML), 'Skills As they are now Add or remove them in Extensions › Skills.', 'and no card to connect');
+    assert.deepEqual(step.payload(), {});
 });
 
 function pollingStep(read, draftHasKey) {
@@ -253,7 +214,7 @@ function changeBox(host, id, checked) {
     return removed;
 }
 
-test('fresh-root polling merges recommended additions, preserves edits and trust, and stops once ready', async () => {
+test('fresh-root polling merges recommended additions, preserves edits, and stops once ready', async () => {
     let calls = 0;
     const poll = pollingStep(async () => ++calls === 1 ? freshOffer() : STARTER);
     await poll.step.loading;
@@ -264,13 +225,11 @@ test('fresh-root polling merges recommended additions, preserves edits and trust
     assert.equal('starter_skills' in poll.step.payload(), false, 'untouched incomplete offer leaves defaults to the host');
     changeBox(host, 'builtin/telegram', false);
     changeBox(host, 'builtin/unix_computer_use', true);
-    host.handlers.click({ target: target({ '[data-starter-trust]': { dataset: { starterTrust: 'ouroboros', trust: 'review' } } }) });
     assert.deepEqual(poll.step.payload().starter_skills, ['builtin/unix_computer_use']);
     await poll.tick();
     assert.equal(calls, 2);
     assert.equal(poll.timers.size, 0);
     assert.deepEqual(poll.step.payload().starter_skills, ['builtin/unix_computer_use', 'ouroboros/pdf_tools', 'ouroboros/word_tools', 'ouroboros/duckduckgo', 'ouroboros/memory-atlas', 'ouroboros/anti-slop']);
-    assert.equal(poll.step.payload().skill_source_trust.ouroboros, 'review');
     assert.doesNotMatch(text(host.innerHTML), /Reading the Ouroboros hub|default starter list/);
     assert.doesNotMatch(host.innerHTML, /data-arrive/, 'the rows the hub brings join without a second entrance');
 });
@@ -324,7 +283,8 @@ test('the OpenAI voice checkbox follows matching saved or newly entered key pres
     const cases = [
         ['unavailable draft field keeps the saved fact', {}, true, true],
         ['configured marker keeps a matching saved key', { openaiKey: marker }, true, true],
-        ['older marker does not supply a missing key', { openaiKey: 'stub...' }, false, false],
+        ['an eight-character mask keeps the saved fact', { openaiKey: 'abcdefgh...' }, false, false],
+        ['a four-character prefix is a literal key', { openaiKey: 'abcd...' }, false, true],
         ['blank draft clears a saved key', { openaiKey: ' ' }, true, false],
         ['a direct draft key can coexist with a compatible connection', { ...dedicated, openaiKey: 'fixture-key' }, false, true],
         ['a legacy address keeps the OpenAI voice default off', { ...legacy, openaiKey: 'fixture-key' }, false, false],
@@ -457,7 +417,7 @@ async function cardStep(answer, check) {
     return { step, host, checks };
 }
 const paste = (host, value) => host.handlers.input({ target: target({ '[data-connection-token]': { value } }), inputType: 'insertFromPaste' });
-const cardOf = (html) => html.split('<div class="skills-starter-bar">')[0];
+const cardOf = (html) => html.split(/<div class="(?:skills-starter-bar|sheet-row skills-starter-fold)">/)[0];
 
 test('a declared connection card leads the step as one row with Connect; its skill leaves its group, not the count', async () => {
     const { host } = await cardStep(withCard(), () => ({ status: 'ok', username: 'my_ouro_bot' }));
@@ -465,14 +425,13 @@ test('a declared connection card leads the step as one row with Connect; its ski
     assert.match(text(card), /^Phone via Telegram Write to Ouroboros and get its results on your phone Connect$/);
     assert.match(card, /class="skills-connection" data-connection="telegram" style="--arrive: 0"/);
     assert.match(card, /data-starter-item="builtin\/telegram" checked/, 'its box is the skill’s starter tick');
-    // Its built-in neighbour is left alone in its group, so it joins «More» at the end.
-    assert.match(text(host.innerHTML), /6 of 10 ticked Tick all · Untick all Documents .* More .*unix_computer_use/);
+    assert.match(text(host.innerHTML), /Skills 6 of 10 on Tick all · Untick all Built in unix_computer_use .* Documents /);
     assert.equal((host.innerHTML.match(/data-starter-skill="builtin\/telegram"/g) || []).length, 1);
-    // Without a declaration, or with one the card cannot show, the skill stays a row of its group.
+    // Without a declaration, or with one the card cannot show, the skill stays a row of the list.
     for (const broken of [undefined, { ...CARD, pairing: { ...CARD.pairing, link: 'https://t.me/bot' } }, { ...CARD, token: '' }]) {
         const plain = await cardStep(broken ? withCard(broken) : STARTER, () => ({ status: 'ok', username: 'x' }));
         assert.doesNotMatch(plain.host.innerHTML, /skills-connection/);
-        assert.match(text(plain.host.innerHTML), /Tick all · Untick all Built in unix_computer_use .* Telegram /);
+        assert.match(text(plain.host.innerHTML), /Need a key or an account .*Telegram /);
     }
     assert.equal(normalizeConnection({ ...CARD, pairing: { ...CARD.pairing, link: 'http://t.me/{username}?start={code}' } }), null, 'https only');
 });
@@ -488,7 +447,7 @@ test('Connect opens the skill’s steps and its token field; a checked token sho
     // The field stands under the skill's last step, which says what to paste; its own name is read out, not shown.
     assert.match(card, /<li class="skills-connection-token"><span>BotFather replies with a token: paste it here and press Check<\/span><label for="connection-telegram-token" class="skills-starter-sr">Bot token<\/label>/);
     assert.match(card, /href="https:\/\/t\.me\/BotFather" target="_blank" rel="noopener noreferrer"/);
-    assert.match(card, /type="password" autocomplete="off" spellcheck="false" data-connection-token/);
+    assert.match(card, /type="password" autocomplete="off" spellcheck="false" placeholder="Bot token" data-connection-token/);
     assert.doesNotMatch(card, /<svg|data-connection-account/, 'no QR before a token is checked');
     paste(host, TOKEN);
     await settle();
@@ -496,20 +455,20 @@ test('Connect opens the skill’s steps and its token field; a checked token sho
     card = cardOf(host.innerHTML);
     const link = `https://t.me/my_ouro_bot?start=${code}`;
     assert.ok(card.includes(qrSvg(link, { label: 'QR code for @my_ouro_bot' })), 'the QR is the link with this card’s code');
-    assert.match(text(card), /@my_ouro_bot Scan it with your phone’s camera, then press Start in Telegram\. You can finish setup now; the bot answers once Ouroboros starts\. On this device\? Open @my_ouro_bot Send results and errors of work here$/);
+    assert.match(text(card), /@my_ouro_bot Open @my_ouro_bot Scan it with your phone’s camera, then press Start in Telegram\. You can finish setup now; the bot answers once Ouroboros starts\. On this device\? Open @my_ouro_bot Send results and errors of work here$/);
     assert.match(card, new RegExp(`href="${link.replace(/[.?]/g, '\\$&')}" target="_blank" rel="noopener noreferrer" data-connection-link`));
     // On the phone itself the QR, its scan hint and «On this device?» step aside and the link alone stays (owner, 27.11).
     assert.match(card, /<span data-connection-qr-hint>Scan it with your phone’s camera/);
-    assert.match(card, /<span data-connection-this-device>On this device\?<\/span>/);
-    const css = readFileSync(new URL('../onboarding.css', import.meta.url), 'utf8');
-    assert.match(css, /@media \(pointer: coarse\) \{\s*@container skillsstep \(max-width: 35rem\) \{\s*\.skills-connection-qr, \[data-connection-qr-hint\], \[data-connection-this-device\] \{ display: none; \}/);
+    assert.match(card, /<span data-connection-this-device>On this device\? </);
+    const css = readFileSync(new URL('../onboarding_steps.css', import.meta.url), 'utf8');
+    assert.match(css, /@media \(pointer: coarse\) \{\s*@container setup \(max-width: 719px\) \{\s*\.skills-connection-qr, \[data-connection-qr-hint\], \[data-connection-this-device\] \{ display: none; \}\s*\.skills-connection-facts \.skills-connection-go \{ display: inline-flex; \}/);
     assert.match(css, /@media \(pointer: coarse\) and \(max-height: 30rem\) \{[^{}]*\n\s*\.skills-connection-qr, \[data-connection-qr-hint\], \[data-connection-this-device\] \{ display: none; \}/,
         'the same phone turned sideways keeps the link alone');
     assert.match(card, /data-connection-option="TELEGRAM_NOTIFY_TASKS" checked/, 'on for a new connection');
     assert.equal(card.split(TOKEN).length - 1, 1, 'the token is the field’s own value only: never in the QR or a link');
     // The code is made once: hiding and opening again, or checking again, keeps it.
     host.handlers.click({ target: target({ '[data-connection-toggle]': {} }) });
-    assert.match(text(cardOf(host.innerHTML)), /^Phone via Telegram @my_ouro_bot · connects when you finish setup Change$/);
+    assert.match(text(cardOf(host.innerHTML)), /^Phone via Telegram @my_ouro_bot · connects when I start Show$/);
     host.handlers.click({ target: target({ '[data-connection-toggle]': {} }) });
     host.handlers.click({ target: target({ '[data-connection-check]': {} }) });
     await settle();
@@ -522,11 +481,36 @@ test('Connect opens the skill’s steps and its token field; a checked token sho
     assert.ok(!Object.keys(payload).some((key) => key.startsWith('TELEGRAM_')), 'nothing of the card in the settings part');
     const row = fakeHost('row');
     step.mount(row);
-    assert.match(text(row.innerHTML), /^Skills 6 will install · Change Phone via Telegram @my_ouro_bot · Change$/);
+    assert.match(text(row.innerHTML), /^Skills 6 of 10 on Change Telegram @my_ouro_bot connects when I start Change$/);
     // Unticked, the skill is not installed and its card sends nothing.
     step.mount(host);
     host.handlers.change({ target: { closest: (selector) => (selector === '[data-starter-item]' ? { checked: false, dataset: { starterItem: 'builtin/telegram' } } : null) } });
     assert.equal(step.payload().connections, undefined);
+});
+
+test('looking at an unticked connection from Review connects nothing; Connect and the box do', async () => {
+    const { step, host } = await cardStep(withCard(), () => ({ status: 'ok', username: 'my_ouro_bot' }));
+    const press = (attrs) => host.handlers.click({ target: target(attrs) });
+    const box = (checked) => host.handlers.change({ target: { closest: (selector) => (selector === '[data-starter-item]' ? { checked, dataset: { starterItem: 'builtin/telegram' }, closest: () => null } : null) } });
+    press({ '[data-connection-toggle]': {} });
+    paste(host, TOKEN);
+    await settle();
+    press({ '[data-connection-toggle]': {} });
+    press({ '[data-starter-all]': { dataset: { starterAll: '0' } } });
+    assert.match(text(cardOf(host.innerHTML)), /^Phone via Telegram (?!@).* Connect$/, 'nothing says that it connects');
+    const row = fakeHost('row');
+    step.mount(row);
+    assert.match(text(row.innerHTML), /Telegram Not connected Change$/);
+    row.handlers.click({ target: target({ '[data-starter-change]': { dataset: { starterChange: 'card' } } }) });
+    step.mount(host);
+    assert.deepEqual([step.snapshot().ticked, step.payload().starter_skills, step.payload().connections], [[], [], undefined]);
+    press({ '[data-connection-toggle]': {} });
+    assert.deepEqual([step.payload().starter_skills, Object.keys(step.payload().connections)], [['builtin/telegram'], ['telegram']], 'Connect is the person’s word');
+    box(false);
+    assert.match(text(cardOf(host.innerHTML)), /Tick the box above to connect it\./);
+    assert.doesNotMatch(text(cardOf(host.innerHTML)), /connects when I start|answers once/);
+    box(true);
+    assert.match(text(cardOf(host.innerHTML)), /answers once Ouroboros starts/);
 });
 
 test('each failure says only its own cause and never blocks; a token the service refused is not sent', async () => {
@@ -541,9 +525,9 @@ test('each failure says only its own cause and never blocks; a token the service
         // No QR was drawn, so no code is armed: the token alone rides the completion (the service's refusal: nothing).
         assert.deepEqual(step.payload().connections, answer.status === 'refused' ? undefined : { telegram: { fields: { botToken: TOKEN } } });
     }
-    assert.match(words.refused, /^Telegram did not accept this token; it is not saved\.$/);
-    assert.match(words.unreachable, /^Could not reach Telegram from here, so there is no QR code\. The token is still saved when you finish\.$/);
-    assert.match(words.unavailable, /^The token could not be checked \(HTTP 404\), so there is no QR code\. The token is still saved when you finish\.$/);
+    assert.match(words.refused, /^Telegram did not accept this token\. Copy it again\.$/);
+    assert.match(words.unreachable, /^Could not reach Telegram from here, so there is no QR code\. The token is still saved when I start\.$/);
+    assert.match(words.unavailable, /^The token could not be checked \(HTTP 404\), so there is no QR code\. The token is still saved when I start\.$/);
     assert.doesNotMatch(words.refused, /reach|checked/);
     assert.doesNotMatch(words.unreachable, /accept/);
 });
@@ -576,11 +560,11 @@ test('a code rides only with a QR the page painted: a check answering once the c
         else step.mount(row);  // Continue, before the answer
         answer({ status: 'ok', username: 'my_ouro_bot' });
         await settle();
-        assert.doesNotMatch(host.innerHTML + row.innerHTML, /<svg|data-connection-link/, `${away}: nothing was painted`);
+        assert.doesNotMatch(host.innerHTML + row.innerHTML, /skills-connection-qr|data-connection-link/, `${away}: nothing was painted`);
         assert.deepEqual(step.payload().connections, { telegram: { fields: { botToken: TOKEN } } }, `${away}: the token alone`);
         if (away === 'hide') assert.match(text(cardOf(host.innerHTML)), /^Phone via Telegram Token checked · QR not shown yet Change$/);
         step.mount(row);
-        assert.match(text(row.innerHTML), /Phone via Telegram Token checked · QR not shown yet · Change$/, `${away}: no account named`);
+        assert.match(text(row.innerHTML), /Telegram Token checked Its QR code was not shown yet Change$/, `${away}: no account named`);
         // Back on the step, opening the card paints the QR: its code rides now, and leaving the step again keeps it.
         step.mount(host);
         if (away === 'hide' || !host.innerHTML.includes('data-connection-link')) host.handlers.click({ target: target({ '[data-connection-toggle]': {} }) });
@@ -588,7 +572,7 @@ test('a code rides only with a QR the page painted: a check answering once the c
         const { code } = step.snapshot().connection;
         step.mount(row);
         assert.deepEqual(step.payload().connections, { telegram: { fields: { botToken: TOKEN }, code, options: { TELEGRAM_NOTIFY_TASKS: 'on' } } });
-        assert.match(text(row.innerHTML), /Phone via Telegram @my_ouro_bot · Change$/);
+        assert.match(text(row.innerHTML), /Telegram @my_ouro_bot connects when I start Change$/);
     }
 });
 
@@ -676,9 +660,9 @@ test('a repaint never rewrites the step inside another: an edit the removed fiel
     host.handlers.click({ target: target({ '[data-connection-toggle]': {} }) });
     host.handlers.input({ target: target({ '[data-connection-token]': { value: '123:wrong' } }), inputType: 'insertText' });
     host.handlers.click({ target: target({ '[data-connection-check]': {} }) });
-    assert.match(text(cardOf(host.innerHTML)), /Checking…$/, 'a repaint of its own writes at once');
+    assert.match(text(cardOf(host.innerHTML)), /Checking the token$/, 'a repaint of its own writes at once');
     await settle();
-    assert.match(text(cardOf(host.innerHTML)), /Telegram did not accept this token; it is not saved\.$/);
+    assert.match(text(cardOf(host.innerHTML)), /Telegram did not accept this token\. Copy it again\.$/);
     // A new token typed into the still focused field; then the encoder finishes loading and repaints the step.
     host.handlers.input({ target: target({ '[data-connection-token]': { value: TOKEN } }), inputType: 'insertText' });
     host.edit = TOKEN;
@@ -686,7 +670,7 @@ test('a repaint never rewrites the step inside another: an edit the removed fiel
     await settle();
     assert.deepEqual(nested, [], 'no rewrite inside a rewrite');
     assert.deepEqual(checks, ['123:wrong', TOKEN], 'the edit the removed field reported is checked');
-    assert.match(text(cardOf(host.innerHTML)), /Checking…$/, 'and shown, right after the rewrite that removed the field');
+    assert.match(text(cardOf(host.innerHTML)), /Checking the token$/, 'and shown, right after the rewrite that removed the field');
     step.destroy();
 });
 
@@ -702,17 +686,17 @@ test('the card’s declared words translate as the catalog’s do; an account’
     assert.match(card, /data-i18n-fmt="Open @\{account\}">Open @my_ouro_bot<\/a>/, 'the link’s words are composed, not keyed with a name');
     assert.match(card, /<span>Send results and errors of work here<\/span>/);
     host.handlers.click({ target: target({ '[data-connection-toggle]': {} }) });
-    assert.match(cardOf(host.innerHTML), /<span class="skills-starter-pitch" data-i18n-fmt="@\{account\} · connects when you finish setup">@my_ouro_bot · connects when you finish setup<\/span>/);
+    assert.match(cardOf(host.innerHTML), /<span class="skills-starter-pitch" data-i18n-fmt="@\{account\} · connects when I start">@my_ouro_bot · connects when I start<\/span>/);
     // A language with a memory: a failure's sentence names the service through the composed seam, never keyed with it.
     setMissTransport(() => {});
     applyPayload({ language: 'ru', english: false, entries: {
-        '{service} did not accept this token; it is not saved.': { text: '{service} не принял этот токен, он не сохранён.' } } });
+        '{service} did not accept this token. Copy it again.': { text: '{service} не принял этот токен. Скопируйте его ещё раз.' } } });
     try {
         const refused = await cardStep(withCard(), () => ({ status: 'refused' }));
         refused.host.handlers.click({ target: target({ '[data-connection-toggle]': {} }) });
         paste(refused.host, TOKEN);
         await settle();
-        assert.match(cardOf(refused.host.innerHTML), /data-connection-status="refused" data-i18n-fmt="\{service\} did not accept this token; it is not saved\.">Telegram не принял этот токен, он не сохранён\.<\/p>/);
+        assert.match(cardOf(refused.host.innerHTML), /data-connection-status="refused"><span data-i18n-fmt="\{service\} did not accept this token\. Copy it again\.">Telegram не принял этот токен\. Скопируйте его ещё раз\.<\/span><\/p>/);
     } finally {
         applyPayload({ language: 'en', english: true });
     }
@@ -724,10 +708,10 @@ test('where the install grants skills nothing on its own, the card says the skil
     paste(host, TOKEN);
     await settle();
     const card = cardOf(host.innerHTML);
-    assert.match(text(card), /@my_ouro_bot Scan it with your phone’s camera, then press Start in Telegram\. Telegram starts after you allow it in Extensions\. On this device\? Open @my_ouro_bot /);
-    assert.doesNotMatch(text(card), /the bot answers once Ouroboros starts|connects when you finish setup/, 'the skill’s note would promise what this install does not do');
+    assert.match(text(card), /@my_ouro_bot Open @my_ouro_bot Scan it with your phone’s camera, then press Start in Telegram\. Telegram starts after you allow it in Extensions\. On this device\? Open @my_ouro_bot /);
+    assert.doesNotMatch(text(card), /the bot answers once Ouroboros starts|connects when I start/, 'the skill’s note would promise what this install does not do');
     host.handlers.click({ target: target({ '[data-connection-toggle]': {} }) });
-    assert.match(text(cardOf(host.innerHTML)), /^Phone via Telegram @my_ouro_bot · starts after you allow it in Extensions Change$/);
+    assert.match(text(cardOf(host.innerHTML)), /^Phone via Telegram @my_ouro_bot · starts after you allow it in Extensions Show$/);
     assert.equal(normalizeConnection(CARD).allow, false);
     assert.equal(normalizeConnection({ ...CARD, needs_allow: 'true' }).allow, false, 'only the host’s own true');
 });
@@ -749,21 +733,79 @@ test('the host’s identity check: its two causes, its answer and anything else 
     assert.notEqual(pairingCode(), pairingCode());
 });
 
-test('one muted line under the list counts the catalog’s other skills; none while the catalog is unread', async () => {
+test('the line under the list counts the catalog’s other skills; no count while the catalog is unread', async () => {
     const lines = [];
     for (const more of [24, 1, 0, null, undefined]) {
-        const answer = { ...structuredClone(STARTER), ...(more === undefined ? {} : { catalog_more: more }) };
+        const answer = { ...structuredClone(STARTER), hub_rows: [], ...(more === undefined ? {} : { catalog_more: more }) };
         const step = createStarterSkillsStep({ read: async () => answer });
         await step.loading;
         const host = fakeHost();
         step.mount(host);
         lines.push((host.innerHTML.match(/<p class="skills-starter-sub" data-starter-more[^>]*>([^<]*)<\/p>/) || [])[1] || '');
-        if (more === 24) assert.match(host.innerHTML, /data-i18n-fmt="\{n\} more skills in the catalog, after start\."/);
     }
-    assert.deepEqual(lines, ['24 more skills in the catalog, after start.', '1 more skill in the catalog, after start.', '', '', '']);
+    assert.deepEqual(lines, ['24 more in Extensions.', '1 more skill in Extensions.', '', '', '']);
 });
 
-test('categories of one skill close the list together as «More»; a list without them has none', async () => {
+test('the line under the list says what a row does, for the pointer, the keyboard and a press; a phone, which shows it, is told nothing', async (t) => {
+    const dom = installCardDom();
+    t.after(() => dom.restore());
+    const step = createStarterSkillsStep({ read: async () => withCard() });
+    const body = dom.doc.createElement('div'), other = dom.doc.createElement('button');
+    dom.doc.body.append(body, other);
+    body.innerHTML = step.html({ title: 'Skills', copy: 'Connect your phone, and untick what you don’t need.' });
+    let wide = 1;  // the words' width: read out only where a hand points, drawn under the name on a phone
+    Element.prototype.getBoundingClientRect = () => ({ top: 0, left: 0, bottom: 1, width: wide });
+    t.after(() => { delete Element.prototype.getBoundingClientRect; });
+    await step.loading;
+    step.mount(body.querySelector('[data-starter-skills]'));
+    assert.equal(body.querySelector('.step-copy').textContent, 'Connect your phone, and untick what you don’t need.');
+    const at = (id) => body.querySelector(`[data-starter-item="${id}"]`), line = () => body.querySelector('.skills-starter-line');
+    const told = () => (line().hasAttribute('data-telling') ? line().querySelector('[data-starter-tell]').textContent.replace(/\s+/g, ' ').trim() : '');
+    at('ouroboros/pdf_tools').dispatch('mouseover');
+    assert.match(told(), /^PDF/);
+    at('ouroboros/slack-bridge').dispatch('mouseover');
+    assert.match(told(), /threads, replies, files\. Uses your Slack bot token and 1 more setting$/, 'and what it needs first');
+    body.querySelector('[data-starter-skills]').dispatch('mouseleave');
+    assert.equal(told(), '', 'the catalog’s line is back');
+    dom.doc.activeElement = at('ouroboros/word_tools');
+    at('ouroboros/word_tools').dispatch('focusin');
+    assert.match(told(), /^Word/);
+    body.querySelector('[data-starter-skills]').dispatch('mouseleave');
+    assert.match(told(), /^Word/, 'the keyboard’s row stands while the pointer goes');
+    const box = at('ouroboros/duckduckgo');
+    box.checked = false;
+    box.dispatch('change');
+    assert.match(told(), /^DuckDuckGo|^Web/i);
+    body.querySelector('[data-starter-all="1"]').click();
+    assert.ok(told(), 'a repaint keeps the line');
+    wide = 200;
+    at('ouroboros/pdf_tools').dispatch('mouseover');
+    assert.equal(told(), '');
+});
+
+test('an open connection card folds the list into one row, whose Show closes the card; a refused source opens the list', async (t) => {
+    const dom = installCardDom();
+    t.after(() => dom.restore());
+    const step = createStarterSkillsStep({ read: async () => withCard(), card: { encoder: async () => null } });
+    await step.loading;
+    const body = dom.doc.createElement('div');
+    dom.doc.body.append(body);
+    body.innerHTML = step.html({});
+    Element.prototype.getBoundingClientRect = () => ({ top: 0, left: 0, bottom: 1, width: 1 });
+    t.after(() => { delete Element.prototype.getBoundingClientRect; });
+    step.mount(body.querySelector('[data-starter-skills]'));
+    const shown = () => [body.querySelectorAll('[data-starter-item]').length, Boolean(body.querySelector('[data-starter-show]'))];
+    assert.deepEqual(shown(), [10, false]);
+    body.querySelector('[data-connection-toggle]').click();
+    assert.deepEqual([...shown(), body.querySelector('.skills-starter-fold').textContent.replace(/\s+/g, ' ').trim()], [1, true, 'Skills6 of 10 on Show']);
+    body.querySelector('[data-starter-show]').click();
+    assert.deepEqual([...shown(), dom.doc.activeElement === body.querySelector('[data-connection-toggle]')], [10, false, true]);
+    body.querySelector('[data-connection-toggle]').click();
+    await step.reconfirm(['ouroboros/duckduckgo']);
+    assert.deepEqual([...shown(), body.querySelectorAll('[data-starter-recheck]').length], [10, false, 1]);
+});
+
+test('categories of one skill stand together as «More»; a list without them has none', async () => {
     const pairs = structuredClone(STARTER);
     pairs.groups = [{ category: 'a', label: 'A', items: [{ id: 'h/a1', name: 'a1' }, { id: 'h/a2', name: 'a2' }] },
         { category: 'b', label: 'B', items: [{ id: 'h/b1', name: 'b1' }, { id: 'h/b2', name: 'b2' }] }];
@@ -771,13 +813,13 @@ test('categories of one skill close the list together as «More»; a list withou
     await even.loading;
     const host = fakeHost();
     even.mount(host);
-    assert.deepEqual((host.innerHTML.match(/<h3[^>]*>[^<]*<\/h3>/g) || []).map((head) => text(head)), ['A', 'B']);
+    assert.deepEqual((host.innerHTML.match(/<h3 style[^>]*>[^<]*<\/h3>/g) || []).map((head) => text(head)), ['A', 'B']);
     pairs.groups.push({ category: 'c', label: 'C', items: [{ id: 'h/c1', name: 'c1' }] });
     const lone = createStarterSkillsStep({ read: async () => pairs });
     await lone.loading;
     const other = fakeHost();
     lone.mount(other);
-    assert.deepEqual((other.innerHTML.match(/<h3[^>]*>[^<]*<\/h3>/g) || []).map((head) => text(head)), ['A', 'B', 'More']);
+    assert.deepEqual((other.innerHTML.match(/<h3 style[^>]*>[^<]*<\/h3>/g) || []).map((head) => text(head)), ['A', 'B', 'More']);
     assert.doesNotMatch(other.innerHTML, /<h3[^>]*>C</);
 });
 
@@ -807,12 +849,10 @@ test('a later read that changes a ticked skill’s source unticks it and asks ag
     const host = fakeHost();
     poll.step.mount(host);
     changeBox(host, 'builtin/telegram', false);  // an unrelated edit of the draft
-    host.handlers.click({ target: target({ '[data-starter-trust]': { dataset: { starterTrust: 'ouroboros', trust: 'review' } } }) });
     await poll.tick();
     const sent = poll.step.payload();
     assert.ok(!sent.starter_skills.includes('ouroboros/duckduckgo'), 'never carried over to the replaced source');
     assert.ok(!sent.starter_skills.includes('builtin/telegram') && sent.starter_skills.includes('ouroboros/pdf_tools'));
-    assert.equal(sent.skill_source_trust.ouroboros, 'review', 'the trust choice stays');
     assert.match(text(rowOf(host.innerHTML, 'ouroboros/duckduckgo')), /The source for this skill changed\. Tick it again to install it\./);
     assert.doesNotMatch(text(rowOf(host.innerHTML, 'ouroboros/pdf_tools')), /Tick it again/);
     assert.deepEqual(poll.step.snapshot().recheck, ['ouroboros/duckduckgo']);
@@ -872,4 +912,21 @@ test('Finish’s refusal asks again for exactly the named ticks, reads the list 
     assert.match(text(rowOf(host.innerHTML, 'ouroboros/duckduckgo')), /Tick it again to install it\./);
     changeBox(host, 'ouroboros/duckduckgo', true);
     assert.equal(step.payload().starter_sources['ouroboros/duckduckgo'], 'git:replaced|official');
+});
+
+test('a hub the owner added and a read\'s error are never asked of the translator; the sentences that hold them are', async () => {
+    const drawn = async (read) => {
+        const step = createStarterSkillsStep({ read });
+        await step.loading;
+        return () => { const host = fakeHost(); step.mount(host); step.destroy(); return host.innerHTML; };
+    };
+    const own = await drawn(async () => ({ ...STARTER, hub_rows: [...STARTER.hub_rows, { id: 'q', name: 'Quill hub', trust: 'review', part: '' }, { id: 's', name: 'Settings', trust: 'review', part: '' }] }));
+    const failed = await drawn(async () => { throw new Error('quill@private.test refused'); });
+    const plain = await drawn(async () => STARTER);
+    const { page, asked } = overlaid(() => own() + failed());
+    assert.deepEqual(asked.filter((key) => /quill/i.test(key)), []);
+    assert.match(page.textContent, /those from Quill hub and those from Settings after a review/, 'a hub may be called Settings');
+    for (const key of ['Official ones install at once, the community’s, those from {hub1} and those from {hub2} after a review.',
+        'The list couldn’t be read ({error}). Ouroboros installs the recommended skills after it starts. Manage them in Extensions › Skills.']) assert.ok(asked.includes(key), `${key} is asked for`);
+    assert.ok(overlaid(plain).asked.includes('Official ones install at once, the community’s after a review.'), 'without one the sentence is asked for as before');
 });

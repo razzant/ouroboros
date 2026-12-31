@@ -102,7 +102,7 @@ def test_a_declared_body_reading_is_seated_like_a_first_body_ask_and_spends_none
     assert ask["revision"] is None and ask["body_first_ask"] is True and ask["host_added"] == []
     assert "the host added" not in text  # the narrowed reading is sent to exactly the named seat
     system_prompt = _user_text(sub.calls[0]["request"].slot_messages["s2"][0]["content"])
-    assert "## BIBLE.md (constitution" in system_prompt and "## ARCHITECTURE.md" in system_prompt
+    assert "## BIBLE.md (constitution" in system_prompt and "## `docs/ARCHITECTURE.md`" in system_prompt
     # A later reading names its participants like any later ask: the first reading heard everyone.
     _call(ctx, ask=["s2"], message="One more question about the request.")
     assert [s.slot_id for s in sub.calls[1]["slots"]] == ["s2"] and _record(harness)["asks"][1]["body_first_ask"] is False

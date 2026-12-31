@@ -8,6 +8,7 @@ import pytest
 from ouroboros.search_routes import SEARCH_MODELS, resolve_web_search_route
 from ouroboros.tools import search
 from tests import test_extensions_api as extension_fixtures
+from tests._settings_http import isolated_settings as isolated_settings, settings_app
 from tests.test_extensions_api import _write_ext
 
 _clean_extensions = extension_fixtures._clean_extensions
@@ -52,7 +53,9 @@ def test_generic_extension_search_executes_when_builtin_search_is_unavailable(tm
 
 @pytest.mark.parametrize('source,selected,expected', [
     # A blank saved Model is the recommended one of every source Auto tries.
-    ('auto', '', [('openai', SEARCH_MODELS['openai']), ('openrouter', SEARCH_MODELS['openrouter']), ('anthropic', RECOMMENDED)]),
+    ('auto', '', [('openai', 'gpt-6.2-sol'), ('openrouter', 'openai/gpt-6.2-sol'), ('anthropic', RECOMMENDED)]),
+    # A saved one that was recommended before stays as saved.
+    ('auto', 'gpt-5.5', [('openai', 'gpt-5.5'), ('openrouter', 'openai/gpt-5.5'), ('anthropic', RECOMMENDED)]),
     ('auto', 'future', [('openai', 'future'), ('openrouter', 'openai/future'), ('anthropic', RECOMMENDED)]),
     ('auto', 'vendor/future', [('openrouter', 'vendor/future'), ('anthropic', RECOMMENDED)]),
     ('openai', 'anthropic::future', []), ('openai', 'vendor/future', []),
@@ -313,6 +316,37 @@ def test_a_discoverable_sdk_keeps_the_anthropic_leg_and_eligible_legs_carry_no_r
     assert all('unavailable_reason' not in leg for leg in route['legs'])
 
 
+@pytest.mark.parametrize('source,selected,settings,primary,eligible', [
+    ('auto', 'openai::same', {'OPENAI_API_KEY': 'key'}, 'openai::same', True),
+    ('auto', 'openai@work::same', {'OUROBOROS_CONNECTIONS': [
+        {'kind': 'openai', 'name': 'work', 'api_key': 'key'}]}, 'openai@work::same', True),
+    ('auto', 'openai@work::same', {'OPENROUTER_API_KEY': 'other'}, 'openai@work::same', False),
+    ('auto', 'same', {'OPENROUTER_API_KEY': 'other'}, 'openai::same', False),
+    ('auto', 'anthropic/same', {'ANTHROPIC_API_KEY': 'other'}, 'openrouter::anthropic/same', False),
+    ('auto', '', {'OPENROUTER_API_KEY': 'key'}, 'openrouter::' + SEARCH_MODELS['openrouter'], True),
+    ('auto', '', {}, '', False),
+    ('auto', 'claudexor::codex=future', {'ANTHROPIC_API_KEY': 'other'}, '', False),
+    ('anthropic', 'legacy', {'ANTHROPIC_API_KEY': 'key'}, 'anthropic::' + RECOMMENDED, True),
+    ('openai', 'anthropic::same', {'OPENAI_API_KEY': 'key'}, '', False),
+    ('ddgs', 'openai::same', {'OPENAI_API_KEY': 'key'}, '', False),
+])
+def test_preview_and_processing_share_the_primary_even_when_a_selection_leg_is_unavailable(
+        monkeypatch, source, selected, settings, primary, eligible):
+    _discoverable(monkeypatch, anthropic=True, ddgs=True)
+    saved = {**settings, 'OUROBOROS_WEBSEARCH_BACKEND': source, 'OUROBOROS_WEBSEARCH_MODEL': selected}
+    preview = resolve_web_search_route(settings=saved, preview=True)
+    assert preview['primary'] == resolve_web_search_route(settings=saved, primary_only=True)['primary'] == primary
+    # A UI may offer a tier only on this exact leg. Both paid legs can carry model_source=selection.
+    def route_id(leg):
+        name = '@' + leg['connection'] if leg.get('connection') else ''
+        return f"{leg['source']}{name}::{leg['model']}"
+
+    assert any(route_id(leg) == primary for leg in preview['legs']) is eligible
+    if primary and not eligible:
+        assert any(route_id(leg) == primary for leg in preview['unavailable'])
+        assert preview['legs'][0]['model_source'] == 'selection'
+
+
 def test_package_discovery_reads_the_import_system_not_the_network(monkeypatch):
     from ouroboros import search_routes
 
@@ -338,6 +372,7 @@ def test_settings_preview_endpoint_serves_the_unavailable_causes(monkeypatch):
     client = TestClient(Starlette(routes=[Route('/api/settings', endpoint=settings_mod.api_settings_get)]))
     data = client.get('/api/settings', params={'websearch_preview': '1'}).json()
     assert [leg['source'] for leg in data['legs']] == ['openrouter', 'ddgs']
+    assert data['primary'] == 'openrouter::' + SEARCH_MODELS['openrouter']
     assert {leg['source']: leg['unavailable_reason'] for leg in data['unavailable']} == {
         'openai': 'no_credentials', 'anthropic': 'package_missing'}
     assert 'secret-7f3' not in json.dumps(data)  # causes never carry a secret value
@@ -349,9 +384,58 @@ def test_settings_preview_endpoint_serves_the_unavailable_causes(monkeypatch):
     # A DeepSeek draft: its connection and its own query limit on its leg, the cause it cannot serve now.
     draft = client.get('/api/settings', params={'websearch_preview': '1', 'backend': 'deepseek',
                                                 'model': 'deepseek@work::'}).json()
+    assert draft['primary'] == ''
     assert draft['legs'] == [] and draft['unavailable'] == [{
         'source': 'deepseek', 'backend': 'deepseek_search_tool', 'model': '', 'model_source': 'provider_default',
         'connection': 'work', 'query_max_chars': 128, 'unavailable_reason': 'no_credentials'}]
+    draft = client.get('/api/settings', params={'websearch_preview': '1', 'model': 'openai@work::same'}).json()
+    assert draft['primary'] == 'openai@work::same' and draft['legs'][0]['source'] == 'openrouter'
+    assert draft['unavailable'][0]['connection'] == 'work'
+
+
+@pytest.mark.parametrize('selection', ['', 'openai@missing::same'])
+def test_only_blank_auto_allows_choosing_fast_on_the_available_router(isolated_settings, monkeypatch, selection):
+    from starlette.routing import Route
+    from starlette.testclient import TestClient
+    from ouroboros.gateway.settings import api_settings_get
+    from ouroboros.model_slots import MODEL_PROCESSING_PREFERENCES_KEY as tiers
+
+    source, model = 'OUROBOROS_WEBSEARCH_BACKEND', 'OUROBOROS_WEBSEARCH_MODEL'
+    for key in (source, model, tiers, 'OPENAI_API_KEY', 'OPENROUTER_API_KEY', 'OUROBOROS_CONNECTIONS',
+                'OUROBOROS_PROCESSING_PREFERENCE'):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv('OUROBOROS_DATA_DIR', str(isolated_settings.parent))
+    monkeypatch.setattr('ouroboros.pricing.spend_coverage', lambda *a, **kw: ([], []))
+    isolated_settings.write_text(json.dumps({source: 'auto', model: selection, 'OPENROUTER_API_KEY': 'synthetic',
+                                             'OUROBOROS_MODEL_SAFETY': 'claudexor::codex=checker'}), encoding='utf-8')
+    app = settings_app(monkeypatch, isolated_settings)
+    app.state.bind_host = '127.0.0.1'
+    app.routes.append(Route('/api/settings', api_settings_get, methods=['GET']))
+    with TestClient(app, headers={'X-Ouroboros-Surface': 'app', 'X-Ouroboros-Actor': 'owner'}) as client:
+        preview = client.get('/api/settings?websearch_preview=1').json()
+        assert preview['legs'][0]['source'] == 'openrouter'
+        assert preview['primary'] == (selection or 'openrouter::' + SEARCH_MODELS['openrouter'])
+        meta = client.get('/api/settings').json()['_meta']
+        guard = {key: meta['tokens'][key] for key in (source, model, tiers)}
+        guard['connection'] = next(row['revision'] for row in meta['connections'] if row['id'] == 'openrouter')
+        before = isolated_settings.read_bytes()
+        saved = client.post('/api/settings', json={tiers: {'websearch': 'fast'}, 'role_options': 'websearch',
+                                                     'role_fast': 'websearch', 'if_unchanged': guard})
+        if selection:
+            assert saved.status_code == 409 and isolated_settings.read_bytes() == before
+            return
+        assert saved.status_code == 200, saved.text
+        leg, tier, options = search.search_attempts(resolve_web_search_route())[0]
+        assert leg['source'] == 'openrouter' and tier == 'fast' and options['processing_connection']
+
+        def at_send(expected_key):
+            target = search._search_target(leg['source'], '', leg['model'])
+            assert target['api_key'] == expected_key
+            return search.search_processing_preference(target, leg['model'], tier, options=options)
+
+        assert at_send('synthetic') == 'fast'
+        assert client.post('/api/settings', json={'OPENROUTER_API_KEY': 'replacement'}).status_code == 200
+        assert at_send('replacement') == ''
 
 
 def _progress_ctx():

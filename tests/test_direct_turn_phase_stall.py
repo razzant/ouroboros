@@ -200,7 +200,7 @@ def test_a_door_held_before_admission_journals_its_accepted_phase_and_own_stack(
     gate.acquire()
     try:
         thread.start()
-        assert _wait_until(lambda: _on_stack(thread, "repo_writer_admission_closed"))
+        assert _wait_until(lambda: _on_stack(thread, "repo_writer_admission_fact"))
         onset, end = _observe_stall(monkeypatch, out, unblock, thread)
     finally:
         if not released:
@@ -209,7 +209,6 @@ def test_a_door_held_before_admission_journals_its_accepted_phase_and_own_stack(
     assert onset["thread"] == "owner-turn-1" and onset["stood_sec"] >= 15
     assert onset["task_id"] == "" and onset["chat_id"] == 1 and onset["client_message_id"] == "owner-msg-1"
     assert onset["heartbeat_sec"] is None
-    # repo_writer_admission_closed delegates the lock acquisition to repo_writer_admission_fact.
     assert "workers.py:" in onset["stack"][-1] and onset["stack"][-1].endswith("in repo_writer_admission_fact")
     # The door's execution ends with the admission: from the row on, the turn is its carrier's.
     assert end["type"] == "direct_turn_stall_end" and (end["phase"], end["then"]) == ("accepted", "ended")
@@ -229,7 +228,7 @@ def test_a_disabled_watchdog_watches_no_turn(monkeypatch, tmp_path):
     stop = None
     try:
         thread.start()
-        assert _wait_until(lambda: _on_stack(thread, "repo_writer_admission_closed"))
+        assert _wait_until(lambda: _on_stack(thread, "repo_writer_admission_fact"))
         stop = _start_watchdog(monkeypatch, _AheadClock(ahead=20.0))
         assert not [t for t in threading.enumerate() if t.name == "supervisor-liveness-watchdog"]
     finally:

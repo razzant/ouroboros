@@ -1,0 +1,327 @@
+{
+  "talk": {
+    "I found three options for 12–16 March, all…": {
+      "ouroboros": {
+        "ru": "Нашёл три варианта на 12–16 марта, везде прямые рейсы не раньше 11:40.\n\n| Район | Жильё | Всего на двоих |\n|---|---|---|\n| Граса | Квартира с террасой | 842 € |\n| Алфама | Отель, завтрак | 896 € |\n| Аруш | Квартира, тихо | 774 € |",
+        "en": "I found three options for 12–16 March, all with direct flights no earlier than 11:40.\n\n| Area | Stay | Total for two |\n|---|---|---|\n| Graça | Flat with a terrace | €842 |\n| Alfama | Hotel, breakfast | €896 |\n| Arroios | Flat, quiet | €774 |"
+      },
+      "at": "8:09"
+    },
+    "Weekly digest, draft - Billing moved to the…": {
+      "ouroboros": {
+        "ru": "**Дайджест недели, черновик**\n\n- Биллинг переехал в новую базу, все 38 тестов проходят.\n- Страница запуска готова, выходит в пятницу в 9:00.\n- Майя собрала 12 отзывов от первых клиентов.\n- Открытый вопрос: кто отвечает на письма в выходные.",
+        "en": "**Weekly digest, draft**\n\n- Billing moved to the new database, all 38 tests pass.\n- The launch page is ready and goes live on Friday at 9:00.\n- Maya collected 12 reviews from the first customers.\n- Open question: who answers email at the weekend."
+      },
+      "at": "9:00"
+    }
+  },
+  "screens": {
+    "bug-ship": {
+      "rooms": {
+        "1": [
+          {
+            "you": {
+              "ru": "Возвраты иногда уходят дважды. Найди причину, исправь и покажи, чем проверил.",
+              "en": "Some refunds go out twice. Find the cause, fix it and show how you checked."
+            },
+            "at": "8:06"
+          },
+          "Reading last month’s refund log",
+          "Found it: a retried request skips the lock",
+          "Fixing it and replaying 1,204 refunds",
+          "Fixed. A retried request skipped the lock…",
+          {
+            "you": {"ru": "Закоммить в отдельную ветку. На рабочий сервер не выкладывай.", "en": "Commit it to a separate branch. Do not deploy."},
+            "at": "8:14"
+          },
+          {
+            "ouroboros": {
+              "ru": "Готово. Ветка `fix/double-refunds`, один коммит, 38 из 38 тестов проходят. На рабочем сервере ничего не менялось.",
+              "en": "Done. Branch `fix/double-refunds`, one commit, 38 of 38 tests pass. Nothing changed on the live server."
+            },
+            "at": "8:15"
+          }
+        ]
+      },
+      "do": [["end"]]
+    },
+    "computer": {
+      "rooms": {
+        "1": [
+          {
+            "you": {
+              "ru": "Собери все счета за ноябрь из «Загрузок» в папку «Счета/Ноябрь».",
+              "en": "Collect all November invoices from Downloads into the folder Invoices/November."
+            },
+            "at": "8:24"
+          },
+          {
+            "ouroboros": {
+              "ru": "Готово: в папке «Счета/Ноябрь» 14 файлов. Два счёта без даты оставил в «Загрузках», проверь их.",
+              "en": "Done: 14 files are in Invoices/November. Two invoices have no date, so I left them in Downloads for you to check."
+            },
+            "at": "8:27"
+          }
+        ]
+      },
+      "do": [["end"]]
+    },
+    "desktop": {
+      "rooms": {
+        "1": [
+          {
+            "you": {
+              "ru": "Спроси в моём чате Claude Code «billing», закончил ли он тесты, и перескажи ответ.",
+              "en": "Ask my Claude Code chat “billing” whether it has finished the tests, and tell me the answer."
+            },
+            "at": "8:31"
+          },
+          {
+            "ouroboros": {
+              "ru": "Ответ из чата Claude Code «billing»: проходят 35 из 38 тестов, остались три про возвраты в евро. Закончит примерно через час. Напомнить, когда будет готово?",
+              "en": "Claude Code in “billing” says: 35 of 38 tests pass, the three left are about refunds in euros. It needs about an hour. Shall I tell you when it is done?"
+            },
+            "at": "8:32"
+          }
+        ]
+      },
+      "do": [["end"]]
+    },
+    "digest-draft": {
+      "rooms": {
+        "1": [
+          "Weekly digest, draft - Billing moved to the…",
+          {
+            "ouroboros": {"ru": "Отправить дайджест в «Команду запуска»?", "en": "Send the digest to “Launch crew”?"},
+            "at": "9:00",
+            "task_id": "ex",
+            "msg_type": "quiz",
+            "quiz": {
+              "quiz_id": "headline",
+              "options": [
+                {"label": {"ru": "Отправить", "en": "Send it"}, "detail": {"ru": "В таком виде", "en": "As it is"}},
+                {
+                  "label": {"ru": "Сначала поправлю", "en": "Edit first"},
+                  "detail": {"ru": "Напишу, что изменить", "en": "I will write what to change"}
+                },
+                {"label": {"ru": "Не отправлять", "en": "Do not send"}, "detail": {"ru": "Оставить только у меня", "en": "Keep it to myself"}}
+              ],
+              "state": "open"
+            }
+          }
+        ]
+      },
+      "do": [["end"]]
+    },
+    "digest-sent": {
+      "rooms": {
+        "1": [
+          "Weekly digest, draft - Billing moved to the…",
+          {
+            "ouroboros": {"ru": "Отправить дайджест в «Команду запуска»?", "en": "Send the digest to “Launch crew”?"},
+            "at": "9:00",
+            "task_id": "ex",
+            "msg_type": "quiz",
+            "quiz": {
+              "quiz_id": "headline",
+              "options": [
+                {"label": {"ru": "Отправить", "en": "Send it"}, "detail": {"ru": "В таком виде", "en": "As it is"}},
+                {
+                  "label": {"ru": "Сначала поправлю", "en": "Edit first"},
+                  "detail": {"ru": "Напишу, что изменить", "en": "I will write what to change"}
+                },
+                {"label": {"ru": "Не отправлять", "en": "Do not send"}, "detail": {"ru": "Оставить только у меня", "en": "Keep it to myself"}}
+              ],
+              "state": "answered",
+              "answered_index": 0
+            }
+          },
+          {
+            "ouroboros": {
+              "ru": "Отправил в «Команду запуска». В следующую пятницу пришлю новый черновик.",
+              "en": "Sent to “Launch crew”. The next draft arrives next Friday."
+            },
+            "at": "9:03"
+          }
+        ]
+      },
+      "do": [["end"]]
+    },
+    "logs": {
+      "rooms": {
+        "1": [
+          {
+            "you": {
+              "ru": "Утром задача «Дайджест недели» остановилась. Посмотри журналы и скажи почему.",
+              "en": "The “Weekly digest” task stopped this morning. Check the logs and tell me why."
+            },
+            "at": "8:34"
+          },
+          {
+            "ouroboros": {
+              "ru": "В 7:10 закончилась квота подписки Codex, и задача ждала до 7:52. Потом продолжила сама, ошибок в журналах нет.\n\nЧтобы не ждать в следующий раз, добавьте запасную модель: `Settings` → `Models` → `Add fallback`.",
+              "en": "The Codex subscription quota ran out at 7:10, and the task waited until 7:52. Then it continued on its own; the logs show no errors.\n\nTo avoid the wait next time, add a fallback model: `Settings` → `Models` → `Add fallback`."
+            },
+            "at": "8:35"
+          }
+        ]
+      },
+      "do": [["end"]]
+    },
+    "night-set": {
+      "rooms": {
+        "1": [
+          {
+            "you": {
+              "ru": "Каждую ночь в 3:00 проверяй бэкап домашнего сервера. Если он не прошёл, разберись, почини и напиши мне утром.",
+              "en": "Every night at 3:00, check the backup of my home server. If it failed, find out why, fix it and write to me in the morning."
+            },
+            "at": "8:20"
+          },
+          {
+            "ouroboros": {
+              "ru": "Готово: проверяю каждый день в 3:00. Если всё в порядке, писать не буду. Если пришлось чинить, утром пришлю, что случилось и что сделал.",
+              "en": "Done: I check every day at 3:00. If all is well, I stay silent. If I had to fix something, you get a note in the morning with what happened and what I did."
+            },
+            "at": "8:20:20"
+          }
+        ]
+      },
+      "do": [["end"]]
+    },
+    "project-menu": {
+      "rooms": {"1": ["Morning. What did I miss?", "Three things while you were away. The…"]},
+      "do": [
+        ["nav"],
+        ["hover", ".nav-project-row[data-project-id=\"p5\"]"],
+        [
+          "run",
+          "() => document.querySelector('.nav-project-row[data-project-id=\"p5\"]').parentElement.querySelector('button[aria-label^=\"Actions for\"]').click()"
+        ]
+      ]
+    },
+    "search": {
+      "rooms": {"1": ["Morning. What did I miss?", "Three things while you were away. The…"]},
+      "answers": {
+        "/api/chat/search": {
+          "candidates": [
+            {
+              "history_id": "s0",
+              "role": "assistant",
+              "text": {
+                "ru": "В пятницу в 9:00, сразу после дайджеста. Дату запуска подтвердил Тимур.",
+                "en": "Friday at 9:00, right after the digest. Tim confirmed the launch date."
+              },
+              "ts": "2026-12-16T08:40:00Z"
+            },
+            {
+              "history_id": "s1",
+              "role": "user",
+              "text": {"ru": "Напомни, на какую дату запуска мы договорились?", "en": "Remind me which launch date we agreed on?"},
+              "ts": "2026-12-16T07:33:00Z"
+            },
+            {
+              "history_id": "s2",
+              "role": "assistant",
+              "text": {"ru": "Записал: дата запуска зависит от проверки биллинга.", "en": "Noted: the launch date depends on the billing check."},
+              "ts": "2026-12-16T06:26:00Z"
+            }
+          ],
+          "has_more": false,
+          "next_cursor": null,
+          "searched": {"reached_ts": "", "beginning": true, "importing": false, "gaps": []}
+        }
+      },
+      "do": [["end"], ["key", "Meta+f"], ["fill", ".chat-find-bar input, .chat-find input", {"ru": "запуск", "en": "launch"}]]
+    },
+    "skill-made": {
+      "rooms": {
+        "1": [
+          {
+            "you": {
+              "ru": "Сделай навык: по запросу присылай курс евро и график за неделю.",
+              "en": "Make a skill: on request, send me the euro rate and a chart for the week."
+            },
+            "at": "8:40"
+          },
+          {
+            "ouroboros": {
+              "ru": "Навык «Курс евро» готов и прошёл проверку. Ему нужен доступ в интернет, ключи не нужны.\n\nВключите его на странице `Settings` → `Extensions` → `Skills`.",
+              "en": "The “Euro rate” skill is ready and has passed its review. It needs internet access and no keys.\n\nTurn it on in `Settings` → `Extensions` → `Skills`."
+            },
+            "at": "8:49"
+          }
+        ]
+      },
+      "do": [["end"]]
+    },
+    "trip-done": {
+      "rooms": {
+        "1": [
+          "Four days in Lisbon in March, two of us, up…",
+          "I found three options for 12–16 March, all…",
+          {
+            "ouroboros": {"ru": "Какой вариант взять за основу?", "en": "Which option should I build on?"},
+            "at": "8:09",
+            "task_id": "ex",
+            "msg_type": "quiz",
+            "quiz": {
+              "quiz_id": "headline",
+              "options": [
+                {"label": {"ru": "Граса, 842 €", "en": "Graça, €842"}, "detail": {"ru": "Терраса и вид на город", "en": "A terrace and a view"}},
+                {
+                  "label": {"ru": "Алфама, 896 €", "en": "Alfama, €896"},
+                  "detail": {"ru": "Центр, завтрак включён", "en": "The centre, breakfast included"}
+                },
+                {
+                  "label": {"ru": "Аруш, 774 €", "en": "Arroios, €774"},
+                  "detail": {"ru": "Дешевле всех, 10 минут на метро", "en": "The cheapest, 10 minutes by metro"}
+                }
+              ],
+              "state": "answered",
+              "answered_index": 0
+            }
+          },
+          {
+            "ouroboros": {
+              "ru": "Беру Грасу. План на четыре дня лежит в файле `lisbon.pdf`, там же ссылки на рейсы и квартиру. Оплатить можно до завтра, 18:00.",
+              "en": "Graça it is. The four-day plan is in `lisbon.pdf`, with links to the flights and the flat. You can pay until tomorrow, 18:00."
+            },
+            "at": "8:14"
+          }
+        ]
+      },
+      "do": [["end"]]
+    },
+    "trip-options": {
+      "rooms": {
+        "1": [
+          "Four days in Lisbon in March, two of us, up…",
+          "I found three options for 12–16 March, all…",
+          {
+            "ouroboros": {"ru": "Какой вариант взять за основу?", "en": "Which option should I build on?"},
+            "at": "8:09",
+            "task_id": "ex",
+            "msg_type": "quiz",
+            "quiz": {
+              "quiz_id": "headline",
+              "options": [
+                {"label": {"ru": "Граса, 842 €", "en": "Graça, €842"}, "detail": {"ru": "Терраса и вид на город", "en": "A terrace and a view"}},
+                {
+                  "label": {"ru": "Алфама, 896 €", "en": "Alfama, €896"},
+                  "detail": {"ru": "Центр, завтрак включён", "en": "The centre, breakfast included"}
+                },
+                {
+                  "label": {"ru": "Аруш, 774 €", "en": "Arroios, €774"},
+                  "detail": {"ru": "Дешевле всех, 10 минут на метро", "en": "The cheapest, 10 minutes by metro"}
+                }
+              ],
+              "state": "open"
+            }
+          }
+        ]
+      },
+      "do": [["end"]]
+    }
+  }
+}

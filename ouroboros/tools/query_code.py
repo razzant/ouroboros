@@ -52,19 +52,21 @@ def _structural_wall_budget() -> float:
         return 45.0
 
 
-def _walk_candidate_files(scope: pathlib.Path, repo_root: pathlib.Path) -> tuple[list[pathlib.Path], str]:
+def _walk_candidate_files(scope: pathlib.Path, repo_root: pathlib.Path,
+                          onerror: Callable[[OSError], Any] | None = None) -> tuple[list[pathlib.Path], str]:
     """Bounded, symlink-safe file enumeration under *scope*. Does NOT follow
     directory symlinks and drops files whose resolved path escapes *repo_root*,
     so a structural query over an external user_files target cannot wander the
     whole filesystem. Stops at a file cap or the wall-clock budget and returns a
-    disclosed-truncation note (P1, never silent)."""
+    disclosed-truncation note (P1, never silent); a folder it cannot list goes to
+    *onerror*, as in ``os.walk``."""
     if work_domain.is_file(scope):
         return [scope], ""
     root_resolved = work_domain.settle(repo_root)
     deadline = time.monotonic() + _structural_wall_budget()
     files: list[pathlib.Path] = []
-    for dirpath, dirnames, filenames in (work_domain.walk(scope) if work_domain.is_work(scope)
-                                       else os.walk(scope, followlinks=False)):
+    walk = work_domain.walk if work_domain.is_work(scope) else os.walk
+    for dirpath, dirnames, filenames in walk(scope, onerror=onerror):
         if time.monotonic() > deadline:
             return files, f"walk stopped after {_structural_wall_budget():.0f}s wall budget (narrow path=)"
         dirnames.sort()
@@ -189,7 +191,7 @@ def _structural(
 
     want_grammar = _filter_grammar(lang)
     scope = work_domain.settle(repo_root / (path or "."))
-    candidates, walk_note = _walk_candidate_files(scope, repo_root)
+    candidates, walk_note = _walk_candidate_files(scope, repo_root, lambda _e: skipped.update(["directory_read_error"]))
     rows: list[str] = []
     unavailable_seen: set = set()
     # Page size is not a collection cap. Keep a distinct, disclosed work bound.
@@ -384,9 +386,17 @@ def _query_code_read(
     def admitted(target: pathlib.Path) -> bool:
         return _visible_file(ctx, repo_root, target.relative_to(repo_root).as_posix(), binding, runtime_check)
 
+    def still_admitted(files: list, limits: list[str], path_only: tuple = ()) -> list:
+        """The files this view may still show; one refused since the walk leaves the walk's own anonymous note."""
+        kept = [file for file in files if file.disposition in path_only
+                or _visible_file(ctx, repo_root, file.path, binding, runtime_check)]
+        if len(kept) < len(files):
+            limits.append("enumeration_entries_not_admitted")
+        return kept
+
     def admitted_inventory(scope: str, parse: bool = True, name: str = ""):
         """This resource view's inventory; every inventory consumer shares its admission."""
-        from ouroboros.code_intelligence import build_code_inventory
+        from ouroboros.code_intelligence import NAME_MISSES, build_code_inventory
         from ouroboros.protected_artifacts import protected_artifact_paths
         from ouroboros.tools.core_secret_paths import is_restricted_subagent_profile
 
@@ -399,8 +409,9 @@ def _query_code_read(
             repo_root, drive_root=pathlib.Path(ctx.drive_root), persist=persist, exclude_paths=exclude_paths,
             scope=scope, path_allowed=admitted, parse=parse, name=name,
         )
-        visible = [file for file in inventory.files if _visible_file(ctx, repo_root, file.path, binding, runtime_check)]
-        inventory.files = visible
+        # Source facts were read after the walk admitted their file: admit it again before showing them.
+        # A path-only entry carries none; whoever reads or names its file admits it right there.
+        inventory.files = still_admitted(inventory.files, inventory.enumeration_limits, ("not_parsed", *NAME_MISSES))
         return inventory
 
     try:
@@ -435,9 +446,10 @@ def _query_code_read(
                 listed = admitted_inventory(prefix, parse=False)
                 limits = list(listed.enumeration_limits)
                 scope = repo_root / prefix
-                if not listed.files and work_domain.kind(scope) != "missing" and not admitted(scope):
+                names = [file.path for file in still_admitted(listed.files, limits)]
+                if not names and work_domain.kind(scope) != "missing" and not admitted(scope):
                     limits.append("module_map_scope_not_admitted: this resource view cannot list that prefix")
-                return [file.path for file in listed.files], limits
+                return names, limits
 
             try:
                 rows = architecture_fact_rows(
@@ -469,9 +481,9 @@ def _query_code_read(
                 inventory_scope = ""
             # Occurrence scans parse only token-matched current sources, so these two
             # operations start from admitted paths instead of a repository-wide parse;
-            # definition parses outlines only where current bytes can hold the name.
+            # an exact outline name is parsed only where current bytes can declare it.
             inventory = admitted_inventory(inventory_scope, parse=op not in {"references", "callers"},
-                                           name=query if op == "definition" else "")
+                                           name=query if op in {"definition", "symbols", "callees"} else "")
             from ouroboros.code_navigation import inventory_view
 
             if op == "impact" and ("/" in query or "\\" in query):

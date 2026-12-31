@@ -19,8 +19,8 @@ from ouroboros import review_ledger
 from ouroboros.skill_loader import load_review_state
 from ouroboros.tools.registry import ToolContext
 from tests import _contributor_packet_shared as shared
+from tests._skill_review_shared import _build_script_skill as _build_skill
 from tests.review_pool_rosters import set_review_pool
-from tests.test_skill_exec import _build_skill
 
 CLEAN = "[]\nNO_FINDINGS"
 HARD = json.dumps([{"item": "no_repo_mutation", "verdict": "FAIL", "severity": "advisory",
@@ -504,7 +504,7 @@ def test_an_unreadable_findings_array_is_no_answer_and_a_readable_entry_beside_j
     assert "QUORUM_FAILED" in outcome.error or "quorum" in outcome.error.lower(), outcome.error
     record = review_ledger.load_record(harness.drive, outcome.record_id)
     assert record["verdict"]["aggregate"] == "QUORUM_FAILED" and record["rows"][0]["answers"]["skill"]["status"] == "unanswered"
-    assert "none of the 1 entries has an item and a PASS/FAIL verdict" in record["rows"][0]["answers"]["skill"]["error"]
+    assert "1 of its 1 entries have no item or no PASS/FAIL verdict" in record["rows"][0]["answers"]["skill"]["error"]
     assert _state(harness).gate_for(outcome.content_hash)["executable_review"] is False
 
     (harness.skill_dir / "SKILL.md").write_text("# weather\n\nRevised.\n", encoding="utf-8")
@@ -614,28 +614,52 @@ def test_the_change_section_says_diff_unavailable_without_the_retained_copy_and_
     assert state.record_id == third.record_id and state.status == "clean"
 
 
-def test_an_oversized_payload_is_not_delivered_to_a_packet_seat_and_is_said_so(briefing):
-    """J: no chunking. A packet seat that cannot hold the payload receives the file index and a plain
-    "NOT delivered" statement; a retrieving seat still reads the frozen copy."""
+def test_a_skill_too_large_for_one_request_is_not_judged_by_a_reviewer_who_cannot_open_its_files(briefing):
+    """A packet seat has no tools: the files it cannot be given are nothing it could judge, so it is not asked, not paid
+    and not counted, and what is said tells the way out. Reviewers who read the files themselves decide as before."""
+    from ouroboros.skill_review_runner import skill_review_ui_projection
+    from ouroboros.tools import skill_exec
+    from tests.test_skill_review_runner import _reset_queue
+
     h = briefing
     (h.skill_dir / "big.txt").write_bytes(b"x" * 20_000 + b"\n")
     h.monkeypatch.setattr("ouroboros.tools.review_helpers.REVIEW_PROMPT_TOKEN_BUDGET", 2_000)
-    outcome = _review(h, reviewers=["t1"], reason="small payload")
-    assert outcome.status == "clean", outcome.error
-    packet = h.briefs["t1"]
-    assert "## Skill payload — NOT delivered" in packet and "exceeds this seat's packet budget" in packet
-    assert "- big.txt: 20,001 bytes" in packet and "x" * 200 not in packet
+    h.monkeypatch.setattr(skill_exec, "_skill_tool_preflight", lambda *args: "")
+    h.ctx._active_builtin_tool_result = None
+    _reset_queue()
+    try:
+        text = skill_exec._handle_review_skill(h.ctx, skill="weather", reviewers=["t1"], reason="one reviewer")
+    finally:
+        _reset_queue()
+    told = h.ctx._active_builtin_tool_result
+    assert not h.sends and (told.status, told.code) == ("unavailable", "LEGACY_UNAVAILABLE"), text
+    assert "over the 2,000 that one request may hold" in text and "were not sent to t1. Name only ticked reviewers" in text
     state = _state(h)
-    [seat] = [row for row in state.seats if row["seat_id"] == "t1"]
-    assert (seat["delivery"], seat["payload_form"]) == ("packet", "not_delivered")
+    assert state.status == "pending" and state.gate_for(state.content_hash)["executable_review"] is False
+    job = skill_review_ui_projection(h.drive, "weather")["current"]  # what the card reads
+    assert (job["dispatch_refusal_code"], job["dispatch_refusal_settings"]) == ("payload_too_large", "agents")
+
+    beside_one = _review(h, reviewers=["t1", "t2"], reason="two reviewers")  # both of two must answer: the reader alone is no quorum
+    assert beside_one.status == "pending" and not h.sends and "were not sent to t1. Name only" in beside_one.error
+    alone = _review(h, reviewers=["t2"], reason="only the one that reads")  # the way out that is told
+    assert alone.status == "clean" and [send["slot_id"] for send in h.sends] == ["t2"], alone.error
+    h.sends.clear()
+
+    whole_pool = _review(h)
+    assert whole_pool.status == "clean" and sorted(send["slot_id"] for send in h.sends) == ["s1", "t2"], whole_pool.error
+    record = review_ledger.load_record(h.drive, whole_pool.record_id)
+    assert (record["verdict"]["quorum"]["assigned"], record["verdict"]["quorum"]["responded"]) == (3, 2)
+    withheld = {row["seat_id"]: row for row in record["rows"]}["t1"]
+    assert (withheld["operation_state"], withheld["failure_code"], withheld["usd"]) == ("not_dispatched", "payload_too_large", 0)
+    assert "A Packet reviewer cannot open files itself, so they were not sent to t1." in withheld["reported_cause"]
 
     h.monkeypatch.setattr("ouroboros.tools.review_helpers.REVIEW_PROMPT_TOKEN_BUDGET", 920_000)
     (h.skill_dir / "big.txt").write_text("small now\n", encoding="utf-8")
     h.briefs.clear()
-    again = _review(h, reviewers=["t1"], reason="small payload")
-    assert again.status == "clean" and "## Skill payload — exact frozen copy" in h.briefs["t1"] and "small now" in h.briefs["t1"]
+    fits = _review(h, reviewers=["t1"], reason="small payload")
+    assert fits.status == "clean" and fits.paid and "small now" in h.briefs["t1"], fits.error
     [seat] = [row for row in _state(h).seats if row["seat_id"] == "t1"]
-    assert seat["payload_form"] == "inline"
+    assert (seat["delivery"], seat["payload_form"]) == ("packet", "inline")
 
 
 def test_a_deterministic_preflight_failure_stays_pending_and_dispatches_no_seat(harness):
@@ -1406,6 +1430,67 @@ def _settled_notices(L):
             if str(entry.get("msg_id") or "").startswith("skill-review-settled:")]
 
 
+@pytest.mark.parametrize("first", ["skill", "change"])
+def test_late_skill_or_change_cannot_replace_the_other_wait(leaving, monkeypatch, first):
+    """Return A's handler after B's, with the real skill job still awaiting its seat."""
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    from ouroboros import preflight_receipts
+    from ouroboros.tool_call_log import invocation_scope
+    from ouroboros.tools import review_change, skill_exec
+
+    h = leaving.h
+    entered, release = threading.Event(), threading.Event()
+    run, waits = review_change.run_review_change, {}
+
+    def interleave(author, **kwargs):
+        if kwargs["subject"] == "skill":
+            result = run(author, **kwargs)
+            key = "skill"
+        else:  # stand in for the unrelated change's panel
+            key, result = "change", {"state": "pending"}
+            author._left_review_wait = {"surface": key, "retry_key": key, "msg_id": "change-review-settled:b"}
+            author._review_detached_operations.append({"retry_key": key, "reason": "addressed_event"})
+        waits[key] = author._left_review_wait
+        if key == first:
+            entered.set()
+            assert release.wait(60)
+        return result
+
+    monkeypatch.setattr(preflight_receipts, "execution_exhibit", lambda _ctx: {"status": "unobserved"})
+    monkeypatch.setattr(review_change, "run_review_change", interleave)
+    calls = {"skill": lambda: _leave(leaving), "change": lambda: review_change._handle_review_change(h.ctx, subject="index")}
+    second = "skill" if first == "change" else "change"
+    module, name = (skill_exec, "_handle_review_skill") if first == "skill" else (review_change, "_handle_review_change")
+    handler = getattr(module, name)
+
+    def outlived(*args, **kwargs):  # a call outlives its caller's wait only in its own invocation, as the loop runs it
+        with invocation_scope({}):
+            return handler(*args, **kwargs)
+    monkeypatch.setattr(module, name, outlived)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        late = pool.submit(calls[first])
+        try:
+            assert entered.wait(60)
+            results = {second: calls[second]()}
+            selected, detached = h.ctx._review_wait_selection, h.ctx._review_detached_operations
+        finally:
+            release.set()
+        results[first] = late.result(timeout=60)
+    assert results["change"].startswith("An addressed message reached you")
+    assert h.ctx._left_review_wait is waits[second]
+    assert h.ctx._review_wait_selection is selected and h.ctx._review_detached_operations is detached
+    ref = results["skill"]
+    assert waits["skill"]["record_id"] == ref["record_id"]
+    read = skill_exec._handle_review_skill(h.ctx, skill="weather", review_reference=ref)
+    assert "Recorded skill review read at $0" in read and h.ctx._left_review_wait is waits[second]
+    leaving.gate.set()
+    _until(lambda: waits["skill"].get("done"))
+    assert [row["msg_id"] for row in _settled_notices(leaving)] == [waits["skill"]["msg_id"]]
+    assert len(_physical_sends(h)) == 1
+
+
 def test_the_authors_read_takes_a_neighbours_saved_answer_while_another_seat_still_answers(leaving):
     """The author left a wave of two seats. While t1 still answers in this process, s1's producer has saved its answer
     and the ledger, written when the last seat ends, does not hold it yet. The author's bare reference returns at once
@@ -1882,6 +1967,11 @@ def test_the_tool_author_hears_mail_while_the_wave_runs_and_a_left_wave_is_reiss
     assert reference["record_id"] == _state(h).record_id and reference["content_hash"] == _state(h).content_hash
     [binding] = bindings
     assert binding and binding["task_id"] == "task-skill" and binding["drive_root"] == h.drive
+    with real_author(binding):
+        collector = review_pause.receptive_binding(h.ctx, state={"selection": {}})
+    assert "report_running_after" in binding and "report_running_after" not in collector
+    assert collector["author_launch_fence"] == binding["author_launch_fence"]
+    assert collector["seen"] == binding["seen"] and collector["peek"] is binding["peek"]
     [kwargs] = watched
     assert kwargs["surface"] == "skill" and kwargs["record_id"] == reference["record_id"]
     assert kwargs["reissue"] == "skill_review"

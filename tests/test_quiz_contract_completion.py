@@ -120,8 +120,8 @@ def test_owner_close_delivers_typed_noanswer_and_retry_preserves_winner(runtime)
 
 @pytest.mark.parametrize("words", ["omitted", ""])
 def test_owner_close_over_http_needs_no_words_and_refuses_an_invalid_reason(tmp_path, monkeypatch, words):
-    """``POST /api/decisions``: one tap closes. The owner's words stay optional text of at most
-    2000 characters; their absence records the standard sentence, anything else is refused."""
+    """``POST /api/decisions``: one tap closes. The owner's words stay optional text, of any length and
+    whole; their absence records the standard sentence, anything but text is refused."""
     from tests.test_quiz_answer import _decision_app, _post
     from tests.test_quiz_late_answer import _late_bridge
 
@@ -131,7 +131,7 @@ def test_owner_close_over_http_needs_no_words_and_refuses_an_invalid_reason(tmp_
     _late_bridge(tmp_path, monkeypatch)  # a real bridge; both cards' Main publication is witnessed
     app = _decision_app(tmp_path, monkeypatch)
     tap = {"request_id": "tap", "decision_id": "quiz:task:tapped", "action": "close"}
-    for invalid in (7, ["Withdrawn"], "x" * 2001):
+    for invalid in (7, ["Withdrawn"]):
         reply = _post(app, {**tap, "reason": invalid})
         assert reply.status_code == 400 and reply.json()["reason_code"] == "close_reason_invalid", reply.text
     assert owner_quiz.quiz_states(tmp_path, "task")["tapped"]["state"] == "open"
@@ -139,7 +139,7 @@ def test_owner_close_over_http_needs_no_words_and_refuses_an_invalid_reason(tmp_
     assert reply.status_code == 200 and reply.json()["state"] == "closed", reply.text
     assert reply.json()["closed_reason"] == owner_quiz.OWNER_CLOSE_REASON == "Closed by the owner without an answer."
     assert owner_quiz.quiz_states(tmp_path, "task")["tapped"]["closed_reason"] == owner_quiz.OWNER_CLOSE_REASON
-    longest = "x" * 2000
+    longest = "x" * 5000
     reply = _post(app, {"request_id": "typed", "decision_id": "quiz:task:typed", "action": "close", "reason": longest})
     assert reply.status_code == 200 and reply.json()["closed_reason"] == longest, reply.text
 

@@ -5,8 +5,8 @@ Each page is opened by its path, at the owner's window (1087 x 740) and at a pho
 nothing scrolls sideways and every strip fits its row or wraps inside it. Then the rows that ask first and the ones
 that say two values: raising Access asks and then says the level in force beside the saved one; lowering a Safety
 level asks and raising one does not; Your rules keeps the text when the server refuses it; opening to the network
-asks and carries the typed password in the same write; a stored password is shown, replaced and removed like any
-stored key.
+asks, and carries the typed password in the same write only while its open field holds it unsaved, and Undo of the
+address never does (both engines); a stored password is shown, replaced and removed like any stored key.
 
 The settings server is this file's own fake, shaped like the server's answer: it keeps a document, answers a write
 with its receipt (`changes`: old, new and the installed value's token) and a read with what the server derives
@@ -19,7 +19,7 @@ from urllib.parse import urlparse
 
 import pytest
 
-from tests import test_live_conversation_browser as calls
+from tests import _call_ui_helper as calls
 from tests import test_subscription_setup_browser as setup_browser
 from tests import settings_browser_helpers as helpers
 from tests.settings_browser_helpers import commit_row, go_back, open_settings, setting_row, settings_page
@@ -248,12 +248,12 @@ def test_reset_request_and_successor_receipt_are_shown_separately(subscription_u
         "Earlier Project notes are set aside. Code and working folders stay.")
     reset = about.locator("[data-reset-all]")
     reset.click()
-    dialog = page.get_by_role("dialog")
+    dialog = page.locator('[role="dialog"]:not(#place-window):visible')
     expect(dialog).to_contain_text("Some diagnostic logs may remain.")
     # What happens to earlier Project notes is said before anything is deleted, in plain words.
     expect(dialog).to_contain_text("Earlier Project notes (knowledge, workpads and journals) are set aside in a separate "
                                    "folder inside the data folder. New Projects start empty, even with the same name.")
-    expect(dialog).to_contain_text("Your code repository and working folders are not touched.")
+    expect(dialog).to_contain_text("Your code repository, working folders and the files you opened from chat are not touched.")
     expect(dialog).to_contain_text("Ouroboros restarts first: nothing is cleared until its running work has stopped.")
     fits(dialog)
     setup_browser.capture(page, f"reset-confirmation-{width}x{height}-{theme}")
@@ -404,40 +404,128 @@ def test_your_rules_saves_by_its_own_button_and_keeps_the_text_the_server_refuse
     assert "Running work keeps the text it started with." in level.inner_text()
 
 
-def test_opening_to_the_network_asks_and_carries_the_typed_password(subscription_ui):
-    page, server = _page(subscription_ui, 1087, 740)
-    level = open_settings(page, "computer")
-    _settled(page, "computer")
-    row = setting_row(page, "OUROBOROS_SERVER_HOST")
-    assert row.locator(".ui-segment").all_inner_texts() == ["Only here", "My network"]
-    assert not level.locator('[data-setting-row="computer:address"]').is_visible(), "no address while only this computer reaches it"
-    password = setting_row(page, "OUROBOROS_NETWORK_PASSWORD")
-    assert password.locator("[data-secret-open]").inner_text() == "Add", "no password is set: its field opens on Add"
+_HOST, _PASSWORD = "OUROBOROS_SERVER_HOST", "OUROBOROS_NETWORK_PASSWORD"
+
+
+@pytest.fixture(params=["chromium", "webkit"])
+def engine_ui(request, monkeypatch):
+    """The page in both engines: each has its own order of a press, the focus it takes and the field's `change`."""
+    monkeypatch.setenv("OUROBOROS_UI_BROWSER_ENGINE", request.param)
+    ui = request.getfixturevalue("subscription_ui")
+    ui["engine"] = request.param
+    return ui
+
+
+def _type_password_then_press_my_network(page, text):
+    """Type `text` on Add, press My network and answer the question that stands open then. The password saves by itself as
+    its field is left, by that press or by the question taking the focus: a test waits for the answer to that save."""
+    password = setting_row(page, _PASSWORD)
     password.locator("[data-secret-open]").click()
-    level.locator('[id="setting-OUROBOROS_NETWORK_PASSWORD"]').type("correct horse battery")
-    row.locator('[data-setting-value="0.0.0.0"]').click()
+    password.locator("[data-setting-control]").type(text)
+    setting_row(page, _HOST).locator('[data-setting-value="0.0.0.0"]').click()
     dialog = page.locator("dialog[open], .confirm-dialog").last
     dialog.wait_for(state="visible")
+    return dialog
+
+
+def test_opening_to_the_network_asks_and_does_not_send_a_saved_password_again(engine_ui):
+    from playwright.sync_api import expect
+
+    page, server = _page(engine_ui, 1087, 740)
+    level = open_settings(page, "computer")
+    _settled(page, "computer")
+    row, password = setting_row(page, _HOST), setting_row(page, _PASSWORD)
+    assert row.locator(".ui-segment").all_inner_texts() == ["Only here", "My network"]
+    assert not level.locator('[data-setting-row="computer:address"]').is_visible(), "no address while only this computer reaches it"
+    assert password.locator("[data-secret-open]").inner_text() == "Add", "no password is set: its field opens on Add"
+    dialog = _type_password_then_press_my_network(page, "correct horse battery")
     assert "Other devices on your network will reach Ouroboros with the network password" in dialog.inner_text()
+    # Saved while the question stands: the text has left its field.
+    expect(password.locator("[data-setting-result]")).to_have_text("Saved")
+    expect(password.locator("[data-secret-field]")).to_be_hidden()
     dialog.get_by_role("button", name="Open to the network").click()
     page.wait_for_function("() => /Running: Only here · after restart: My network/.test(document.querySelector("
                            "'[data-setting-row=\"OUROBOROS_SERVER_HOST\"] [data-setting-meta]').textContent)")
-    hosts = [body for body in server.writes("/api/settings") if "OUROBOROS_SERVER_HOST" in body]
-    assert hosts == [{"OUROBOROS_SERVER_HOST": "0.0.0.0", "OUROBOROS_NETWORK_PASSWORD": "correct horse battery"}], \
-        "the host and the typed password travel in one body"
-    assert server.values["OUROBOROS_NETWORK_PASSWORD"] == "correct horse battery"
+    assert server.writes("/api/settings") == [{_PASSWORD: "correct horse battery"}, {_HOST: "0.0.0.0"}], \
+        "a saved password is not sent again with the address"
+    assert server.values[_PASSWORD] == "correct horse battery"
     assert row.locator("[data-setting-result]").inner_text() == "Saved · applies after restart · Undo"
     # A secret says it is saved and nothing of its value; it offers no Undo.
     assert password.locator("[data-setting-result]").inner_text() == "Saved"
     assert password.locator("[data-secret-state]").inner_text() == "Saved"
     assert password.locator("[data-setting-undo]").count() == 0
-    setup_browser.capture(page, "c2-computer-restart-waits-1087x740-dark")
+    setup_browser.capture(page, f"c2-computer-restart-waits-1087x740-dark-{engine_ui['engine']}")
     # Undo puts the address back with the token of the value this write installed.
     row.locator("[data-setting-undo]").click()
     page.wait_for_function("() => document.querySelector('[data-setting-row=\"OUROBOROS_SERVER_HOST\"] "
                            "[data-setting-meta]').textContent === 'Only this computer.'")
-    assert server.writes("/api/settings")[-1] == {"OUROBOROS_SERVER_HOST": "127.0.0.1",
-                                                  "if_unchanged": {"OUROBOROS_SERVER_HOST": "OUROBOROS_SERVER_HOST#1"}}
+    assert server.writes("/api/settings")[-1] == {_HOST: "127.0.0.1", "if_unchanged": {_HOST: "OUROBOROS_SERVER_HOST#1"}}
+
+
+def test_opening_to_the_network_carries_a_password_only_while_its_open_field_holds_it_unsaved(engine_ui):
+    from playwright.sync_api import expect
+
+    page, server = _page(engine_ui, 1087, 740)
+    open_settings(page, "computer")
+    _settled(page, "computer")
+    row, password = setting_row(page, _HOST), setting_row(page, _PASSWORD)
+    field, said = password.locator("[data-setting-control]"), password.locator("[data-setting-result]")
+    # Its own save is refused: the text stays in the open field, and the opening carries it.
+    server.refuse["/api/settings"] = (400, {"error": "The file is locked.", "saved": False})
+    dialog = _type_password_then_press_my_network(page, "correct horse battery")
+    expect(said).to_have_text("Not saved. The file is locked.")
+    expect(field).to_be_visible()
+    expect(field).to_have_value("correct horse battery")
+    dialog.get_by_role("button", name="Open to the network").click()
+    expect(row.locator("[data-setting-result]")).to_have_text("Saved · applies after restart · Undo")
+    # That one write saved the password too: its row says so, and the text leaves the field with no write more.
+    expect(said).to_have_text("Saved")
+    expect(field).to_be_hidden()
+    expect(field).to_have_value("")
+    expect(password.locator("[data-secret-state]")).to_have_text("Saved")
+    assert password.locator("[data-setting-undo]").count() == 0
+    typed = {_PASSWORD: "correct horse battery"}
+    assert server.values[_PASSWORD] == typed[_PASSWORD]
+    assert server.writes("/api/settings") == [typed, {_HOST: "0.0.0.0", **typed}]
+    # Another device closes the network and removes the password while the page is away. Opened again, it holds nothing of
+    # the old text, and the address goes alone: the server answers with its own condition.
+    open_settings(page, "rules")
+    server.values.update({_HOST: "127.0.0.1", _PASSWORD: ""})
+    open_settings(page, "computer")
+    _settled(page, "computer")
+    expect(password.locator("[data-secret-open]")).to_have_text("Add")
+    password.locator("[data-secret-open]").click()
+    expect(field).to_be_visible()
+    expect(field).to_have_value("")
+    needs = "Setting a non-localhost Server Bind Host through the web UI requires a Network Password in the same save."
+    server.refuse["/api/settings"] = (400, {"error": needs, "saved": False})
+    row.locator('[data-setting-value="0.0.0.0"]').click()
+    page.locator("dialog[open], .confirm-dialog").last.get_by_role("button", name="Open to the network").click()
+    expect(row.locator("[data-setting-result]")).to_have_text(f"Not saved. {needs}")
+    assert server.writes("/api/settings")[2:] == [{_HOST: "0.0.0.0"}]
+
+
+def test_undo_of_the_address_leaves_a_refused_network_password_in_its_field(engine_ui):
+    from playwright.sync_api import expect
+
+    page, server = _page(engine_ui, 1087, 740, **{_HOST: "0.0.0.0", _PASSWORD: "correct horse battery"})
+    server.running[_HOST] = "0.0.0.0"
+    open_settings(page, "computer")
+    _settled(page, "computer")
+    row, password = setting_row(page, _HOST), setting_row(page, _PASSWORD)
+    password.locator("[data-secret-open]").click()
+    server.refuse["/api/settings"] = (400, {"error": "The file is locked.", "saved": False})
+    assert commit_row(page, _PASSWORD, "battery staple") == "Not saved. The file is locked."
+    assert commit_row(page, _HOST, "127.0.0.1").endswith("Undo"), "closing asks nothing"
+    row.locator("[data-setting-undo]").click()
+    expect(row.locator('[data-setting-value="0.0.0.0"]')).to_have_attribute("aria-pressed", "true")
+    _settled(page, "computer")
+    assert server.writes("/api/settings")[1:] == [
+        {_HOST: "127.0.0.1"}, {_HOST: "0.0.0.0", "if_unchanged": {_HOST: "OUROBOROS_SERVER_HOST#1"}}], "the address alone"
+    assert server.values[_PASSWORD] == "correct horse battery"
+    expect(password.locator("[data-setting-control]")).to_be_visible()
+    expect(password.locator("[data-setting-control]")).to_have_value("battery staple")
+    expect(password.locator("[data-setting-result]")).to_have_text("Not saved. The file is locked.")
 
 
 _AGAIN = "() => window.dispatchEvent(new CustomEvent('ouro:settings-page-shown', { detail: { path: 'computer' } }))"
@@ -558,12 +646,12 @@ def test_voice_and_calls_says_the_saved_choices_and_opens_the_form_of_the_skill_
     assert door.locator(".ui-row-title").inner_text() == "Calls (beta)", "the door is named by the form's own title"
     setup_browser.capture(page, "c2-voice-with-calls-1087x740-dark")
     door.click()
-    # The skill's form is a page of Extensions (over Skills): the door leaves Settings, and its Back leads to Settings,
-    # to the page the door stood on (DESIGN "Settings").
+    # The skill's form lies over the page the door stood on, wherever its own place in the list is: Back leads there
+    # (DESIGN "Settings").
     opened = settings_page(page, "skill/live_conversation")
     opened.wait_for(state="visible")
-    assert page.locator("#page-skills > .app-page-header [data-shell-back]").get_attribute("aria-label") == "Back to Settings › Voice and calls"
-    assert page.locator("#page-skills [data-extensions-lead-name]").inner_text().strip() == "Calls (beta)"
+    assert page.locator("#page-settings > .app-page-header [data-shell-back]").get_attribute("aria-label") == "Back to Voice and calls"
+    assert page.locator("#page-settings [data-settings-lead-name]").inner_text().strip() == "Calls (beta)"
     form = opened.locator('[data-extension-settings-form][data-skill="live_conversation"]')
     form.wait_for(state="visible")
     assert form.locator('[name="enabled"]').count() == 1 and form.locator('button[type="submit"]').count() == 1

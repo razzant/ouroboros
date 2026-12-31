@@ -122,6 +122,10 @@ def test_the_refused_input_ends_as_one_calm_notice_with_the_close_behind_details
     assert "1007 Request contains an invalid argument" in notice["details"] and "no window" in notice["details"]
     assert notice["code"] == "input_refused" and notice["step"] == "open_calls"
     assert endings[0][1]["detail"] == metadata["host_notice_row"]["text"] and endings[0][1]["action"] == "settings"
+    # The sheet's typed words: the row's own phrase to say in the reader's language, never its step or the raw close.
+    sheet = endings[0][1]["notice"]
+    assert sheet == {"code": "input_refused", "template": notice["template"], "values": notice["values"]}
+    assert "1007" not in json.dumps(sheet) and REFUSED not in json.dumps(sheet)
     assert "fit_refusal" not in trace and "failure" not in metadata
     assert not any(json.loads(json.loads(line)["raw"]).get("type") == "call.fit_refused"
                    for line in host.wire_path.read_text(encoding="utf-8").splitlines())

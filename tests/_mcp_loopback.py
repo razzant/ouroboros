@@ -2,7 +2,8 @@
 
 ``loopback(transport, required, wrap=None)`` serves one synthetic FastMCP app (one ``echo`` tool) behind a guard
 that records and checks request headers, on a free loopback port (``start_asgi``), and resets the process
-manager around the test. ``_Provider`` is an in-memory authorization server for the SDK's auth routes;
+manager around the test. ``refuses`` is a ``wrap`` that answers one method's POSTs with an HTTP status.
+``_Provider`` is an in-memory authorization server for the SDK's auth routes;
 ``in_memory_provider`` is one without any server, behind ``oauth_engine.http_client``; ``bearer_call`` sends one
 request through the transport's ``StoredBearer`` to a synthetic answer.
 """
@@ -217,6 +218,34 @@ def start_asgi(app, running, name="mcp-loopback", port=0, **options):
         assert thread.is_alive() and time.monotonic() < deadline, "synthetic MCP server did not start"
         time.sleep(0.02)
     return port
+
+
+def refuses(status, body="", *, method="tools/call", when=lambda: True, seen=None):
+    """A ``wrap`` for ``loopback``: while ``when()``, each ``method`` POST gets ``status`` with ``body``, where ``%s`` stands
+    for the request's own id, and a ``Retry-After``; status 0 breaks the connection without an answer. ``seen`` collects
+    the refused requests as ``(path, headers)``."""
+    def wrap(app):
+        async def route(scope, receive, send):
+            if scope.get("type") != "http" or scope.get("method") != "POST" or not when():
+                return await app(scope, receive, send)
+            events = []
+            while not events or events[-1].get("more_body"):
+                events.append(await receive())
+            sent = json.loads(b"".join(event.get("body", b"") for event in events))
+            if sent.get("method") != method:
+                async def replay():
+                    return events.pop(0) if events else await receive()
+                return await app(scope, replay, send)
+            if seen is not None:
+                seen.append((scope["path"], dict(scope["headers"])))
+            if not status:
+                return send.__self__.transport.abort()  # uvicorn's own request cycle
+            kind = b"text/html" if body.startswith("<") else b"application/json" if body.startswith("{") else b"text/plain"
+            await send({"type": "http.response.start", "status": status,
+                        "headers": [(b"content-type", kind), (b"retry-after", b"60")]})
+            await send({"type": "http.response.body", "body": body.replace("%s", json.dumps(sent["id"])).encode()})
+        return route
+    return wrap
 
 
 @pytest.fixture

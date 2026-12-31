@@ -1,34 +1,10 @@
 // Provider-card markup shared by Settings and the builtin wizard. Assets resolve beside this module.
+import { fmt } from './i18n.js';
+import { kimiPlanHtml } from './kimi_code_preset.js';
 import { escapeHtmlAttr as escapeHtml } from './utils.js';
 
 /** A provider's own mark (its icon beside this module), or '' when it has none. */
 export const providerIconHtml = (card) => (card?.icon ? `<img src="${new URL(card.icon, import.meta.url).href}" alt="" class="settings-provider-icon">` : '');
-
-// A provider card: its head is the card's disclosure plus its own Add key (docs/DESIGN.md §6: a
-// section-level action belongs in its group's header), its body the provider's key rows. `presets`: a named key at a
-// fixed address added by its own name beside Add key (setup's compatible card adds Kimi Code), a row like the others.
-function providerCard(card, body) {
-    const bodyId = `settings-provider-${card.id}-body`;
-    const titleId = `settings-provider-${card.id}-title`;
-    return `
-        <section class="settings-provider-card" data-provider-card="${card.id}">
-            <div class="settings-provider-head">
-                <button type="button" class="settings-provider-toggle" data-provider-toggle aria-expanded="${card.open ? 'true' : 'false'}" aria-controls="${bodyId}">
-                    <span class="settings-provider-title" id="${titleId}">
-                        ${providerIconHtml(card)}
-                        <span>${card.title}</span>
-                    </span>
-                    <span class="settings-provider-hint">${card.hint || ''}</span>
-                </button>
-                <button type="button" class="btn btn-default" data-connection-add="${card.kind}" aria-describedby="${titleId}">Add key</button>
-                ${(card.presets || []).map((preset) => `<button type="button" class="btn btn-default" data-connection-add="${card.kind}" data-connection-preset="${escapeHtml(preset.profile)}">Add ${escapeHtml(preset.title)}</button>`).join('')}
-            </div>
-            <div class="settings-provider-body" id="${bodyId}"${card.open ? '' : ' hidden'}>
-                ${body}
-            </div>
-        </section>
-    `;
-}
 
 // API keys: one card per provider kind, one row per key. The built-in key ("Default") edits today's flat
 // settings (`settingKey`; its inputs keep the `id` the setup contract names); a key added in the card is one
@@ -40,7 +16,7 @@ function providerCard(card, body) {
 // `paintServerCheck` (connection_server_check.js) shows it; where nothing shows it, the stored word travels as loaded.
 export const PROVIDER_CARDS = [
     {
-        id: 'openrouter', kind: 'openrouter', title: 'OpenRouter', icon: '../providers/openrouter.ico', hint: 'Default multi-model router', open: true,
+        id: 'openrouter', kind: 'openrouter', title: 'OpenRouter', icon: '../providers/openrouter.ico', hint: 'Default multi-model router',
         fields: [{ id: 's-openrouter', rowField: 'api_key', settingKey: 'OPENROUTER_API_KEY', secret: true, label: 'API key', placeholder: 'sk-or-...' }],
     },
     {
@@ -84,16 +60,14 @@ export const PROVIDER_CARDS = [
         note: 'Enter your provider’s Base URL, then choose this connection in Models or Agents. For coding with OpenCode Go, use <code>https://opencode.ai/inference/go/openai/v1</code> and your Console API key. For built-in <code>web_search</code>, use the official OpenAI Responses API and leave <code>OPENAI_BASE_URL</code> empty.',
     },
     {
-        // advanced: rendered inside the collapsed "More providers" section. Inputs stay mounted either
-        // way — settings.js applyInputValue has no null guard, so every input id must always exist in the DOM.
-        id: 'cloudru', kind: 'cloudru', title: 'Cloud.ru Foundation Models', icon: '../providers/cloudru.svg', hint: 'Cloud.ru OpenAI-compatible runtime', advanced: true,
+        id: 'cloudru', kind: 'cloudru', title: 'Cloud.ru Foundation Models', icon: '../providers/cloudru.svg', hint: 'Cloud.ru OpenAI-compatible runtime',
         fields: [
             { id: 's-cloudru-key', rowField: 'api_key', settingKey: 'CLOUDRU_FOUNDATION_MODELS_API_KEY', secret: true, label: 'API key', placeholder: 'Cloud.ru Foundation Models API key' },
             { id: 's-cloudru-base-url', rowField: 'base_url', settingKey: 'CLOUDRU_FOUNDATION_MODELS_BASE_URL', label: 'Base URL', placeholder: 'https://foundation-models.api.cloud.ru/v1' },
         ],
     },
     {
-        id: 'minimax', kind: 'minimax', title: 'MiniMax', icon: '', hint: 'Direct regional OpenAI-compatible runtime', advanced: true,
+        id: 'minimax', kind: 'minimax', title: 'MiniMax', icon: '', hint: 'Direct regional OpenAI-compatible runtime',
         fields: [
             { id: 's-minimax-key', rowField: 'api_key', settingKey: 'MINIMAX_API_KEY', secret: true, label: 'API key', placeholder: 'MiniMax API key' },
             { id: 's-minimax-region', rowField: 'region', settingKey: 'MINIMAX_REGION', label: 'Region', placeholder: 'global_en or cn_zh' },
@@ -101,12 +75,12 @@ export const PROVIDER_CARDS = [
         note: 'Pick MiniMax as the source in Models or Agents, then choose MiniMax-M3 or MiniMax-M3.1-Flash. Leave Region empty for <code>global_en</code>; use <code>cn_zh</code> for the China endpoint.',
     },
     {
-        id: 'deepseek', kind: 'deepseek', title: 'DeepSeek', icon: '', hint: 'Direct OpenAI-compatible runtime (v4 family)', advanced: true,
+        id: 'deepseek', kind: 'deepseek', title: 'DeepSeek', icon: '', hint: 'Direct OpenAI-compatible runtime (v4 family)',
         fields: [{ id: 's-deepseek-key', rowField: 'api_key', settingKey: 'DEEPSEEK_API_KEY', secret: true, label: 'API key', placeholder: 'sk-...' }],
         note: 'Pick DeepSeek as the source in Models or Agents, then choose deepseek-v4-pro or deepseek-flash.',
     },
     {
-        id: 'zai', kind: 'zai', title: 'Z.ai (GLM)', icon: '', hint: 'Direct OpenAI-compatible runtime', advanced: true,
+        id: 'zai', kind: 'zai', title: 'Z.ai (GLM)', icon: '', hint: 'Direct OpenAI-compatible runtime',
         fields: [
             { id: 's-zai-key', rowField: 'api_key', settingKey: 'ZAI_API_KEY', secret: true, label: 'API key', placeholder: 'sk-...' },
             { id: 's-zai-plan', rowField: 'plan', settingKey: 'ZAI_PLAN', label: 'Plan', placeholder: 'payg or coding' },
@@ -114,12 +88,12 @@ export const PROVIDER_CARDS = [
         note: 'Pick Z.ai as the source in Models or Agents, then choose glm-5.3 or glm-5.3-flash. Coding Plan subscribers: set Plan to <code>coding</code>; the default <code>payg</code> is pay-as-you-go, and a Coding Plan key tested there reports No credits.',
     },
     {
-        id: 'aimlapi', kind: 'aimlapi', title: 'AI/ML API', icon: '', hint: 'Direct OpenAI-compatible runtime, many vendors on one key', advanced: true,
+        id: 'aimlapi', kind: 'aimlapi', title: 'AI/ML API', icon: '', hint: 'Direct OpenAI-compatible runtime, many vendors on one key',
         fields: [{ id: 's-aimlapi-key', rowField: 'api_key', settingKey: 'AIMLAPI_API_KEY', secret: true, label: 'API key', placeholder: '...' }],
         note: 'Pick AI/ML API as the source in Models or Agents, then choose a model id from its catalog, for example anthropic/claude-sonnet-5.5 or google/gemini-3.8-flash. Requests use AI/ML API\'s automatic routing, not its zero-retention route; when a reply names the upstream that served it, Ouroboros records it with that call\'s usage. Keys: <a href="https://aimlapi.com/app/keys" target="_blank" rel="noopener">aimlapi.com/app/keys</a>.',
     },
     {
-        id: 'gigachat', kind: 'gigachat', title: 'GigaChat', icon: '../providers/gigachat.svg', hint: 'Sber GigaChat via the gigachat library', advanced: true,
+        id: 'gigachat', kind: 'gigachat', title: 'GigaChat', icon: '../providers/gigachat.svg', hint: 'Sber GigaChat via the gigachat library',
         fields: [
             { id: 's-gigachat-credentials', rowField: 'credentials', settingKey: 'GIGACHAT_CREDENTIALS', secret: true, label: 'Authorization key', placeholder: 'Base64 client_id:secret (OAuth)' },
             { id: 's-gigachat-scope', rowField: 'scope', settingKey: 'GIGACHAT_SCOPE', label: 'Scope', placeholder: 'GIGACHAT_API_PERS' },
@@ -141,14 +115,13 @@ export const PROVIDER_CARDS = [
 export const PROVIDER_SECRET_KEYS = PROVIDER_CARDS.flatMap((card) => card.fields.filter((field) => field.secret)
     .map((field) => field.settingKey));
 
-const TEST_TITLE = 'Runs a short, bounded test. Provider charges may apply.';
-// A profiled key the launch holds cannot be cleared: this drops a replacement typed over it (settings_connections.js shows it then).
-const KEEP_SAVED_KEY_HTML = '<button type="button" class="btn btn-default" data-connection-keep-saved hidden title="Drop what you typed and keep the key this launch provides">Keep saved key</button>';
+// The visible label stays short inside its card; the field's accessible name says whose key it is, by the owner's own label.
+const accessibleName = (card, keyName, field) => escapeHtml(keyName
+    ? fmt('{provider} {name} {field}', { provider: card.title, name: keyName, field: { own: field.label } }) : `${card.title} ${field.label}`);
 
 function connectionFieldHtml(card, field, { stem, value, builtin, keyName }) {
     const id = builtin ? field.id : `${stem}-${field.rowField.replace(/_/g, '-')}`;
-    // The visible label stays short inside its card; the field's accessible name says whose key it is.
-    const accessible = escapeHtml([card.title, keyName, field.label].filter(Boolean).join(' '));
+    const accessible = accessibleName(card, keyName, field);
     if (field.options) {
         const shown = optionShown(field, value);
         return `<div class="form-field ui-field" data-connection-ollama hidden><label for="${id}">${field.label}</label>`
@@ -168,8 +141,7 @@ function connectionFieldHtml(card, field, { stem, value, builtin, keyName }) {
             <div class="secret-input-row">
                 <input ${attrs} class="secret-input ui-control" type="password">
                 <button type="button" class="btn btn-default secret-toggle" data-target="${id}">Show</button>
-                <button type="button" class="btn btn-default secret-clear" data-target="${id}">Clear</button>${
-                    card.profile && !builtin ? KEEP_SAVED_KEY_HTML : ''}
+                <button type="button" class="btn btn-default secret-clear" data-target="${id}">Clear</button>
             </div>
         </div>`;
 }
@@ -213,7 +185,7 @@ export const choiceStart = (field, older = '') => (text(older).trim() ? field.ab
 
 // The line under the strip: what the chosen option means, or that the stored word is none of the options.
 const choiceNote = (field, shown, word) => (shown ? field.choices.find((choice) => choice.value === shown).note
-    : `Saved value “${text(word).trim()}” is none of these. Choose one.`);
+    : fmt('Saved value “{value}” is none of these. Choose one.', { value: text(word).trim() }));
 const choiceField = (holder) => PROVIDER_CARDS.find((card) => card.kind === holder.dataset.connectionChoice)
     .fields.find((field) => field.choices && field.rowField === holder.dataset.choiceField);
 
@@ -229,7 +201,7 @@ export function connectionChoiceHtml(card, field, { id, value = '', stored = val
         <div class="form-field ui-field" data-connection-choice="${card.kind}" data-choice-field="${field.rowField}">
             <label>${field.label}</label>
             <input type="hidden" id="${id}" data-connection-field="${field.rowField}" value="${escapeHtml(word)}" data-applied-value="${escapeHtml(stored)}"${start ? ' data-fresh="1"' : ''}${seeded ? ' data-seeded="1"' : ''}>
-            <div class="ui-segment-group" role="group" aria-label="${escapeHtml([card.title, keyName, field.label].filter(Boolean).join(' '))}" aria-describedby="${id}-note">${options}</div>
+            <div class="ui-segment-group" role="group" aria-label="${accessibleName(card, keyName, field)}" aria-describedby="${id}-note">${options}</div>
             <div class="ui-field-help" id="${id}-note" data-connection-choice-note${shown ? '' : ' data-tone="error"'}>${escapeHtml(choiceNote(field, shown, word))}</div>
         </div>`;
 }
@@ -345,15 +317,16 @@ export function createFlatKeyChoices({ state, initial = {}, providerFields = [],
     };
 }
 
-/** A key's form, the same in setup's card and on the key's own page in Settings: its name (an added key) and the
- *  fields of its kind. Without `row.uid` it is the card's built-in key ("Default"). `choices` adds the kind's choice
- *  fields (the key's own page). */
+/** A key's form, the same in setup's card and on the key's own page in Settings: a Kimi key's Plan (`card.plan`,
+ *  kimiFormCard; held once saved), its name (an added key) and the fields of its kind. Without `row.uid` it is the
+ *  card's built-in key ("Default"). `choices` adds the kind's choice fields (the key's own page). */
 export function connectionFieldsHtml(card, row = {}, { choices = false } = {}) {
     const builtin = !row.uid;
     const stem = builtin ? `s-${card.id}-default` : `conn-${row.uid}`;
     const keyName = builtin ? '' : String(row.label || row.name || '');
     const values = row.values || {};
     return [
+        card.plan && !builtin ? kimiPlanHtml(card.plan, { id: `${stem}-plan`, held: !row.draft }) : '',
         builtin ? '' : `<div class="form-field ui-field"><label for="${stem}-label">Name</label><input id="${stem}-label" class="ui-control" type="text" data-connection-label value="${escapeHtml(text(row.label))}" placeholder="e.g. Claude credits" aria-label="${escapeHtml(`${card.title} key name`)}" autocomplete="off" spellcheck="false"></div>`,
         ...card.fields.map((field) => (!field.choices ? connectionFieldHtml(card, field, { stem, value: text(values[field.rowField]), builtin, keyName })
             : !choices ? '' : connectionChoiceHtml(card, field, { id: builtin ? field.id : `${stem}-${field.rowField.replace(/_/g, '-')}`,
@@ -361,53 +334,7 @@ export function connectionFieldsHtml(card, row = {}, { choices = false } = {}) {
     ].join('');
 }
 
-/** A key's consent box, the one control of its intent on a key's page and in setup's rows. It is drawn hidden:
+/** A key's consent box, the one control of its intent on a key's page. It is drawn hidden:
  *  `paintServerCheck` (connection_server_check.js) offers it where a consent can matter. */
 export const connectionConsentHtml = (card) => (card.consent
     ? `<label class="accounts-key-consent" hidden><input class="ui-checkbox" type="checkbox" data-connection-consent> <span>${card.consent.label}</span></label>` : '');
-
-/**
- * One API key row (docs/DESIGN.md §6 account-row anatomy): name and status, the meta line, Test /
- * Disable / Remove docked right, then the key's own fields and its quiet result lines. Without `row.uid` it
- * is the card's built-in key ("Default"); an added key's row carries its stored row values, and a profiled card's
- * (`card.profile`, kimiCodeFormCard) its profile and the profile's `card.note`. A card with `unsavedTestHint`
- * says it in place of Test while the row is not saved (`row.draft` or `row.unsaved`). The status, meta
- * and action labels are painted by settings_connections.js from the loaded document.
- */
-export function connectionRowHtml(card, row = {}) {
-    const builtin = !row.uid;
-    const keyName = builtin ? '' : String(row.label || row.name || '');
-    // An added key carries its kind's choices (OpenAI's API) as on its own page; the built-in key's stand on its page.
-    const fields = connectionFieldsHtml(card, row, { choices: !builtin });
-    const identity = builtin ? ' data-builtin="1"'
-        : ` data-uid="${escapeHtml(row.uid)}" data-name="${escapeHtml(text(row.name))}"${row.draft ? ' data-draft="1"' : ''}${row.unsaved ? ' data-unsaved="1"' : ''}${card.profile ? ` data-profile="${escapeHtml(card.profile)}"` : ''}`;
-    return `
-        <div class="harness-account-row connection-row" data-connection-row data-kind="${card.kind}"${identity} data-enabled="${row.enabled === false ? '0' : '1'}">
-            <div class="harness-account-main">
-                <strong data-connection-title${builtin ? '' : ' data-i18n-skip'}>${builtin ? 'Default' : escapeHtml(keyName || `New ${card.title} key`)}</strong>
-                <span class="ui-status" data-tone="neutral" data-connection-status hidden></span>
-                <span class="ui-chip skills-chip" data-tone="neutral" data-connection-fixed hidden>Set by your organization</span>
-            </div>
-            <div class="harness-account-meta muted" data-connection-meta hidden></div>
-            <div class="harness-account-actions">
-                <button type="button" class="btn btn-default" data-connection-test${builtin ? ` data-provider-test="${card.kind}"` : ''} title="${TEST_TITLE}">Test</button>
-                <button type="button" class="btn btn-default" data-connection-toggle>${row.enabled === false ? 'Enable' : 'Disable'}</button>
-                <button type="button" class="btn btn-danger" data-connection-remove>Remove</button>
-            </div>
-            <div class="connection-fields">
-                <div class="form-row">${fields}</div>
-                ${connectionConsentHtml(card)}
-                <div class="settings-inline-status" data-connection-test-status${builtin ? ` data-provider-test-status="${card.kind}"` : ''} role="status" aria-live="polite" aria-atomic="true"></div>
-                ${card.unsavedTestHint ? `<div class="connection-note" data-connection-test-hint hidden>${card.unsavedTestHint}</div>` : ''}
-                <div class="connection-note" data-connection-cache hidden></div>
-                <div class="connection-note" data-connection-launch hidden></div>
-                <div class="connection-note" data-connection-fixed-fields hidden></div>
-                ${card.profile && card.note ? `<div class="connection-note" data-connection-profile-note>${card.note}</div>` : ''}
-            </div>
-        </div>`;
-}
-
-export function providerSettingsCard(card) {
-    return providerCard(card, `<div class="connection-rows" data-connection-rows="${card.kind}">${connectionRowHtml(card)}</div>`
-        + `${card.note ? `<div class="settings-inline-note">${card.note}</div>` : ''}`);
-}

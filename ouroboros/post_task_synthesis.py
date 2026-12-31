@@ -153,20 +153,24 @@ def build_trace_summary(llm_trace: dict) -> str:
 
     n = len(tool_calls)
     # Honest breakdown so a task that finished with a deliverable is not mislabeled
-    # "43 errors": separate GENUINE unresolved errors from POLICY denials, cosmetic
-    # non-zero exits, recovered errors, and ignored read-only blocks.
-    from ouroboros.outcomes import _classify_tool_errors
+    # "43 errors": separate GENUINE unresolved errors (what the card would warn of) from failed
+    # reads and calls the task went past, POLICY denials, cosmetic non-zero exits, recovered
+    # errors, and ignored read-only blocks.
+    from ouroboros.outcomes import _classify_tool_errors, warns_without_review
 
     _buckets = _classify_tool_errors(llm_trace)
-    _unresolved = len(_buckets.get("unresolved") or [])
+    _left = _buckets.get("unresolved") or []
     _policy = len(_buckets.get("policy_denials") or [])
     _cosmetic = len(_buckets.get("cosmetic") or [])
     _recovered = len(_buckets.get("recovered") or [])
     _ignored = [error.get("status") for error in _buckets.get("ignored") or []]
-    _held = sum(1 for error in _buckets.get("unresolved") or [] if error.get("status") in SAFETY_HELD_STATUSES)
-    _breakdown_bits = [f"{_unresolved - _held} errors"]
+    _held = sum(1 for error in _left if error.get("status") in SAFETY_HELD_STATUSES)
+    _errors = sum(warns_without_review([error]) for error in _left)
+    _breakdown_bits = [f"{_errors} errors"]
     if _held:
         _breakdown_bits.append(f"{_held} held by Safety")
+    if _passed := len(_left) - _held - _errors:
+        _breakdown_bits.append(f"{_passed} other failures")
     if _policy:
         _breakdown_bits.append(f"{_policy} policy-denied")
     if _recovered:
@@ -268,12 +272,15 @@ def _pre_synthesis_usage_snapshot(
     })
     try:
         from ouroboros.usage_accounting import usage_breakdown
-        from ouroboros.cost_projection import COST_SCOPE_ROOT_TREE, build_cost_presentation
+        from ouroboros.cost_projection import COST_SCOPE_ROOT_TREE, build_cost_presentation, honest_accounted_amount
 
         logical_root_id = str(task.get("root_task_id") or task_id)
         subtree = usage_breakdown(budget_root, root_task_id=logical_root_id, custody_root=env.drive_root, include_custody=True)
+        subtree_amount = honest_accounted_amount(subtree)
         snapshot.update({
-            "accounted_upper_bound_usd_with_children": round(float(subtree["accounted_usd"]), 6),
+            "accounted_upper_bound_usd_with_children": (
+                round(subtree_amount, 6) if subtree_amount is not None else None
+            ),
             "cost_presentation": build_cost_presentation(subtree, scope=COST_SCOPE_ROOT_TREE),
             "cost_custody": subtree.get("cost_custody"),
             "reserved_usd": round(float(subtree["reserved_usd"]), 6),
@@ -445,12 +452,16 @@ def _run_memory_fallback_draft(env: Any, task: Dict[str, Any], llm: Any, drive_l
     """Run the fallback memory draft (``memory_fallback``) inside the root post-task worker.
 
     At most one Light call drafts an acting record (consciousness off) or an unsealed
-    failed-work candidate (on), billed as consolidation; a refusal with a receipt and a
+    failed-work candidate (on), billed as consolidation, and none beside a work of my own that has just
+    been given its line (``memory_occasion``); a refusal with a receipt and a
     returned failure read ``degraded``, a budget or unknown-provider kind interrupts.
     """
     try:
-        from ouroboros import memory_fallback
+        from ouroboros import memory_fallback, memory_occasion
         from ouroboros.usage_accounting import UsageScope, current_usage_scope, usage_scope
+
+        if memory_occasion.after_work(task, llm_trace, drive_logs):
+            return ""  # a look of my own is due: Light drafts nothing beside it
 
         base_scope = current_usage_scope()
         scope = (replace(base_scope, category="consolidation", source="memory_fallback") if base_scope is not None

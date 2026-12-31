@@ -20,7 +20,7 @@ IDENTITY = {"sends_as": {"id": "human@example.test", "label": "Human mailbox", "
 @pytest.fixture
 def ingress(focus, monkeypatch, lone_host_world):  # its Host serves alone over the focus root
     root, _, _, event = focus
-    async def authenticated(*_args, allow_watch_sign_in=False):
+    async def authenticated(*_args, allow_watch_sign_in=False, intake=False):
         return "bridge", {}
     monkeypatch.setattr(host_service, "_authenticated", authenticated)
     calls = []
@@ -102,7 +102,8 @@ def test_evolves_cannot_activate_but_owner_main_can(focus):
     ctx.task_metadata["consciousness_autonomy"] = "full"
     assert json.loads(_configure_presence(ctx, "set_state", place.place_id, state="silent"))["ok"]
     assert _configure_presence(ctx, "set_state", place.place_id, state="active") == (
-        "Only your human switches a place to Active, on its sheet or by a word in Main; propose it there.")
+        "Only your human switches a place to Active: on its sheet, by a word in Main, or by owner_words naming their message "
+        "or press that asks for it. Propose it there.")
     assert places.get_place(root, place.place_id).state == "silent"
     ctx.task_metadata = {"origin_message_ref": {"client_message_id": "owner1", "chat_id": 1}}
     assert json.loads(_configure_presence(ctx, "set_state", place.place_id, state="active"))["place"]["state"] == "active"

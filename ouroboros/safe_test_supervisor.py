@@ -21,8 +21,9 @@ from ouroboros.test_environment import (
     TestDiskSpaceError, _linked, isolated_environment, kept_facts, release_except_retained, require_test_disk_space,
     retain_tree, retained_folders,
 )
+from ouroboros import test_scratch_custody
 from ouroboros.test_evidence import (
-    EVIDENCE_DEFAULT_ENV, EVIDENCE_ENV, EVIDENCE_POINTER, FileOutput, describe_gaps, evidence_directory,
+    EVIDENCE_DEFAULT_ENV, EVIDENCE_ENV, EVIDENCE_POINTER, FileOutput, _record_or_none, describe_gaps, evidence_directory,
     retain_uncaptured_source, source_evidence, write_record, remove_scratch_tree, report_diagnostic,
 )
 
@@ -30,6 +31,22 @@ _GRACE_SEC = 10  # an INT root's export window; SIGTERM to forced reap (GNU time
 _TIMEOUT_STATUS = 124  # GNU timeout's status for an expired deadline
 _LISTED_MARKERS = 5  # release diagnostics name a few markers, never grant deletion
 _ROOT_UNCONFIRMED = "scratch root is a link or unreadable: nothing released, marked or unlinked through it"
+
+
+def launcher_lives(run) -> bool | None:
+    """Whether the test run whose folder is ``run`` still goes, by its own records: ``False`` once its ``result.json``
+    is written (after its streams are closed) or its launcher is provably gone, ``True`` while that launcher may
+    live (its record cannot be read included), ``None`` where no launcher's record says (a run of another owner,
+    any other folder)."""
+    from ouroboros.platform_layer import pid_provably_gone
+
+    if (Path(run) / "result.json").is_file():
+        return False
+    try:
+        pid = (_record_or_none(Path(run) / "owner.json") or {}).get("supervisor_pid")
+    except ValueError:
+        return True
+    return not pid_provably_gone(pid) if type(pid) is int else None
 
 
 def release_scratch(root: Path) -> dict:
@@ -51,6 +68,7 @@ def release_scratch(root: Path) -> dict:
     # The launcher's empty defaults carry no unique content. Remove empty
     # directories bottom-up only; an arbitrary HOME/file is not test scratch.
     defaults = isolated_environment(root, Path(__file__).resolve().parents[1], source={}, create=False)
+    test_scratch_custody.settle(root)  # nothing of this run is left to find; an entry would hold the folder
     skeleton = {Path(value) for value in defaults.values()
                 if os.path.isabs(value) and Path(value).is_relative_to(root)}
     for path in sorted(skeleton | {root}, key=lambda path: len(path.parts), reverse=True):
@@ -175,6 +193,7 @@ def main(root, repo, command, evidence_parent=None, keep=False, timeout=None, ow
         if signum is not None:
             previous[signum] = signal.signal(signum, request_stop)
     try:
+        test_scratch_custody.answer_for(root)
         if keep:  # before the command: a test's folder goes at its end unless its root is held
             retain_tree(root, "debug retention")
         evidence, fallback = _evidence_directory(repo, root, evidence_parent, owner_data_root)
@@ -198,9 +217,10 @@ def main(root, repo, command, evidence_parent=None, keep=False, timeout=None, ow
         retain_diagnostic_outputs(root, env, cwd=repo)
         # All ordinary UI producers already honour this explicit destination.
         env.setdefault("OUROBOROS_UI_EVIDENCE_DIR", str(evidence / "ui"))
-        source_gap = _record_source(repo, evidence / "source")
+        # Before the run writes anything: a job that compresses ended records asks it (``launcher_lives``).
         write_record(evidence / "owner.json", {"supervisor_pid": os.getpid(), "scratch": str(root),
                      "command": command, "state": "starting (not a terminal outcome)"})
+        source_gap = _record_source(repo, evidence / "source")
         print(f"SAFE_TEST_EVIDENCE {evidence}", file=sys.stderr, flush=True)
         output = FileOutput(root, "command")
         display = _LiveDisplay(output.root)
@@ -295,8 +315,10 @@ def main(root, repo, command, evidence_parent=None, keep=False, timeout=None, ow
                 why = evidence_error = f"evidence/cleanup incomplete: {exc}"
         if not rooted:
             why = f"{why}; {_ROOT_UNCONFIRMED}" if why else _ROOT_UNCONFIRMED
-        elif why:
-            retain_tree(root, why)  # a marker beneath the root already holds its own folder, and only that
+        else:
+            if why:
+                retain_tree(root, why)  # a marker beneath the root already holds its own folder, and only that
+            test_scratch_custody.settle(root)
         kept = cleanup.pop("kept", None)
         if kept is None:  # the root's own hold: nothing was walked, and only its reason matters
             kept = [{"path": str(root), "reasons": [why.split("\n")[0]]}]

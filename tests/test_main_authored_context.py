@@ -18,7 +18,7 @@ from tests._main_loop import call
 from tests._main_loop import main_loop as main_loop
 
 
-@pytest.mark.parametrize("carrier", ["messages", "anthropic_system", "local_string", "split_before_task",
+@pytest.mark.parametrize("carrier", ["messages", "anthropic_system", "local_string", "split_before_task", "split_in_system",
                                      "local_compatible", "local_ollama_native", "local_after_answer"])
 @pytest.mark.parametrize("carried_in_accepted_input", [True, False])
 def test_late_helper_delivery_uses_the_first_accepted_owner_words(
@@ -80,8 +80,8 @@ def test_late_helper_delivery_uses_the_first_accepted_owner_words(
         if carrier == "local_string":  # a string-system lane folds the declared blocks into one string
             target, built = lane._build_local_candidate(source, None, 512, "auto")
             return {**candidate, "messages": built["messages"]}, target.get("wire_layout")
-        if carrier == "split_before_task":  # the Codex/OpenAI projection: leading items, then one notice row
-            sent, moved = split_leading_system_prefix(source, placement="before_task")
+        if carrier.startswith("split_"):  # leading items, then one notice row: Codex's and OpenAI's, or Claude Code's
+            sent, moved = split_leading_system_prefix(source, placement=carrier.removeprefix("split_"))
             assert moved, "the fixture's composed system message declares no splittable stable prefix"
             return {**candidate, "messages": sent}, {"system_prefix_split": True, "moved_blocks": moved}
         if carrier in ("local_compatible", "local_after_answer"):
@@ -174,13 +174,14 @@ def test_a_childs_owner_words_are_attested_in_a_paged_local_send(main_loop, tmp_
     """A helper's local send in pages (``local_request_pages``: C's closed pages as user messages of their own, the
     turn's rest last) attests the held owner words its C carries, as the one notice does, whether its rows are
     strings, sealed text blocks or a folded system string; a page changed after projection, or the fact of the other
-    form, attests nothing (Opus pc2-r2's probe)."""
+    form, attests nothing (Opus pc2-r2's probe). So does the copy Gemini gets on OpenRouter
+    (``close_declared_system_prefix``), only behind the host's exact closing turn."""
     import dataclasses
     import hashlib
 
     from ouroboros import context, dialogue_store, owner_relay
     from ouroboros.context_input_selection import helper_owner_rows_in_system
-    from ouroboros.llm_messages import STABLE_HEAD_KEY, project_local_system_prefix
+    from ouroboros.llm_messages import STABLE_HEAD_KEY, close_declared_system_prefix, project_local_system_prefix
     from ouroboros.task_results import write_task_result
 
     f = main_loop
@@ -223,6 +224,14 @@ def test_a_childs_owner_words_are_attested_in_a_paged_local_send(main_loop, tmp_
     tampered[2]["content"] += " "
     assert digest not in helper_owner_rows_in_system(f.ctx, tampered, None, fact)
     assert digest not in helper_owner_rows_in_system(f.ctx, paged, None, one_fact)
+    closed, _moved, closed_fact = close_declared_system_prefix([composed, opened])
+    marked = [row if row["role"] != "user" else {**row, "content": [{"type": "text", "text": row["content"]}]} for row in closed]
+    assert digest in helper_owner_rows_in_system(f.ctx, closed, None, closed_fact)
+    assert digest in helper_owner_rows_in_system(f.ctx, marked, None, closed_fact)
+    for place in (1, 2, 3):  # the host's line, its dot, the notice after them
+        altered = deepcopy(closed)
+        altered[place]["content"] += " "
+        assert digest not in helper_owner_rows_in_system(f.ctx, altered, None, closed_fact), place
 
 
 @pytest.mark.parametrize("lane", ["anthropic", "openrouter-anthropic"])
@@ -267,11 +276,12 @@ def test_a_helpers_owner_words_are_attested_in_a_send_laid_out_for_its_cache(mai
     assert digest not in helper_owner_rows_in_system(f.ctx, sent["messages"], sent.get("system"))
 
 
-def test_a_helpers_owner_words_are_attested_in_both_forms_of_the_item_end_split(main_loop, tmp_path):
+def test_a_helpers_owner_words_are_attested_in_every_form_of_the_item_end_split(main_loop, tmp_path):
     """A helper with a story is sent resident memory as two leading items by an item-end cache (its shared head,
     then the story: ``llm_messages._item_blocks``) and as one by a route whose marks are breakpoints
-    (``keep_marked``). The words in C's notice are attested in either form of that projection; a send whose leading
-    items hold another text, or that cut the block elsewhere, attests nothing and keeps the ordinary delivery."""
+    (``keep_marked``), and C's notice before the task or, on Claude Code, as the last leading item. The words in it are
+    attested in each form of that projection; a send whose leading items hold another text, that cut the block
+    elsewhere, or whose notice has another role, place or byte attests nothing and keeps the ordinary delivery."""
     import dataclasses
 
     from ouroboros import context, dialogue_store, owner_relay
@@ -303,15 +313,19 @@ def test_a_helpers_owner_words_are_attested_in_both_forms_of_the_item_end_split(
     cut, whole = (split_leading_system_prefix(source, keep_marked=marked)[0] for marked in (False, True))
     stable = len(content) - 1
     assert [sum(item["role"] == "system" for item in sent) for sent in (cut, whole)] == [stable + 1, stable]
-    assert digest in helper_owner_rows_in_system(f.ctx, cut) and digest in helper_owner_rows_in_system(f.ctx, whole)
+    inside = split_leading_system_prefix(source, placement="in_system")[0]
+    assert [item["role"] for item in inside] == ["system"] * (stable + 2) + ["user"]
+    assert all(digest in helper_owner_rows_in_system(f.ctx, sent) for sent in (cut, whole, inside))
     elsewhere = deepcopy(cut)  # the same text, the block cut one character later: no form of the projection
     moved = elsewhere[stable]["content"][0]["text"][0]
     elsewhere[stable - 1]["content"][0]["text"] += moved
     elsewhere[stable]["content"][0]["text"] = elsewhere[stable]["content"][0]["text"][1:]
-    other = deepcopy(whole)
+    other, role, place, byte = (deepcopy(sent) for sent in (whole, inside, inside, inside))
     other[0]["content"][0]["text"] += " "
-    assert digest not in helper_owner_rows_in_system(f.ctx, elsewhere)
-    assert digest not in helper_owner_rows_in_system(f.ctx, other)
+    role[-2]["role"], byte[-2]["content"] = "user", byte[-2]["content"] + " "
+    place[-2:] = place[:-3:-1]
+    for sent in (elsewhere, other, role, place, byte):
+        assert digest not in helper_owner_rows_in_system(f.ctx, sent)
 
 
 @pytest.mark.parametrize("standing", ["context", "tree"])
@@ -591,7 +605,9 @@ def test_explicit_recent_count_compacts_older_units_with_authored_note(main_loop
     assert [m["tool_call_id"] for m in checkpoint["messages"] if m.get("role") == "tool"] == [f"read-{i}" for i in range(4)]
 
 
-def test_inspected_ids_override_count_and_new_owner_tail_survives(main_loop):
+def test_a_fold_of_an_inspected_view_applies_and_keeps_the_words_that_came_meanwhile(main_loop):
+    """My human writes while the call that asks for the fold is out: the fold of the view it inspected applies all the
+    same, and their words stay after it whole."""
     f = main_loop
     pinned = {}
 
@@ -600,7 +616,7 @@ def test_inspected_ids_override_count_and_new_owner_tail_survives(main_loop):
         pinned.update(json.loads(inspected["content"]))
         f.incoming.put({"text": "Keep the new exact owner correction.", "msg_id": "correction"})
         return call("compact_context", {"working_note": "Retained finding.", "keep_unit_ids": [],
-                    "keep_last_n": 20, "expected_view_revision": pinned["view_revision"]}, "compact")
+                    "expected_view_revision": pinned["view_revision"]}, "compact")
 
     f.run([call("read_file", {"path": "evidence.txt"}, "read"),
            call("compact_context", {"inspect": True}, "inspect"), choose, {"content": "done"}])
@@ -917,7 +933,8 @@ def test_a_note_saved_as_my_turn_returns_as_input_after_its_queued_fold_settles(
     label) and a fold it queued on that very view, naming the first. The next request applies that fold on the view
     it was chosen on (the role change would move the note's positional id), then carries the second note as the host's
     input with its text and metadata unchanged (``context_renewal.notes_as_input``); a later fold can name it."""
-    from ouroboros.tools.compact_context import _compact_context, record_context_view, view_notes
+    from ouroboros.context_compaction import context_units
+    from ouroboros.tools.compact_context import _compact_context, record_context_view
     from tests._working_notes import _note, _undated
 
     f = main_loop
@@ -926,7 +943,7 @@ def test_a_note_saved_as_my_turn_returns_as_input_after_its_queued_fold_settles(
     assert older["role"] == newer["role"] == "assistant"
     f.messages = [*f.messages, older, newer]
     record_context_view(f.ctx, f.messages, [])  # the saved work's last observed view
-    named = next(note["id"] for note in view_notes(f.messages) if note["first_line"] == "First legacy finding.")
+    named = next(unit.unit_id for unit in context_units(f.messages, scope="dialogue") if f.messages[unit.start] is older)
     assert "Working view requested" in _compact_context(f.ctx, working_note="The first finding stands.",
                                                         replace_note_ids=[named])
     receipts = []
@@ -950,6 +967,26 @@ def test_a_note_saved_as_my_turn_returns_as_input_after_its_queued_fold_settles(
     assert f.ctx._context_view_receipt["status"] == "applied"
     assert not any(row.get("content") and block(row) == newer["content"][0] for row in f.inputs[-1]["messages"]
                    if isinstance(row.get("content"), list) and isinstance(row["content"][0], dict))
+
+
+def test_a_turn_saved_with_its_picture_before_its_answer_folds_whole(main_loop):
+    """A work saved before a batch's answers came first resumes with the picture between the call and its answer. The
+    next request puts the answer first, as the send did already (``context_renewal.notes_as_input``), so one fold takes
+    the turn and its picture. Without it the picture folded alone, and the note in its place kept the call and its answer
+    apart for the rest of the work."""
+    f, caption = main_loop, "[image: shot.png; original: /kept/shot.png]"
+    picture = {"role": "user", "content": [{"type": "text", "text": caption}, {
+        "type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}, "_caption": caption,
+        "_source_path": "/kept/shot.png"}]}
+    saved = [call("view_image", {"path": "shot.png"}, "look"), picture,
+             {"role": "tool", "tool_call_id": "look", "content": "Attached."}]
+    f.messages = [*f.messages, *deepcopy(saved)]
+    f.run([call("compact_context", {"inspect": True}, "inspect"), call("compact_context", {
+        "working_note": "The shot shows a login form.", "keep_last_n": 0}, "fold"), {"content": "done"}])
+    shown = [[row.get("tool_call_id") or (row.get("tool_calls") or [{}])[0].get("id") or (
+        "picture" if caption in json.dumps(row.get("content")) else None) for row in kwargs["messages"]] for kwargs in f.inputs]
+    assert [place for place in shown[0] if place] == ["look", "look", "picture"]
+    assert f.ctx._context_view_receipt["status"] == "applied" and not {"look", "picture"} & set(shown[-1])
 
 
 def _plain(rows):

@@ -12,7 +12,6 @@ import json
 import os
 import pathlib
 import stat
-import subprocess
 import sys
 import time
 from types import SimpleNamespace
@@ -46,16 +45,15 @@ def data(tmp_path, monkeypatch):
 
 @pytest.fixture
 def fake_darwin(monkeypatch):
-    """The macOS path on any platform, with a ditto that must not run unless a test allows it."""
+    """The macOS path on any platform, with a writer that must not run unless a test allows it."""
     calls = []
 
-    def ditto(command, **_kwargs):
-        calls.append(command)
+    def write(path, temporary, before):
+        calls.append(temporary)
         raise AssertionError("the floor should have kept this file before any rewrite")
 
     monkeypatch.setattr(artifact_storage, "sys", SimpleNamespace(platform="darwin"))
-    monkeypatch.setattr(artifact_storage, "subprocess", SimpleNamespace(
-        run=ditto, DEVNULL=subprocess.DEVNULL, SubprocessError=subprocess.SubprocessError))
+    monkeypatch.setattr(artifact_storage, "_write_compressed", write)
     monkeypatch.setattr(artifact_storage, "_clone_lives", lambda path: False)
     return calls
 
@@ -140,7 +138,7 @@ def test_each_floor_guard_keeps_its_file_before_any_rewrite(tmp_path, fake_darwi
     monkeypatch.setattr(artifact_storage, "_clone_lives", lambda path: False)
     monkeypatch.setattr(artifact_storage.shutil, "disk_usage", lambda path: SimpleNamespace(free=1024))
     assert artifact_storage.compression_outcome(plain) == "low_space"
-    assert fake_darwin == [], "no guard reached ditto"
+    assert fake_darwin == [], "no guard reached the writer"
     assert {item.name for item in tmp_path.iterdir()} == {
         "small.log", "linked.log", "second-name.log", "noise.bin", "folder", "plain.log"}
 
@@ -162,40 +160,18 @@ def test_the_compression_sibling_carries_its_own_tag_inside_the_atomic_signature
 
     written = []
 
-    def ditto(command, **_kwargs):
-        written.append(pathlib.Path(command[-1]))
-        raise subprocess.SubprocessError("killed mid-copy")
+    def write(path, temporary, before):
+        written.append(temporary)
+        raise OSError("killed mid-copy")
 
     monkeypatch.setattr(artifact_storage, "sys", SimpleNamespace(platform="darwin"))
-    monkeypatch.setattr(artifact_storage, "subprocess", SimpleNamespace(
-        run=ditto, DEVNULL=subprocess.DEVNULL, SubprocessError=subprocess.SubprocessError))
+    monkeypatch.setattr(artifact_storage, "_write_compressed", write)
     monkeypatch.setattr(artifact_storage, "_clone_lives", lambda path: False)
     assert artifact_storage.compression_outcome(_write(tmp_path / "out.log")) == "failed"
     [sibling] = written
     assert sibling.parent == tmp_path and ".out.log.decmpfs.tmp." in sibling.name
     assert artifact_storage.is_compression_sibling(sibling.name) and temp_sweep.is_atomic_temp(sibling.name)
     assert not artifact_storage.is_compression_sibling(".out.log.tmp.4242.17.0a1b2c3d"), "another writer's"
-
-
-def test_the_jobs_ditto_runs_at_the_utility_disk_tier_and_a_patch_writers_does_not(tmp_path, monkeypatch):
-    """Only the job's rewrite is background work; a patch writer sharing the floor keeps its own priority."""
-    commands = []
-
-    def ditto(command, **_kwargs):
-        commands.append(list(command))
-        raise subprocess.SubprocessError("recorded only")
-
-    monkeypatch.setattr(artifact_storage, "sys", SimpleNamespace(platform="darwin"))
-    monkeypatch.setattr(artifact_storage, "subprocess", SimpleNamespace(
-        run=ditto, DEVNULL=subprocess.DEVNULL, SubprocessError=subprocess.SubprocessError))
-    monkeypatch.setattr(artifact_storage, "_clone_lives", lambda path: False)
-    path = _write(tmp_path / "out.log")
-    assert artifact_storage.compression_outcome(path, background=True) == "failed"
-    assert artifact_storage.compression_outcome(path) == "failed"
-    job_command, writer_command = commands
-    assert job_command[:5] == ["/usr/sbin/taskpolicy", "-d", "utility", "/usr/bin/ditto", "--hfsCompression"]
-    assert writer_command[:2] == ["/usr/bin/ditto", "--hfsCompression"]
-    assert job_command[3:-1] == writer_command[:-1] == ["/usr/bin/ditto", "--hfsCompression", str(path)]
 
 
 def test_a_dataless_file_is_kept_by_its_lstat_before_any_read(tmp_path, fake_darwin, monkeypatch):
@@ -248,16 +224,15 @@ def test_a_writer_during_the_ownership_question_keeps_its_bytes(data, tmp_path):
 @darwin
 def test_an_append_during_compression_keeps_the_writers_bytes(tmp_path, monkeypatch):
     path = _write(tmp_path / "growing.log")
-    real = subprocess.run
+    real = artifact_storage._write_compressed
 
-    def ditto_then_append(command, **kwargs):
-        result = real(command, **kwargs)
+    def write_then_append(*args):
+        result = real(*args)
         with open(path, "ab") as writer:
             writer.write(b"appended while the sibling was written\n")
         return result
 
-    monkeypatch.setattr(artifact_storage, "subprocess", SimpleNamespace(
-        run=ditto_then_append, DEVNULL=subprocess.DEVNULL, SubprocessError=subprocess.SubprocessError))
+    monkeypatch.setattr(artifact_storage, "_write_compressed", write_then_append)
     inode = os.lstat(path).st_ino
     assert artifact_storage.compression_outcome(path) == "changed"
     assert path.read_bytes().endswith(b"appended while the sibling was written\n") and os.lstat(path).st_ino == inode
@@ -284,7 +259,7 @@ def _evidence(data, task_id, *, status="completed", live_files=True):
              "generation": _write(base / "delegated_runs" / "run-1" / "evidence-abc" / "summary.json"),
              "test": _write(base / "source_handles" / "test-evidence" / "run-1" / "stdout.bin")}
     if live_files:
-        files.update(other=_write(base / "workspace.patch"),
+        files.update(other=_write(base / "report.html"),
                      lock=_write(base / "delegated_runs" / "run-1" / "disposition.lock"),
                      pending=_write(base / "delegated_runs" / "run-1" / ".evidence-x.pending" / "f.log"),
                      git=_write(base / "delegated_runs" / "run-1" / "evidence" / ".git" / "objects" / "pack"),
@@ -319,8 +294,7 @@ def recorded(monkeypatch):
     """Every path offered to the floor, answered ``compressed`` without touching it."""
     seen = _Offers()
 
-    def outcome(path, owned=None, background=False, serial=None):
-        assert background, "the job's own rewrites run at the utility disk tier"
+    def outcome(path, owned=None, serial=None):
         seen.append((pathlib.Path(path), owned))
         seen.serials[pathlib.Path(path)] = serial
         return "compressed"
@@ -372,6 +346,75 @@ def test_evidence_files_ask_their_own_task_serial_and_the_other_planes_still_run
     assert set(seat.values()) <= set(recorded.serials), "the seat plane is still offered its files"
 
 
+@pytest.mark.parametrize("place", ["task", "a folder in it", "seat"])
+def test_the_folder_of_a_test_run_that_still_goes_is_passed_by(data, recorded, monkeypatch, place):
+    """Somebody may start a run in the kept copy of an ended task or of a reviewer. It is no process of that task, and
+    on macOS what it writes after a replacement would go to a file that has no name any more."""
+    import subprocess
+    from ouroboros.task_results import write_task_result
+
+    files = _evidence(data, "done", live_files=False)
+    home, _ = _seat(data, "done", "op-1")
+    folder = {"task": files["test"].parents[1], "a folder in it": files["test"].parents[1] / "again",
+              "seat": home / ".test-evidence"}[place]
+    plane, key = ("seats", home.name) if place == "seat" else ("evidence", "done")
+    ended = subprocess.Popen([sys.executable, "-c", ""])
+    ended.wait()
+    alive, dead = (json.dumps({"supervisor_pid": pid}).encode() for pid in (os.getpid(), ended.pid))
+    streams = {}
+    for name, record in (("going", alive), ("going-unreadable", b"{"), ("killed", dead), ("other", b"{}")):
+        _write(folder / name / "owner.json", record)
+        streams[name] = _write(folder / name / "command-1" / "stdout.bin")
+    monkeypatch.setattr(job, "FILES_PER_RUN", 1)  # every pass is resumed often: the wait outlives that
+
+    def offered():
+        recorded.clear()
+        while _run(data)["state"] == "pending":
+            pass
+        return {path for path, _owned in recorded}
+
+    first = offered()
+    assert not first & {streams["going"], streams["going-unreadable"]}, "what they write would be lost"
+    assert {streams["killed"], streams["other"], files["evidence"]} <= first, "the rest is over"
+    assert maintenance_jobs.job(data, job.JOB)["waiting"][plane] == [key]
+    for name in ("going", "going-unreadable"):
+        _write(folder / name / "result.json", b"{}")  # written once its streams are closed
+    write_task_result(data, "another", "completed")  # the next pass
+    assert {streams["going"], streams["going-unreadable"]} <= offered()
+    assert maintenance_jobs.job(data, job.JOB)["waiting"][plane] == []
+
+
+def test_a_file_that_waits_for_room_is_asked_for_once_a_pass(data, recorded, monkeypatch):
+    """A nearly full disk has no room to rewrite the largest files, the ones worth most once it has. Asked again in
+    every run of a pass, a few of them would keep it from ever ending, and the logs from being looked at."""
+    from ouroboros.task_results import write_task_result
+
+    files, homes, answers = set(), [], artifact_storage.compression_outcome
+    for task_id in ("a", "b", "c"):
+        files |= set(_evidence(data, task_id, live_files=False).values())
+        home, kept = _seat(data, task_id, "op-1")
+        files |= set(kept.values())
+        homes.append(home.name)
+    monkeypatch.setattr(artifact_storage, "compression_outcome", lambda *_args, **_kw: "low_space")
+    monkeypatch.setattr(job, "BYTES_PER_RUN", len(files) * artifact_storage.FLOOR_BYTES)
+
+    def whole_pass():
+        for _ in range(2 * len(files)):
+            if _run(data)["state"] == "done":
+                return maintenance_jobs.job(data, job.JOB)["waiting"]
+        raise AssertionError("the pass asks for the same files again and again")
+
+    waiting = {"evidence": ["a", "b", "c"], "seats": sorted(homes)}
+    assert _run(data)["state"] == "done", "what one block decides costs one block"
+    assert maintenance_jobs.job(data, job.JOB)["waiting"] == waiting
+    monkeypatch.setattr(job, "FILES_PER_RUN", 1)
+    write_task_result(data, "other", "completed")  # the next pass
+    assert whole_pass() == waiting
+    monkeypatch.setattr(artifact_storage, "compression_outcome", answers)
+    write_task_result(data, "another", "completed")
+    assert whole_pass() == {"evidence": [], "seats": []} and {path for path, _owned in recorded} == files
+
+
 def test_new_terminal_writes_make_the_job_due_and_only_their_records_are_read(data, recorded):
     from ouroboros.task_results import write_task_result
 
@@ -387,9 +430,10 @@ def test_new_terminal_writes_make_the_job_due_and_only_their_records_are_read(da
     assert not job.due(data, maintenance_jobs.job(data, job.JOB), {}, False)
 
 
-def test_the_budget_and_a_stop_leave_a_cursor_and_every_file_is_offered_once(data, recorded, monkeypatch):
+@pytest.mark.parametrize("budget, two_files", [("FILES_PER_RUN", 2), ("BYTES_PER_RUN", len(TEXT) * 4096 + 1)])
+def test_the_budget_and_a_stop_leave_a_cursor_and_every_file_is_offered_once(data, recorded, monkeypatch, budget, two_files):
     files = [*_evidence(data, "a", live_files=False).values(), *_evidence(data, "b", live_files=False).values()]
-    monkeypatch.setattr(job, "FILES_PER_RUN", 2)
+    monkeypatch.setattr(job, budget, two_files)
     outcomes = []
     while (outcome := _run(data)) is not None:
         outcomes.append(outcome["state"])
@@ -405,7 +449,7 @@ def test_the_budget_and_a_stop_leave_a_cursor_and_every_file_is_offered_once(dat
     calls = iter([False, True])
     assert maintenance.run_job(data, job.JOB, should_stop=lambda: next(calls, True))["state"] == "pending"
     assert maintenance_jobs.job(data, job.JOB)["owed"]["evidence"] == ["c"]
-    monkeypatch.setattr(job, "FILES_PER_RUN", 100)
+    monkeypatch.setattr(job, budget, 1 << 30)
     assert _run(data)["state"] == "done"
     assert sorted(path for path, _owned in recorded) == sorted(extra.values())
 
@@ -414,14 +458,31 @@ def test_a_killed_runs_own_sibling_is_reaped_and_another_temporary_is_left(data,
     files = _evidence(data, "done", live_files=False)
     home, _ = _seat(data, "done", "op-1")
     own = [_write(artifact_storage.compression_sibling(files["evidence"])),
-           _write(artifact_storage.compression_sibling(home / "evidence" / "files" / "venv.bin"))]
+           _write(artifact_storage.compression_sibling(home / "evidence" / "files" / "venv.bin")),
+           _write(artifact_storage.compression_sibling(files["evidence"].parents[4] / "workspace.patch"))]
     foreign = _write(files["evidence"].with_name(".result.json.tmp.4242.17.0a1b2c3d"))  # another writer's
     keep = _write(files["evidence"].with_name(".notes.tmp.backup"))  # not the signature: an ordinary record
     outcome = _run(data)
     assert outcome["state"] == "done" and not any(path.exists() for path in own)
     offered = {path for path, _owned in recorded}
     assert not offered & {*own, foreign} and foreign.exists(), "another writer's temporary: neither a record nor ours"
-    assert keep in offered and maintenance_jobs.job(data, job.JOB)["last"]["reaped"] == 2
+    assert keep in offered and maintenance_jobs.job(data, job.JOB)["last"]["reaped"] == 3
+
+
+def test_a_copy_that_is_still_being_written_is_no_leftover(data, recorded):
+    """A memory export can be saved after its task's answer; its writer holds the task's custody meanwhile."""
+    from ouroboros.task_custody import task_custody_lock
+    from ouroboros.task_results import write_task_result
+
+    files = _evidence(data, "done", live_files=False)
+    unfinished = _write(artifact_storage.compression_sibling(files["evidence"].parents[4] / "memory_export.json"))
+    with task_custody_lock(data, "done") as held:
+        assert held
+        _run(data)
+    assert unfinished.exists() and maintenance_jobs.job(data, job.JOB)["last"]["reaped"] == 0
+    write_task_result(data, "done", "completed")  # the next pass
+    _run(data)
+    assert not unfinished.exists() and maintenance_jobs.job(data, job.JOB)["last"]["reaped"] == 1
 
 
 def test_published_evidence_named_like_a_temporary_is_neither_offered_nor_reaped(data, recorded):
@@ -860,6 +921,27 @@ def test_finished_task_sources_are_offered_and_their_neighbours_are_not(data, re
     assert maintenance_jobs.job(data, job.JOB)["coverage"] == job.COVERAGE
 
 
+def test_what_a_finished_works_end_saved_is_offered_at_the_top_and_in_a_later_save(data, recorded):
+    """A task holding only one of them is a candidate too; what stands beside them, or deeper, is not asked."""
+    from ouroboros.task_results import write_task_result
+
+    saved = []
+    for task_id, name in (("patch", "workspace.patch"), ("memory", "memory_export.json"), ("again", "captures/1f/workspace.patch")):
+        write_task_result(data, task_id, "completed")
+        saved.append(_write(data / "task_results" / "artifacts" / task_id / name))
+    write_task_result(data, "live", "running")
+    base = data / "task_results" / "artifacts" / "patch"
+    others = [_write(base.parent / "live" / "workspace.patch"), *(_write(base / name) for name in (
+        "result.zip", "workspace_patch.json", "captures/1f/result.zip", "captures/workspace.patch",
+        "captures/1f/files/workspace.patch", "attachments/workspace.patch"))]
+    assert _run(data)["state"] == "done"
+    offered = {path for path, _owned in recorded}
+    assert offered == set(saved) and not offered & set(others)
+    small = _write(base.parent / "small" / "workspace.patch", b"small").parent
+    assert job._has_evidence(saved[0].parent) and not job._has_evidence(small), "a small one asks for no proof of its task"
+    assert not any(job.in_scope(data, path) for path in (*saved, *others[1:])), "a helper's inputs get clones of these"
+
+
 def test_a_pass_finished_under_the_old_scope_walks_the_old_terminal_backlog_once(data, recorded):
     """No terminal write will ever name these tasks again, and no change this seat home: the coverage fact alone
     makes the job due, and a record the old floor kept is asked once more."""
@@ -1257,7 +1339,7 @@ def test_a_file_kept_without_a_read_costs_no_read_budget_and_is_still_counted(da
     """A segment a living copy shares is decided by the volume's answer alone: the files behind it are read in the same run."""
     closed = [_segment(data, f"events_20261101T00000{index}.jsonl") for index in range(4)]
     monkeypatch.setattr(artifact_storage, "compression_supported", lambda: True)
-    monkeypatch.setattr(artifact_storage, "compression_outcome", lambda path, owned=None, background=False, serial=None: (
+    monkeypatch.setattr(artifact_storage, "compression_outcome", lambda path, owned=None, serial=None: (
         "compressed" if pathlib.Path(path) == closed[-1] else "shared"))
     monkeypatch.setattr(job, "_queue_live", lambda root: (lambda task_id: False))
     _walk(data)
@@ -1266,7 +1348,7 @@ def test_a_file_kept_without_a_read_costs_no_read_budget_and_is_still_counted(da
     assert _run(data)["state"] == "done", "three shared segments took none of the one read"
     row = _row(data)
     assert row["last"]["skipped"] == {"shared": 3} and row["totals"]["logs"]["compressed"] == 1
-    monkeypatch.setattr(artifact_storage, "compression_outcome", lambda path, owned=None, background=False, serial=None: "failed")
+    monkeypatch.setattr(artifact_storage, "compression_outcome", lambda path, owned=None, serial=None: "failed")
     _start(data)
     assert _run(data)["state"] == "pending", "a file that was read takes the run's budget"
 

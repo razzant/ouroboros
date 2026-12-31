@@ -1161,6 +1161,26 @@ def _coverage_catalog(value: Any) -> Tuple[List[Mapping[str, Any]], bool]:
     return rows, enabled
 
 
+def _routing_coverage_routes(settings: Mapping[str, Any]) -> Dict[str, Tuple[str, List[dict]]]:
+    """Configured price groups, independent of whether any room or live plugin sends on them."""
+    from ouroboros.routing_policy import normalize_policy, normalize_tool_models, saved_profile
+
+    profile = saved_profile(settings)
+    routes = {}
+    try:
+        if policy := normalize_policy(profile["policy"]):
+            routes["Configured router model"] = ("model_router", [policy["evaluator"]])
+            routes["Configured lead options"] = ("lead", policy["options"])
+    except ValueError:
+        pass  # the runtime refuses an unreadable policy; independent tool bindings can still resolve
+    try:
+        if tools := normalize_tool_models(profile["tool_models"]):
+            routes["Configured plugin tool models"] = ("plugin_tool", list(tools.values()))
+    except ValueError:
+        pass  # the runtime refuses unreadable tool bindings without dropping the policy
+    return routes
+
+
 def spend_coverage(settings: Mapping[str, Any], subagents: Any = None, *,
                    live: bool = False) -> Tuple[List[str], List[Dict[str, str]]]:
     """What spends money the limits cannot count, as Dashboard › Costs names it under them: ``(not counted,
@@ -1168,7 +1188,9 @@ def spend_coverage(settings: Mapping[str, Any], subagents: Any = None, *,
     endpoint included (``all model roles`` when none of the
     configured ones has; the Safety Supervisor only while a Safety mode asks it), a leg of built-in web search (a
     later one runs when the earlier fails, as a fallback model does), enabled API helpers (``Agents``;
-    ``subagents`` is the resolved catalog, else the document's). Partly counted, ``{name, condition}``: a group whose
+    ``subagents`` is the resolved catalog, else the document's), and configured routing options, evaluator and
+    plugin tool models. The routing groups describe saved possibilities, not selection, permission or spend.
+    Partly counted, ``{name, condition}``: a group whose
     every route is priced, some only under a ``price_source`` condition (``off_peak_usd`` outranks ``usd``;
     ``reported``, a call whose reply states its price, stands beside either and beside an unpriced route, so such a
     group is in both lists, its published condition kept): a group under two conditions is named once for each.
@@ -1180,16 +1202,19 @@ def spend_coverage(settings: Mapping[str, Any], subagents: Any = None, *,
     chat changes what Main shows.
     ``live``: ``settings`` is this installation's own read, so the retired environment tier its dispatch still reads
     beneath every role resolves here too."""
-    from ouroboros.composer_cognition import main_chat_choice
+    from ouroboros.composer_cognition import main_chat_choice, ordinary_model_choice
     from ouroboros.deployment_policy import checker
     from ouroboros.manual_pricing import has_configured_tariffs
+    from ouroboros.model_slots import _row_tier_on_route, resolve_processing_preference, task_processing_preference
+    from ouroboros.route_choice import PROCESSING_KEY, room_processing
     from ouroboros.settings_scales import normalize_safety_mode
 
     chat = main_chat_choice(settings)  # its tolerant readers keep an unreadable chat following Main
-    chat_tier, chosen = str(chat.get("processing_choice") or ""), chat.get("model_choice") or {}
-    # A tier confirmed for one destination answers there alone (``route_choice.task_processing``).
-    work_chat_tier = "" if "processing_route" in chat else chat_tier
+    choice = chat["model_choice"]
+    chosen = ordinary_model_choice(choice)
     chat_route = (chosen["model"], bool(chosen.get("use_local"))) if chosen.get("kind") == "model" else None
+    chat_work = {"model_role": "lead" if chat_route else "main", "metadata": {PROCESSING_KEY: room_processing(chat)}}
+    works = ({"model_role": "main"}, chat_work, {"model_role": "consciousness"})
     checks = any(normalize_safety_mode(settings.get(key)) != "off"
                  for key in ("OUROBOROS_SAFETY_MODE", "OUROBOROS_CONSCIOUSNESS_SAFETY_MODE"))
     managed = checker() if checks else None
@@ -1208,49 +1233,50 @@ def spend_coverage(settings: Mapping[str, Any], subagents: Any = None, *,
     catalog_rows, helpers_enabled = _coverage_catalog(
         subagents if subagents is not None else settings.get("OUROBOROS_SUBAGENTS"))
     reserves = _role_routes(settings, "fallback")
+    document = dict(settings)
 
     def special_mode(model: str, local: Optional[bool], role: str, *, override: Optional[str] = None) -> bool:
-        """Check the tiers an actual dispatch can send on this route. Main, chat and Consciousness can carry
-        their work's tier to a fallback or helper; Vision and Light cannot. A named reviewer has no parent.
-        A chat chip takes precedence unless scoped to one destination (``model_slots.task_processing_preference``)."""
+        """Project the same work and role choices as dispatch, including a return to a held tier."""
         from ouroboros.llm_routing import resolve_target
         from ouroboros.manual_pricing import ORDINARY_MODES
-        from ouroboros.model_slots import (MODEL_PROCESSING_PREFERENCES_KEY, model_role_option,
-                                           resolve_processing_preference)
         from ouroboros.transport_custody import apply_processing_preference, submitted_processing_mode
-
-        def tier(name: str, *, bound: bool = False) -> str:
-            return resolve_processing_preference(
-                name, override=override, settings=dict(settings), strict_retired=False, allow_env_fallback=live,
-                **({"model": model, "use_local": local} if bound else {}))
-
-        def entry(index: str, **route: Any) -> str:  # a chain entry's own tier, never a default beneath it
-            return str(model_role_option(MODEL_PROCESSING_PREFERENCES_KEY, index, settings=dict(settings), **route)
-                       or "")
 
         if role == "safety" and managed is not None:
             return False  # the deployment pins ordinary processing on each of its checker routes
         try:
-            base, here = resolve_target(model, dict(settings)), (model, bool(local))
-            works = (("main", ""), ("lead" if chat_route else "main", work_chat_tier), ("consciousness", ""))
+            base, here = resolve_target(model, document), (model, bool(local))
+
+            def asked(work: dict, acting: str = "", route: Any = here) -> str:
+                return task_processing_preference(work, model_role=acting, route=route, settings=document,
+                                                  allow_env_fallback=live)
+
+            if role == "safety_recheck" and override == "fast":
+                own = _row_tier_on_route(role, override, here, settings=document)
+            else:
+                own = resolve_processing_preference(role, override=override, settings=document, model=model,
+                                                    use_local=local, strict_retired=False, allow_env_fallback=live)
             if role.startswith("fallback:"):
-                own = entry(role, model=model, use_local=local)
-                tiers = [carried or own or tier(name) for name, carried in works]
+                tiers = [asked(work, role) for work in works]
                 # An unmanaged checker walks each distinct API route once, without inheriting the work's tier.
                 if checks and managed is None:
                     earlier = reserves[:int(role.removeprefix("fallback:"))]
                     if here not in _role_routes(settings, "safety") and here not in earlier:
-                        tiers.append(tier(role, bound=True))
-            elif role:
-                tiers = [tier(role, bound=True)] if here in _role_routes(settings, role) else []
-                if role == "main" and here == (chat_route or _role_routes(settings, "main")[0]):
-                    tiers.append(chat_tier or tier(works[1][0]))  # the Main chat's work where it runs
-            else:
-                # A named reviewer has no parent tier. The same row used as a helper may inherit its work's tier.
-                tiers = [tier("")]
+                        tiers.append(own)
+            elif role in ("lead", "model_router", "plugin_tool", "safety_recheck"):
+                # Only lead options can carry a room tier. The other calls use their own role.
+                tiers = [own]
+                if role == "lead" and choice["kind"] == "rules":
+                    tiers.append(asked(chat_work, role))
+            elif role == "subagent":
+                # A named reviewer's legacy Fast has no payer. A helper can inherit from its actual work.
+                tiers = [own] if override or own != "fast" else []
                 if override is None and helpers_enabled:
-                    chain = [entry(f"fallback:{i}") for i in range(len(reserves))]
-                    tiers.extend(carried or own or tier(name) for own in ("", *chain) for name, carried in works)
+                    chain = ("", *(f"fallback:{i}" for i in range(len(reserves))))
+                    tiers.extend(asked(work, acting) for acting in chain for work in works)
+            else:
+                tiers = [own] if here in _role_routes(settings, role) else []
+                if role == "main" and here == (chat_route or _role_routes(settings, "main")[0]):
+                    tiers.append(asked(chat_work, route=chat.get("processing_route") or here))
         except Exception:
             return False
         for value in tiers:
@@ -1262,7 +1288,7 @@ def spend_coverage(settings: Mapping[str, Any], subagents: Any = None, *,
                 return True
         return False
 
-    def source(model: str, local: Optional[bool], *, role: str = "", override: Optional[str] = None) -> str:
+    def source(model: str, local: Optional[bool], *, role: str, override: Optional[str] = None) -> str:
         if not model:
             return "catalog"
         route = parse_model_route(model, use_local=local)
@@ -1326,16 +1352,30 @@ def spend_coverage(settings: Mapping[str, Any], subagents: Any = None, *,
     groups += [("Web search", said) for said in conditions(search_prices)]
     rows = [row for row in catalog_rows
             if row.get("enabled", True) is not False and isinstance(row.get("route"), Mapping)]
+    held = {}
+    if live and rows and settings.get("OUROBOROS_SUBAGENTS"):
+        from ouroboros.remote_placement import agent_fast_status
+
+        held = agent_fast_status(settings)
+
+    def agent_tier(row):
+        # An explicit but withheld choice cannot borrow the parent's tier.
+        if state := held.get(row.get("subagent_id")):
+            return "fast" if state == "active" else ""
+        return str(row.get("processing_preference") or "") or None
+
     groups += [("Agents", said) for said in conditions([
-        source(str(route.get("target_id") or ""), None,  # a row's label is its lane
-               override=str(row.get("processing_preference") or "") or None)  # the row's own tier
+        source(str(route.get("target_id") or ""), None, role="subagent", override=agent_tier(row))
         for row in rows for route in (row["route"],) if route.get("kind") == "api_model"])]
+    for label, (role, bindings) in _routing_coverage_routes(settings).items():
+        exact_routes = dict.fromkeys((row["model"], row["use_local"]) for row in bindings)
+        groups.extend((label, said) for said in conditions([source(*route, role=role) for route in exact_routes]))
     if checks and managed is None:
         from ouroboros.provider_models import claudexor_engine
         recheck_raw = str(settings.get("OUROBOROS_MODEL_SAFETY_RECHECK") or "").strip()
         if recheck_raw and not recheck_raw.endswith(" (local)") and not claudexor_engine(recheck_raw):
             recheck_tier = str(settings.get("OUROBOROS_MODEL_SAFETY_RECHECK_PROCESSING") or "").strip() or None
             groups += [("Safety second check", said) for said in conditions([
-                source(recheck_raw, False, override=recheck_tier)])]
+                source(recheck_raw, False, role="safety_recheck", override=recheck_tier)])]
     return ([name for name, kind in groups if kind == "unknown"],
             [{"name": name, "condition": kind} for name, kind in groups if kind != "unknown"])

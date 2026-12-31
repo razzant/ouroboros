@@ -26,8 +26,9 @@ def phase_is_failed(document: object) -> bool:
 
 
 def probe(url: str, timeout: float = _PROBE_TIMEOUT_SEC) -> int:
+    direct = urllib.request.build_opener(urllib.request.ProxyHandler({}))  # the container asks itself, never its proxy
     try:
-        with urllib.request.urlopen(url, timeout=timeout) as response:
+        with direct.open(url, timeout=timeout) as response:
             status = getattr(response, "status", 200)
             raw = response.read()
     except (OSError, ValueError):

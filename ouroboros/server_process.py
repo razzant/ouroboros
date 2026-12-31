@@ -32,6 +32,7 @@ from typing import Any, Callable, Dict, List, Optional
 import uvicorn
 
 from ouroboros.launch_roots import data_dir as _configured_data_dir
+from ouroboros.preview_ticket import receive as _receive_preview_ticket
 from ouroboros.peer_link_store import update_owner_only_json
 from ouroboros.utils import read_json_dict, utc_now_iso
 
@@ -227,22 +228,21 @@ def _windows_service_creation_time(pid: int) -> str:
 
 
 def record_service_binding(drive_root: pathlib.Path, service: str, host: str, port: int,
-                           *, pid: int) -> dict:
-    """Publish a service owner's observed endpoint; grants and process custody are untouched."""
-    from ouroboros.platform_layer import process_start_time
-    from ouroboros.process_custody import _live_cmd_sha256
+                           *, pid: int, model_launch: dict | None = None) -> dict:
+    """Publish the observed endpoint and, for the built-in model, its optional exact launch evidence."""
+    from ouroboros.process_custody import process_fingerprint
 
     if service not in _BOUND_SERVICES or not host or not 0 < int(port) < 65536 or pid <= 0:
         raise ValueError("invalid runtime service binding")
     if os.name == "nt":
         fingerprint = {"source": "windows_creation_time", "creation_time": _windows_service_creation_time(pid)}
-    else:
-        started = process_start_time(pid)
-        if not started:
+    else:  # the custody rows' own pair: a client in another language or time zone still knows this process
+        fingerprint = {"source": "process_start_time", **process_fingerprint(pid)}
+        if not (fingerprint.get("start_time_boot") or fingerprint["start_time"]):
             raise RuntimeError("runtime service process identity is unavailable")
-        fingerprint = {"source": "process_start_time", "start_time": started,
-                       "cmd_sha256": _live_cmd_sha256(pid)}
     binding = {"pid": int(pid), "host": str(host), "port": int(port), "fingerprint": fingerprint}
+    if service == "local_model" and model_launch is not None:
+        binding["model_launch"] = model_launch
 
     def publish(current: dict) -> dict:
         current[service] = binding
@@ -473,6 +473,8 @@ def _consume_launcher_pipe(private: Any, on_panic_start: Callable[[str], Any], o
                     continue
                 if line == b"quit\n":
                     return "launcher_quit"
+                if line.startswith(b"window_preview "):
+                    _receive_preview_ticket(line.removeprefix(b"window_preview ")[:-1])
                 if line.startswith(b"panic_start "):
                     parts = line.decode("ascii", "ignore").split()
                     if len(parts) == 2:
@@ -565,9 +567,14 @@ class _SignalStopServer(uvicorn.Server):
 
 
 def _launcher_stop_backstop(source: str) -> None:
-    """The ordinary stop outlived the launcher's own grace: nobody else will end this process."""
+    """The ordinary stop outlived the launcher's own grace: nobody but an accepted Panic will end this process."""
+    from ouroboros.server_control import panic_termination_requested
+
+    if panic_termination_requested():
+        return
     log.critical("Ordinary stop (%s) did not finish within the launcher grace; exiting", source)
-    os._exit(1)
+    if not panic_termination_requested():  # accepted while that was being written
+        os._exit(1)
 
 
 def _arm_stop_backstop(source: str, action: Optional[Callable[[str], None]] = None) -> None:
@@ -591,7 +598,9 @@ def _fault_backstop(source: str) -> None:
         log.info("Fault backstop (%s) defers to the accepted Panic, which owns this process's exit", source)
         return
     log.critical("Fault stop (%s) did not finish within the launcher grace; taking the fault exit now", source)
-    os._exit(fault_exit())
+    code = fault_exit()
+    if not panic_termination_requested():  # accepted while that was being decided
+        os._exit(code)
 
 
 def latch_fault_stop(cause: str) -> None:
@@ -779,12 +788,17 @@ def previous_fault_parts(held: int) -> list[dict]:
 
 def restored_queue_parts(restored: int, pending: Any, drive_root: Any) -> list[dict]:
     """The startup notice's restored-queue clause: the count taken at restore, then what the queue's rows need now
-    (``work_stop.restored_rows_parts``: empty when a row cannot be read, and not bound to sum to that count)."""
+    (``work_stop.restored_rows_parts``: empty when a row cannot be read, and not bound to sum to that count). A
+    correspondent's returned turn is its place's: never counted among my human's tasks."""
     from ouroboros.work_stop import restored_rows_parts
     from supervisor.queue import BUDGET_ROOT_FENCES as fences
+    from supervisor.restart_retention import presence_turn
 
+    pending = list(pending or ())
+    rows = [row for row in pending if not presence_turn(row, drive_root)]
+    restored -= len(pending) - len(rows)
     return [{"template": "Restored pending queue: {n} tasks.", "values": {"n": restored}},
-            *restored_rows_parts(drive_root, pending, fences)] if restored > 0 else []
+            *restored_rows_parts(drive_root, rows, fences)] if restored > 0 else []
 
 
 def held_saved_work_ids(pending: Any, since: str) -> List[str]:

@@ -31,6 +31,7 @@ from ouroboros.contracts.plugin_api import (
     ExecutionMode,
     ExtensionRegistrationError,
     FORBIDDEN_SKILL_SETTINGS,
+    HostCallError,
     LEGACY_PLUGIN_API_GENERATION,
     MemoryReadError,
     RuntimeInfo,
@@ -43,10 +44,7 @@ from ouroboros.event_bus import VALID_TOPICS as VALID_EVENT_TOPICS, get_global_e
 from ouroboros.deployment_extensions import discloses_failure
 from ouroboros.extension_companion import (CompanionDescriptor, CompanionLaunchDeferred, companion_launch_scope,
                                            companion_spawn_env, get_global_supervisor, is_server_process)
-from ouroboros.extension_isolated_deps import (
-    async_isolated_site_dirs_scope,
-    isolated_site_dirs_scope,
-)
+from ouroboros.extension_isolated_deps import one_async_handler, one_handler
 from ouroboros.extension_registry_state import (
     DISPATCH_SURFACE_KINDS,
     SURFACE_KINDS,
@@ -60,6 +58,8 @@ from ouroboros.extension_registry_state import (
     _lifecycle_lock_for,
     _load_failures,
     _lock,
+    _model_routers,
+    _search_adapters,
     _record_companion_name,
     _routes,
     _realtime_providers,
@@ -79,12 +79,15 @@ from ouroboros.extension_surface_names import (
     extension_surface_name,
 )
 from ouroboros.extension_ui_validation import (
+    SEARCH_ADAPTER,
+    declares_search,
     read_module_sources,
     _assert_ws_message_type,
     validate_runtime_ui_render as _validate_runtime_ui_render,
     validate_settings_schema as _validate_settings_schema,
 )
 from ouroboros.gateway.host_service import AUTH_TOKEN_FILENAME
+from ouroboros.loopback_http import open_url
 from ouroboros.node_runtime import (
     skill_node_argv,
 )
@@ -94,7 +97,7 @@ from ouroboros.skill_loader import (
     compute_content_hash,
     requested_core_setting_keys,
 )
-from ouroboros.skill_token import SkillToken, watch_host_token, watch_settings_scope
+from ouroboros.skill_token import SkillToken, WatchSettings, watch_host_token, watch_settings_scope
 from ouroboros.utils import atomic_write_json, json_update_lock, read_json_dict, utc_now_iso
 
 log = logging.getLogger(__name__)
@@ -329,9 +332,14 @@ def _call_stop(record: Dict[str, Any], source: Any) -> Dict[str, str]:
 
 
 def call_stop_state(skill: str) -> Dict[str, str]:
-    """``PluginAPI.get_stop_state`` of ``skill``: the call of this skill bound in this context, else ``unbound``."""
+    """``PluginAPI.get_stop_state`` of ``skill``: the call of this skill bound in this context (a model router's
+    dispatch in either execution mode, ``extension_routing.router_stop_state``), else ``unbound``."""
+    from ouroboros.extension_routing import router_stop_state
     from ouroboros.owner_pause import _TOOL_OPERATION
 
+    routed = router_stop_state(skill)
+    if routed is not None:
+        return routed
     active = _TOOL_OPERATION.get()
     if active is not None:
         source, name, record = active
@@ -437,7 +445,6 @@ class PluginAPIImpl:
         # Keep runtime_info cheap and tied to the loaded payload.
         self._skill_dir = pathlib.Path(config.skill_dir) if config.skill_dir is not None else None
         self._runtime_skill_dir = pathlib.Path(config.runtime_skill_dir) if config.runtime_skill_dir is not None else self._skill_dir
-        self._dependency_site_dirs_enabled = bool(config.dependency_site_dirs_enabled)
         self._settings_reader = config.settings_reader
         self._registration_closed = False
         self._runtime_closing = False
@@ -529,10 +536,7 @@ class PluginAPIImpl:
                     self._disclose_model_capable_dispatch(*opaque_surface)
                 if self._skill_dir is None:
                     return await handler(*args, **kwargs)
-                async with async_isolated_site_dirs_scope(
-                    self._skill_dir,
-                    enabled=self._dependency_site_dirs_enabled,
-                ):
+                async with one_async_handler(self._skill_dir):
                     return await handler(*args, **kwargs)
 
             _async_wrapped._ouroboros_runtime_wrapper = True
@@ -544,7 +548,7 @@ class PluginAPIImpl:
                 self._disclose_model_capable_dispatch(*opaque_surface)
             if self._skill_dir is None:
                 return handler(*args, **kwargs)
-            with isolated_site_dirs_scope(self._skill_dir, enabled=self._dependency_site_dirs_enabled):
+            with one_handler(self._skill_dir):
                 return handler(*args, **kwargs)
 
         _wrapped._ouroboros_runtime_wrapper = True
@@ -607,10 +611,28 @@ class PluginAPIImpl:
         if len({tool.name for tool in tools}) != len(tools):
             raise ExtensionRegistrationError("call tool names must be unique")
         with _lock:
+            # Unwrapped: a session lasts minutes, and the one-at-a-time rule of the skill's short handlers would hold
+            # its own settings route, the switch that ends the call and a second call until it ended.
             self._stage_surface_locked(_conversation_features, self._staged.conversation_features,
-                f"{self._skill}:{short}", {"skill": self._skill,
-                "handler": self._wrap_runtime_handler(handler), "configure": configure,
+                f"{self._skill}:{short}", {"skill": self._skill, "handler": handler, "configure": configure,
                 "call_tools": tools, "initial_tools": initial}, "conversation feature")
+
+    def register_model_router(self, name: str, handler: Callable[[Dict[str, Any]], Any], *, title: str,
+                              description: str = "", timeout_sec: int = 30) -> None:
+        """A model router (2.8, ``model_router``), in either execution mode; ``extension_routing`` dispatches it."""
+        from ouroboros.extension_routing import router_descriptor
+
+        self._require("model_router")
+        self._require_api_generation("register_model_router", "2.8")
+        spec = router_descriptor(self._skill, name, title=title, description=description, timeout_sec=timeout_sec)
+        if not callable(handler) or inspect.iscoroutinefunction(handler):
+            raise ExtensionRegistrationError("a model router's handler is a synchronous callable")
+        with _lock:
+            self._stage_surface_locked(_model_routers, self._staged.model_routers, spec["id"], {
+                **spec, "handler": self._wrap_runtime_handler(handler),
+                **({"_model_credential_probe": self._model_credential_available}
+                   if current_execution_mode() is ExecutionMode.IN_PROCESS else {}),
+            }, "model router")
 
     def register_tool(
         self,
@@ -630,8 +652,10 @@ class PluginAPIImpl:
         # keyword-only / zero-arg handlers). Dispatch reads this stored flag.
         from ouroboros.extension_process_runner import _handler_wants_ctx
         wants_ctx = _handler_wants_ctx(handler)
+        adapter = short == SEARCH_ADAPTER and declares_search(getattr(self._loaded_skill, "manifest", None))
         with _lock:
-            self._stage_surface_locked(_tools, self._staged.tools, full, {
+            self._stage_surface_locked(*((_search_adapters, self._staged.search_adapters) if adapter else
+                                         (_tools, self._staged.tools)), full, {
                 "name": full,
                 "handler": self._wrap_runtime_handler(handler),
                 "wants_ctx": wants_ctx,
@@ -900,12 +924,28 @@ class PluginAPIImpl:
         # refused registration leaves nothing on the bus to clean up.
         sub_id = uuid.uuid4().hex
         wrapped = self._wrap_runtime_handler(handler, opaque_surface=("event", topic))
+        wrapped.__dict__.pop("save_for_restart", None)  # ``functools.wraps`` copied it: only the guarded one is offered
+        if callable(save := getattr(handler, "save_for_restart", None)) and "supervised_task" in self._permissions:
+            wrapped.save_for_restart = self._restart_saver(save, topic)
         with _lock:
             self._require_open_locked()
             self._staged.event_subscriptions.append(
                 _StagedEventSubscription(sub_id=sub_id, topic=topic, handler=wrapped)
             )
         return sub_id
+
+    def _restart_saver(self, save: Callable[[Dict[str, Any]], Any], topic: str) -> Callable[[Dict[str, Any]], Any]:
+        """A subscription's ``save_for_restart`` (``event_bus.saving_for_restart``) as this API runs a supervised task:
+        dispatch disclosed, no per-skill execution lease, so a handler of the skill waiting on its network never holds
+        it; nothing once unload has started. Offered only with the ``supervised_task`` permission."""
+        async def save_for_restart(event: Dict[str, Any]) -> Any:
+            with _lock:
+                if self._runtime_closing or self._runtime_closed or self._skill in _unloading:
+                    return None
+            self._disclose_model_capable_dispatch("event", topic)
+            result = save(event)
+            return await result if inspect.isawaitable(result) else result
+        return save_for_restart
 
     def send_ws_message(self, message_type: str, data: Dict[str, Any]) -> None:
         _reject_extension_child_side_effect("send_ws_message")
@@ -952,7 +992,7 @@ class PluginAPIImpl:
             headers={"Content-Type": "application/json", "x-skill-token": token},
         )
         try:
-            with urllib.request.urlopen(request, timeout=2):  # noqa: S310 - loopback Host Service
+            with open_url(request, timeout=2):
                 return
         except urllib.error.HTTPError as exc:
             reason = "rate_limited" if exc.code == 429 else (
@@ -975,9 +1015,7 @@ class PluginAPIImpl:
                 raise ExtensionRegistrationError(
                     f"skill {self._skill!r} cannot register unload callbacks after unload has started"
                 )
-            # Wrap so an out-of-process isolated-dep extension's cleanup runs with its
-            # isolated deps on sys.path at child teardown (true OOP on_unload parity);
-            # in-process no-dep extensions get the callback unchanged.
+            # One of the skill's handlers: it never runs beside another of them.
             self._staged.unload_callbacks.append(
                 self._wrap_runtime_handler(callback, opaque_surface=("unload", "on_unload"))
             )
@@ -1286,6 +1324,25 @@ class PluginAPIImpl:
         self._require_api_generation("get_stop_state", "2.6")
         return call_stop_state(self._skill)
 
+    def ask_model(self, messages: Sequence[Mapping[str, str]], *, max_tokens: Optional[int] = None,
+                  timeout_sec: Optional[float] = None) -> Dict[str, Any]:
+        """The model the owner bound to this call (contract: ``PluginAPI.ask_model``)."""
+        return self._host_call("ask_model", {"messages": messages, "max_tokens": max_tokens,
+                                             "timeout_sec": timeout_sec})
+
+    def read_source(self, ref: str, *, start: int = 0, limit: Optional[int] = None) -> Dict[str, Any]:
+        """One source of this call's work (contract: ``PluginAPI.read_source``)."""
+        return self._host_call("read_source", {"ref": ref, "start": start, "limit": limit})
+
+    def _host_call(self, op: str, args: Dict[str, Any]) -> Dict[str, Any]:
+        from ouroboros.extension_routing import host_call
+
+        try:
+            self._require_api_generation(op, "2.8")
+        except ExtensionRegistrationError as exc:
+            raise HostCallError("not_permitted", str(exc)) from None
+        return host_call(self._skill, self._permissions, op, args, closing=self._runtime_unloading())
+
     def _published_and_open(self) -> bool:
         """This API is still the open runtime of the live publication: unload and reload both end it."""
         with _lock:
@@ -1410,10 +1467,15 @@ class PluginAPIImpl:
 
     def read_memory(self, operation: str, parameters: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
         """``memory_reader.read_memory`` over this host's data root (``drive_root``), never a payload-named path;
-        refused once unload began, like every runtime read here."""
+        refused once unload began, like every runtime read here, and inside a model router's call, which reads its
+        work only through ``read_source`` under the owner's grant (``extension_routing.router_call_bound``)."""
+        from ouroboros.extension_routing import router_call_bound
+
         with _lock:
             if self._runtime_closing or self._runtime_closed or self._skill in _unloading:
                 raise MemoryReadError("unavailable", f"skill {self._skill!r} is unloading")
+        if router_call_bound():
+            raise MemoryReadError("unavailable", "a model router reads its work through read_source, not read_memory")
         from ouroboros.memory_reader import read_memory  # the memory owners load only when a skill reads
 
         return read_memory(self._drive_root, operation, parameters)
@@ -1487,6 +1549,20 @@ def readable_settings_keys(keys: Sequence[str], settings: Dict[str, Any], *, env
         if settings_key not in readable:
             readable.append(settings_key)
     return readable
+
+
+def readable_settings_pin(manifest: Any, grants: Dict[str, Any], document: Dict[str, Any] | None = None) -> WatchSettings:
+    """Pin exactly what the skill's PluginAPI reads: its readable keys and their values in the effective document
+    (``skill_settings`` unless the caller holds the ``document`` it judges). An isolated child reads that same document
+    through the operator settings its dispatch forwards (``_operator_settings_for_child`` in the filtered private
+    payload), which stand in only where the document leaves a key unset, so a document save during a long call still
+    reaches its next read."""
+    declared, keys = list(manifest.env_from_settings or []), ()
+    if declared and "read_settings" in {str(item).strip() for item in manifest.permissions or []}:
+        document = skill_settings(strict=True) if document is None else document
+        keys = tuple(readable_settings_keys(declared, document, env_allow=declared, granted_upper=[
+            str(key).strip().upper() for key in grants.get("granted_keys") or []]))
+    return WatchSettings(keys, WatchSettings.fingerprint(keys, document or {}))
 
 
 def commit_while_published(api: Any, commit: Callable[[], Any]) -> Any:

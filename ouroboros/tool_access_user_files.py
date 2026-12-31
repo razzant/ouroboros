@@ -135,6 +135,31 @@ def runtime_owned_roots(ctx: Any) -> list[pathlib.Path]:
     return roots
 
 
+def opened_files_dir(ctx: Any) -> pathlib.Path:
+    """Where the documents stand that a person opened from chat in another program (``desktop_files``): the one place in
+    the data folder that is theirs, for there they edit a document and save others beside it."""
+    from ouroboros.desktop_files import OPENED_DIR
+
+    return _tool_access().canonical_data_root(ctx) / OPENED_DIR
+
+
+def opened_from_chat(ctx: Any, target: pathlib.Path) -> bool:
+    """Whether ``target`` really lies among the documents a person opened from chat, in any letter case. The place is
+    compared by its own address and never followed: what a link in its stead leads to is not theirs by that."""
+    place = opened_files_dir(ctx).parts
+    there = pathlib.Path(target).resolve(strict=False).parts[:len(place)]
+    return [part.casefold() for part in there] == [part.casefold() for part in place]
+
+
+def ouroboros_owns(ctx: Any, target: pathlib.Path) -> bool:
+    """Whether a resolved ``target`` lies in the drives and checkouts Ouroboros itself owns, in any letter case, and is
+    no document a person opened from chat."""
+    access = _tool_access()
+    inside = any(access.path_is_relative_to(target, root) or access._path_is_relative_to_casefold(target, root)
+                 for root in (access.canonical_data_root(ctx), *runtime_owned_roots(ctx)))
+    return inside and not opened_from_chat(ctx, target)
+
+
 def user_files_path_block_reason(
     ctx: Any,
     candidate: pathlib.Path,
@@ -208,7 +233,7 @@ def user_files_path_block_reason(
         for protected in protected_roots:
             overlaps_protected = _tool_access().path_is_relative_to(resolved, protected) or _tool_access()._path_is_relative_to_casefold(resolved, protected)
             contains_protected = _tool_access().path_is_relative_to(protected, resolved) or _tool_access()._path_is_relative_to_casefold(protected, resolved)
-            if overlaps_protected or (
+            if (overlaps_protected and not opened_from_chat(ctx, resolved)) or (
                 not allow_protected_descendants and contains_protected
             ):
                 # Name the root that ACTUALLY contains the target (the v6.54.3
@@ -225,10 +250,9 @@ def user_files_path_block_reason(
                 capture_hint = _delegated_capture_read_hint(ctx, resolved)
                 if capture_hint:
                     return capture_hint
-                return (
-                    "path overlaps the Ouroboros repo/runtime workspace; use "
-                    "root=active_workspace, root=task_drive, root=artifact_store, "
-                    "or root=skill_payload instead"
+                return "path overlaps the Ouroboros repo/runtime workspace" + (
+                    "" if operation in {"shell", "service"} else  # a process has a cwd, not a root
+                    "; use root=active_workspace, root=task_drive, root=artifact_store, or root=skill_payload instead"
                 )
 
     if operation in _tool_access()._READ_OPS:
@@ -257,6 +281,38 @@ def deliverables_process_roots(ctx: Any) -> list[pathlib.Path]:
     if _tool_access().path_is_relative_to(root, home) or _tool_access()._path_is_relative_to_casefold(root, home):
         return []
     return [] if user_files_path_block_reason(ctx, root) else [root]
+
+
+def expand_user_home(text: str, home: pathlib.Path) -> pathlib.Path:
+    """What ``~`` names, for a file tool and for a command's folder alike: the CONFIGURED user_files home (the jail),
+    NOT the operating system's, or OUROBOROS_USER_FILES_ROOT isolation would end at a ``~/...`` path. A jail has a
+    single home, so ``~name/sub`` is ``<home>/sub`` there; without one ``~name`` is that account's own home. Where the
+    path may lead is judged by the caller, like any absolute path."""
+    name, _slash, rest = text[1:].replace("\\", "/").partition("/")
+    if name and not (os.environ.get("OUROBOROS_USER_FILES_ROOT") or "").strip():
+        try:
+            home = pathlib.Path(f"~{name}").expanduser()
+        except RuntimeError:
+            home = None
+        if home is None or not home.is_dir():  # Windows spells any name as a folder beside the current account's
+            raise UserFilesPathBlockedError(f"~{name} names no account here: use ~/ for the home, or an absolute path")
+    return (home / rest.lstrip("/")).resolve(strict=False)
+
+
+def spell_out_home(text: str) -> str:
+    """``~/…`` as the absolute path it names, no link on the way followed: a guard judges the name that was written
+    (``~/.bashrc``), the binder the file a link leads to. Any other spelling as it came: ``~$draft.docx`` is a file's
+    name."""
+    name, _slash, rest = text.strip().replace("\\", "/").partition("/")
+    return str(pathlib.Path(f"{_tool_access()._user_files_root()}/{rest}")) if name == "~" else text
+
+
+def foreign_path_reason(text: str) -> str:
+    """Why an absolute spelling of another operating system (``C:\\x`` on POSIX) is no path here, or "": resolved from
+    the current folder it would invent a file of that name there."""
+    if _tool_access().is_absolute_path_text(text) and not pathlib.Path(text).anchor:
+        return f"{text} is an absolute path of another operating system and names nothing on this one"
+    return ""
 
 
 class UserFilesPathBlockedError(ValueError):
@@ -298,19 +354,16 @@ def resolve_user_file_path(
     and ``user_files_path_block_reason`` below enforces runtime-root and credential-mutation guards."""
 
     raw_text = str(path or ".").strip() or "."
-    try:
-        raw = pathlib.Path(raw_text).expanduser()
-    except Exception:
-        # expanduser() raises RuntimeError for an unknown '~user'; leave it unexpanded —
-        # the '~' branch below maps it into the jail home (raw is only used elsewhere for
-        # absolute paths, where expanduser is a no-op anyway).
-        raw = pathlib.Path(raw_text)
+    if reason := foreign_path_reason(raw_text):
+        raise UserFilesPathBlockedError(f"user_files path blocked: {reason}")
     home = _tool_access()._user_files_root()
+    if raw_text.startswith("~"):
+        raw_text = str(expand_user_home(raw_text, home))
     # is_absolute_path_text gives consistent cross-platform absolute detection
     # (drive-less "/x" roots and "C:\\x"/"\\\\unc" are all absolute) so Windows
     # does not silently treat a rooted path as home-relative.
     if _tool_access().is_absolute_path_text(raw_text):
-        candidate = raw.resolve(strict=False)
+        candidate = pathlib.Path(raw_text).resolve(strict=False)
         # External-workspace tasks legitimately reach host scratch outside home
         # (/tmp, /build, sibling checkouts) — for them the generic
         # user_files_path_block_reason below stays the authority, mirroring its
@@ -349,18 +402,6 @@ def resolve_user_file_path(
                     "Use root='active_workspace' for workspace paths, or a "
                     "home-relative path (e.g. 'Desktop/file.txt') for user files."
                 )
-    elif raw_text.startswith("~"):
-        # '~' / '~user' must expand to the CONFIGURED user_files home (the jail), NOT the
-        # real OS home — otherwise OUROBOROS_USER_FILES_ROOT isolation is bypassed by a
-        # '~/...' path. The jail has a single home, so '~user/sub' maps to '<home>/sub'.
-        _after = raw_text[1:]
-        if _after[:1] in ("/", "\\"):
-            _rel = _after[1:]
-        elif "/" in _after or "\\" in _after:
-            _rel = _after.replace("\\", "/").split("/", 1)[1]
-        else:
-            _rel = ""  # bare '~' or '~user' -> the home directory itself
-        candidate = (home / _tool_access().safe_relpath(_rel)).resolve(strict=False) if _rel else home.resolve(strict=False)
     else:
         # safe_relpath has already normalized any Windows backslash to a POSIX '/', so the
         # directory test below is separator-correct on every platform.

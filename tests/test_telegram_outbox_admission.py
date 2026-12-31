@@ -17,6 +17,7 @@ import base64
 
 import pytest
 
+from tests._telegram_bridge import _bridge
 from tests.test_telegram_outbox import (
     _BOT,
     _Bridge,
@@ -27,7 +28,7 @@ from tests.test_telegram_outbox import (
     _run,
     _until,
 )
-from tests.test_telegram_outbox_copies import _blob, _bridge, _Producer
+from tests.test_telegram_outbox_copies import _blob, _Producer
 from tests.test_telegram_proxy import _TOKEN
 
 _MEANWHILE = "I keep sqlite meanwhile."

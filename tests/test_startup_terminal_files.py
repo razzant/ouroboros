@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from ouroboros import headless, observability, server_maintenance as maintenance
+from ouroboros import drive_pass, headless, observability, server_maintenance as maintenance
 from ouroboros import maintenance as background
 from ouroboros.task_results import load_task_result, write_task_result
 
@@ -59,10 +59,10 @@ def _terminal(root, task_id="saved", *, family="headless", phase="completed"):
     return child
 
 
-def _recovery(root, repo):
+def _recovery(root, repo, workers=()):
     from ouroboros.startup_migrations import prepare_startup_state
     prepare_startup_state(root)
-    return maintenance._run_startup_task_recovery(root, repo, skip_live_data=False, prior_worker_pids=set())
+    return maintenance._run_startup_task_recovery(root, repo, skip_live_data=False, prior_worker_pids=dict(workers))
 
 
 @pytest.mark.parametrize("case", ["answer-only", "workspace-capture-pending", "inherited-retry-capture",
@@ -172,10 +172,10 @@ def test_saved_body_and_sources_precede_orphan_reader_and_actual_prune(roots, mo
     monkeypatch.setattr("supervisor.queue.task_settlement_liveness", lambda _task: False)
     maintenance._startup_prune_sweeps()
     assert child.exists(), "startup copies and hashes no child store: settlement is the off-loop pass's"
-    maintenance._run_drive_custody_pass()
+    drive_pass.run_pass(root)
     assert child.exists(), "settlement waits for the pending child-ref promotion"
     background.run_job(root, "child_ref_promotion")  # the maintenance child's job, never a server thread
-    maintenance._run_drive_custody_pass()
+    drive_pass.run_pass(root)
     assert not child.exists()
     manifest = observability.read_call_manifest_ref(root, row["trace_refs"]["response"], task_id="saved")
     assert observability.read_blob_ref(root, manifest["full_payload_ref"])["answer"] == "full retained answer"
@@ -275,7 +275,7 @@ def test_host_terminal_without_child_terminal_does_not_disable_retention(
     assert result_signature(root, task_id) == settled_bytes
     monkeypatch.setattr("ouroboros.retention.age_cutoff", lambda *a, **k: 4_000_000_000)
     monkeypatch.setattr("supervisor.queue.task_settlement_liveness", lambda _task: False)
-    maintenance._run_drive_custody_pass()
+    drive_pass.run_pass(root)
     assert not child.exists()
     assert result_signature(root, task_id) == settled_bytes
 
@@ -352,30 +352,78 @@ def test_failed_first_save_preserves_child_and_followup_attachment_through_prune
     assert retained["child_ref_promotion"]["pending_refs"] == []
 
 
-@pytest.mark.parametrize("pids", [None, {777}])
-def test_unknown_or_live_prior_worker_defers_without_sleep_or_capture(roots, monkeypatch, pids):
+_BORN, _ANOTHER = "darwin-start:1793143271.251840", "darwin-start:1793143999.000001"
+_WORKER = {"pid": 777, "purpose": "worker:1", "fingerprint": {"start_time_boot": _BORN, "cmd_sha256": "a" * 64}}
+_DATED = {**_WORKER, "fingerprint": {"start_time": "Sun Dec 27 09:00:00 2026", "cmd_sha256": "a" * 64}}  # an older release's
+_RUNS = {"alive": True, "gone": False, "exited": False, "born": _BORN, "date": "Sun Dec 27 11:11:11 2026", "command": "a" * 64}
+_FREE = {"alive": False, "gone": True}
+
+
+def _read_numbers(monkeypatch, numbers):
+    """Answer every read a start makes of these recorded numbers: ``_RUNS`` but for what each says; others keep their own."""
+    from ouroboros import platform_layer, process_containment
+    from ouroboros import process_custody as custody
+
+    for owner, name, key in (
+            (custody, "pid_is_alive", "alive"), (platform_layer, "pid_provably_gone", "gone"),
+            (custody, "pid_is_zombie", "exited"), (process_containment, "pid_is_zombie", "exited"),
+            (custody, "process_start_time", "born"), (custody, "process_start_time_legacy", "date"),
+            (custody, "process_start_date", "date"), (custody, "_live_cmd_sha256", "command")):
+        real = getattr(owner, name)
+        monkeypatch.setattr(owner, name, lambda pid, _real=real, _key=key: (
+            {**_RUNS, **numbers[pid]}[_key] if pid in numbers else _real(pid)))
+
+
+@pytest.mark.parametrize("worker, reads", [
+    pytest.param(None, {}, id="unreadable-ledger"),
+    pytest.param(_WORKER, {}, id="the-worker-or-threads-it-left-running"),
+    pytest.param(_WORKER, {"born": ""}, id="unreadable-birth"),
+    pytest.param(_WORKER, {"alive": False}, id="unproven-exit"),
+    pytest.param(_DATED, {}, id="only-the-date-differs"),
+])
+def test_unknown_or_live_prior_worker_defers_without_sleep_or_capture(roots, monkeypatch, worker, reads):
     root, repo = roots
     child = _terminal(root)
-    monkeypatch.setattr("ouroboros.platform_layer.pid_is_alive", lambda pid: True)
+    _read_numbers(monkeypatch, {777: reads, 778: _FREE})
+    workers = worker and {778: {**_WORKER, "pid": 778}, 777: worker}  # one that ended speaks for nobody else
     monkeypatch.setattr(headless, "prepare_terminal_task_files", lambda *a: pytest.fail("live owner capture"))
     monkeypatch.setattr("ouroboros.task_status.reconcile_orphaned_running_tasks", lambda *a, **k: pytest.fail("live materialization"))
-    report = maintenance._run_startup_task_recovery(root, repo, skip_live_data=False, prior_worker_pids=pids)
+    report = maintenance._run_startup_task_recovery(root, repo, skip_live_data=False, prior_worker_pids=workers)
     assert report["errors"] == ["prior_worker_ownership_unconfirmed"] and child.exists()
+    assert "prior_workers_ended" not in report
+
+
+@pytest.mark.parametrize("worker, reads", [
+    pytest.param(_WORKER, _FREE, id="free-number"),
+    pytest.param(_WORKER, {"exited": True}, id="exited-and-not-reaped"),
+    pytest.param(_WORKER, {"born": _ANOTHER}, id="another-birth"),
+    pytest.param(_DATED, {"command": "b" * 64}, id="another-date-and-command"),
+])
+def test_recovery_never_waits_for_a_stranger_at_an_ended_workers_number(roots, monkeypatch, worker, reads):
+    """A stranger may run for days; only the recorded worker itself can still write its task's files."""
+    root, repo = roots
+    _terminal(root)
+    _read_numbers(monkeypatch, {777: reads})
+    report = _recovery(root, repo, {777: worker})
+    assert report["recovered"] == ["saved"] and report["errors"] == [] and report["prior_workers_ended"] is True
 
 
 def test_worker_ledger_evidence_is_captured_before_spawn(roots, monkeypatch):
     from ouroboros import process_custody
     root, _ = roots
-    entries = [{"pid": 666, "purpose": "worker:1"}, {"pid": 999, "purpose": "claudexor"}]
+    first, second = {"pid": 666, "purpose": "worker:1"}, {"pid": 777, "purpose": "worker:2"}
+    entries = [first, {"pid": 999, "purpose": "claudexor"}]
     monkeypatch.setattr(process_custody, "_read_ledger_strict", lambda root: (True, entries))
     captured = maintenance._startup_worker_pids(root)
-    entries.append({"pid": 777, "purpose": "worker:2"})
-    assert captured == {666}
-    assert maintenance._startup_worker_pids(root) == {666, 777}
+    entries.append(second)
+    assert captured == {666: first}
+    assert maintenance._startup_worker_pids(root) == {666: first, 777: second}
     monkeypatch.setattr(process_custody, "_read_ledger_strict", lambda root: (False, entries))
     assert maintenance._startup_worker_pids(root) is None
+    monkeypatch.setattr(process_custody, "_read_ledger_strict", lambda root: (True, [{**first, "pid": -1}]))
+    assert maintenance._startup_worker_pids(root) is None
     monkeypatch.setattr(process_custody, "_read_ledger_strict", lambda root: (True, []))
-    assert maintenance._startup_worker_pids(root) == set()
+    assert maintenance._startup_worker_pids(root) == {}
 
 
 def test_missing_or_nonterminal_child_does_not_resume_model_work(roots, monkeypatch):
@@ -536,19 +584,20 @@ def test_periodic_bulk_work_does_not_block_drain_or_duplicate_sweep(roots, monke
     monkeypatch.setattr(maintenance, "_periodic_zombie_reconcile", lambda **kw: calls.append("heal"))
 
     def bulk(*_args, **_kwargs):
-        calls.append("drives")
+        calls.append("mailboxes")
         entered.set()
         assert release.wait(3)
         done.set()
         if failure:
             raise OSError("copy failed")
 
-    monkeypatch.setattr(maintenance, "_run_drive_custody_pass", bulk)
+    monkeypatch.setattr(maintenance, "_sweep_settled_mailboxes", bulk)
     monkeypatch.setattr(maintenance, "_tick_maintenance_child", lambda: calls.append("dispatch"))
     marker = [0.0]
+    group = [duty.name for duty in maintenance.TWENTY_SECOND_DUTIES]
 
     def cancel_sweeps():
-        return [thread for thread in threads if thread.name in ["cancel_intent_sweep", "terminal_delivery_replay", "question_delivery_replay", "pause_notice_replay", "abandoned_usage_reconciliation", "post_task_synthesis_recovery", "wal_checkpoint_look"]]
+        return [thread for thread in threads if thread.name in group]
 
     maintenance._periodic_supervisor_maintenance([clock[0]], marker)  # both cadences due
     assert entered.wait(2)
@@ -556,14 +605,14 @@ def test_periodic_bulk_work_does_not_block_drain_or_duplicate_sweep(roots, monke
         for thread in cancel_sweeps():
             thread.join(3)
         assert calls.count("cancel") == calls.count("delivery") == calls.count("usage") == 1
-        assert calls.index("heal") < calls.index("drives"), "heal first, then settle"
+        assert calls.index("heal") < calls.index("mailboxes"), "heal first, then settle"
         assert not cancel_lock.locked(), "the cancel sweep finished while the walk is still held"
         clock[0] = 1025.0
         maintenance._periodic_supervisor_maintenance([clock[0]], marker)
         for thread in cancel_sweeps():
             thread.join(3)
-        assert [t.name for t in threads if t.name != "cold-custody"] == ["cancel_intent_sweep", "terminal_delivery_replay", "question_delivery_replay", "pause_notice_replay", "abandoned_usage_reconciliation", "post_task_synthesis_recovery", "wal_checkpoint_look"] + ["reconcile-maintenance"] + ["cancel_intent_sweep", "terminal_delivery_replay", "question_delivery_replay", "pause_notice_replay", "abandoned_usage_reconciliation", "post_task_synthesis_recovery", "wal_checkpoint_look"]
-        assert calls.count("cancel") == 2 and calls.count("drives") == 1, "cancel cadence held; no duplicate walk"
+        assert [t.name for t in threads if t.name != "cold-custody"] == [*group, "reconcile-maintenance", *group]
+        assert calls.count("cancel") == 2 and calls.count("mailboxes") == 1, "cancel cadence held; no duplicate walk"
         assert marker[0] == 0.0 and reconcile_lock.locked(), "stamped only when the walk ENDS"
     finally:
         release.set()
@@ -575,7 +624,7 @@ def test_periodic_bulk_work_does_not_block_drain_or_duplicate_sweep(roots, monke
     maintenance._periodic_supervisor_maintenance([clock[0]], marker)  # 25 s after the END
     for thread in threads:
         thread.join(3)
-    assert calls.count("cancel") == 3 and calls.count("drives") == 1, "the walk waits its 300 s, the cancel sweep does not"
+    assert calls.count("cancel") == 3 and calls.count("mailboxes") == 1, "the walk waits its 300 s, the cancel sweep does not"
 
 
 def test_thread_start_failure_releases_maintenance_latch(roots, monkeypatch):
@@ -600,7 +649,7 @@ def test_real_supervisor_orders_custody_recovery_before_prune(roots, monkeypatch
     order = []
     open_dialogue = server._open_dialogue
     monkeypatch.setattr(server, "_open_dialogue", lambda settings, **kw: order.append("dialogue") or open_dialogue(settings, **kw))
-    monkeypatch.setattr(server, "_startup_worker_pids", lambda root: order.append("capture-pids") or {777})
+    monkeypatch.setattr(server, "_startup_worker_pids", lambda root: order.append("capture-pids") or {777: {"pid": 777}})
     monkeypatch.setattr(queue, "restore_pending_from_snapshot",
                         lambda **_kw: order.append("restore") or 0)
     monkeypatch.setattr(workers, "kill_workers", lambda **k: order.append("kill"))
@@ -608,7 +657,7 @@ def test_real_supervisor_orders_custody_recovery_before_prune(roots, monkeypatch
     monkeypatch.setattr(workers, "spawn_workers", lambda *n: order.append(("spawn", *n) if n else "spawn"))
     monkeypatch.setattr(server, "_startup_custody_sweep", lambda: order.append("custody"))
     def recover(root, repo, **kw):
-        assert kw["prior_worker_pids"] == {777}
+        assert kw["prior_worker_pids"] == {777: {"pid": 777}}
         order.append("recover")
         return {"unresolved": ["saved"], "protected": [], "errors": []}
     monkeypatch.setattr(server, "_run_startup_task_recovery", recover)
@@ -702,7 +751,7 @@ def test_repaired_read_gap_reaches_the_supervisors_real_script_sweep(roots, monk
         os.utime(file, (1, 1))
 
     _supervisor_harness(monkeypatch, root, ["stop"])
-    monkeypatch.setattr(server, "_startup_worker_pids", lambda *_: set())
+    monkeypatch.setattr(server, "_startup_worker_pids", lambda *_: {})
     prune_reports = []
 
     def observe_prune(**kwargs):
@@ -861,7 +910,7 @@ def test_imported_retry_latches_release_the_real_script_sweep(roots, monkeypatch
         with monkeypatch.context() as boot:
             _supervisor_harness(boot, root, ["stop"])
             boot.setattr(store_switch, "require_published", lambda *_a: {"status": "published", "report": report})
-            boot.setattr(server, "_startup_worker_pids", lambda *_a: set())
+            boot.setattr(server, "_startup_worker_pids", lambda *_a: {})
             boot.setattr(server, "_startup_prune_sweeps", prune)
             if protected:
                 pending = [{"id": "independent-work", "type": "task"}]
@@ -1228,7 +1277,7 @@ def test_first_question_hold_survives_failed_classification_until_ordinary_resta
         with monkeypatch.context() as boot:
             _supervisor_harness(boot, root, ["stop"])
             boot.setattr(store_switch, "require_published", lambda *_a: {"status": "published", "report": bootstrap})
-            boot.setattr(server, "_startup_worker_pids", lambda *_a: set())
+            boot.setattr(server, "_startup_worker_pids", lambda *_a: {})
             boot.setattr(server, "_startup_prune_sweeps", maintenance._startup_prune_sweeps)
             if not index_available:  # the same boot cannot yet improve the producer's incomplete proof
                 probe = ds.range_coverage
@@ -1317,7 +1366,7 @@ def test_recovered_question_map_hands_off_despite_unreadable_negative_history(ro
         migrations.prepare_startup_state(root, repo_dir=repo)
         with monkeypatch.context() as boot:
             _supervisor_harness(boot, root, ["stop"])
-            boot.setattr(server, "_startup_worker_pids", lambda *_: set())
+            boot.setattr(server, "_startup_worker_pids", lambda *_: {})
             boot.setattr(server, "_startup_prune_sweeps", maintenance._startup_prune_sweeps)
             server._run_supervisor({})
             assert server._supervisor_error is None
@@ -1397,7 +1446,7 @@ def test_old_body_removal_discharges_only_admission_debt_before_cleanup(roots, m
 
     with monkeypatch.context() as boot:  # its service-retirement double must not reach the maintenance job
         _supervisor_harness(boot, root, ["stop"])
-        boot.setattr(server, "_startup_worker_pids", lambda *_: set())
+        boot.setattr(server, "_startup_worker_pids", lambda *_: {})
         boot.setattr(server, "_startup_prune_sweeps", maintenance._startup_prune_sweeps)
         server._run_supervisor({})
         assert server._supervisor_error is None

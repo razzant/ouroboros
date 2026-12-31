@@ -637,7 +637,7 @@ class PeerGateway:
     def get_run_artifact(self, run_id: str, path: str) -> bytes:
         self._unsupported("artifact")
 
-    def open_run_events(self, run_id: str, after_seq: int, timeout_sec: float) -> Any:
+    def open_run_events(self, run_id: str, after_seq: int) -> Any:
         self._unsupported("event stream")
 
     def take_run_result(self, run_id: str, *, idempotency_key: str) -> Dict[str, Any]:

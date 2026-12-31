@@ -1,4 +1,4 @@
-"""Private forensic execution ledger.
+"""Keeps the private record of model calls: a small manifest each, the content stored by hash.
 
 The JSONL logs stay UI/API-friendly and compact. Full decision-affecting
 payloads live here as content-addressed bodies plus small call manifests that
@@ -24,11 +24,12 @@ import uuid
 import zlib
 from typing import Any, Callable, Container, Dict, List, Optional, Tuple
 
+from ouroboros import call_cards
 from ouroboros.finalization_timing import (  # noqa: F401 — compatibility exports
     emit_finalization_timing, mark_last_answer, stamp_finalization_enqueue,
     task_timing, task_timing_scope, timed_phase, without_finalization_timing,
 )
-from ouroboros.redaction import RedactionResult, redact_call_record, redact_projection
+from ouroboros.redaction import RedactionResult, mask_for_log, projected_text, redact_call_record, redact_projection
 from ouroboros.utils import (
     atomic_write_json,
     extract_trailing_json_object,
@@ -95,14 +96,14 @@ def posix_private_modes_supported() -> bool:
 
 
 def _chmod_private_dir(path: pathlib.Path) -> None:
-    with suppress(OSError):
-        os.chmod(path, _PRIVATE_DIR_MODE)
+    _chmod_private(path, _PRIVATE_DIR_MODE)
 
 
-def _chmod_private(path: pathlib.Path) -> None:
+def _chmod_private(path: pathlib.Path, mode: int = _PRIVATE_FILE_MODE) -> None:
+    """A right mode is only looked at: setting it again is a write that locks the path, and ``blobs/`` serves all works."""
     with suppress(OSError):
-        if stat.S_IMODE(path.stat().st_mode) != _PRIVATE_FILE_MODE:  # private: only looked at; any other mode repaired
-            os.chmod(path, _PRIVATE_FILE_MODE)
+        if stat.S_IMODE(path.stat().st_mode) != mode:
+            os.chmod(path, mode)
 
 
 def _json_bytes(payload: Any) -> bytes:
@@ -571,8 +572,8 @@ def read_call_manifest_ref(
     """Read one exact task/call manifest, including a retired store alias.
 
     Admission checks logical version addresses and physical copies; its refusals propagate. Filesystem EACCES
-    becomes a path-free OSError. ``loose_only`` skips version lookup; ``prefer_loose`` orders it. Reads can be
-    byte/family-bounded; ``with_raw`` also returns verified bytes without rereading or reserialization.
+    becomes a path-free OSError. ``loose_only`` skips the lookup in containers and by version, ``prefer_loose`` orders
+    it. Reads can be byte/family-bounded; ``with_raw`` also returns verified bytes without rereading or reserialization.
     """
     call_id = str(ref.get("call_id") or "")
     # System scopes (system:ui_translation, system:update_letter) use the
@@ -595,40 +596,38 @@ def read_call_manifest_ref(
             admission_refused = True
             raise
 
-    try:
+    def loose() -> bytes:
         path = _ref_path(drive_root, ref, pathlib.Path("calls") / safe_task / f"{call_id}.json", str(task_id))
         admitted(path)
-        if max_bytes is None:
-            raw = path.read_bytes()
-        else:
-            with path.open("rb") as stream:
-                raw = stream.read(max_bytes + 1)
-            if len(raw) > max_bytes:
-                raise ValueError("observability call manifest exceeds byte limit")
-        if hashlib.sha256(raw).hexdigest() != expected_sha:
+        found = call_cards.file_bytes(path, max_bytes)
+        if hashlib.sha256(found).hexdigest() != expected_sha:
             raise ValueError("observability call manifest ref failed sha256 verification")
-    except (OSError, ValueError) as original_error:
-        if admission_refused or loose_only:
-            if not admission_refused and isinstance(original_error, PermissionError):
-                raise OSError("observability call manifest is unreadable now: PermissionError") from original_error
-            raise
+        return found
+
+    def moved() -> bytes:  # the card at this very address, in its finished task's container
+        own = call_manifest_path(drive_root, str(task_id), call_id)
+        found = call_cards.moved(own, max_bytes=max_bytes, admit=admitted)
+        if found is None or hashlib.sha256(found).hexdigest() != expected_sha:
+            raise FileNotFoundError(own)
+        admitted(own)
+        return found
+
+    def version() -> bytes:
         from ouroboros.evidence_packs import blob_bytes
         from ouroboros.source_retention import manifest_version_ref
 
-        version = manifest_version_ref(pathlib.Path(drive_root), expected_sha)
-        admitted(pathlib.Path(version["path"]))
-        try:
-            raw = blob_bytes(drive_root, version, expected_kind="txt", max_bytes=max_bytes, task_id=str(task_id),
-                             admit=admitted if admit is not None else None, prefer_loose=prefer_loose)
-        except PermissionError as exc:
-            if admission_refused:
-                raise
-            # One message argument: OSError(errno.EACCES, ...) would construct a PermissionError again.
-            raise OSError("observability call manifest is unreadable now: PermissionError") from exc
-        except FileNotFoundError:
-            if isinstance(original_error, PermissionError):
-                raise OSError("observability call manifest is unreadable now: PermissionError") from original_error
-            raise original_error
+        admitted(pathlib.Path((kept := manifest_version_ref(pathlib.Path(drive_root), expected_sha))["path"]))
+        return blob_bytes(drive_root, kept, expected_kind="txt", max_bytes=max_bytes, task_id=str(task_id),
+                          admit=admitted if admit is not None else None, prefer_loose=prefer_loose)
+
+    places = (loose,) if loose_only else (loose, version, moved, loose) if prefer_loose else (loose, moved, loose, version)
+    try:
+        raw = call_cards.first_of(places, lambda: admission_refused)
+    except PermissionError as exc:
+        if admission_refused:
+            raise
+        # One message argument: OSError(errno.EACCES, ...) would construct a PermissionError again.
+        raise OSError("observability call manifest is unreadable now: PermissionError") from exc
     manifest = json.loads(raw.decode("utf-8"))
     if not isinstance(manifest, dict) or str(manifest.get("task_id") or "") != str(task_id) or str(manifest.get("call_id") or "") != call_id:
         raise ValueError("observability call manifest task/call identity mismatch")
@@ -1015,15 +1014,9 @@ def promote_child_task_refs(
             from ouroboros.headless import _copy_child_artifacts_to_parent
             from ouroboros.workspace_capture_result import rebuild_artifact_bundle
 
-            def source(path: Any) -> str:  # a row's file as its copy-back names it pending: resolved in the child
-                path = pathlib.Path(str(path))  # (a configured data root's spelling may differ from the resolved one)
-                return str((path if path.is_absolute() else child_root / path).resolve(strict=False))
-
-            pending = {source(row["path"]) for row in
-                       (child_result.get("child_ref_promotion") or {}).get("pending_refs", [])
-                       if isinstance(row, dict) and row.get("kind") == "task_artifact" and row.get("path")}
+            # A retry takes the rows whose copy failed, a lost file's too: it may stand there again.
             selected = [row for row in artifacts if isinstance(row, dict) and (
-                not retry_only or initially_deferred or bool(row.get("path")) and source(row["path"]) in pending)]
+                not retry_only or initially_deferred or row.get("copy_status") == "failed")]
             if selected:
                 copied = _copy_child_artifacts_to_parent(parent_root, task_id, child_root, selected, promotion=state)
                 iterator = iter(copied)
@@ -1095,13 +1088,21 @@ def call_manifest_path(drive_root: pathlib.Path, task_id: str, call_id: str) -> 
 def read_call_manifest(drive_root: pathlib.Path, *, task_id: str, call_id: str) -> tuple:
     """Read the current manifest and its exact identity without opening the body."""
     path = call_manifest_path(drive_root, task_id, call_id)
-    if not path.exists():
+    store = pathlib.Path("calls", path.parent.name, path.name)
+
+    def look() -> bytes:
+        nonlocal path
+        return (path := _ref_path(drive_root, {"path": str(path)}, store, task_id)).read_bytes()
+
+    try:
+        raw = call_cards.read(path, look=look)
+    except FileNotFoundError:
         from ouroboros.source_retention import retained_task_roots
 
         path = next((candidate for child in retained_task_roots(drive_root, task_id)
                      if (candidate := call_manifest_path(child, task_id, call_id)).is_file()), path)
-    path = _ref_path(drive_root, {"path": str(path)}, pathlib.Path("calls", path.parent.name, path.name), task_id)
-    manifest = json.loads(raw := path.read_bytes())
+        raw = look()
+    manifest = json.loads(raw)
     if not isinstance(manifest, dict) or manifest.get("task_id") != task_id or manifest.get("call_id") != call_id:
         raise ValueError("observability call identity mismatch")
     return manifest, {"call_id": call_id, "manifest_ref": {"path": str(path), "call_id": call_id,
@@ -1177,10 +1178,13 @@ def _publish_new_call_manifest(path, payload, *, trailing_newline):
     from ouroboros.platform_file_rename import UNAVAILABLE_ERRNOS, publish_exclusive, rename_exclusive
     from ouroboros.task_custody import fence_publication
     from ouroboros.temp_sweep import atomic_temp_path
+    from ouroboros.utils import assert_test_data_path, machine_json
 
+    assert_test_data_path(path)
     staged = atomic_temp_path(path)
     try:
-        atomic_write_json(staged, payload, trailing_newline=trailing_newline)
+        # Written once: a name nobody else has needs no replacement of its own, only the publication below.
+        staged.write_bytes((machine_json(payload) + ("\n" if trailing_newline else "")).encode("utf-8"))
         _chmod_private(staged)
         fence_publication()
         try:
@@ -1329,7 +1333,7 @@ def persist_physical_candidate(
 
 
 def latest_llm_response_text(drive_root: pathlib.Path, task_id: str) -> str:
-    """Best-effort salvage of the last persisted assistant text for a task.
+    """Best-effort salvage of the last persisted assistant text for a task, or the answer its ``finish_task`` call gave.
 
     Used by the supervisor kill path: when a worker is hard-killed at the
     deadline, every LLM round was already persisted as an ``llm_*_response``
@@ -1343,23 +1347,16 @@ def latest_llm_response_text(drive_root: pathlib.Path, task_id: str) -> str:
     """
     if not task_id:
         return ""
-    calls_dir = call_manifest_directory(drive_root, task_id)
-    if not calls_dir.is_dir():
-        return ""
-    manifests = sorted(
-        (p for p in calls_dir.glob("llm_*_response.json")),
-        key=lambda p: p.stat().st_mtime,
-        reverse=True,
-    )
     # Scan ALL manifests, newest first: long tool-driven tasks legitimately
     # have dozens of newest responses with empty assistant content (tool-call
     # rounds), and the salvage must still reach the older real text. Manifests
     # are tiny JSON files; blobs are read only until the first non-empty hit.
-    for manifest_path in manifests:
+    for name, raw in call_cards.newest(call_manifest_directory(drive_root, task_id), "llm_*_response.json"):
+        if raw is None:
+            return ""
         try:
-            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-            if not isinstance(manifest, dict) or (manifest.get("task_id"), manifest.get("call_id")) != (
-                    task_id, manifest_path.stem):
+            manifest = json.loads(raw)
+            if not isinstance(manifest, dict) or (manifest.get("task_id"), f"{manifest.get('call_id')}.json") != (task_id, name):
                 continue  # The physical folder is not a task identity.
             from ouroboros.evidence_packs import EvidenceUnavailable, blob_bytes
             try:
@@ -1370,15 +1367,19 @@ def latest_llm_response_text(drive_root: pathlib.Path, task_id: str) -> str:
             except (OSError, ValueError):
                 continue
             message = payload.get("message") if isinstance(payload, dict) else None
+            usage = payload.get("usage") if isinstance(payload, dict) else None
+            from ouroboros._usage_response import CONTENT_REFUSAL_FINISH_REASONS, response_finish_reason
+            if (str(response_finish_reason(usage, message)[1] or "").strip().lower() in CONTENT_REFUSAL_FINISH_REASONS
+                    or payload.get("status") == "failed" or isinstance((usage or {}).get("provider_error"), dict)):
+                continue  # never resurrect rejected refusal/error bytes as host_salvage
+            from ouroboros.loop_completion_schema import answer_in_finish_call
+            if (answer := answer_in_finish_call(message)) != "":
+                return answer or ""  # it chose to say nothing, and no older text speaks for it
             content = message.get("content") if isinstance(message, dict) else None
             text = str(content or "").strip()
             if not text or _is_delivery_control_payload(text):
                 continue
-            # Lockstep with the loop's trailing-object parse: a body of prose
-            # plus one TRAILING protocol object salvages the prose only — the
-            # machine directive must never reach the owner's terminal result.
-            # (A whole-body protocol object stays suppressed above; an object
-            # with prose AFTER it is quoted material and passes through.)
+            # Lockstep with the loop's trailing-object parse: salvage prose only, never a trailing protocol object.
             prose, parsed, duplicate_key = extract_trailing_json_object(
                 text, duplicate_flag_keys=("delivery_control", "full_answer"),
             )
@@ -1575,19 +1576,18 @@ def salvaged_output_note(
 
 
 class SecretRedactingLogFilter(logging.Filter):
-    """Mask secret-shaped values in every line of a stdlib logging handler.
-    Root loggers propagate third-party INFO lines verbatim — httpx printed the
-    full Telegram bot token inside its request-URL line every poll cycle.
-    Reuses the projection redaction SSOT (``redaction``: token patterns incl. bot tokens, URL
-    credentials, provider keys); any redaction failure keeps the original
-    record rather than dropping the log line (v6.70.0)."""
+    """Mask the keys saved in Settings and secret-shaped values in all a log record says: message, exception and stack.
+    Logging itself would add the last two after this filter, so the exception is turned into its cached text here, where
+    every formatter finds it; ``exc_info`` stays live for an error tracker. A rule that fails costs no log line."""
     def filter(self, record: logging.LogRecord) -> bool:
         try:
-            message = record.getMessage()
-            redacted = str(redact_projection(message).value)
-            if redacted != message:
-                record.msg = redacted
-                record.args = ()
+            if record.exc_info and not record.exc_text:
+                record.exc_text = logging.Formatter().formatException(record.exc_info)
+            for name, text in (("msg", record.getMessage()), ("exc_text", record.exc_text), ("stack_info", record.stack_info)):
+                if text and (redacted := mask_for_log(text, projected_text)) != text:
+                    setattr(record, name, redacted)
+                    if name == "msg":
+                        record.args = ()
         except Exception:
             pass
         return True

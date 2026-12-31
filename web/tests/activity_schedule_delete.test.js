@@ -86,7 +86,7 @@ test('withdrawal history and Restore follow explicit facts, including unknown wo
             assert.match(html, / · withdrawn/);
             assert.equal(html.includes('withdrawn · restorable'), restorable);
             assert.equal(html.includes('data-action="restore">Restore<'), restorable);
-            assert.match(html, /by owner · No longer &lt;needed&gt;/);
+            assert.match(html.replace(/<\/?span[^>]*>/g, ''), /by owner · No longer &lt;needed&gt;/);
             assert.doesNotMatch(html, /work in flight|settled|still running| · next /);
         }
     }

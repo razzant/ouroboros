@@ -196,7 +196,7 @@ def test_panic_reports_missing_marker_and_preserves_live_process(tmp_path, monke
     try:
         before = custody.ledger_path(tmp_path).read_bytes()
         with caplog.at_level(logging.CRITICAL):
-            assert _run_panic(monkeypatch, tmp_path, daemon_stop=manager.stop) == []
+            _run_panic(monkeypatch, tmp_path, daemon_stop=manager.stop)
         assert proc.poll() is None
         assert custody.ledger_path(tmp_path).read_bytes() == before
         assert "stop unconfirmed" in caplog.text
@@ -218,10 +218,9 @@ def test_partial_stop_is_false_and_preserves_unconfirmed_root(tmp_path, monkeypa
     monkeypatch.setattr(manager, "_classify_liveness", lambda **_kw: (object(), "running", ""))
     from ouroboros import platform_layer
     original = platform_layer.kill_pid_tree
-    monkeypatch.setattr(platform_layer, "kill_pid_tree", lambda pid: original(pid) if pid == procs[0].pid else None)
-    monkeypatch.setattr(custody, "kill_process_group_id", lambda _pgid: None)
+    monkeypatch.setattr(platform_layer, "kill_pid_tree", lambda pid, **kw: original(pid, **kw) if pid == procs[0].pid else None)
     real_stop = custody.stop_ledgered_processes
-    monkeypatch.setattr(custody, "stop_ledgered_processes", lambda root, purposes, **kw: real_stop(root, purposes, timeout_sec=0.05, **kw))
+    monkeypatch.setattr(custody, "stop_ledgered_processes", lambda root, purposes, **kw: real_stop(root, purposes, timeout_sec=1.0, **kw))
     try:
         with caplog.at_level(logging.CRITICAL):
             assert manager.stop() is False
@@ -247,7 +246,9 @@ def test_each_ledger_row_gets_its_own_exit_window(tmp_path, monkeypatch):
     monkeypatch.setattr(custody, "_fingerprint_matches", lambda entry, require_measured=False:
         True if require_measured else clock[0] < (0.1 if entry["pid"] == 111 else 0.2))
     monkeypatch.setattr("ouroboros.platform_layer.collect_descendant_pids", lambda _: [])
-    monkeypatch.setattr("ouroboros.platform_layer.kill_pid_tree", lambda _: None)
+    monkeypatch.setattr("ouroboros.platform_layer.kill_pid_tree", lambda *_a, **_kw: None)
+    monkeypatch.setattr(custody, "signal_recorded", lambda *_a, **_kw: True)  # Windows: its measured request
+    monkeypatch.setattr(custody, "process_start_time", lambda _pid: "birth")
     assert custody.stop_ledgered_processes(tmp_path, {daemon.CUSTODY_PURPOSE}, timeout_sec=0.1) == [111, 222]
     assert custody._read_ledger(tmp_path) == []
     assert clock[0] == pytest.approx(0.2)
@@ -301,7 +302,7 @@ def test_panic_records_stop_exception_and_continues(tmp_path, monkeypatch):
     from tests.test_server_control_panic_daemon import _run_panic
     def fail():
         raise RuntimeError("fixture stop failed")
-    assert _run_panic(monkeypatch, tmp_path, daemon_stop=fail) == []
+    _run_panic(monkeypatch, tmp_path, daemon_stop=fail)
     assert _rows(tmp_path)[-1] == {
         "ts": _rows(tmp_path)[-1]["ts"], "type": "process_stop_unconfirmed",
         "purpose": daemon.CUSTODY_PURPOSE, "reason": "stop raised RuntimeError",
@@ -449,7 +450,7 @@ def test_panic_stops_unreachable_owned_legacy_daemon(stop_endpoint, tmp_path, mo
     proc, manager = stop_endpoint
     assert manager._proc is None
     assert custody.live_daemon_root_pids(tmp_path, retained_purposes={daemon.CUSTODY_PURPOSE}) == {proc.pid}
-    assert _run_panic(monkeypatch, tmp_path, daemon_stop=manager.stop) == []
+    _run_panic(monkeypatch, tmp_path, daemon_stop=manager.stop)
     proc.wait(timeout=5)
     assert custody._read_ledger(tmp_path) == []
     assert [row["type"] for row in _rows(tmp_path)] == ["process_stopped"]
@@ -470,7 +471,7 @@ def test_reachable_refusal_is_not_unreachable_stop_authority(stop_endpoint, tmp_
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX measured ledger identity")
 @pytest.mark.parametrize("stop_endpoint", ["refused"], indirect=True)
-@pytest.mark.parametrize("proof", ["missing_marker", "mismatching_start", "mismatching_command", "unmeasurable", "invalid_descriptor", "missing_token"])
+@pytest.mark.parametrize("proof", ["missing_marker", "unknown_birth", "another_birth", "unmeasurable", "invalid_descriptor", "missing_token"])
 def test_transport_failure_never_substitutes_missing_ownership(stop_endpoint, tmp_path, monkeypatch, proof):
     proc, manager = stop_endpoint
     if proof == "missing_marker":
@@ -484,10 +485,10 @@ def test_transport_failure_never_substitutes_missing_ownership(stop_endpoint, tm
     else:
         rows = custody._read_ledger(tmp_path)
         fingerprint = rows[0]["fingerprint"]
-        if proof == "mismatching_start":
+        if proof == "unknown_birth":
             fingerprint.update(start_time="not-this-process", start_time_boot="not-this-boot")
         else:
-            fingerprint["cmd_sha256"] = "0" * 64
+            fingerprint.update(custody.process_fingerprint(os.getpid()))
         custody._rewrite_ledger(tmp_path, rows)
     before = custody.ledger_path(tmp_path).read_bytes()
     assert manager.stop() is False
