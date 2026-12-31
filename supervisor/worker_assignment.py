@@ -15,7 +15,7 @@ import logging
 import pathlib
 import time
 import uuid
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from typing import Any, Callable, Dict, Optional
 
 from ouroboros.model_wait import budget_paused_seconds, native_sleep_started_at, settle_execution_carry
@@ -568,8 +568,9 @@ _LAUNCH_CLAIM = "_launch_claim"
 def _claim_worker_launch(queue, candidate, worker, *, deferred: Optional[set] = None, off_q: Optional[ExitStack] = None):
     """Reserve the launch under Q, persist it on the admission lane, put after revalidation.
 
-    Under Q (the caller holds it) only memory decides: the deadline, the placement lease, the
-    row's launch claim and the worker's slot (``busy_task_id``). The durable steps (the locator
+    Under Q (the caller holds it) only memory decides: the deadline, the placement lease (a moved
+    row holds its new folder from here; its launch applies the move), the row's launch claim and the
+    worker's slot (``busy_task_id``). The durable steps (the locator
     snapshot, ONE marks write, ``drive_started``, the RUNNING mirror: ``_launch_attempt``) run on
     the preparation generation's admission lane with its acquisition gate, never behind a copy;
     the lane then re-takes Q, revalidates memory only (the claim, the worker, fences, holds,
@@ -591,7 +592,8 @@ def _claim_worker_launch(queue, candidate, worker, *, deferred: Optional[set] = 
         return False
     generation = workspace_preparation.current_generation()
     try:
-        if not readmit_placement(queue.DRIVE_ROOT, candidate, running=_started_projection(), pending=_pool().PENDING):
+        if not readmit_placement(queue.DRIVE_ROOT, candidate, running=_started_projection(), pending=_pool().PENDING,
+                                 apply=False):
             return False
         if generation is None:
             outcome = _launch_attempt(queue, candidate, worker, "", lane=False, off_q=off_q)
@@ -657,12 +659,13 @@ def _launch_job(queue, candidate, worker, token: str, generation) -> None:
             _release_launch(queue, candidate, worker, token)
 
 
-def _started_projection() -> list:
+def _started_projection(beside=None) -> list:
     """Under Q: RUNNING plus launches reserved on the admission lane; caps and leases count both,
-    as when the inline launch bound RUNNING before the next choice (a returned turn's, as its lane's row)."""
+    as when the inline launch bound RUNNING before the next choice (a returned turn's, as its lane's row).
+    ``beside``: a launch asking who else holds a folder, its own claim left out."""
     return list(_pool().RUNNING.values()) + [
         {"task": row, "lane": row[_LAUNCH_CLAIM].get("lane", LANE_PROJECT)}
-        for row in _pool().PENDING if row.get(_LAUNCH_CLAIM)]
+        for row in _pool().PENDING if row.get(_LAUNCH_CLAIM) and row is not beside]
 
 
 def _release_launch(queue, candidate, worker, token: str) -> None:
@@ -721,20 +724,28 @@ def _launch_attempt(queue, candidate, worker, token: str, *, lane: bool, generat
     fence tries its table, control and store acquisitions once (``automatic_acquisitions``):
     contention, an unresolved commit or an unwritten row mark (None: still demand, this process
     retries it) ends the attempt with the same unsent row (the lane retries after a slice; the
-    inline path defers to the next pass); False is a refusal. On the lane the put follows a
-    memory-only revalidation under Q. A closed reserving generation refuses before the marks; marks
-    it committed while open finish their put. Once the put is entered the worker
-    owns the task, even if the put raised: it is bound RUNNING/busy, so Stop, completion and
-    worker health settle it before reuse.
+    inline path defers to the next pass); False is a refusal. First it reads for itself who writes
+    the folder it wants through a delegated run (``read_writers``): its place keeps other trees out by
+    then, so whoever worked there before has left its runs in custody. Only then is a move applied
+    (``readmit_placement``). On the lane the put follows a memory-only revalidation under Q. A closed
+    reserving generation refuses before the marks; marks it committed while open finish their put.
+    Once the put is entered the worker owns the task, even if the put raised: it is bound
+    RUNNING/busy, so Stop, completion and worker health settle it before reuse.
     """
     import copy
     from types import SimpleNamespace
     from ouroboros.owner_pause import launch_admission
-    from ouroboros.project_placement import execution_placement, placement_blocked
+    from ouroboros.project_lease import (
+        candidate_is_leasable, folder_file_ids, keep_file_ids, keep_spellings, lane_holders,
+        read_spellings, read_writers, wants_folder,
+    )
+    from ouroboros.project_placement import execution_placement, placement_blocked, readmit_placement
     from supervisor.followup_policy import scheduled_start
+    from supervisor.queue import bindings_before_q
     from supervisor.queue_schedules import automatic_acquisitions
     from supervisor.queue_timeouts import _pending_continuation, deadline_marker
     from supervisor.dispatch_choice import _app_stop_retry_selector, _root_resume, resume_admits, resume_read
+    from supervisor.schedule_occurrence import contention
 
     witness = _unsent(candidate)
     with ExitStack() as after_launch, automatic_acquisitions():
@@ -744,10 +755,26 @@ def _launch_attempt(queue, candidate, worker, token: str, *, lane: bool, generat
         with scheduled_start(queue.DRIVE_ROOT, candidate) as allowed:
             if not allowed:
                 return False
-        with queue._queue_lock:
+        moved = "_placement_folder" in candidate  # as its claim judged it
+        foldered = moved or wants_folder(candidate)
+        # The chooser may have missed an alias on either side. The inline path still owns
+        # Q from the decision and uses its off-lock observations.
+        spelled = read_spellings(candidate) if lane and foldered else None
+        file_ids = folder_file_ids(spelled) if spelled is not None else {}
+        writers = read_writers(queue) if foldered else {}
+        with bindings_before_q(queue.DRIVE_ROOT, fresh=lane) if moved else nullcontext(), queue._queue_lock:
             if (placement_blocked(queue.DRIVE_ROOT, candidate)
                     or lane and not _launch_claim_held(queue, candidate, worker, token)):
                 return False
+            if spelled is not None:
+                keep_spellings(candidate, spelled)
+                keep_file_ids(candidate, spelled, file_ids)
+            beside, pending = _started_projection(beside=candidate), _pool().PENDING
+            free = (readmit_placement(queue.DRIVE_ROOT, candidate, running=beside, pending=pending, writers=writers)
+                    if moved else
+                    not foldered or candidate_is_leasable(candidate, lane_holders(beside, pending, writers=writers)))
+            if not free:
+                return None if any(contention(reading["error"]) for reading in writers.values()) else False
             resume = _root_resume(queue, candidate)
         # The root's launch lock and its control reads (owner Pause, sleep grants) wait for nothing
         # and run OUTSIDE Q; Q-holders take this lock non-blocking, so the order never blocks.
@@ -801,7 +828,6 @@ def _launch_attempt(queue, candidate, worker, token: str, *, lane: bool, generat
                 assignment_fields = {key: value for key, value in prepared.items() if candidate.get(key) is not value}
             from ouroboros.project_lease import without_folder_observations
             from ouroboros.server_control import panic_termination_requested
-            from supervisor.queue import bindings_before_q
 
             selector = _app_stop_retry_selector(candidate)
             selection = resume_read(queue, candidate) if lane and not selector else None
@@ -824,8 +850,11 @@ def _launch_attempt(queue, candidate, worker, token: str, *, lane: bool, generat
                     if app_stop_hold is not None and deadline_marker(candidate) is not None:
                         _refuse_app_stop_handoff(candidate, app_stop_hold, {"error": "deadline_passed"})
                         return False
+                    holders = lane and wants_folder(candidate) and lane_holders(
+                        _started_projection(beside=candidate), _pool().PENDING, writers=writers) or {}
                     if lane and (execution_placement(queue.DRIVE_ROOT, candidate) or _candidate_ineligible(
-                            queue, candidate, float("inf"), list(_pool().RUNNING.values()), own_claim=token)):
+                            queue, candidate, float("inf"), list(_pool().RUNNING.values()), own_claim=token,
+                            holders=holders)):
                         return False
                     if (lane or selector) and not resume_admits(queue, candidate, selection):
                         return False
@@ -1012,7 +1041,7 @@ def _candidate_ineligible(queue, candidate, remaining, running, *, selected=(), 
     pays (``stat``; the store gates are ``dispatch_choice``'s, read outside Q); also the launch's revalidation under Q
     (``own_claim``: the revalidating launch's own token, the one claim that does not exclude the row). Side-effect free
     except that a moved room's binding refreshes the row's room and folder and a foreign root is named once, off Q."""
-    from ouroboros.project_lease import candidate_is_leasable, lane_holders
+    from ouroboros.project_lease import candidate_is_leasable, lane_holders, needs_turn_project
     from ouroboros.project_placement import placement_blocked, refresh_pending_placement
     from ouroboros.config import get_max_active_subagents_per_root
     from supervisor.conversation_lane import resumes_on_lane
@@ -1065,7 +1094,8 @@ def _candidate_ineligible(queue, candidate, remaining, running, *, selected=(), 
         if (limit is not None and acting_children(root_task_id, running) >= limit
                 and not _pool()._assignment_depth_reservation_admits(candidate, running)):
             return True
-    if stat and not refresh_pending_placement(_pool().DRIVE_ROOT, candidate, lane=True):  # a moved room's binding first
+    if stat and (not refresh_pending_placement(_pool().DRIVE_ROOT, candidate, lane=True)
+                 or needs_turn_project(candidate)):  # no detached worker may pick a new folder after the lane check
         return True
     if not resumes_on_lane(candidate):  # my human's returned turn takes no folder lane (its lane's carrier takes it)
         holders = holders if holders is not None else lane_holders(running, _pool().PENDING)

@@ -674,10 +674,10 @@ def test_a_move_beside_a_granted_warm_return_leaves_its_folder_until_this_execut
                          running=env.workers.RUNNING, pending=env.workers.PENDING)
     assert project_binding_for_task(tmp_path, "sleeper")["project_id"] == "new-room"
     ungranted = {key: value for key, value in task.items() if key != "_budget_pause_resume"}
-    assert execution_placement(tmp_path, ungranted) and queued_lane_folders(tmp_path, ungranted) != wait_folders(task)
+    assert execution_placement(tmp_path, ungranted) and queued_lane_folders(tmp_path, ungranted)[0] != wait_folders(task)
 
     assert refresh_pending_placement(tmp_path, task) and task["project_id"] == "new-room"
-    assert queued_lane_folders(tmp_path, task) == wait_folders(task) and sc.accepted_owner_ids(env.q) == {"sleeper"}
+    assert queued_lane_folders(tmp_path, task) == (wait_folders(task), "") and sc.accepted_owner_ids(env.q) == {"sleeper"}
     inbox = []
     _idle_worker(env.workers, inbox)
     env.workers.assign_tasks()
@@ -1051,6 +1051,35 @@ def test_open_custody_keeps_the_tree_lane_whatever_its_runs_may_write(tmp_path, 
     env.workers.PENDING[0]["_budget_pause"].pop("external_custody")  # no open custody, no live member: released
     holders = lane_holders(env.workers.RUNNING.values(), env.workers.PENDING)
     assert holders == {} and candidate_is_leasable(foreign, holders)
+
+
+@pytest.mark.parametrize("first", ["its custody", "its writer"])
+def test_a_projects_cold_custody_and_its_delegated_writer_each_keep_the_folder(tmp_path, monkeypatch, first):
+    """#6932: a Project's sleeper keeps its folder by its accepted custody, and a run of its own that writes there keeps
+    it by itself: another room's work waits until both ended, whichever ends first."""
+    from ouroboros import delegate_custody as custody
+    from ouroboros.task_results import write_task_result
+    from supervisor import dispatch_choice
+
+    env = _setup(tmp_path, monkeypatch)
+    folder = env.task["workspace_root"]
+    _own_session(env, tmp_path, "run-two", resource_ref={"workspace_kind": "git", "strategy": "in_place"},
+                 target_root=folder, execution_root=folder)
+    assert _park(env, tmp_path, monkeypatch)["external_custody"]["retains_project_lane"]
+    [sleeper] = env.workers.PENDING
+    write_task_result(tmp_path, "foreign", "scheduled", chat_id=0, project_id="other", root_task_id="foreign")
+    foreign = {"id": "foreign", "type": "task", "chat_id": 0, "root_task_id": "foreign", "_attempt": 1,
+               "project_id": "other", "workspace_root": folder, "workspace_mode": "external",
+               "budget_drive_root": str(tmp_path), "admitted_dispatch": "none"}
+    env.workers.PENDING.append(foreign)
+    ends = {"its custody": lambda: sleeper["_budget_pause"].pop("external_custody"),
+            "its writer": lambda: custody.emit(tmp_path, custody.SETTLED, {
+                "run_id": "run-two", "task_id": "sleeper", "state": "succeeded"})}
+    assert dispatch_choice.choose(env.q, 5.0, ()) == []
+    assert ends.pop(first)()
+    assert dispatch_choice.choose(env.q, 5.0, ()) == []
+    assert ends.popitem()[1]()
+    assert dispatch_choice.choose(env.q, 5.0, ()) == [foreign]
 
 
 def test_accepted_owner_projection_is_passive_and_does_not_protect_all_pending(tmp_path, monkeypatch):

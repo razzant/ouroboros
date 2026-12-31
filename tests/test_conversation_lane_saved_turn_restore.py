@@ -217,8 +217,8 @@ def _persist_running(root, task, *, clock=True):
                                                            _task_started_ts=time.time() if clock else None), task)
 
 
-def _carried_turn(system, root, *, metadata=None, wake=False, patch=None, started=True):
-    """A real Main (or wake) admission, published before its carrier's real first step."""
+def _carried_turn(system, root, *, metadata=None, wake=False, patch=None, started=True, chat_id=1):
+    """A real room (or wake) admission, published before its carrier's real first step."""
     from supervisor.conversation_lane import handle_direct_turn_bound
     from supervisor.worker_chat_lane import prepare_conversation_task
 
@@ -233,7 +233,7 @@ def _carried_turn(system, root, *, metadata=None, wake=False, patch=None, starte
         receipt = system.workers.handle_wake_direct(1, "[Wake-up · test]", wake_task_metadata("reflex", "heartbeat"))
         assert receipt["admitted"], receipt
     else:
-        system.workers.handle_chat_direct(1, "keep working", None, task_metadata=dict(metadata or {}))
+        system.workers.handle_chat_direct(chat_id, "keep working", None, task_metadata=dict(metadata or {}))
     [task_id] = set(system.workers.RUNNING) - before
     published = {row["id"]: row for row in json.loads(system.queue.QUEUE_SNAPSHOT_PATH.read_text())["running"]}
     frames = []
@@ -259,8 +259,8 @@ def _launched(system):
     return sent
 
 
-def _detach_to_pool(system, root, monkeypatch, turn):
-    """The real ``continue_in_background``: arm, save, park the lane row, wake, launch; its pooled start record."""
+def _queue_detached(system, root, monkeypatch, turn):
+    """The real ``continue_in_background``: arm, save, park the lane row, wake."""
     from ouroboros import budget_pause, model_detach
     from ouroboros.tools.control_mind import _continue_in_background
     from supervisor import message_bus
@@ -285,6 +285,13 @@ def _detach_to_pool(system, root, monkeypatch, turn):
     [parked] = system.workers.PENDING
     assert parked["id"] == turn.id and parked["detached_by"] == "mind"
     assert any(row.get("ok") for row in wake_ready_sleepers(system.queue))
+
+
+def _detach_to_pool(system, root, monkeypatch, turn):
+    """Launch the detached turn and consume its single-use grant."""
+    from ouroboros import budget_pause
+
+    _queue_detached(system, root, monkeypatch, turn)
     system.workers.assign_tasks()
     [pooled] = _launched(system)
     assert pooled["id"] == turn.id and system.workers.RUNNING[turn.id]["worker_id"] != turn.slot.wid
@@ -407,6 +414,109 @@ def test_an_acknowledged_restart_returns_a_main_turn_without_a_resume(tmp_path, 
     assert (sent["id"], sent["_attempt"]) == (turn.id, 2)
     system.workers.assign_tasks()
     assert not _launched(system)
+
+
+@pytest.mark.parametrize("choice", ["bound", "bind-failed", "unreadable"])
+def test_detached_turn_waits_for_the_writer_in_its_opening_folder(tmp_path, monkeypatch, choice):
+    from ouroboros import project_admission, projects_registry
+    from supervisor import dispatch_choice
+    from tests._budget_pause_exact_helpers import IN_PLACE, _delegated
+
+    data, folder = tmp_path / "data", tmp_path / "folder"
+    data.mkdir()
+    folder.mkdir()
+    system = _system(data, monkeypatch)
+    room = projects_registry.create_project(data, "room", working_dir=str(folder))
+
+    def busy(*args, **kwargs):
+        raise OSError("binding temporarily unavailable")
+
+    with monkeypatch.context() as opening:
+        if choice == "unreadable":
+            opening.setattr("ouroboros.composer_cognition.read_room", busy)
+            opening.setattr(project_admission, "direct_turn_basis", busy)
+        elif choice == "bind-failed":
+            opening.setattr(projects_registry, "bind_task_to_project", busy)
+        turn = _carried_turn(system, data, chat_id=room["chat_id"],
+                             metadata={"client_message_id": "cm-room", "project_id": "room"})
+    seed = system.workers.RUNNING[turn.id]["task"]
+    assert ("_project_admission" in seed) is (choice == "bound")
+    if choice == "unreadable":
+        assert "project" not in seed["_conversation_prepare"]
+    else:
+        assert seed["_conversation_prepare"]["project"]["project"]["working_dir"] == str(folder)
+    end = _delegated(data, "author", folder, IN_PLACE)
+    _queue_detached(system, data, monkeypatch, turn)
+    if choice == "unreadable":
+        reads, original = [], project_admission.project_admission_view
+
+        def observe(root, pid, **options):
+            reads.append((pid, system.queue._queue_lock._is_owned()))
+            if len(reads) == 1:
+                raise OSError("room still unavailable")
+            return original(root, pid, **options)
+
+        monkeypatch.setattr(project_admission, "project_admission_view", observe)
+        system.workers.assign_tasks()
+        assert not _launched(system) and reads == [("room", False)]
+    system.workers.assign_tasks()
+    assert not _launched(system)
+    with system.queue._queue_lock:
+        assert dispatch_choice.lane_waits()[turn.id]["task_id"] == "author"
+    if choice == "unreadable":
+        assert reads == [("room", False)] * 2
+        projects_registry.update_project(data, "room", working_dir="")
+        system.workers.assign_tasks()
+        assert not _launched(system), "the turn keeps the first recovered choice while it waits"
+    assert end()
+    system.workers.assign_tasks()
+    [packet] = _launched(system)
+    assert packet["id"] == turn.id
+    worker_chat_lane.prepare_conversation_task(SimpleNamespace(), packet, data)
+    assert packet["_project_admission"]["project"]["working_dir"] == str(folder)
+
+
+@pytest.mark.parametrize("choice", ["old-folder", "no-folder", "lost-frame"])
+def test_detached_turn_keeps_its_choice_even_if_the_pooled_bind_fails(tmp_path, monkeypatch, choice):
+    from ouroboros import projects_registry
+    from ouroboros.workspace_admission import room_chat_lens_dir
+    from tests._budget_pause_exact_helpers import IN_PLACE, _delegated
+
+    data, old, new = (tmp_path / name for name in ("data", "old", "new"))
+    for path in (data, old, new):
+        path.mkdir()
+    system = _system(data, monkeypatch)
+    room = projects_registry.create_project(data, "room", working_dir=str(old))
+    if choice == "no-folder":
+        projects_registry.update_project(data, "room", no_folder={"at": utc_now_iso(), "by": "owner"})
+    attempts = []
+
+    def fail_binding(*args, **kwargs):
+        attempts.append(kwargs["admission_basis"])
+        raise OSError("binding unavailable")
+
+    with monkeypatch.context() as opening:
+        if choice == "lost-frame":  # only the same attempt's result knows what its carrier bound
+            def unavailable(*args, **kwargs):
+                raise OSError("room unreadable at admission")
+
+            opening.setattr("ouroboros.composer_cognition.read_room", unavailable)
+            opening.setattr("supervisor.conversation_lane.handle_direct_turn_bound", lambda *args: None)
+        else:
+            opening.setattr(projects_registry, "bind_task_to_project", fail_binding)
+        turn = _carried_turn(system, data, chat_id=room["chat_id"],
+                             metadata={"client_message_id": "cm-room", "project_id": "room"})
+    _queue_detached(system, data, monkeypatch, turn)
+    projects_registry.update_project(data, "room", working_dir=str(new), no_folder=None)
+    end = _delegated(data, "author", new, IN_PLACE)
+    system.workers.assign_tasks()
+    [packet] = _launched(system)
+    monkeypatch.setattr(projects_registry, "bind_task_to_project", fail_binding)
+    worker_chat_lane.prepare_conversation_task(SimpleNamespace(), packet, data)
+    assert attempts == [packet["_project_admission"]] * (1 if choice == "lost-frame" else 2)
+    assert room_chat_lens_dir(data, "room", basis=packet.get("_project_admission"),
+                              system_repo_dir=data / "repo") == ("" if choice == "no-folder" else str(old.resolve()), "")
+    assert end()
 
 
 @pytest.mark.parametrize("door", ["aborted_update", "quit_restore"])

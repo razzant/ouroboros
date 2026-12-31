@@ -6,7 +6,7 @@ and refused about once a tick for days, three SQLite reads a look and forty look
 
 1. memory (``worker_assignment._candidate_ineligible``, under Q): new roots held by Restart, claims
    and holds, depth, the root's latch and cancellation fence, the direct actor and the Presence carrier,
-   the per-root child limit and the one-writer lane;
+   the per-root child limit and the one-writer lane, whose delegated writers are read off Q before the walk;
    its stat reads (a moved room's binding before the lane, a copied root's verdict, Off/Panic, the writer gate) and the
    paid route at the limit (the tick's answer, read off Q before it) only for a row every memory gate before them passed;
 2. store (``_screen``, outside Q): Restart ancestry and continuation authority, an evolution's campaign authority, a saved-work
@@ -34,7 +34,8 @@ selection; the launch's other refusals keep it (``run_pass``).
 
 ``run_pass`` looks for work for idle workers and, if growth is possible, one more than the booting slots can take.
 Only excess demand with no idle place calls for a machine reading (once, outside Q). Starts must fit both when
-sized and when growth runs. With neither an idle place nor possible growth the project chooser does no work.
+sized and when growth runs. With neither an idle place nor possible growth nothing is chosen: only who writes in the
+folders its startable rows wait for is read again, for what the queue shows of them (``lane_waits``).
 Both lanes walk in queue order (priority, then ``_queue_seq``). A refusal spends no slot. Contention preserves
 the row's folder and child place for this walk only. C2's kept admissions leave with their row (``_forget``).
 
@@ -67,7 +68,7 @@ log = logging.getLogger(__name__)
 _LOOKAHEAD = 16
 _ADMITTED: Dict[str, Tuple[tuple, str]] = {}  # row id -> (identity, actor): C2 admitted it under this identity
 _UNREAD_MOVES: Dict[str, Dict[str, Any]] = {}  # row id -> the move whose own resource failed to read: said once
-_LANE_WAIT_ERRORS: set = set()  # each distinct failure of ``lane_waits``, warned once
+_LANE_WAIT_ERRORS: set = set()  # each distinct failure to read or show who holds a lane, warned once
 _CONTROL_KEYS = ("_attempt", "_budget_pause", "_budget_pause_resume", "_resume_selection", "_budget_pause_hold",
                  "_owner_hold", "_owner_wait_resume", "_working_recovery", "_continuation_prepared")
 
@@ -82,6 +83,13 @@ def _assignment():
     from supervisor import worker_assignment
 
     return worker_assignment
+
+
+def _warn_once(text: str, error: Exception) -> None:
+    said = f"{type(error).__name__}: {error}"
+    if said not in _LANE_WAIT_ERRORS:
+        _LANE_WAIT_ERRORS.add(said)
+        log.warning(text, said, exc_info=error)
 
 
 def _tid(row: Dict[str, Any]) -> str:
@@ -557,28 +565,37 @@ def _collect(queue: Any, remaining: float, invalid_ids: set, limit: int,
     return picked, undecided, plans
 
 
-def _refresh_lane_file_ids(queue: Any, remaining: float, invalid_ids: set) -> None:
-    """Re-observe live folder IDs off Q only when the chooser has pooled demand before considering folders."""
-    from ouroboros.project_lease import folder_file_ids, folders_to_refresh, keep_file_ids
-    from supervisor.conversation_lane import resumes_on_lane
+def _observe_lanes(queue: Any, remaining: float, invalid_ids: set, *, place: bool = True) -> None:
+    """Observe live holders off Q. Without capacity, no screen follows: include every waiting folder for display."""
+    from ouroboros.project_lease import (
+        folders_to_refresh, may_want_folder, needs_turn_project, read_writers, refresh_folders,
+    )
+    from supervisor.conversation_lane import prepare_detached_projects, resumes_on_lane
+    from supervisor.schedule_occurrence import contention
 
     wa = _assignment()
     with queue._queue_lock:
         pending = _pool().PENDING
         started = wa._started_projection()
-        observed = list(folders_to_refresh(started, pending))
-        if not observed:
-            return  # no folder evidence to refresh: only the chooser needs to test the queued rows
-        ancestry = {}
-        children = _Children(started)
-        if not any(not resumes_on_lane(row) and not wa._candidate_ineligible(
-                queue, row, remaining, children.of(row), holders={}, ancestry=ancestry,
-                unresolved_invalid_id_set=invalid_ids, stat=False) for row in pending):
+        ready, ancestry, children = [], {}, _Children(started)
+        for row in pending:
+            # With capacity the walk itself screens the rest. Only missing room choices need preparation here.
+            if not (needs_turn_project(row) if place and ready else may_want_folder(row)):
+                continue
+            if not resumes_on_lane(row) and not wa._candidate_ineligible(
+                    queue, row, remaining, children.of(row), holders={}, stat=False,
+                    ancestry=ancestry, unresolved_invalid_id_set=invalid_ids):
+                ready.append(row)
+        if not ready:
             return
-    file_ids = folder_file_ids(name for _, folders in observed for name in folders)
-    with queue._queue_lock:
-        for row, folders in observed:
-            keep_file_ids(row, folders, file_ids)  # lane readers select by the row's current folder, never an old name
+        missing = [(row, dict(row)) for row in ready if needs_turn_project(row)]
+        observed = list(folders_to_refresh(started, pending))
+    if missing:
+        prepare_detached_projects(queue, missing)
+    for reading in read_writers(queue, keep=True).values():
+        if reading["error"] is not None and not contention(reading["error"]):
+            _warn_once("Delegated writers unreadable (%s); work that wants a folder waits", reading["error"])
+    refresh_folders(queue, observed, waiting=() if place else ready)
 
 
 def _folder_answers(row: Dict[str, Any]) -> bool:
@@ -622,10 +639,7 @@ def lane_waits() -> Dict[str, Dict[str, Any]]:
                 waits[_tid(row)] = wait
         return waits
     except Exception as error:
-        said = f"{type(error).__name__}: {error}"
-        if said not in _LANE_WAIT_ERRORS:
-            _LANE_WAIT_ERRORS.add(said)
-            log.warning("Lane waits unavailable (%s); queued rows say no wait", said, exc_info=True)
+        _warn_once("Lane waits unavailable (%s); queued rows say no wait", error)
         return {}
 
 
@@ -668,8 +682,7 @@ def _decide(queue: Any, rows: List[Dict[str, Any]], undecided: List[Dict[str, An
         keep_file_ids,
         keep_spellings,
         lane_holders,
-        moved_turn_room,
-        wait_folders,
+        wants_folder,
     )
     from ouroboros.project_placement import pending_resource, settle_resource
     from supervisor.events_budget import budget_resume_dispatch_allowed
@@ -718,7 +731,7 @@ def _decide(queue: Any, rows: List[Dict[str, Any]], undecided: List[Dict[str, An
             continue
         if reason and reason != "deferred" and not reason.startswith("evolution_authority:"):
             continue
-        if holders is None and lane == LANE_PROJECT and (wait_folders(row) or moved_turn_room(row)):
+        if holders is None and lane == LANE_PROJECT and wants_folder(row):
             rebuild_on = set()
             holders = lane_holders(running, _pool().PENDING, rebuild_on=rebuild_on)
         if wa._candidate_ineligible(queue, row, remaining, children.of(row), selected=chosen, ancestry=ancestry,
@@ -817,7 +830,7 @@ def choose(queue: Any, remaining: float, invalid_ids: Any = (), *, limit: int = 
     with bindings_before_q(_pool().DRIVE_ROOT):  # the choice's one read of the task bindings, before Q (its walk's
         # placement reads under Q and the revalidation are served from it)
         if lane == LANE_PROJECT:
-            _refresh_lane_file_ids(queue, remaining, invalid_ids)
+            _observe_lanes(queue, remaining, invalid_ids)
         chosen, carried, schedules, failed = [], [], {}, {}
         width = 1 if offer_turn else limit
         min_batches = 1
@@ -871,17 +884,20 @@ def run_pass(queue: Any, remaining: float, invalid_ids: Any) -> Optional[Tuple[C
     reading = None
     with queue._queue_lock:
         idle, booting, growth_room = _capacity(queue, reading)
-        if not _pool().PENDING or not idle and not growth_room:
-            return (lambda: 0), None  # nothing to reuse and nothing to start: no choice is made and nothing is read
-        _forget(_pool().PENDING)
         unseen = {id(row) for row in _pool().PENDING}
+        if place := bool(unseen and (idle or growth_room)):
+            _forget(_pool().PENDING)
+    if not place:  # nothing to reuse and nothing to start: no choice is made
+        if unseen:
+            _observe_lanes(queue, remaining, invalid_ids, place=False)
+        return (lambda: 0), None
     from supervisor.queue import bindings_before_q
 
     with bindings_before_q(_pool().DRIVE_ROOT):  # the pass's one read of the task bindings, before Q, once it has
         # capacity: the walk's placement reads under Q, the decisions and the launches are served from it
         wanted: List[Dict[str, Any]] = []
         contended = []
-        _refresh_lane_file_ids(queue, remaining, invalid_ids)
+        _observe_lanes(queue, remaining, invalid_ids)
         schedules, failed = {}, {}
         width, min_batches = 1, 1
         while True:

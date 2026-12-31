@@ -16,6 +16,9 @@ from ouroboros.projects_registry import (
     bind_task_to_project, create_project, get_project, project_binding_for_task, update_project,
 )
 
+from tests._project_conversion_shared import admit_main
+from tests.worker_pool_support import worker
+
 ORIGIN = {"absent": "mid_task_no_origin"}
 from tests.test_swarm_host_admission import host  # noqa: E402, F401
 
@@ -391,8 +394,6 @@ def test_live_memory_reads_follow_binding_without_reloading_or_rescoping(runtime
 
 
 def test_real_assignment_acquires_destination_before_changing_folder(host, tmp_path, monkeypatch):  # noqa: F811
-    from tests.test_main_project_consistency import admit_main
-    from tests.test_project_hold_recovery import worker
     from supervisor import workers
 
     task = admit_main(host, tid="one")
@@ -416,6 +417,50 @@ def test_real_assignment_acquires_destination_before_changing_folder(host, tmp_p
     assert workers.RUNNING["one"]["task"]["project_id"] == "room"
 
 
+@pytest.mark.parametrize("started", ["before the pass", "after its read", "after its claim"])
+def test_moved_work_never_starts_in_a_folder_a_delegated_run_writes(host, tmp_path, monkeypatch, started):  # noqa: F811
+    """#6932: whenever an engine run starts writing the destination, the moved work keeps its folder and its move,
+    unsent and unmarked, until that run's proven end; then it starts there."""
+    from ouroboros import project_placement
+    from supervisor import dispatch_choice, workers
+    from tests._budget_pause_exact_helpers import IN_PLACE, _delegated
+
+    task, folder, ends = admit_main(host, tid="one"), tmp_path / "destination", []
+    folder.mkdir()
+    create_project(host.root, "room", working_dir=str(folder))
+    before = task.get("workspace_root")
+    move_task_to_project(host.root, "one", "room", origin=ORIGIN, basis=placement_basis(host.root, "one", "room"),
+                         running=workers.RUNNING, pending=host.pending)
+    sent = worker(host, monkeypatch)
+
+    def start():
+        if not ends:
+            ends.append(_delegated(host.root, "author", folder, IN_PLACE))
+
+    def then_start(owner, name):
+        real = getattr(owner, name)
+
+        def step(*args, **kwargs):
+            done = real(*args, **kwargs)
+            start()
+            return done
+
+        monkeypatch.setattr(owner, name, step)
+
+    if started == "before the pass":
+        start()
+    elif started == "after its read":
+        then_start(dispatch_choice, "_screen")
+    else:
+        then_start(project_placement, "readmit_placement")
+    workers.assign_tasks()
+    assert ends and not sent and task.get("workspace_root") == before
+    assert not task.get("placement_applied_at") and "_launch_claim" not in task
+    assert ends[0]()
+    workers.assign_tasks()
+    assert [(row["id"], row["workspace_root"]) for row in sent] == [("one", str(folder))]
+
+
 def test_real_admission_never_adopts_shared_origin(host):  # noqa: F811
     from ouroboros.project_dialogue import build_owner_message_ref
     from supervisor.events_project_routing import _handle_promote_chat_to_task
@@ -436,8 +481,7 @@ def test_real_admission_never_adopts_shared_origin(host):  # noqa: F811
 
 
 def test_restore_of_old_execution_scope_readmits_committed_move(host, tmp_path, monkeypatch):  # noqa: F811
-    from tests.test_main_project_consistency import admit_main
-    from tests.test_project_hold_recovery import resume_after_app_stop, worker
+    from tests.test_project_hold_recovery import resume_after_app_stop
     from ouroboros import subagent_worktrees as sw
     from supervisor import queue, workers
 
@@ -779,9 +823,8 @@ def test_a_lane_wait_names_only_work_holding_the_folder_now_never_a_row_a_walk_p
 @pytest.mark.parametrize("insensitive", [True, False], ids=["case-insensitive", "case-sensitive"])
 def test_the_chooser_reads_a_folders_spelling_off_q_and_keeps_one_folder_one_lane(tmp_path, monkeypatch, insensitive):
     """#5153 at the chooser: running work holds a folder a queued root records in another spelling. The chooser reads
-    the row's spelling once, off Q (``dispatch_choice._screen``, ``project_lease.read_spellings``), and keeps it on
-    the row under Q. Where the volume reads both spellings as one folder the row then waits, at the decisive gate
-    first and by memory alone after, and its wait names the holder and the row's own string; where the volume keeps
+    the row's spelling off Q and keeps it under Q. An alias is checked again even on a volume without file IDs.
+    Where both spellings name one folder the wait names the holder and the row's own string; where the volume keeps
     two folders the row is chosen. The volume is simulated (``workspace_admission.kept_path``), alike everywhere."""
     from ouroboros import project_lease, workspace_admission
     from supervisor import dispatch_choice, evolution_lifecycle, state
@@ -809,11 +852,13 @@ def test_the_chooser_reads_a_folders_spelling_off_q_and_keeps_one_folder_one_lan
     if not insensitive:
         assert walks == [["one"]] * 2 and reads == [False, False] and "_folder_spellings" not in work
         return
-    assert walks == [[], []] and reads == [False], "read once, off Q; the next walk waits by memory alone"
+    assert walks == [[], []] and reads == [False, False], "one alias check per pass, off Q"
     assert work["workspace_root"] == variant and work["_folder_spellings"] == {variant: str(held)}
     with queue._queue_lock:
         assert dispatch_choice.lane_waits() == {"one": {"lane": "folder", "task_id": "other",
                                                         "project_id": "elsewhere", "folder": variant}}
+    monkeypatch.setattr(workspace_admission, "kept_path", lambda path: path)
+    assert dispatch_choice.choose(queue, 100.0) == [work] and "_folder_spellings" not in work
 
 
 def test_live_lane_compares_file_ids_without_kept_spelling_and_rechecks_reused_ids(tmp_path, monkeypatch):

@@ -1039,8 +1039,8 @@ _LAUNCHER_FIRST_IMPORTED = pytest.StashKey()  # this test imported launcher firs
 def _isolate_restart_generation(monkeypatch, request):
     """Panic and parent observation belong to one process generation, not later tests;
     so do a returning stop's named queue, cancellation fences, launch/schedule memory, the WAL checkpoint
-    looks' memory, a launcher's Quit, the server generation a launcher start published (#5189)
-    and the boot's one reading of its serving checkout (unread: not in place)."""
+    looks' memory, a launcher's Quit, the server generation a launcher start published (#5189),
+    the boot's one reading of its serving checkout (unread: not in place) and the last one of delegated writers."""
     from ouroboros import (
         delegate_recovery,
         installation_stop,
@@ -1072,6 +1072,7 @@ def _isolate_restart_generation(monkeypatch, request):
         request.node.stash[_LAUNCHER_FIRST_IMPORTED] = True
     monkeypatch.setattr(delegate_recovery, "_restart_parent", None)
     monkeypatch.setattr(project_lease, "_SERVING_BODY", [None])
+    monkeypatch.setattr(project_lease, "_WRITERS", {})
     monkeypatch.setattr(queue, "RETURNS_NAMED", {})
     monkeypatch.setattr(queue, "UNREAD_RECEIPTS", {})  # a host admission's unread receipts and withdrawals: this test's
     monkeypatch.setattr(queue, "WITHDRAWING", {})

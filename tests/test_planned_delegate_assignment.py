@@ -1589,6 +1589,7 @@ def test_return_cut_during_boot_keeps_inherited_and_fresh_choices(composed, monk
         spell = project_lease.spell_folders
 
         def spell_after_cut(rows):
+            m.setattr(project_lease, "spell_folders", spell)  # one stop, in this restore: every later reading is real
             cut()
             return spell(rows)
 
@@ -1631,11 +1632,8 @@ def test_return_cut_during_boot_keeps_inherited_and_fresh_choices(composed, monk
         queue_snapshot._RESTORED.clear()
         queue.init(root, restore_owed=True)
         recovery.receive_restart_return(root)
-        # The new generation must not retrigger the injected stop.
-        if manual:
+        if manual:  # the new generation must not retrigger the injected stop
             m.setattr(queue_snapshot, "_retain_snapshot_pending", retain)
-        else:
-            m.setattr(project_lease, "spell_folders", spell)
         assert queue.restore_pending_from_snapshot() == 6
         assert queue.publish_queue_snapshot(reason="startup") is True
 

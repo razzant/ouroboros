@@ -14,25 +14,9 @@ from supervisor import queue, workers
 from tests.test_project_hold_recovery import resume_after_app_stop, worker
 from tests.test_swarm_host_admission import host  # noqa: F401
 from tests._bindings import break_bindings, heal_bindings
+from tests._project_conversion_shared import admit_main
 from tests._store_shared import unreadable_result
 
-
-
-def admit_main(host, producer="promotion", tid="main"):  # noqa: F811
-    if producer == "promotion":
-        from supervisor.events_project_routing import _handle_promote_chat_to_task
-        result = _handle_promote_chat_to_task({"task_id": tid, "routing_token": tid + "-token",
-            "objective": "Ordinary Main work", "chat_id": 1}, host.ctx)
-        assert result["status"] == "scheduled"
-    else:
-        from starlette.requests import Request
-
-        from ouroboros.gateway.tasks import _create_task_from_body
-        request = Request({"type": "http", "app": SimpleNamespace(state=SimpleNamespace(
-            drive_root=host.root, repo_dir=workers.REPO_DIR))})
-        response = _create_task_from_body(request, {"task_id": tid, "description": "Ordinary Main work"})
-        assert response.status_code == 200, response.body
-    return next(row for row in host.pending if row["id"] == tid)
 
 
 @pytest.mark.parametrize("producer", ["promotion", "api"])
