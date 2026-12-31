@@ -587,3 +587,43 @@ def test_a_link_cannot_borrow_a_sibling_field_or_split_a_surrogate_pair(tmp_path
     assert first == {"source": "event.text", **links[0]}
     for bad in (*invalid, *facts["reply"]["links"]):
         assert bad["gap"] and "offset" not in bad and "length" not in bad
+
+
+def test_a_wake_keeps_the_original_word_and_only_verifiable_utf16_spans(wake):
+    words = "😀\udce9OK"
+    link = {"type": "text_link", "url": "https://example.org", "offset": 3, "length": 2}
+    message = {"message_id": "good", "text": words, "entities": [link, {**link, "offset": 2}],
+               "reply_to_message": {"message_id": "parent", "text": words, "entities": [link, {**link, "offset": 2}]},
+               "quote": {"position": 3, "text": "OK"}}
+    # The event's separate identity is minted over the live text. Its recorded reply and
+    # connector fields can independently contain a raw byte.
+    _place(wake.root, "good", message, text="abcOK")
+    _place(wake.root, "bad", {**message, "message_id": "bad", "quote": {"position": 2, "text": "\udce9"}}, text="😀OK")
+    _place(wake.root, "question", {"message_id": "question", "text": "😀?OK"})
+    _place(wake.root, "literal", {"message_id": "literal", "text": "😀\\udce9OK"})
+    wake.prepare()
+    assert wake.check()[0]
+    rows = {row[1]: row[6] for row in _view(wake.calls[-1]["user_prompt"])["threads"][0][-1]}
+    assert rows["good"]["text"] == words and rows["good"]["quote"] == message["quote"]
+    assert rows["question"]["text"] == "😀?OK" and rows["literal"]["text"] == "😀\\udce9OK"
+    assert rows["good"]["links"][0]["offset"] == 3 and rows["bad"]["links"][0]["gap"]
+    good, invalid = rows["good"]["reply"]["links"]
+    assert good["offset"] == 3 and invalid["gap"] and rows["bad"]["quote"]["gap"]
+
+
+def test_the_masked_host_prompt_distinguishes_escaped_owner_words_in_both_forms(supervisor):
+    from ouroboros.safety_evidence import check_prompt
+    from tests._safety_wake_shared import SECRET
+
+    texts = ["caf\udce9", "caf?", r"caf\udce9", "東京"]
+    ctx = supervisor.ctx
+    ctx._owner_directives = [{"source": "initial_user", "content": text, "msg_id": str(i)}
+                             for i, text in enumerate([*texts, SECRET + " caf\udce9"])]
+    evidence = {}
+    prompt = supervisor.module._build_check_prompt("send_user_message", {"text": "Hi"}, ctx=ctx,
+                                                   configured_secrets=(SECRET,), evidence=evidence)
+    for shown in (prompt, check_prompt(evidence["render"], evidence["capture"], compact=True)):
+        shown.encode()
+        sent = [row["content"] for row in _bundle(shown)["occasion"]["sources"]]
+        assert sent[:-1] == texts and "東京" in shown
+        assert not any(part in shown for part in SECRET.splitlines()) and sent[-1].endswith(texts[0])

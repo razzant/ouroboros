@@ -17,6 +17,7 @@ import pathlib
 from types import SimpleNamespace
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from ouroboros.recorded_text import recorded_json
 from ouroboros.contracts.task_contract import normalize_bool
 from ouroboros.reference_books import BOOK_ENTRYPOINTS
 from ouroboros.store import StoreError
@@ -301,13 +302,13 @@ def _historical_anchor(ctx, observation, roots, task_id, *, birth=False):
         "selected_messages", "physical_messages", "physical_source_status", "presence_origin")}
     if payload["physical_source_status"] == "evidence_unavailable":  # no bytes to compare yet: its address tells it
         view["physical_source_identity"] = redacted.value.get("physical_source_identity")
-    view_sha = hashlib.sha256(json.dumps(view, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+    view_sha = hashlib.sha256(recorded_json(view, sort_keys=True).encode()).hexdigest()
     if unpublished is not None and unpublished.get("view_sha256") != view_sha:
         return copy.deepcopy(unpublished)  # Its exact inputs are no longer available.
     for anchor in state.get("anchors", []):
         if anchor.get("view_sha256") == view_sha and anchor is not unpublished:
             return copy.deepcopy(anchor)
-    raw = json.dumps({**redacted.value, "redaction": redacted.manifest()},
+    raw = recorded_json({**redacted.value, "redaction": redacted.manifest()},
                      ensure_ascii=False, sort_keys=True, indent=2).encode()
     anchor = {"status": "unavailable", "view_sha256": view_sha,
               "observed_view_revision": observation.get("revision"),
@@ -448,7 +449,7 @@ def required_book_unavailable(core: Any) -> Dict[str, Any]:
             "recovery_choices": ["retry_after_source_recovery", "start_explicit_fresh_task"]}
 
 
-def task_input_pointer(env: Any, task: Dict[str, Any], user_content_json: str) -> Optional[str]:
+def task_input_pointer(env: Any, task: Dict[str, Any], user_content_json: str, raw_opening: Any = None) -> Optional[str]:
     """The exact task input as a source pointer (user content JSON), or ``None`` when it cannot be retained.
 
     The original input stays exact in the captured core and the actor source store; only its Nano delivery
@@ -456,6 +457,8 @@ def task_input_pointer(env: Any, task: Dict[str, Any], user_content_json: str) -
     """
     try:
         from ouroboros.artifacts import store_actor_source_bytes
+        if raw_opening is not None:  # the request carries its reading form, the reader gets the original
+            user_content_json = recorded_json(raw_opening, sort_keys=True)
         source = store_actor_source_bytes(env.drive_root, str(task["id"]), category="context_checkpoints",
             source_id="task_input", data=user_content_json.encode("utf-8"), extension="json")
     except (OSError, ValueError, KeyError):
@@ -502,7 +505,8 @@ def exact_input_delivery(drive_root: Any, task_id: str, plan: Any, mode: str, me
     if (not _send_pointer_start(plan, facts, last) or projection.user_content_json is not None
             or message.get("content") != json.loads(plan.user_content_json)):
         return None
-    pointer = task_input_pointer(SimpleNamespace(drive_root=drive_root), {"id": task_id}, plan.user_content_json)
+    pointer = task_input_pointer(SimpleNamespace(drive_root=drive_root), {"id": task_id}, plan.user_content_json,
+                                 getattr(plan.core, "raw_opening", None))
     if pointer is None:
         return None
     try:
@@ -734,11 +738,11 @@ def opening_owner_turn(env: Any, view: Any, task: Dict[str, Any]) -> bool:
                 and owner_row_source(first.row)[0] == origin)
 
 
-def fit_start_input(env, task, user_content_json, preferred, fit, *, local, probe_prices, accepted_prices):
+def fit_start_input(env, task, core, preferred, fit, *, local, probe_prices, accepted_prices):
     """Choose the original input or its rescue; only physical evidence may make an unpriced local offer yield."""
     from ouroboros.context_measurement import MinimumViewUnfit, exact_whole_start_count
 
-    intact = None
+    user_content_json, intact = core.user_content_json, None
     try:
         initial = fit(user_content_json)
         while probe_prices is not None and probe_prices.unpriced_overflow:
@@ -759,7 +763,7 @@ def fit_start_input(env, task, user_content_json, preferred, fit, *, local, prob
         return (*initial, {})
     except MinimumViewUnfit as unfit:
         result = rescued_start(env, task, user_content_json, unfit, preferred, fit, local=local,
-                               intact=intact, instance=probe_prices.instance if intact else "")
+                               intact=intact, instance=probe_prices.instance if intact else "", raw_opening=core.raw_opening)
         if result is intact:  # the selected offer gets its own price back if the minimum could not be counted
             accepted_prices[:] = intact_price
         return result
@@ -794,7 +798,7 @@ def adopt_start_view(ctx, refused):
 
 def rescued_start(env: Any, task: Dict[str, Any], user_content_json: str, unfit: Any, preferred: str,
                   fit: Callable[..., Tuple[Any, str]], local: Any = None, *, intact=None,
-                  instance: str = "") -> Tuple[Any, str, Dict[str, str]]:
+                  instance: str = "", raw_opening: Any = None) -> Tuple[Any, str, Dict[str, str]]:
     """The start a physical refusal of the whole input leaves: ``(contents, mode, {mode: delivered input JSON})``.
 
     Physical rescue only (owner 2026-10-13, #1527): an exact source replaces the whole input only when no view of the
@@ -862,7 +866,7 @@ def rescued_start(env: Any, task: Dict[str, Any], user_content_json: str, unfit:
             log.info("Wake %s projections cannot fit the owner-Nano start either; the exact input pointer is the last "
                      "rescue", task.get("id"))
         refused = unfit  # it stands where no pointer can be retained
-        if (pointer := task_input_pointer(env, task, user_content_json)) is not None:
+        if (pointer := task_input_pointer(env, task, user_content_json, raw_opening)) is not None:
             for note in wake_interruption_notes(task):
                 yield json.dumps(json.loads(pointer) + "\n\n" + note, ensure_ascii=False), ("nano",)
             yield pointer, ("nano",)

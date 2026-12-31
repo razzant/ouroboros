@@ -144,7 +144,7 @@ def _memory_mark(ctx: Any, text: str = "", node_id: str = "", address: str = "",
             if room_id is not None and str(room_id).strip() != "":
                 room = str(room_id).strip()
             result = store.mark(target, str(text or ""), author, room_id=room or _room(ctx, root, None),
-                                scope=str(scope or "room"), quote=quote, anchor=anchor)
+                                scope=str(scope or "room"), quote=quote, anchor=anchor, quote_verified=True)
     except _NotActivated as exc:
         return _not_activated(ctx, exc)
     except RetainedFocusForbidden as exc:

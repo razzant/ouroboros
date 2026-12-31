@@ -113,6 +113,7 @@ loopback_http.py, platform_tcp_owner.py, platform_peer.py — local connections:
 win_hosting.py, win_hosting_setup.py, win_hosting_script.py, win_hosting_copy.py, win_hosting_keys.py, ouroboros/gateway/win_hosting.py — SSH access to a Windows computer: needs, Setup, Undo, keys (§12.1)
 win_hosting_consent.py, win_hosting_passkeys.py, ouroboros/gateway/win_hosting_passkeys.py — my human's approval of one exact Windows hosting change (§12.1)
 utils.py — shared base: whole writes, locked JSON, logs, masking, shortening (DEVELOPMENT)
+recorded_text.py — recorded words in JSON, raw digests and the reading view (§6.11, PERSISTENCE)
 confined_files.py, tree_reading.py, git_observation.py — reading files and checkouts without following links, writing or hanging
 jsonl_tail.py, shared_values.py — record files: newest log rows, repeated values stored once (PERSISTENCE)
 markdown_source.py, reference_books.py, text_sentences.py — Markdown of books and notes, and first sentences (§6.15)

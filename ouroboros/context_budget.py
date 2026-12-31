@@ -25,6 +25,7 @@ import re
 from dataclasses import dataclass
 from typing import Any, Dict, Literal, Mapping, Optional, Tuple
 
+from ouroboros.recorded_text import display_text, has_surrogate, sha256_recorded
 from ouroboros.tool_capabilities import TOOL_MEDIA_REFS_KEY as TOOL_MEDIA_REFS_KEY
 
 # Canonical host-row classification; physical requests omit this top-level metadata.
@@ -43,10 +44,10 @@ PROGRAM_HISTORY_KIND = "program_history"  # Selected conversation memory, not an
 RETURN_FACTS_KIND = "return_facts"
 QUOTE_HANDLES_KIND = "owner_quote_handles"  # the turn's held quote handles (``loop_round_limits``): host state
 
-# A host-produced state row (round facts, clock, roster) is bound to its visible text at
-# production. Only a row whose text still matches is retirable host state; a row written
-# before this binding, or changed since (an old merge), stays whole for the mind to fold.
+# Bind a host row to its source. If the source needs escaping, a second digest checks
+# that the visible row is intact without giving a literal lookalike its identity.
 HOST_TEXT_SHA_KEY = "_host_text_sha256"
+HOST_DISPLAY_SHA_KEY = "_host_display_sha256"
 REPLY_SOURCE_SHA_KEY = "_reply_source_sha256"  # A selection depends on this exact full-source host row.
 OWNER_REPLY_CITATION_KEY = "_owner_reply_citation"  # True on a REPLY_CITATION_KIND row belonging to an owner's Reply.
 OWNER_INPUT_STAMP_KEY = "_held_owner_input"  # My human's rendered input: its full source row and addressed standing.
@@ -58,17 +59,18 @@ NATIVE_VISIBLE_SOURCE_KEY = "_native_visible_source"
 FACTS_DELTA_KEY = "_facts_delta_state"  # Structured static-facts baseline bound to an intact context-facts row (5A).
 # Provenance of the outer row only: every send copy, estimate and compact view drops these there, never inside native
 # payloads, schemas or tool arguments, where same-named fields stay opaque.
-ROW_ONLY_HOST_KEYS = frozenset({REPLY_SOURCE_SHA_KEY, OWNER_REPLY_CITATION_KEY, OWNER_INPUT_STAMP_KEY, START_BOUND_KEY,
+ROW_ONLY_HOST_KEYS = frozenset({HOST_DISPLAY_SHA_KEY, REPLY_SOURCE_SHA_KEY, OWNER_REPLY_CITATION_KEY, OWNER_INPUT_STAMP_KEY, START_BOUND_KEY,
                                 NATIVE_TOOL_FOLD_HOLD_KEY, NATIVE_VISIBLE_SOURCE_KEY, FACTS_DELTA_KEY,
                                 TOOL_MEDIA_REFS_KEY})
 
 
 def bound_host_row(kind: str, text: str, *, extra: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
-    """A typed host row bound to its exact visible text (``HOST_TEXT_SHA_KEY``)."""
-    import hashlib
-
-    row: Dict[str, Any] = {"role": "user", HOST_CONTEXT_KIND_KEY: kind, "content": text,
-                           HOST_TEXT_SHA_KEY: hashlib.sha256(text.encode("utf-8")).hexdigest()}
+    """A typed host row. Other rows can refer to its original text by ``HOST_TEXT_SHA_KEY``."""
+    visible = display_text(text)
+    row: Dict[str, Any] = {"role": "user", HOST_CONTEXT_KIND_KEY: kind, "content": visible,
+                           HOST_TEXT_SHA_KEY: sha256_recorded(text)}
+    if visible != text:
+        row[HOST_DISPLAY_SHA_KEY] = sha256_recorded(visible)
     if extra:
         row.update(extra)
     return row
@@ -76,11 +78,10 @@ def bound_host_row(kind: str, text: str, *, extra: Optional[Mapping[str, Any]] =
 
 def host_row_intact(row: Any) -> bool:
     """Whether ``row`` is still exactly the host state it was produced as."""
-    import hashlib
-
     content = row.get("content") if isinstance(row, dict) else None
-    return (isinstance(content, str) and not row.get("tool_calls")
-            and row.get(HOST_TEXT_SHA_KEY) == hashlib.sha256(content.encode("utf-8")).hexdigest())
+    return (isinstance(content, str) and not has_surrogate(content) and not row.get("tool_calls")
+            and isinstance(digest := row.get(HOST_TEXT_SHA_KEY), str)
+            and row.get(HOST_DISPLAY_SHA_KEY, digest) == sha256_recorded(content))
 
 
 def append_reply_citation(messages: list, text: str, *, owner: bool = False, also: str = "") -> Dict[str, Any]:
@@ -89,7 +90,9 @@ def append_reply_citation(messages: list, text: str, *, owner: bool = False, als
     the same text (or to ``also``, the same words under another heading) is still in ``messages`` exactly as produced
     (marked my human's too when ``owner``); the row that holds the text either way (its binding names it)."""
     row = bound_host_row(REPLY_CITATION_KIND, text, extra={OWNER_REPLY_CITATION_KEY: owner})
-    bound = {row[HOST_TEXT_SHA_KEY], also and bound_host_row(REPLY_CITATION_KIND, also)[HOST_TEXT_SHA_KEY]}
+    bound = {row[HOST_TEXT_SHA_KEY]}
+    if also:
+        bound.add(sha256_recorded(also))
     for old in messages:
         if (old.get(HOST_CONTEXT_KIND_KEY) == REPLY_CITATION_KIND
                 and old.get(HOST_TEXT_SHA_KEY) in bound and host_row_intact(old)):

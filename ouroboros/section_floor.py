@@ -100,9 +100,19 @@ class BindingSection(HostSection):
 
 def capture_sections(parts: Iterable[str], *, prefix: str) -> tuple[HostSection, ...]:
     """Keep structural section boundaries without guessing an unknown producer's meaning."""
-    return tuple(replace(part, section_id=f"{prefix}_{i}") if isinstance(part, _ReportSection) and not part.section_id
-                 else part if isinstance(part, HostSection) else HostSection(f"{prefix}_{i}", part)
-                 for i, part in enumerate(parts))
+    from ouroboros.recorded_text import display_text
+
+    def captured(i, part):
+        if not isinstance(part, HostSection):
+            return HostSection(f"{prefix}_{i}", display_text(part))
+        whole = display_text(part.full_text)
+        short = None if part.operative_view is None else display_text(part.operative_view)
+        name = f"{prefix}_{i}" if isinstance(part, _ReportSection) and not part.section_id else part.section_id
+        if whole is part.full_text and short is part.operative_view and name == part.section_id:
+            return part
+        return replace(part, section_id=name, full_text=whole, operative_view=short)
+
+    return tuple(captured(i, part) for i, part in enumerate(parts))
 
 
 def labelled_section(section: str, label: Callable[[str], str]) -> str:

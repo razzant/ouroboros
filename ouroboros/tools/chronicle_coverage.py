@@ -13,7 +13,6 @@ imports a writer.
 from __future__ import annotations
 
 import hashlib
-import json
 import sqlite3
 import time
 from collections import Counter
@@ -28,6 +27,7 @@ from ouroboros.chronicle_store import (ChronicleBusy, ChronicleStore, ChronicleW
 from ouroboros.chronicle_task_coverage import task_rows
 from ouroboros.deadline_utils import deadline_clamped_timeout_sec, seconds_until
 from ouroboros.dialogue_provenance import quote_parts, row_author
+from ouroboros.recorded_text import recorded_json
 from ouroboros.task_carrier import is_live_call
 from ouroboros.tools.tool_result import ToolResult, _publish_tool_result
 from ouroboros.utils import utc_now_iso
@@ -236,7 +236,7 @@ def _room(ctx: Any, root: Path, room_id: Any, *, writing: bool = True) -> str:
 def _reply(ctx: Any, payload: Dict[str, Any], *, code: str = "OK", meta: Optional[Dict[str, Any]] = None) -> str:
     status = "ok" if code == "OK" else "error"
     return _publish_tool_result(ctx, ToolResult(status=status, code=code, meta=meta or {},
-                                                text=json.dumps(payload, ensure_ascii=False, sort_keys=True)))
+                                                text=recorded_json(payload, sort_keys=True)))
 
 
 def _arg_error(ctx: Any, message: str) -> str:

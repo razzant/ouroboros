@@ -453,6 +453,17 @@ def test_pending_scan_only_reads_blobs_for_surviving_invocations(tmp_path, monke
     assert reads == ["pending"]  # only an addressed replay resolves the surviving body
 
 
+def test_task_event_sanitizes_attachments_even_with_a_recorded_name_byte(tmp_path):
+    from ouroboros.utils import sanitize_task_for_event
+
+    text = "Read café-\udcff" + "x" * 5000
+    task = {"id": "task", "text": text, "image_base64": "AA=="}
+    event = sanitize_task_for_event(task, tmp_path / "logs")
+    assert "image_base64" not in event and event["image_base64_len"] == len(task["image_base64"])
+    assert event["text_truncated"] and len(event["text"]) < event["text_len"] == len(text)
+    assert event["text_sha256"] == hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()
+
+
 @pytest.mark.parametrize("different", [False, True])
 def test_task_event_omits_only_an_equal_contract_mirror_without_mutation(tmp_path, different):
     from ouroboros.contracts.task_contract import attach_task_contract

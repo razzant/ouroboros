@@ -27,14 +27,12 @@ from ouroboros.chat_uploads import (
     NOT_GIVEN as NOT_GIVEN, retained_attachments_note, row_attachments, selected_birth_files, stage_birth_files, stage_quoted,
 )
 from ouroboros.context_budget import OWNER_WORDS_KIND
-from ouroboros.owner_held_state import flush_held_state as flush_held_state
-from ouroboros.owner_held_state import held_copy as _held_copy
-from ouroboros.owner_held_state import owner_row_identity as owner_row_identity
-from ouroboros.owner_held_state import owner_source_row as owner_source_row
-from ouroboros.owner_held_state import persist_held_state as persist_held_state
-from ouroboros.owner_held_state import quote_content as quote_content
-from ouroboros.owner_held_state import takes_source as takes_source
-from ouroboros.owner_held_state import uncarried as _uncarried
+from ouroboros.owner_held_state import (
+    flush_held_state as flush_held_state, held_copy as _held_copy, owner_row_identity as owner_row_identity,
+    owner_source_row as owner_source_row, persist_held_state as persist_held_state, quote_content as quote_content,
+    takes_source as takes_source, uncarried as _uncarried,
+)
+from ouroboros.recorded_text import display_text, recorded_json
 from ouroboros.owner_source import QUOTED_SPEECH, SPEECH, recognized_speech
 from ouroboros.reply_source import captured_selection as captured_selection
 from ouroboros.safety_evidence import CLOSED_STAMP, UNKINDED_STAMP
@@ -615,13 +613,13 @@ def _quote_body(row: dict, line: str, living: dict | None = None, root=None, *,
     if attachment_note:
         body += "\n" + attachment_note
     elif row.get("attachments"):
-        body += "\n[Host-retained attachments]\n" + json.dumps(row["attachments"], ensure_ascii=False)
+        body += "\n[Host-retained attachments]\n" + recorded_json(row["attachments"])
     # The answer's own waiting-period restrictions ride inside the shared internal quote, so every renderer of it
     # (direct injection, carried catch-up to a running helper, a session's placement frame) keeps them; the visible
     # relay envelope is built from the quotes' source/text, never from this body, so they stay off the note card.
     if limits := answer_limits_text(row):
         body += "\n" + limits
-    return body
+    return display_text(body)
 
 
 def _quotes_by_row(entry: dict) -> list:
@@ -848,7 +846,8 @@ def words_unseen_in(ctx: Any, text: Any) -> list[dict[str, Any]]:
         if row["ref"]:
             return row["ref"] in seen or earlier.get(row["ref"]) in seen
         words = row["text"].strip()
-        return bool(words) and any(when == row["ts"] and (block == words or block.startswith(words + "\n"))
+        # A reference-free literal could be the display of different recorded words. Repeat it.
+        return bool(words) and "[JSON literal] " not in words and any(when == row["ts"] and (block == words or block.startswith(words + "\n"))
                                    for when, block in blocks)
 
     return named_parts([row for row in rows if not (seen and held(row))])

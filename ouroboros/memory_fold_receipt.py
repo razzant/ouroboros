@@ -12,6 +12,7 @@ from collections import Counter
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Tuple
 
 from ouroboros import memory_floor as floor, memory_view as mv
+from ouroboros.recorded_text import display_text
 
 _HELD = ("each telling in place of what it tells at the form their mode and window allow; originals remain readable by "
          "address; this task's own view was captured before this write; memory_read(story=true) shows my story as it "
@@ -138,7 +139,7 @@ def _row_words(row: Mapping[str, Any], *, root: Any = None) -> Optional[int]:
 
     text = render_row_text(row, root=root)
     if text or "text" in row:  # a row read whole that has no words is zero tokens, not an unread size
-        return floor.view_tokens(text)
+        return floor.view_tokens(display_text(text))
     return floor.tokens_of(int(row["text_chars"])) if isinstance(row.get("text_chars"), int) else None
 
 

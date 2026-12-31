@@ -1442,6 +1442,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md", "docs/arc
 "ouroboros/storage_removers.py" = "D16"  # Dashboard Storage: each place's removers and how their last pass ended
 "ouroboros/tools/control_storage.py" = "D16"  # Dashboard Storage: the mind's Free tool over the same storage_free owner
 "ouroboros/jsonl_tail.py" = "D18"
+"ouroboros/recorded_text.py" = "D18"
 "ouroboros/temp_sweep.py" = "D18"
 "ouroboros/utils.py" = "D18"
 "ouroboros/text_sentences.py" = "D18"  # sentence boundaries: memory and UI openings, connections-map lines

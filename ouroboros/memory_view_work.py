@@ -8,6 +8,7 @@ A relay that quotes my human's words belongs to no work: no gist stands for them
 from __future__ import annotations
 
 from ouroboros.memory_view_rows import bound_numbers, printed, row_facts, row_mark, row_time, run_mark
+from ouroboros.recorded_text import display_text, has_surrogate
 from ouroboros.text_sentences import first_sentence as first_sentence
 
 
@@ -174,11 +175,17 @@ def _program_note(word):
     return word.get("kind") == "agent"  # row_author attests both declared notes and typed Place actors
 
 
+def _rooms(room, groups):
+    if room:
+        yield room
+    for group in groups:
+        yield from group["rooms"]
+
+
 def has_program_history(snapshot):
     """Whether this capture can need one model data row. Reserve its framing once, without drawing its history."""
-    rooms = [room for group in snapshot.conversations for room in group["rooms"]]
     return any(_program_note(word) and word.get("program_source") != "late_result" and not word.get("again")
-               for room in [snapshot.room or {}, *rooms]
+               for room in _rooms(snapshot.room, snapshot.conversations)
                for word in room.get("lane1", room.get("words", ())))
 
 
@@ -219,6 +226,25 @@ def model_room(snapshot, level, *, floor_note="", opening_address="", observe=No
     return system, "\n".join((PROGRAM_HISTORY_HEAD, *data.values())) if data else ""
 
 
+def _gist_words(text):
+    """Choose a shorter form before quoting. A closing quote can hide a sentence stop."""
+    shown = display_text(text)
+    if shown is text:
+        return {"summary": text}
+    return {"summary": shown, "opening": display_text(first_sentence(text))}
+
+
+def gist_opening(gist):
+    return gist["opening"] if "opening" in gist else first_sentence(gist.get("summary", ""))
+
+
+def task_lines(task, when, status, details, summary):
+    """Keep the already displayed gist intact for read credit even when the status needs quoting."""
+    head = f"[{display_text(when)}; host; task {display_text(task)}] {display_text(status)}"
+    tail = "; " + "; ".join(map(display_text, details))
+    return {"line": head + summary + tail, "line_without_gist": head + tail}
+
+
 def gists(by_room, format_address, *other_sources):
     """A terminal's own gist, keyed by its work, across the rows this capture already read; and apart from them the
     proofs ``bind`` marks ``established`` by: ``("told", work)``, the attempt whose finish its newest gist row records
@@ -237,7 +263,7 @@ def gists(by_room, format_address, *other_sources):
                     and meta.get("summary_kind") in TERMINAL_SUMMARY_KINDS):
                 proofs["written", task, attempt] = min(pos, proofs.get(("written", task, attempt), pos))
             if pos >= found.get(task, {}).get("pos", -1):
-                found[task] = {"summary": str(meta["wake_summary"]), "ts": meta.get("ts") or "",
+                found[task] = {**_gist_words(str(meta["wake_summary"])), "ts": meta.get("ts") or "",
                                "room_id": room, "address": format_address(address), "pos": pos, **row_facts(address, room),
                                **({"finish_attempt": attempt} if type(attempt) is int else {})}
                 proofs["told", task] = attempt
@@ -253,13 +279,51 @@ def _established(word, proofs):
             and proofs.get(("written", task, said), -1) > word["pos"])
 
 
+def _record(entry):
+    """Copy only changed prose. A story entry may belong to the shared story cache."""
+    changed = {}
+    for key in ("label", "text"):
+        text = entry.get(key)
+        if text and has_surrogate(text):
+            changed[key] = display_text(text)
+            if key == "text":
+                changed["original_chars"] = len(text)
+                if "own_chars" in entry:
+                    changed["own_chars"] = len(display_text(text[:entry["own_chars"]]))
+    return {**entry, **changed} if changed else entry
+
+
+def present_view(view):
+    """Escape the printed records and origins. Quotes stay exact until ``quote_line`` draws them."""
+    from dataclasses import replace
+
+    for room in _rooms(view.room, view.conversations):
+        for key in ("notes", "legacy", "under_parts"):
+            if room.get(key):
+                room[key] = list(map(_record, room[key]))
+        for origin in room.get("origins", ()):
+            origin["text"] = display_text(origin["text"])
+            if origin.get("host_lines"):
+                origin["host_lines"] = list(map(display_text, origin["host_lines"]))
+    return replace(view, story=tuple(map(_record, view.story)))
+
+
 def bind(room, groups, summaries, proofs=None):
-    """Copy the capture's author facts onto its projections, never onto cached store metadata. Every reply takes its
+    """Project each row and copy its author facts in the same pass, leaving cached store metadata alone. Every reply takes its
     work's newest gist, a relay its own line; a word's copy also says whether that gist is ``established`` for it
     (``proofs``: ``gists``; without them nothing is)."""
-    proofs, rooms = proofs or {}, ([room] if room else []) + [r for g in groups for r in g["rooms"]]
-    for item in rooms:
+    proofs = proofs or {}
+    for item in _rooms(room, groups):
+        for fold in item.get("folds", ()):
+            fold["sentence"] = display_text(fold["sentence"])
+        event = item.get("events") or {}
+        for key in ("first", "last", "unknown_first"):
+            if sample := event.get(key):
+                sample["author"], sample["opening"] = display_text(sample["author"]), display_text(sample["opening"])
         for word in item.get("lane1", item.get("words", ())):
+            for key in ("text", "author", "program_words", "mark"):
+                if word.get(key) and has_surrogate(word[key]):
+                    word[key] = display_text(word[key])
             if word.get("kind") != "ouroboros":
                 continue
             if word.get("owner_quoted"):  # my human's quoted words stand whole: no gist of mine stands for them
@@ -267,7 +331,7 @@ def bind(room, groups, summaries, proofs=None):
                 continue
             gist = summaries.get(word.get("task_id"))
             if word.get("relay_summary"):
-                gist = {"summary": word["relay_summary"], "ts": word["ts"],
+                gist = {**_gist_words(word["relay_summary"]), "ts": word["ts"],
                         "room_id": item["room_id"], "address": word["address"]}
                 word["work_id"] = "relay:" + word["address"]
             else:

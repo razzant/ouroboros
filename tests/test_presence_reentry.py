@@ -5,6 +5,7 @@ no model, provider, HTTP process or Slack transport is involved.
 """
 
 from dataclasses import replace
+import hashlib
 import json
 import re
 
@@ -278,6 +279,63 @@ def test_a_raw_byte_name_in_a_row_travels_the_note_and_the_retained_source(tmp_p
     retained = source["rows"][-1]
     assert retained["text"] == text, "the retained observation keeps the exact name bytes"
     assert retained["transport"]["message"]["attachments"][0]["file_name"] == byte_name
+
+
+def test_reentry_preserves_archived_words_and_queue_through_short_and_ranged_history(tmp_path):
+    from types import SimpleNamespace
+    from ouroboros.presence_carrier import _SavedCarrier
+
+    registry, ctx = _actor(tmp_path)
+    _append(tmp_path, _row(KEY, "before the yield"))
+    binding = _binding(tmp_path, pc._chat_cursor(tmp_path))
+    words = "東京\ud800 and caf\udce9 and literal \\ud800"
+    binding.event.source_event_id = "wake"
+    queue = {"schema_version": 1, "source": "inbox\ud800", "conversation_key": KEY,
+             "observed_at": "2026-10-06T10:05:00+00:00", "after_source_event_id": "wake",
+             "complete": True, "pending_count": 1, "omitted_count": 0,
+             "events": [{"source_event_id": "later", "text": "pending " + words}]}
+    binding.event.conversation = {"transport_queue": queue}
+    message = _row(KEY, "original", sender_label="Alex\udce9")
+    message["text"] = words
+    message["transport"]["message"] = {"quote": {"text": "quoted\ud800"}}
+    reaction = _row(KEY, "", sender_label="Lee\ud800")
+    reaction["transport"]["message"] = {"reaction": {
+        "schema_version": 1, "change": "add", "new": [{"value": "star\udce9"}],
+        "target": {"message_id": "1", "excerpt": {"text": "excerpt\ud800"}}}}
+    receipt = _row(KEY, "", type="presence_delivery", direction="out", client_message_id="receipt")
+    receipt["transport"].update(delivery={"state": "delivered"}, message={"reaction": {
+        "schema_version": 1, "operation": "add", "effect": "applied", "new": [{"value": "heart\ud800"}]}})
+    rows = [message, reaction, receipt]
+    _append(tmp_path, raw=b"".join((json.dumps(row) + "\n").encode() for row in rows))
+
+    carrier = _SavedCarrier({"id": ctx.task_id, "_working_recovery": {}}, tmp_path,
+                            SimpleNamespace(held=lambda: True), binding, None, binding.event)
+    ctx._delivery_candidate = SimpleNamespace(full_text=words, quiet=False)
+    messages = []
+    carrier.reentered(ctx, messages, answer_ready=True)
+    draft, resumed = messages
+    assert json.loads(draft["content"].removeprefix("[JSON literal] ").encode("utf-8")) == words
+    assert ctx._delivery_candidate.full_text == words
+    note = resumed["content"]
+    note.encode("utf-8")
+    assert all(text in note for text in ["東京", r"Alex\udce9", r"Lee\ud800", r"star\udce9", r"heart\ud800",
+                                         r"quoted\ud800", r"inbox\ud800", r"pending 東京\ud800"])
+    [delivered] = ctx._presence_delivered
+    assert delivered["text"] == words and delivered["actor"]["display_name"] == message["sender_label"]
+    assert delivered["message"] == message["transport"]["message"] and not delivered["wake"]
+    assert delivered["sender"] == json.dumps(message["sender_label"], ensure_ascii=False)
+    arguments = _reader(note)
+    retained = _read_all(registry, arguments)
+    assert retained["rows"] == rows and retained["transport_queue"]["snapshot"] == queue
+    history = {**arguments, "presence_reentry_offset": retained["history"]["start"]}
+    short = json.loads(registry.execute("get_task_result", history).encode("utf-8"))["presence_reentry_source"]
+    assert short["rows"] == rows and short["interval_exhausted"]
+    ranged = json.loads(registry.execute("get_task_result", {
+        **history, "source_start_char": 0, "source_end_char": 24_000,
+    }).encode("utf-8"))["presence_reentry_source"]
+    body = ranged["text"]
+    assert hashlib.sha256(body.encode("utf-8")).hexdigest() == ranged["complete_sha256"]
+    assert len(body) == ranged["complete_chars"] and json.loads(body)["rows"] == rows
 
 
 def test_ordinary_reentry_snapshot_bytes_are_unchanged_by_the_name_escape(tmp_path):

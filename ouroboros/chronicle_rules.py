@@ -15,6 +15,9 @@ import hashlib
 import json
 from typing import Any, Dict, Iterable, Mapping, NamedTuple, Optional, Tuple
 
+from ouroboros.recorded_text import has_surrogate, recorded_json
+from ouroboros.utils import json_dumps_utf8
+
 KINDS = frozenset({"page", "part", "note", "correction", "decision", "mark", "mark_view", "mark_release",
                    "mark_place", "legacy", "gap", "activation", "account", "selection", "telling"})
 AUTHOR_KINDS = frozenset({"mind", "helper", "host", "legacy_helper", "source_author"})
@@ -28,6 +31,40 @@ _FOLDABLE = frozenset({"page", "part", "legacy"})
 _HOLDABLE = frozenset({"page", "part", "legacy", "account", "telling"})
 _TEXT_KINDS = frozenset({"page", "part", "note", "correction", "mark", "account", "telling"})
 _CHUNK = 500
+
+
+def index_json(value: Any) -> str:
+    """The tail and its heads must encode each stored fact identically, even for archived words."""
+    return recorded_json(value, sort_keys=True, separators=(",", ":"))
+
+
+def journal_record(record: dict, *, verified: bool) -> str:
+    """Check a new publication before the append. Replay only needs ``index_json``.
+
+    The dedicated publishers verify quotes and take conversation keys from the
+    host's expanded coverage. Only those strings may copy POSIX name bytes.
+    """
+    text = json.dumps(record, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    if not has_surrogate(text):
+        return text
+    outside, kind = dict(record), record.get("kind") if verified else None
+    if kind == "mark" and isinstance(record.get("quote"), str):
+        outside.pop("quote")
+    elif kind in (*DRAFTABLE, "account") and record.get("quotes"):
+        outside["quotes"] = [{**quote, "text": ""} if isinstance(quote.get("text"), str) else quote
+                             for quote in record["quotes"]]
+    if kind == "page" and isinstance(mapping(record.get("covers")).get("conversation"), str):
+        outside["covers"] = {**record["covers"], "conversation": ""}
+    elif kind == "telling":
+        over = mapping(record.get("over"))
+        scope = mapping(over.get("scope"))
+        keys = scope.get("conversations")
+        if isinstance(keys, list) and all(isinstance(key, str) for key in keys):
+            outside["over"] = {**over, "scope": {**scope, "conversations": []}}
+    json.dumps(outside, ensure_ascii=False).encode("utf-8")
+    encoded = json_dumps_utf8(record, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    encoded.encode("utf-8")  # refuse any other half before even trying the append
+    return encoded
 
 
 class PublishResult(NamedTuple):

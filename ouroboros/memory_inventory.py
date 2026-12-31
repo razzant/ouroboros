@@ -52,7 +52,6 @@ Nothing here publishes a record or calls a model.
 from __future__ import annotations
 
 import datetime
-import hashlib
 import json
 import pathlib
 import re
@@ -63,6 +62,7 @@ from itertools import islice, pairwise
 from typing import AbstractSet, Any, Callable, Dict, FrozenSet, Iterable, Iterator, List, Mapping, NamedTuple, Optional, Tuple
 
 from ouroboros import chat_chain
+from ouroboros.recorded_text import sha256_recorded
 from ouroboros.chronicle_heads import fill_heads, tail_status
 from ouroboros.chronicle_import import legacy_frontier
 from ouroboros.chronicle_pages import FactPage, TASK_KEYS, ViewReadPlan
@@ -177,7 +177,7 @@ def row_meta(row: Mapping[str, Any]) -> Dict[str, Any]:
         if row.get("direction") == "in":
             meta["text_sha256"] = _text_sha256(words)
             if facts := row_provenance(row) == "place" and place_message_facts(row):  # same words, different forwards/files: no repeat
-                meta["message_facts_sha256"] = hashlib.sha256(facts.encode("utf-8")).hexdigest()
+                meta["message_facts_sha256"] = sha256_recorded(facts)
         if not note and (keys := _entry_source_identities(row)):  # a program's note is never an owner source
             meta["source_keys"] = tuple(sorted(keys))
     return meta

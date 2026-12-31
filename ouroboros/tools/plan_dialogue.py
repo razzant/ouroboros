@@ -18,6 +18,7 @@ from typing import Any, Iterator, Mapping
 from ouroboros.dialogue_evidence import EvidenceRooms, WorkRoom, read_room_source, task_room_record, work_room
 from ouroboros.owner_words import owner_words_text
 from ouroboros.projects_registry import reserved_rooms, RoomResolver
+from ouroboros.recorded_text import display_text
 from ouroboros.store_bindings import one_read
 from ouroboros.task_results import load_plan_review_state
 from ouroboros.tool_access import canonical_data_root
@@ -580,8 +581,11 @@ def _line(number: int, row: dict) -> str:
     body = f"{body}\n{fact}" if body and fact else body or fact
     names = [next((str(a[k]) for k in _ATTACHMENT_NAME_KEYS if a.get(k)), "")
              for a in (row.get("attachments") or []) if isinstance(a, dict)]
-    body = body.replace("\n", "\n  ") + (f" [attachments: {', '.join(n for n in names if n)}]" if any(names) else "")
-    return f"{number} · {row.get('ts') or '-'} · {row.get('author') or '?'} · {body}"
+    # Reading the JSONL snapshot restores the original words. Price the line as the reviewer will read it.
+    files = ", ".join(display_text(n) for n in names if n)
+    body = display_text(body).replace("\n", "\n  ") + (f" [attachments: {files}]" if files else "")
+    stamp = f"{row.get('ts') or '-'} · {row.get('author') or '?'}"
+    return f"{number} · {display_text(stamp)} · {body}"
 
 
 def _gap_counts(own: dict) -> dict[str, int]:

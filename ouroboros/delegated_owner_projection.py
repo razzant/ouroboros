@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import json
 from collections import Counter, defaultdict
-from hashlib import sha256
 from typing import Any
 
 COPY_EVENT = "copied_owner_event_sha256"  # presentation only; not a corpus identity or a Safety source (it only withholds: unconfirmed_words)
@@ -47,7 +46,9 @@ def _digest(value):
 
 
 def _sha(text):
-    return sha256(text.encode("utf-8")).hexdigest()
+    from ouroboros.recorded_text import sha256_recorded
+
+    return sha256_recorded(text)
 
 
 def _door_cuts(text):
@@ -200,13 +201,13 @@ def proved_words(known, text, origin):
 
 
 def _printed(row, typed_stamps=True):
-    """``(kind, stamp, body)`` of one row exactly as every section prints it (``owner_words.words_block``)."""
+    """Kind and stamp as printed, body before display escaping for the exact version and frame keys."""
     from ouroboros.answer_facts import _mapping, flat_answer_view
     from ouroboros.owner_words import words_block, words_stamp
 
     source = flat_answer_view(_mapping(row.get("answer_input")), row.get("source"), "")[0]
     stamp = words_stamp({**row, "source": source}, typed_stamps=typed_stamps)
-    return source, stamp, words_block(row, typed_stamps=typed_stamps).removeprefix(stamp + "\n")
+    return source, stamp, words_block(row, typed_stamps=typed_stamps, raw=True).removeprefix(stamp + "\n")
 
 
 def _pointed(row, stamp, words):
