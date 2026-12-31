@@ -282,23 +282,23 @@ class FallbackNotices:
     """Only the last skip actually reported can carry the opening reason if the walk never tries a route."""
 
     def __init__(self, emit, usage, model, use_local):
-        self.emit, self.usage = emit, usage
+        self.emit_progress, self.usage = emit, usage
         self.opening = untold_reason(usage, model, use_local, True)
         self.last_hold = ""
 
     def held(self, route: str, why: str) -> None:
         row = f"⚡ Fallback: the request to {route} was not sent: {why}."
         if not self.opening:
-            self.emit(row)
+            self.emit_progress(row)
             return
         if self.last_hold:
-            self.emit(self.last_hold)
+            self.emit_progress(self.last_hold)
         self.last_hold = row  # report_skip can suppress later rows
 
     def starting_trial(self) -> None:
         """The first trial takes the opening reason even if its pre-send check later refuses it."""
         if self.last_hold:
-            self.emit(self.last_hold)
+            self.emit_progress(self.last_hold)
             self.last_hold = ""
         self.opening = ""
 
@@ -319,9 +319,9 @@ class FallbackNotices:
 
         if not tried:
             if self.last_hold:
-                self.emit(self.last_hold + " That came" + self.opening)
+                self.emit_progress(self.last_hold + " That came" + self.opening)
             elif unasked := unasked_refusal_row(self.usage, model, use_local):
-                self.emit(unasked)
+                self.emit_progress(unasked)
             return
         route = local_lane_label(model, use_local)
         if skip:
@@ -331,7 +331,7 @@ class FallbackNotices:
         else:
             ended = fallback_last_attempt_words(self.usage, model, fresh=fresh)
             text = f"⚡ Fallback: the last attempt, on {route}{ended}"
-        self.emit(text + (f" That came{untold}" if untold else ""))
+        self.emit_progress(text + (f" That came{untold}" if untold else ""))
 
 
 def recorded_stream_403(failure: dict) -> bool:
