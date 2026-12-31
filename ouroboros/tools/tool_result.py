@@ -112,7 +112,7 @@ TOOL_CODE_SPECS: Mapping[str, ToolCodeSpec] = MappingProxyType(
             "CANDIDATE_UNAVAILABLE", "CANDIDATE_PATH_OCCUPIED", "CANDIDATE_MISSING",
             "CANDIDATE_OWNER_LIVE", "CANDIDATE_OWNER_PROCESSES_LIVE", "CANDIDATE_OWNER_CHANGED",
             "CANDIDATE_NOT_APPLICABLE", "CANDIDATE_ALREADY_OWNED", "CANDIDATE_OWNER_UNKNOWN",
-            "CANDIDATE_ENVIRONMENT_UNAVAILABLE",
+            "CANDIDATE_ENVIRONMENT_UNAVAILABLE", "CANDIDATE_INDEX_LOCKED",
         )},
         "CORE_PROTECTION_BLOCKED": ToolCodeSpec("blocked", "protected_blocked"),
         "MANAGED_BY_DEPLOYMENT": ToolCodeSpec("blocked", "protected_blocked"),  # the serving checkout or a required extension (deployment_policy)
