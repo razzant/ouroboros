@@ -74,16 +74,16 @@ Code: `deep_self_review.py`, `tools/review_change.py`.
 
 ### Post-task work
 
-I write my lessons myself, and the host writes none. I put a lesson where it acts: into a test, a tool, a prompt, a setting, a skill, a note or a mark tied to an action. Nothing after a task buys a reflection, rewrites my notes, or ranks or closes entries of the `improvement-backlog`. The accepted price: an experience may stay unrecorded after a crash or while my wakes are off.
+I put lessons where they act, in tests, tools, prompts, settings, skills, notes or marks. The host writes none. No post-task step buys a reflection, rewrites my notes or ranks or closes entries of the `improvement-backlog`. A crash or disabled wakes can leave an experience unrecorded.
 
-**The late phase of a root** begins when its result is saved. The host writes a free row of facts. If the talk new to my memory has outgrown its room, it also puts a work about that into the schedule (§6.11 "How memory is digested"). Up to two paid stages follow:
+**A root's late phase** starts at result storage. The host records facts for free and schedules work if new talk outgrows its room (§6.11 "How memory is digested"). Two stages may cost money:
 
 - Unless background consciousness is known to be on, the Light model may draft one piece of memory (§6.11 "The older kinds, and what the host writes").
 - If my human switched on evolution after tasks, a chooser may propose one improvement (§6.13 "Evolution").
 
-A helper has no late phase, and a root that my human stopped before its end buys nothing here. A background root keeps its worker until the phase has ended, so the next root may wait although the answer has been delivered.
+Helpers have no late phase. A stopped root pays for no new work. Background roots usually keep their worker through synthesis. If the installation still shows an earlier attempt, recovery takes over after copy-back (§5.1). Tool counts stay unknown unless saved for the finishing attempt. A Project root on a separate drive keeps its restricted entry to the installation's chooser. A later move grants none.
 
-Pause, Stop, an empty wallet or a call with an unknown outcome ends the remaining paid work, but a call already sent is paid for. After a restart a waiting phase runs only if the ledger proves that nothing was sent for it. One that was already running is not repeated, because it could be paid twice. The answer and the status of the task stay as they are.
+Pause, Stop, an empty wallet or an unknown outcome ends further paid work. Sent calls still cost money. Recovery runs only `pending_once` with ledger proof nothing went out. Repeating a running phase could pay twice. The answer and status stand.
 
 Code: `agent_task_pipeline.py`, `post_task_synthesis.py` (the stages), `mark_anchors.py`, `project_completion_facts.py`, `tool_access_reads.py`. The answer itself is sent by `supervisor/terminal_delivery.py`, `terminal_projection.py` and `terminal_time.py` (§5.1 "From a step to the chat").
 

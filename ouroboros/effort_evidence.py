@@ -1,4 +1,4 @@
-"""Validate Claudexor's additive effort and prompt-cache evidence without resolving any route.
+"""Claudexor effort, processing and prompt-cache evidence for an already chosen route.
 
 ``session_prompt_cache_ttl_request`` is the one native TTL negotiation: it reads the
 task's captured setting and the engine catalog for the already chosen route, and adds
@@ -112,6 +112,27 @@ def validated_prompt_cache_ttl(value: Any) -> dict | None:
     out = copy.deepcopy(value)
     out.setdefault("reason", None)
     return out
+
+
+def session_processing_request(request: dict, *, route_id: str, capabilities: Any,
+                               preference: str | None) -> tuple[dict, dict]:
+    """Apply the captured choice to a new run or turn using only this admission's catalog.
+
+    A missing choice predates capture. An explicit blank asks for no option. A
+    submitted preference says nothing about the mode the provider actually used.
+    """
+    request.pop("processingPreference", None)
+    if not preference:
+        return request, {"requested": ""} if preference is not None else {}
+    rows = capabilities.get("harnesses") if isinstance(capabilities, Mapping) else None
+    row = next((item for item in rows if isinstance(item, dict) and item.get("id") == route_id),
+               {}) if isinstance(rows, list) else {}
+    supported = row.get("processingPreferences")
+    if isinstance(supported, list) and preference in supported:
+        request["processingPreference"] = preference
+    return request, {"requested": preference, "submitted": request.get("processingPreference"),
+                     "observed": "unknown", "source": "host_request",
+                     "reason": "submitted" if "processingPreference" in request else "processing_not_submitted"}
 
 
 def session_prompt_cache_ttl_request(

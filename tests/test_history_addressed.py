@@ -204,8 +204,7 @@ def _check(reader, result):
 def test_a_reader_does_equal_sql_work_whatever_other_rooms_wrote(tmp_path, monkeypatch, reader):
     """Two foreign Projects with one or thirty rows each: the room's page, Main's page (every chat no
     Project owns), the task's log tail and both event transports run the same statements and the same
-    VM steps. Main's lens enumerates the store's rooms (one row per chat, never history), so the
-    number of rooms is fixed here; the Project room's cost is also equal with one or thirty rooms."""
+    VM steps. The tests below vary the number of rooms instead."""
     counts = []
     for rows in (1, 30):
         root = tmp_path / str(rows)
@@ -216,6 +215,332 @@ def test_a_reader_does_equal_sql_work_whatever_other_rooms_wrote(tmp_path, monke
         _check(reader, result)
         counts.append(dict(measured))
     assert counts[0] == counts[1] and counts[0]["steps"] > 0, counts
+
+
+def _telegram(chat, minute):
+    return {"ts": ts(minute), "chat_id": chat, "direction": "in", "text": "Phone",
+            "source": "skill:telegram", "client_message_id": f"tg:123:{chat}:7"}
+
+
+def _project_web(chat, minute):
+    # A matching Telegram address in a web client id still belongs to the Project.
+    return {"ts": ts(minute), "chat_id": chat, "direction": "in", "text": "Project",
+            "source": "web", "client_message_id": f"tg:123:{chat}:8"}
+
+
+def test_main_page_captures_a_reserved_room_once_for_both_streams(tmp_path, monkeypatch):
+    from ouroboros.store_capture import Captured
+
+    chat = create_project(tmp_path, "busy")["chat_id"]
+    ds.append(tmp_path, "chat", _project_web(chat, 0))
+    ds.append(tmp_path, "chat", {"ts": ts(1), "chat_id": 1, "direction": "in", "text": "Web"})
+    ds.append(tmp_path, "progress", {"ts": ts(2), "chat_id": 1, "task_id": "focus", "content": "Working"})
+    addresses, decode = [], Captured.tuples
+
+    def counted(capture):
+        rows = decode(capture)
+        if "chat_id" in capture.columns:
+            addresses.extend(row[capture.columns.index("chat_id")] for row in rows)
+        return rows
+
+    monkeypatch.setattr(Captured, "tuples", counted)
+    status, page = history(tmp_path)
+    assert status == 200 and [m["text"] for m in page["messages"]] == ["Web", "Working"]
+    assert addresses.count(chat) == 1
+
+
+def test_first_telegram_and_place_progress_cannot_fall_between_page_and_after(tmp_path, monkeypatch):
+    chat = create_project(tmp_path, "reserved")["chat_id"]
+    place = ds.PLACE_ROOMS[0]
+    ds.append(tmp_path, "chat", {"ts": ts(0), "chat_id": 1, "direction": "in", "text": "Web"})
+    ds.append(tmp_path, "chat", {"ts": ts(1), "chat_id": place, "direction": "in",
+                                 "type": "place_arrival", "source": "presence:chat", "text": "Outside"})
+    arrivals = {}
+    discover = history_paging.main_room_probes
+
+    def arrive(*args, **kwargs):
+        probes = discover(*args, **kwargs)  # first arrivals at addresses the captured lists exclude
+        arrivals["chat"] = ds.append(tmp_path, "chat", _telegram(chat, 2))
+        arrivals["progress"] = ds.append(tmp_path, "progress", {"ts": ts(3), "chat_id": place,
+                                                               "task_id": "focus", "content": "Working"})
+        return probes
+
+    with monkeypatch.context() as patch:
+        patch.setattr(history_paging, "main_room_probes", arrive)
+        status, first = history(tmp_path)
+    assert status == 200 and first["window"]["complete"], first
+    status, replay = history(tmp_path, cursor=first["page_cursor"])
+    assert status == 200 and replay["messages"] == first["messages"] and replay["coverage"] == first["coverage"]
+    status, after = history(tmp_path, cursor=first["after_cursor"])
+    assert status == 200 and not after["has_more"], after
+    assert [m["text"] for m in first["messages"]] == ["Web"]
+    assert [m["text"] for m in after["messages"]] == ["Phone", "Working"]
+    for stream, row in arrivals.items():
+        start, delta = first["coverage"], after["coverage"]
+        cut = start["upper"][stream]
+        assert cut == start["spans"][stream]["to"] == delta["spans"][stream]["from"]
+        assert delta["upper"][stream] == delta["spans"][stream]["to"] == row.end
+        assert cut == row.seq
+        assert {"source": stream, "offset": row.seq} in [m["history_position"] for m in after["messages"]]
+    status, quiet = history(tmp_path, cursor=after["after_cursor"])
+    assert status == 200 and quiet["messages"] == []
+
+
+def test_main_cannot_certify_an_empty_store_before_cutover_planning(tmp_path, healthy_main):
+    seed(tmp_path, archives={"chat_20260901T000000.jsonl": [
+        {"ts": ts(0), "chat_id": 42, "direction": "in", "text": "Other DM"}]})
+    ds.create(tmp_path)
+    status, waiting = history(tmp_path)
+    assert status == 503 and waiting["reason_code"] == "migrating" and not waiting["window"]["complete"]
+    assert ds.meta(tmp_path, "cutover") is None
+    assert di.run_dialogue_import(tmp_path)["state"] == "done"
+    status, ready = history(tmp_path)
+    assert status == 200 and [m["text"] for m in ready["messages"]] == ["Other DM"]
+
+
+@pytest.mark.parametrize("room", ["project", "place"])
+def test_history_and_search_distinguish_an_empty_root_from_a_stopped_cutover(tmp_path, healthy_main, room):
+    from ouroboros.gateway.chat_search import make_chat_search_endpoint
+
+    chat = create_project(tmp_path, "garden")["chat_id"] if room == "project" else ds.PLACE_ROOMS[0]
+
+    def search():
+        request = SimpleNamespace(query_params={"chat_id": str(chat), "q": "needle"})
+        response = asyncio.run(make_chat_search_endpoint(tmp_path)(request))
+        return response.status_code, json.loads(response.body)
+
+    status, empty = history(tmp_path, chat_id=chat)
+    code, result = search()
+    assert status == code == 200 and not empty["messages"] and not result["candidates"]
+    assert "chat_importing" not in empty["window"]["truncated_by"] and result["searched"]["beginning"]
+    assert not ds.present(tmp_path)
+
+    row = {"ts": ts(0), "chat_id": chat, "direction": "in", "text": "archived needle"}
+    if room == "place":
+        row.update(type="place_arrival", source="presence:chat",
+                   historical_import={"version": 1, "authorship": "participant", "received_at": ts(1)})
+    seed(tmp_path, archives={"chat_20260901T000000.jsonl": [row]})
+    ds.create(tmp_path)
+    status, waiting = history(tmp_path, chat_id=chat)
+    code, result = search()
+    assert status == code == 503 and waiting["reason_code"] == result["reason_code"] == "migrating"
+    assert not waiting["window"]["complete"] and result["searched"]["importing"] and not result["searched"]["beginning"]
+    assert ds.meta(tmp_path, "cutover") is None
+
+    assert di.run_dialogue_import(tmp_path)["state"] == "done"
+    status, ready = history(tmp_path, chat_id=chat)
+    code, result = search()
+    assert status == code == 200 and [m["text"] for m in ready["messages"]] == ["archived needle"]
+    assert ready["coverage"]["spans"]["chat"]["chain"].startswith("dialog-chrono-") is (room == "place")
+    assert [m["history_id"] for m in result["candidates"]] == [ready["messages"][0]["history_id"]]
+
+
+@pytest.mark.parametrize("frontier", ["chat", "progress"])
+def test_main_replay_keeps_backfill_that_lands_after_address_capture(tmp_path, monkeypatch, frontier):
+    """Replay a page issued before an upgrade. Only the stream under test is still importing."""
+    place = ds.PLACE_ROOMS[0]
+    complete, pending = tmp_path / "complete", tmp_path / "pending"
+    for root in (complete, pending):
+        chat = create_project(root, "reserved")["chat_id"]
+        archives = {"chat_20260901T000000.jsonl": [
+            _telegram(chat, 0), {"ts": ts(2), "chat_id": 42, "direction": "in", "text": "Other DM"}]}
+        live = {"chat": [
+            {"ts": ts(2), "chat_id": place, "direction": "in", "type": "place_arrival", "text": "Outside"},
+            {"ts": ts(3), "chat_id": 1, "direction": "in", "text": "Web"},
+        ]}
+        progress = [{"ts": ts(1), "chat_id": place, "content": "Working"}]
+        if frontier == "chat":
+            live["progress"] = progress
+        else:
+            archives["progress_20260901T000000.jsonl"] = progress
+        seed(root, archives=archives, live=live)
+        di.cutover(root)
+    assert di.run_dialogue_import(complete)["state"] == "done"
+    if frontier == "progress":
+        assert di.import_segment(pending, "chat", "chat_20260901T000000.jsonl")["status"] == "done"
+    status, page = history(complete)
+    assert status == 200 and [m["text"] for m in page["messages"]] == ["Phone", "Working", "Other DM", "Web"]
+    discover = history_paging.main_room_probes
+
+    def backfill(*args, **kwargs):
+        probes = discover(*args, **kwargs)
+        assert [segment["stream"] for segment in di.pending_segments(pending)] == [frontier]
+        assert di.run_dialogue_import(pending)["state"] == "done"
+        return probes
+
+    with monkeypatch.context() as patch:
+        patch.setattr(history_paging, "main_room_probes", backfill)
+        status, waiting = history(pending, cursor=page["page_cursor"])
+    assert status == 503 and waiting["reason_code"] == "migrating" and waiting["next_cursor"] == page["page_cursor"]
+    status, replay = history(pending, cursor=page["page_cursor"])
+    assert status == 200 and replay["coverage"] == page["coverage"], replay
+    assert [m["history_id"] for m in replay["messages"]] == [m["history_id"] for m in page["messages"]]
+
+
+def test_main_after_retries_when_an_earlier_archive_extends_past_the_cursor(tmp_path, monkeypatch):
+    chat = create_project(tmp_path, "reserved")["chat_id"]
+    first = {"ts": ts(0), "chat_id": 1, "direction": "in", "text": "First"}
+    delayed = {**first, "ts": ts(1), "text": "Delayed"}
+    seed(tmp_path, archives={"chat_99991231T235959.jsonl": [delayed]}, live={"chat": [first]})
+    di.cutover(tmp_path)
+    web = ds.append(tmp_path, "chat", {**first, "ts": ts(2), "text": "Café"})
+    status, page = history(tmp_path)
+    assert status == 200 and page["coverage"]["upper"]["chat"] == web.end
+    cursor = page["after_cursor"]
+
+    # The matching first line lets the new archive keep base zero. Its last row starts
+    # at the old upper cut, beyond the end of the still pending, later-sorting archive.
+    seed(tmp_path, archives={"chat_00010101T000000.jsonl": [first, delayed, web.row, _telegram(chat, 3)]},
+         live={"chat": [{**first, "ts": ts(4), "chat_id": chat, "text": "Project only"}]})
+    di.cutover(tmp_path)
+    later, earlier = di.pending_segments(tmp_path)
+    assert earlier["base"] == 0 < later["base"] and later["base"] + later["size"] == web.seq
+    assert earlier["size"] > web.end
+    discover = history_paging.main_room_probes
+
+    def backfill(*args, **kwargs):
+        probes = discover(*args, **kwargs)
+        assert di.run_dialogue_import(tmp_path)["state"] == "done"
+        return probes
+
+    with monkeypatch.context() as patch:
+        patch.setattr(history_paging, "main_room_probes", backfill)
+        status, waiting = history(tmp_path, cursor=cursor)
+    assert status == 503 and waiting["reason_code"] == "migrating" and waiting["next_cursor"] == cursor
+    status, after = history(tmp_path, cursor=cursor)
+    assert status == 200 and [m["text"] for m in after["messages"]] == ["Phone"]
+    assert after["messages"][0]["history_position"] == {"source": "chat", "offset": web.end}
+    status, quiet = history(tmp_path, cursor=after["after_cursor"])
+    assert status == 200 and not quiet["messages"]
+
+
+def test_main_keeps_pending_bridges_but_only_discloses_a_terminal_mismatch(tmp_path):
+    from ouroboros import chat_chain
+
+    chat = create_project(tmp_path, "reserved")["chat_id"]
+    quiet = create_project(tmp_path, "quiet")["chat_id"]
+    bad, waiting = "chat_20260901T000000.jsonl", "chat_20260902T000000.jsonl"
+    seed(tmp_path, archives={bad: [_telegram(quiet, 0)], waiting: [_telegram(chat, 1)]},
+         live={"chat": [{"ts": ts(2), "chat_id": 1, "direction": "in", "text": "Web"}]})
+    di.cutover(tmp_path)
+    (tmp_path / "archive" / bad).write_bytes(b"")
+    assert di.import_segment(tmp_path, "chat", bad)["status"] == "mismatch"
+
+    def bridges():
+        return {key for column, key in chat_chain.room_keys(tmp_path, 1)[0] if column == "telegram_inbound_chat"}
+
+    assert bridges() == {chat, quiet}  # a mismatch must not mask a pending segment
+    assert di.import_segment(tmp_path, "chat", waiting)["status"] == "done"
+    assert bridges() == {chat}
+    status, page = history(tmp_path)
+    assert status == 200 and [m["text"] for m in page["messages"]] == ["Phone", "Web"]
+    assert not page["window"]["complete"] and "segment_unimportable" in page["coverage"]["spans"]["chat"]["gaps"]
+
+
+def test_main_uses_actual_reservations_even_outside_current_project_numbers(tmp_path):
+    from ouroboros import chat_chain
+    from tests._room_archive_world import project_row, write_registry
+
+    chats = [42, ds.PLACE_ROOMS[0], ds.PLACE_ROOMS[1] + 1]
+    (tmp_path / "state").mkdir(exist_ok=True)
+    write_registry(tmp_path, [project_row(f"old-{i}", f"Old {i}", chat_id=chat) for i, chat in enumerate(chats)])
+    seed(tmp_path, live={"chat": [_telegram(chat, i) for i, chat in enumerate(chats)]})
+    di.cutover(tmp_path)
+    keys = chat_chain.room_keys(tmp_path, 1)[0]
+    assert {key for kind, key in keys if kind == "telegram_inbound_chat"} == set(chats)
+    status, page = history(tmp_path)
+    assert status == 200 and [m["text"] for m in page["messages"]] == ["Phone"] * len(chats)
+
+
+@pytest.mark.parametrize("indexed", [True, False], ids=["indexed", "before-maintenance"])
+def test_memory_keeps_old_transport_words_while_main_displays_project_question_pointers(tmp_path, indexed):
+    from ouroboros import chat_chain
+
+    chat = create_project(tmp_path, "forms")["chat_id"]
+    # An old unmarked conversation can have a number now used for places. Memory checks provenance,
+    # while browser chat skips the place range. Only the browser adds a pointer to a Project question.
+    seed(tmp_path, live={"chat": [
+        {"ts": ts(0), "chat_id": "main", "direction": "in", "text": "Legacy"},
+        {"ts": ts(1), "chat_id": ds.PLACE_ROOMS[0], "direction": "in", "text": "Old transport"},
+        {"ts": ts(2), "chat_id": ds.PLACE_ROOMS[0], "direction": "in", "text": "Outside", "source": "presence:chat"},
+        _telegram(chat, 3),
+        _project_web(chat, 4),
+        {"ts": ts(5), "chat_id": chat, "direction": "out", "type": "quiz", "task_id": "ask",
+         "text": "Choose", "quiz": {"quiz_id": "q", "question": "Choose", "options": ["One", "Two"]}},
+    ]})
+    di.cutover(tmp_path)
+    if not indexed:
+        with ds.transaction(tmp_path, write=True) as conn:
+            conn.execute("DROP INDEX dialogue_telegram_inbound")
+    assert [row["text"] for _, row, _ in chat_chain.iter_room_rows(tmp_path, 1)] == ["Legacy", "Old transport", "Phone"]
+    assert [row["text"] for _, row, _ in chat_chain.iter_room_rows(tmp_path, chat)] == ["Project", "Choose"]
+    status, page = history(tmp_path)
+    assert status == 200, page
+    legacy, phone, pointer = page["messages"]
+    assert [legacy["text"], phone["text"]] == ["Legacy", "Phone"]
+    assert (pointer["system_type"], pointer["project_chat_id"], pointer["quiz_id"]) == ("project_question_pointer", chat, "q")
+
+
+@pytest.mark.parametrize("growth", ["quiet_projects", "chat_only_places"])
+def test_main_page_sql_work_stays_bounded_as_unrelated_rooms_grow(tmp_path, monkeypatch, growth):
+    """A reservation alone adds no Telegram conversation. A place arrival alone adds no narration."""
+    from ouroboros.gateway.chat_search import search_room
+    from tests._cost_meter import vm_allowance
+    from tests._room_archive_world import project_row, write_registry
+
+    # Keep the Telegram index nonempty at both sizes, with a real hit on a Project number.
+    shared = project_row("shared", "Shared")
+    chat = shared["chat_id"]
+    steps = {}
+    for size in (1, 512):
+        root = tmp_path / str(size)
+        (root / "state").mkdir(parents=True)
+        projects = size if growth == "quiet_projects" else 1
+        places = size if growth == "chat_only_places" else 1
+        write_registry(root, [shared, *(project_row(f"quiet-{i}", f"Quiet {i}") for i in range(projects))])
+        seed(root, live={
+            "chat": [{"ts": ts(0), "chat_id": 1, "direction": "in", "text": "Main"},
+                     _telegram(chat, 1),
+                     *({"ts": ts(3), "chat_id": ds.PLACE_ROOMS[0] + i, "direction": "in",
+                        "type": "place_arrival", "source": "presence:chat", "text": f"Elsewhere {i}",
+                        "client_message_id": f"tg:place:{i}"}
+                       for i in range(places))],
+            "progress": [{"ts": ts(2), "chat_id": 1, "content": "Working"}],
+        })
+        di.cutover(root)
+        with metered(monkeypatch) as measured:
+            status, page = history(root)
+            search = search_room(root, 1, "Phone")
+        assert status == 200 and page["window"]["complete"], page
+        assert [row["text"] for row in page["messages"]] == ["Main", "Phone", "Working"]
+        assert [row["history_id"] for row in search["candidates"]] == [page["messages"][1]["history_id"]]
+        steps[size] = measured["steps"]
+    assert min(steps.values()) > 0
+    assert steps[512] <= steps[1] + vm_allowance(512), steps
+
+
+def test_quiet_main_after_seeks_past_repeated_telegram_and_place_progress(tmp_path, monkeypatch):
+    """Both indexes hold the same two addresses. A DISTINCT walk would pay for every earlier row."""
+    from tests._cost_meter import vm_allowance
+
+    steps = {}
+    for size in (1, 512):
+        root = tmp_path / str(size)
+        chat = create_project(root, "reserved")["chat_id"]
+        place = ds.PLACE_ROOMS[0]
+        seed(root, live={
+            "chat": [{**_telegram(chat, 0), "client_message_id": f"tg:123:{chat}:{i}"} for i in range(size)],
+            "progress": [{"ts": ts(1), "chat_id": place, "content": f"Step {i}"} for i in range(size)],
+        })
+        di.cutover(root)
+        status, page = history(root, n_human="1", n_progress="1")
+        assert status == 200 and page["after_cursor"], page
+        with metered(monkeypatch) as measured:
+            status, quiet = history(root, cursor=page["after_cursor"])
+        assert status == 200 and not quiet["messages"] and quiet["after_cursor"], quiet
+        assert quiet["coverage"]["upper"] == page["coverage"]["upper"]
+        steps[size] = measured["steps"]
+    assert min(steps.values()) > 0 and steps[512] <= steps[1] + vm_allowance(512), steps
 
 
 def test_a_project_page_does_equal_sql_work_with_one_or_thirty_other_rooms(tmp_path, monkeypatch):

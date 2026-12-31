@@ -12,7 +12,7 @@ import logging
 from dataclasses import asdict
 from typing import Any, Callable, List, Mapping, Optional
 
-from ouroboros.review_execution_projection import seat_marks
+from ouroboros.review_execution_projection import seat_marks, unsent_review_usage
 from ouroboros.triad_review import (
     default_output_contract, parse_review_findings, parse_seat_answer, request_output_shape, uncounted_row,
 )
@@ -642,7 +642,8 @@ def row_gap_actor(slot: Any, operation_id: str, row: Optional[dict], *, state: s
     actor = ReviewActorRecord(
         slot_id=slot.slot_id, model=slot.model, status="not_dispatched" if state == "not_dispatched" else "error", error=reason,
         failure_code="review_custody_lost" if state == "custody_lost" else "", operation_id=operation_id,
-        operation_state=state, late_result_pending=pending, usage=usage,
+        operation_state=state, late_result_pending=pending,
+        usage=unsent_review_usage(usage) if state == "not_dispatched" else usage,
         prompt_ref=dict(row.get("prompt_ref") or {}), response_ref=dict(row.get("response_ref") or {}),
         recovery_binding=dict(row.get("recovery_binding") or {}))
     return keep_append_facts(actor, row)

@@ -460,7 +460,7 @@ def _is_loopback_url(url: str) -> bool:
 def _gateway_supervisor_ready(base_url: str) -> bool:
     try:
         _request_json(base_url.rstrip("/") + "/api/health", timeout=2)
-        state = _request_json(base_url.rstrip("/") + "/api/state", timeout=2)
+        state = _request_json(base_url.rstrip("/") + "/api/state?view=compact", timeout=2)
         return bool(state.get("supervisor_ready"))
     except Exception:
         return False

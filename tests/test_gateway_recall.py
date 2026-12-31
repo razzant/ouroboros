@@ -667,22 +667,28 @@ def test_unscoped_recall_keeps_known_hits_but_cannot_page_a_partial_room_selecti
 @pytest.mark.parametrize("source", ["reservations", "bindings"])
 def test_scoped_main_word_search_keeps_independently_placed_rows(tmp_path, monkeypatch, source):
     from ouroboros.memory import Memory
+    from ouroboros.projects_registry import create_project
 
+    chat = create_project(tmp_path, "reserved")["chat_id"]
     for n in range(2):
         _say(tmp_path, f"2026-11-01T12:0{n}:00Z", f"public rehearsal {n}")
+    _say(tmp_path, "2026-11-01T12:02:00Z", "public rehearsal by phone", chat_id=chat,
+         source="skill:telegram", client_message_id=f"tg:123:{chat}:7")
     ordinary = _search(tmp_path, "public rehearsal", room_id=1, count=1)
-    assert ordinary["total"] == 2 and ordinary["next"]
+    assert ordinary["total"] == 3 and ordinary["next"]
+    assert ordinary["rows"][0]["address"].startswith(f"row:{chat}@")
+    assert ordinary["rows"][0]["fields"][0]["text"] == "public rehearsal by phone"
     _break(tmp_path, monkeypatch, source)
     partial = _search(tmp_path, "public rehearsal", room_id=1, count=1)
     assert partial["rows"] == ordinary["rows"] and partial["rows"][0]["rooms"] == ["1"]
-    assert (partial["total"], partial["observed"], partial["more"]) == (None, 2, 1)
+    assert (partial["total"], partial["observed"], partial["more"]) == (None, 3, 2)
     assert partial["snapshot"] is partial["next"] is None
     assert partial["notes"] == [recall.ROOMS_INCOMPLETE] and len(partial["gaps"]) == 1
     assert _refused(tmp_path, *_run(ordinary["next"])) == (409, {
         "code": "recall_snapshot_changed", "error": recall.ROOMS_INCOMPLETE})
     answer = dialogue_recall.words_history(Memory(tmp_path), dialogue_recall.parse(["public rehearsal"]),
                                            room=1, count=1, filters={})
-    assert "observed=2; total_unknown" in answer and "public rehearsal 1" in answer and "Continue with" not in answer
+    assert "observed=3; total_unknown" in answer and "public rehearsal by phone" in answer and "Continue with" not in answer
 
 
 @pytest.mark.parametrize("indexed", [False, True], ids=["scan", "postings"])

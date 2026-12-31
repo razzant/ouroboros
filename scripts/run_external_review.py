@@ -499,14 +499,10 @@ def _assert_contributor_review_config(resolved_config: dict) -> None:
     slot_ids = [str(row.get("slot_id") or "") for row in slots]
     if any(not slot_id for slot_id in slot_ids) or len(slot_ids) != len(set(slot_ids)):
         raise RuntimeError("contributor reviewer slot identities are empty or duplicated")
-    invalid = [
-        row for row in slots
-        if str((row.get("route") or {}).get("kind") or "")
-        not in {"api_chat", "agent_session"}
-        or not str((row.get("route") or {}).get("target_id") or "").strip()
-    ]
-    if invalid:
-        raise RuntimeError("contributor reviewer slots contain an invalid route")
+    for row in slots:
+        route = row.get("route") or {}
+        if str(route.get("kind") or "") not in {"api_chat", "agent_session"} or not str(route.get("target_id") or "").strip():
+            raise RuntimeError("contributor reviewer slots contain an invalid route")
     if resolved_config.get("context_mode") != "max":
         raise RuntimeError("contributor scope review did not resolve in max context mode")
 
@@ -792,9 +788,8 @@ def _contributor_openrouter_slots(rows, environ) -> set[str]:
 
 
 def _resolved_review_config(*, profile: str = "production_commit_gate", catalog: str | None = None,
-                            view=None, operator_env: dict | None = None) -> dict:
-    """Return the resolved review pool (catalog rows marked review-eligible) and
-    efforts after settings/env loading; a frozen ``catalog`` reads as execution reads it."""
+                            view=None, operator_env: dict | None = None, session_tiers: dict | None = None) -> dict:
+    """Resolve the public plan and, for a freeze, the private choices from the same rows."""
     from ouroboros.config import get_context_mode, resolved_review_model_target
     from ouroboros.model_slots import PROCESSING_PREFERENCES, local_lane_label
     from ouroboros.reviewer_slot_config import review_pool_rows, row_effort
@@ -807,6 +802,9 @@ def _resolved_review_config(*, profile: str = "production_commit_gate", catalog:
         view = _review_view(source, catalog, contributor=contributor)
 
     def _project(row) -> dict:
+        if session_tiers is not None and row.is_session:
+            # A launch default in the public identity is no explicit choice for the session.
+            session_tiers[row.slot_id] = (row.row_processing or {}).get("processing_preference", "")
         local = not row.is_session and (row.use_local if row.use_local is not None else
                                        contributor and row.slot_id not in external
                                        and resolved_review_model_target(row.target_id).provider_route == "local")
@@ -872,8 +870,12 @@ def _contributor_pool(view, operator_env=None) -> tuple:
     from ouroboros.remote_placement import AGENT_FAST, carry_agent_fast
     from ouroboros.supervisor_route import processing_source
 
-    plan = _resolved_review_config(profile=_CONTRIBUTOR_PROFILE, view=view, operator_env=operator_env)
-    settings = {**view.settings, _CATALOG: _frozen_pool_catalog(plan)}
+    session_tiers = {}
+    plan = _resolved_review_config(profile=_CONTRIBUTOR_PROFILE, view=view, operator_env=operator_env,
+                                   session_tiers=session_tiers)
+    slots = [dict(row, processing_preference=session_tiers[row["slot_id"]]) if row["slot_id"] in session_tiers else row
+             for row in plan["pool_slots"]]
+    settings = {**view.settings, _CATALOG: _frozen_pool_catalog({"pool_slots": slots})}
     # Only carry a paired choice into our own projection, never into a caller's catalog.
     carry_agent_fast(settings, view.settings, set())
     if choices := settings.get(AGENT_FAST):
@@ -882,9 +884,7 @@ def _contributor_pool(view, operator_env=None) -> tuple:
 
 
 def _freeze_contributor_slots(resolved_config: dict, *, view=None, operator_env=None, launch=None) -> dict:
-    """Pin the resolved pool so hot settings cannot change the executing panel: the review runs under the
-    view of the frozen catalog (``_contributor_lane``), read here as it runs."""
-    source = str(resolved_config.get("slot_config_source") or "")
+    """Check the frozen catalog as the contributor lane will read it, before settings can move."""
     if launch is None:
         if view is None:
             view = _review_view(_pinned_default_panel_view(_CONTRIBUTOR_PROFILE, operator_env), contributor=True)
@@ -892,10 +892,8 @@ def _freeze_contributor_slots(resolved_config: dict, *, view=None, operator_env=
     frozen = _resolved_review_config(profile=_CONTRIBUTOR_PROFILE, view=launch, operator_env=operator_env)
     if frozen.get("pool_slots") != resolved_config.get("pool_slots"):
         raise RuntimeError("contributor review pool freeze changed the resolved plan")
-    frozen["slot_config_source"] = source
-    frozen["execution_slot_config_source"] = "frozen_review_pool"
-    frozen["slot_plan_sha256"] = _slot_plan_sha256(frozen)
-    return frozen
+    return {**frozen, "slot_config_source": str(resolved_config.get("slot_config_source") or ""),
+            "execution_slot_config_source": "frozen_review_pool", "slot_plan_sha256": _slot_plan_sha256(frozen)}
 
 
 def _classify_exit(outcome: dict) -> int:

@@ -1782,6 +1782,35 @@ def test_follow_main_and_rules_use_the_ordinary_route_as_shown(tier_room, monkey
     assert "processing_choice" not in copied and "processing_accelerated" not in copied
 
 
+def test_compact_state_keeps_the_main_route_shown_to_following_rooms(tier_room, monkeypatch):
+    _, client = tier_room
+    scope = {"project_id": "alpha"}
+    chosen = client.post(CHAT_MODEL, json={**scope, "kind": "main"})
+    assert chosen.is_success, chosen.text
+    target = chosen.json()["processing_target"]
+    assert target
+    picked = client.post(CHAT_PROCESSING, json={**scope, "processing": "fast", "if_target": target})
+    assert picked.is_success, picked.text
+
+    summary_rows = projects._summary_rows
+
+    def swap_connection(*args, **kwargs):
+        save_owner({"OUROBOROS_MODEL": OPUS, "ANTHROPIC_API_KEY": "synthetic-second"})
+        return summary_rows(*args, **kwargs)
+
+    monkeypatch.setattr(projects, "_summary_rows", swap_connection)
+    response = client.get("/api/state", params={"view": "compact"})
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert "task_bindings" not in body
+    assert route_choice.following_route("main") == (OPUS, False)
+    assert body["main_route"] == {"model": SOL, "use_local": False}
+    row = next(item for item in body["projects"] if item["id"] == "alpha")
+    assert row["model_choice"] == {"kind": "main"}
+    assert row["processing_target"] == body["main_chat"]["processing_target"] == target
+    assert row["processing_choice"] == "fast" and "processing_withheld" not in row
+
+
 @pytest.mark.parametrize("project_id,tier", [("", "fast"), ("alpha", "fast"), ("", "ultrafast"), ("alpha", "ultrafast")])
 def test_an_engine_name_never_transfers_acceleration_to_another_server(tier_room, project_id, tier):
     from ouroboros.composer_cognition import _update_room, new_work_choice

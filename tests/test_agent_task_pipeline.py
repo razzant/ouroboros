@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 import ouroboros.agent_task_pipeline as pipeline
+from tests._post_task_synthesis import _stubbed_stages
 from tests._workspace_git import git_repository
 
 
@@ -1343,27 +1344,6 @@ def test_stopped_direct_turn_pays_no_post_task_synthesis(tmp_path, monkeypatch):
 # --- "Stop now" while the paid synthesis is ALREADY in flight (audit point 4, G18) ---
 
 _STAGES = ("memory_fallback_draft", "promotion")
-
-
-def _stubbed_stages(monkeypatch, calls, *, on_first=None):
-    """Record the free facts row and the two paid stages in order; ``on_first`` runs
-    INSIDE stage 1 (the Stop lands after the synthesis has begun, past the entry snapshot)."""
-    import ouroboros.llm as llm_mod
-    import ouroboros.post_task_evolution as pte
-
-    monkeypatch.setattr(llm_mod, "LLMClient", lambda *a, **k: object())
-
-    def _stage(name, ret=None):
-        def _f(*a, **k):
-            calls.append(name)
-            if name == "memory_fallback_draft" and on_first is not None:
-                on_first()
-            return ret
-        return _f
-
-    monkeypatch.setattr(pipeline, "_run_memory_fallback_draft", _stage("memory_fallback_draft"))
-    monkeypatch.setattr(pipeline, "_record_task_facts", _stage("facts"))
-    monkeypatch.setattr(pte, "maybe_promote", _stage("promotion"))
 
 
 def _synthesis_root(tmp_path):

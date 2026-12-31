@@ -79,13 +79,12 @@ from typing import Any, Callable, Dict, Hashable, Iterable, Iterator, List, Tupl
 import pytest
 
 from tests._cost_driver import ACTIVITIES, NO_WAL_LOG, name_owed, refused, schedule_child_job
-from tests._cost_meter import EXECUTION, HISTORY, VM_STEP, CostMeter, tagged
+from tests._cost_meter import COUNT_JITTER, EXECUTION, GAP_JITTER, HISTORY, K_SMALL, CostMeter, tagged, vm_allowance
 from tests._stand_cache import STAND_MARKS, measuring
 from tests._turn_law import TURN_GAPS, TurnLawBreach, hold_turn_law, hold_work_equal, readers_of, turn_gap
 
 pytestmark = [pytest.mark.scale, *STAND_MARKS]
 
-K_SMALL = 1
 LOCATIONS = ("root", *HISTORY, EXECUTION)
 # Counted per location; lock files (``lock``) are left out: how often a lock is probed and retried
 # follows the contention between this process's threads at that instant, not the history. Its
@@ -105,18 +104,8 @@ WORK = ("connect", "statements", "begins", "commits", "writes", "json_loads", "j
 # - BYTE_JITTER: bytes read and characters decoded differ by the digits of a timestamp or a duration
 #   written during the boot itself (9.98 s vs 10.02 s); 4 KiB stays below the smallest history unit
 #   here (one 20 KB settled body, one ~25 KB archive segment).
-COUNT_JITTER = 2
 BYTE_JITTER = 4096
 BYTE_KEYS = ("json_chars", *(f"read_bytes:{where}" for where in (*LOCATIONS, "outside")))
-# A known room gap keeps exact archive and decoded-byte ceilings; only the decoded characters carry the width of the
-# live epoch the reader child parses (a float of varying length: +39,046 seen against 39,044 recorded).
-GAP_JITTER = {"json_chars": 64}
-
-
-def vm_allowance(large: int, small: int = K_SMALL) -> int:
-    """SQLite VM steps a deeper index may add (logarithmic in the history, never a share of it), plus the
-    progress-handler granularity of the statements ``COUNT_JITTER`` lets differ."""
-    return 128 * math.ceil(math.log2(large / small)) + COUNT_JITTER * VM_STEP
 
 
 def _gap(table: Dict[Any, str], name: Hashable) -> tuple:
@@ -1287,7 +1276,7 @@ _REGISTRATION_BOUNDARIES = ("main", "dialogue", "project", "pointer", "results",
 # First consumers past shared registry machinery. Each must lose one document length.
 _REGISTRY_READS = {
     "main": "project_routing_reads.routing_window",
-    "dialogue": "server_routing_context._recent_routing_dialogue",
+    "dialogue": "project_routing_reads.dialogue_reservations",
     "project": "message_ingress.reopen_for_owner_message",
     "pointer": "server_routing_context._latest_project_task_result",
     "bindings": "projects_registry.all_task_project_bindings",
@@ -1360,8 +1349,8 @@ def _registration_sample(root, size, axis):
         return work_reply._admissible(room, task, {}, project=project)
 
     def history():
-        # Project page candidate selection. Main's extra Telegram probes are
-        # measured separately in tests._registration_stand (main_history).
+        # Project page candidate selection. test_history_addressed measures Main's page
+        # and quiet after reads. The registration stand also measures main_history.
         from ouroboros.gateway.history_paging import room_lens
 
         reserved, refs, bindings, rooms, complete = _project_history_context(root, target, strict=True)

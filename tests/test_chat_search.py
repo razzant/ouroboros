@@ -505,6 +505,19 @@ def test_the_cursor_binds_its_room_query_view_and_frozen_end(tmp_path, monkeypat
     assert (code, body["reason_code"]) == (409, "search_view_changed"), "a binding may move rows out of the room"
 
 
+def test_main_search_names_the_gap_until_a_reserved_chats_answer_is_indexed(tmp_path):
+    from ouroboros import room_appearances
+
+    chat = create_project(tmp_path, "reserved")["chat_id"]
+    ds.append(tmp_path, "chat", {"ts": _ts(0), "chat_id": chat, "direction": "out", "logical_room_chat_id": 1,
+                                 "text": "needle"}, appearances=None)
+    page = _found(tmp_path, q="needle")
+    assert not _texts(page) and page["searched"]["gaps"] == ["appearances_deriving"]
+    assert room_appearances.run(tmp_path, lambda: False)["state"] == "done"
+    page = _found(tmp_path, q="needle")
+    assert _texts(page) == ["needle"] and not page["searched"]["gaps"]
+
+
 def test_the_import_frontier_is_older_history_not_yet_searched_never_no_match(tmp_path, healthy_main):
     from ouroboros import dialogue_import
 

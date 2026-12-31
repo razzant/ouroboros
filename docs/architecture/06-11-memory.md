@@ -35,7 +35,7 @@ As in `chat_history`, a lone surrogate puts its line in a `[JSON literal]` strin
 
 **Which words of my human stay whole.** In the open conversation of this room three kinds never get shorter: the words that govern the work, the message that opened it, and what my human wrote after my last reply. My last reply and the replies these words answer are protected: they get shorter late, because "send this" means nothing without the text it points to.
 
-**What a telling took** leaves the common view. A line in the room says that something there was retold, and a read by address still shows it.
+**What a telling took** leaves the common view. The room notes the retelling and the original remains readable by address. For one row (`from` = `to`), `memory_read` checks the row itself with the same room rule as Main (§6.7). A later admission can put it beyond the room's index probes. A Project can also hold it as an opening, checked by the row's source keys.
 
 **Helpers** get the room page, open notes, room and global marks and my human's words for this work. They get my story as I held it (whole if I held none), except a nanny supervising a coding agent. By default none see open conversations, tasks, scratchpad or overview: put what they need in the assignment. See `schedule_subagent.memory_view`: `story`, `room_page`, `room_lanes`, `other_conversations`, `marks`, `knowledge`. `input_sources="declared"` excludes story and conversations, this room's too. If no room text is shown or needed to name it, `marks_alone` checks import coverage without reading its rows for display or its seals. My human's words and marks in force stay required, read on their own.
 

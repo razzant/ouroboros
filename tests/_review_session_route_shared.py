@@ -15,6 +15,7 @@ from types import SimpleNamespace
 import pytest
 
 from ouroboros import delegate_custody as custody
+from ouroboros.gateways.claudexor import ClaudexorGateway
 from ouroboros.owner_continue import binding_sha
 from ouroboros.review_execution import (
     REVIEW_SESSION_ROUTE_ENV,
@@ -26,6 +27,7 @@ from ouroboros.review_substrate import (
 )
 from ouroboros.task_results import write_task_result
 from ouroboros.task_store import patch_document
+from tests._socket_seal import block_network_except_socketpair
 
 
 @pytest.fixture(autouse=True)
@@ -211,6 +213,38 @@ def fake_route(monkeypatch, tmp_path):
     # run-1 would confuse ownership replay.
     custody._CUSTODY.clear()
     return FakeGateway
+
+
+@pytest.fixture
+def sealed(monkeypatch):
+    block_network_except_socketpair(monkeypatch, lambda *_a, **_kw: pytest.fail("unexpected network access"))
+
+
+@pytest.fixture
+def engine(monkeypatch, fake_route):
+    """Count reads across headroom, the real input-limit projection and request preparation."""
+    gateway = FakeGateway()
+    gateway.engine_build_sha = "a" * 40
+    gateway.ask_input_limits = ClaudexorGateway.ask_input_limits.__get__(gateway)
+    gateway.catalog_reads = []
+    gateway.tiers = ["standard", "economy", "fast"]
+    gateway.catalog_entry.update(promptCacheTtls=["1h"], inputLimits=[{
+        "scope": "turn_text", "unit": "unicode_scalars", "limit": 91_000, "source": "fixture",
+        "verified_against": "engine v1", "askPromptBudget": {"shape": "ordinary_initial_attempt",
+                                                           "engineOverheadMax": 1000}}])
+
+    def capabilities():
+        gateway.catalog_reads.append(True)
+        return {"runControlKeys": ["strictModel", "promptCacheTtl"], "harnesses": [
+            {"id": "other", "processingPreferences": ["standard", "economy", "fast"]},
+            {**gateway.catalog_entry, "processingPreferences": gateway.tiers}]}
+
+    gateway.agent_capabilities = capabilities
+    monkeypatch.setenv("OUROBOROS_PROMPT_CACHE_TTL", "1h")
+    monkeypatch.setattr("ouroboros.execution_domain.native_gateway", lambda **_kw: gateway)
+    monkeypatch.setattr("ouroboros.claudexor_daemon.ensure_owned_gateway", lambda: gateway)
+    return gateway
+
 
 def _agent_request(**overrides):
     base = dict(

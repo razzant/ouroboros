@@ -41,6 +41,7 @@ from ouroboros.schedule_contract import RESERVED_TEMPLATE_FIELDS, schedule_slug 
 from ouroboros.host_notice import fixed_source, with_notice
 from ouroboros.launch_roots import packaged_body
 from ouroboros.outcomes import terminal_outcome_axes
+from ouroboros.queue_observation import bind_prior_pool, prior_pool
 from ouroboros.utils import atomic_write_json, read_json_dict, utc_now_iso  # noqa: F401
 from supervisor.evolution_lifecycle import (  # noqa: F401 -- public queue API and lazy scheduler dependencies
     PACKAGED_BLOCK,
@@ -66,9 +67,7 @@ log = logging.getLogger(__name__)
 
 
 DRIVE_ROOT: pathlib.Path = pathlib.Path(DATA_DIR)
-# The queue snapshot path has ONE authority (MIGRATION row 1030, D18): this
-# module. init() rebinds it per drive root; the queue_snapshot leaf reads it
-# through the _queue() handle.
+# init() alone binds the snapshot path. queue_snapshot reads it through _queue() (D18).
 QUEUE_SNAPSHOT_PATH: pathlib.Path = DRIVE_ROOT / "state" / "queue_snapshot.json"
 HEARTBEAT_STALE_SEC: int = 120
 QUEUE_MAX_RETRIES: int = 1
@@ -76,22 +75,32 @@ FINALIZATION_GRACE_SEC: int = FINALIZATION_GRACE_DEFAULT_SEC
 SCHEDULED_TASKS_FILE = pathlib.Path("state") / "scheduled_tasks.json"
 
 
-# Whether THIS process owns the supervisor's live maps (``init`` ran): a process that merely
-# imports the module sees empty maps, which prove nothing (``task_settlement_liveness``).
-# OWNER_PID names that process: a child forked after ``init`` inherits INITIALIZED, not the pid.
+# Only init's process owns these maps. A fork inherits INITIALIZED but has a different pid.
 INITIALIZED = False
 OWNER_PID: Optional[int] = None
 QUEUE_PUBLICATION = None  # (path, encoded documents, snapshot generation) of the last successful publication.
 
 
-def owns_live_queue(drive_root: Any) -> bool:
-    """Whether THIS process holds the live queue of ``drive_root``: a process fact, never an
-    actor's flag. A worker never does (its maps are empty or a forked copy), so it asks over the
-    bus, where only the current RUNNING attempt may open a fence (#1183)."""
+def inherit_worker_pool(*, restoring: bool = True) -> None:
+    """A standalone queue has no previous pool. Restore takes custody even after init."""
+    bind_prior_pool(DRIVE_ROOT if restoring else None)
+
+
+def prior_worker_exit(root: Any = None) -> threading.Event | None:
+    pool = prior_pool(root)
+    return pool.ended if pool and pool.owned_here() else None
+
+
+def is_queue_owner() -> bool:
     from ouroboros.utils import in_worker_process
 
-    if in_worker_process() or not INITIALIZED or OWNER_PID != os.getpid():
-        return False  # a worker, never initialized here, or a child forked with a copy of the maps
+    return INITIALIZED and OWNER_PID == os.getpid() and not in_worker_process()
+
+
+def owns_live_queue(drive_root: Any) -> bool:
+    """Workers with empty or forked maps must ask over the bus for a fence (#1183)."""
+    if not is_queue_owner():
+        return False
     try:
         return pathlib.Path(DRIVE_ROOT).resolve() == pathlib.Path(drive_root).resolve()
     except (OSError, TypeError, ValueError):
@@ -119,17 +128,13 @@ def init(drive_root: pathlib.Path, *, restore_owed: bool = False) -> None:
                 BUDGET_ROOT_FENCES.clear()
             PRIOR_DIRECT_ROOTS.clear()
         DRIVE_ROOT, QUEUE_SNAPSHOT_PATH = drive_root, drive_root / "state" / "queue_snapshot.json"
+        inherit_worker_pool(restoring=restore_owed)
         if restore_owed:  # a boot that restores: nothing accepted before its restore replaces the saved queue
             owe_restore(QUEUE_SNAPSHOT_PATH)
         INITIALIZED, OWNER_PID = True, os.getpid()
     FINALIZATION_GRACE_SEC = get_finalization_grace_sec()
-    # A previous process's direct-chat turns must not outlive it in the roster:
-    # the roster is taken over here and handed to snapshot restore, which fences
-    # them like any other row the stop caught and removes the fragment once what it
-    # decided is on disk (a stop, a failed write or an unread turn leaves it, #5136).
-    # Durable direct rows of an ENDED server process that the roster never listed
-    # (a crash before its tick rewrote the fragment) join the same handover, so no
-    # direct result outlives the process that ran it.
+    # Restore fences the previous server's direct turns, including durable results its
+    # last tick missed. Keep the roster until those decisions are saved (#5136).
     from supervisor.direct_roots import adopt_orphaned_direct_results, take_direct_roots
 
     adopted = adopt_orphaned_direct_results(drive_root, take_direct_roots(drive_root))
@@ -143,9 +148,7 @@ def refresh_timeouts_from_settings(settings: dict) -> None:
     FINALIZATION_GRACE_SEC = get_finalization_grace_sec(settings)
 
 
-# The previous process's direct-chat roots, taken from `state/direct_roots.json`
-# by init above and consumed once by snapshot restore. A process-local handover
-# of the SAME fragment, never a second store.
+# init hands state/direct_roots.json to snapshot restore once, in memory.
 PRIOR_DIRECT_ROOTS: Dict[str, Any] = {}
 
 # Set by workers.init_queue_refs().
@@ -1266,7 +1269,10 @@ def _emit_cancel_task_done(
         from supervisor import workers
         row = task if isinstance(task, dict) else {}
         chat_id = int(row.get("chat_id") or 0)
-        workers.get_event_q().put({
+        # A providerless boot has no supervisor to consume a new bus.
+        pool = None if INITIALIZED else prior_pool()
+        bus = workers.get_event_q(create=False) if pool and pool.providerless_hold else workers.get_event_q()
+        bus.put({
                 "type": "task_done",
                 "task_id": str(task_id),
                 # The tree identity survives even though the row already left

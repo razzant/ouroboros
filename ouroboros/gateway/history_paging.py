@@ -10,11 +10,10 @@ edges"). The chat and progress streams keep separate quotas (``human``,
 columns of its bound tasks, the owner ids its bindings name; one statement per column -- so a page costs
 the room's own rows, never another room's history (``dialogue_store.probe_rows``).
 Coordinates are the chain coordinates the store keeps: every cursor an older
-body or a client holds names the same rows. The archive import's frontier is a
-fact: a page never claims rows below a segment the import has not reached
-(``window.truncated_by`` names the stream ``<stream>_importing``), and the older
-page that would cross it answers "still importing" (``StoreMigrating``, 503),
-never "no older history".
+body or a client holds names the same rows. Backward paging stops at the first
+pending bytes below its cut (``window.truncated_by`` names ``<stream>_importing``).
+An older page that would cross it answers "still importing" (``StoreMigrating``, 503).
+Replay and jumps can still reach earlier imported spans.
 """
 
 from __future__ import annotations
@@ -27,12 +26,12 @@ import json
 import logging
 import pathlib
 import zlib
-from contextlib import nullcontext
-from typing import Any, Dict, NamedTuple, Tuple
+from typing import AbstractSet, Any, Dict, NamedTuple, Tuple
 
 from ouroboros import dialogue_store as ds
+from ouroboros.chat_chain import main_room_probes, pending_floor, pending_imports
 from ouroboros.checkpoint_waits import wait_episode
-from ouroboros.contracts.chat_id_policy import HIDDEN_CHAT_ID, is_a2a_chat_id
+from ouroboros.contracts.chat_id_policy import is_a2a_chat_id
 from ouroboros.dialogue_read_budget import ReadBudget
 from ouroboros.dialogue_positions import skipped_between
 from ouroboros.subagent_messages import DELIVERY_KINDS, is_conversation_card_content as _card_content
@@ -190,13 +189,13 @@ class RegistryUnavailable(StoreError):
 
 def history_quotes(rooms, chat, refs):
     """Lend the identities checked for this page to the two quote readers. Source
-    previews still recheck the file identity after reading (RoomResolver.read_source_reply).
+    previews still recheck the registry identity after reading (RoomResolver.read_source_reply).
     A partial registry or stale bindings can never prove visibility.
     """
-    from ouroboros.projects_registry import RoomResolver
+    from ouroboros.projects_registry import RoomResolver, registry_reusable
 
     index = getattr(rooms, "index", None)
-    if not index or not index.stamp or not index.stamp[0] or not rooms.complete:
+    if not index or not registry_reusable(index.stamp) or not rooms.complete:
         return {}
     strict = RoomResolver(rooms.root, strict=True, indexed=True, reserved=index)
     return {("strict_room", chat): (index.by_chat.keys(), refs, strict),
@@ -389,13 +388,17 @@ class RoomLens(NamedTuple):
     """How one stream of a room is addressed in the store: its ``keys`` (``dialogue_store.probe_rows``
     columns and values, one statement per column) and, for the chat stream, the coordinates
     (``seqs``) of the owner rows a binding names without a client id, resolved by identity once per
-    request. ``project_dialogue.room_membership`` decides each candidate; the lens is its superset.
+    request. ``main_projects`` defers Main's address discovery until all requested streams are frozen.
+    Resolved keys keep their pending spans even for a later latest-arrival read in this request.
+    ``room_membership.row_rooms`` decides each candidate.
     ``chrono``: the chat stream of a room holding imported earlier messages reads in time order
     (``history_chronology.ChronologicalSource``)."""
 
     keys: Tuple[Tuple[str, Any], ...]
     seqs: Tuple[int, ...] = ()
     chrono: bool = False
+    main_projects: AbstractSet[int] | None = None
+    main_imports: tuple | None = None
 
 
 def _descendants(data_dir: pathlib.Path, tasks: list, strict: bool = False) -> list:
@@ -427,18 +430,16 @@ def _descendants(data_dir: pathlib.Path, tasks: list, strict: bool = False) -> l
     return sorted(found)
 
 
-def room_lens(data_dir: pathlib.Path, thread_id: int, project_chat_ids: set, source_refs: list,
+def room_lens(data_dir: pathlib.Path, thread_id: int, project_chat_ids: AbstractSet[int], source_refs: list,
                bindings_by_task: Dict[str, int], *, strict: bool = False) -> Dict[str, RoomLens]:
-    """How the room's rows are addressed in the store, per stream (``room_membership`` decides each
-    candidate; the lens is its superset). A Project reads its own chat, the lineage columns for
+    """Prepare the room's address plan per stream. For Main, use ``history_source(...).lens`` or the
+    page's resolved lens for the full probes. Only after freezing the requested streams can the reader
+    discover their addresses without losing a first arrival. A Project reads its own chat, the lineage columns for
     bound tasks and their descendants (even a missing child can name one as its parent) and
     the owner rows its bindings name (by client id, else by chat and time). Other rooms
-    probe their stored chat only. Main retains the historical non-Project candidate superset
-    (A2A and hidden traffic excluded), rows without a chat and its question pointers; membership
-    filters out place rows. Its conversation probes leave out place rooms (told by their
-    number, ``dialogue_store.PLACE_ROOMS``), which Main never shows, so a bulk import there never
-    buries Main's own rows; their narration stays probed. A place-room read never scans another
-    room's history."""
+    probe their stored chat only. Main adds question pointers to ``chat_chain.main_room_probes``,
+    including rows with no chat but excluding hidden and agent-to-agent chats.
+    It skips place chats so a bulk import cannot bury Main's rows, but keeps their narration."""
     if thread_id in project_chat_ids:
         bound = sorted(task for task, chat in bindings_by_task.items() if chat == thread_id)
         tasks = bound + _descendants(data_dir, bound, strict)
@@ -455,24 +456,9 @@ def room_lens(data_dir: pathlib.Path, thread_id: int, project_chat_ids: set, sou
 
         own = RoomLens((("chat_id", thread_id),))
         return {"chat": own._replace(chrono=holds_history_import(data_dir, thread_id)), "progress": own}
-    chats = [room["chat_id"] for room in ds.rooms(data_dir) if room["chat_id"] not in project_chat_ids
-             and room["chat_id"] != HIDDEN_CHAT_ID and not is_a2a_chat_id(room["chat_id"])]
-    keys = [("chat_id", chat) for chat in chats] + [("chat_id", None)]
-    spoken = [key for key in keys if key[1] is None or not ds.PLACE_ROOMS[0] <= key[1] <= ds.PLACE_ROOMS[1]]
-    # A Project number can also be the physical address of the owner bot. The indexed
-    # inbound candidates still pass the canonical row/room check, including for old rows.
-    telegram = tuple(("telegram_inbound_chat", chat) for chat in sorted(project_chat_ids))
-    return {"chat": RoomLens((*spoken, *telegram, ("appearance", "room:1"),
-                              *(("kind", kind) for kind in QUESTION_HISTORY_KINDS))),
-            "progress": RoomLens(tuple(keys))}
-
-
-def import_floor(root: pathlib.Path, source: str, *, snapshot=None) -> int:
-    """One indexed seek for the newest pending segment's end (zero if none). Rows below it are still importing."""
-    with (nullcontext(snapshot) if snapshot is not None else ds.transaction(root, write=False)) as conn:
-        record = conn.execute("SELECT base + size AS stop FROM import_ledger INDEXED BY ledger_state "
-                              "WHERE stream=? AND state='pending' ORDER BY base DESC LIMIT 1", (source,)).fetchone()
-    return int(record["stop"]) if record else 0
+    questions = tuple(("kind", kind) for kind in QUESTION_HISTORY_KINDS)
+    return {"chat": RoomLens(questions, main_projects=project_chat_ids),
+            "progress": RoomLens((), main_projects=project_chat_ids)}
 
 
 class HistorySource:
@@ -492,7 +478,9 @@ class HistorySource:
         if not 0 <= self.upper <= end:
             raise HistoryCursorError("history_cursor_invalid", 400)  # a boundary this store never gave
         self.warm = None  # the room rule's lineage batch read (``RoomResolver.warm``), before rows are counted
-        self.floor = import_floor(self.root, source)
+        self.floor, self.pending = lens.main_imports or pending_imports(self.root, source, before=self.upper)
+        if self.pending is None:
+            raise StoreMigrating("Dialogue history is still importing")
         self.counted = 0
 
     @property
@@ -502,9 +490,6 @@ class HistorySource:
 
     def coordinate(self, entry) -> int:
         return entry["history_position"]["offset"]
-
-    def pin(self, entry):
-        """A page around ``entry`` reads from its coordinates here; a time-ordered reader pins its key."""
 
     def _warmed(self, rows):
         """``rows``, after their tasks' lineage (and their ancestors') was read in batches."""
@@ -541,6 +526,13 @@ class HistorySource:
             names.update(_GAP_NAMES.get(gap.kind, gap.kind) for gap in skipped_between(self.root, self.source, lower, upper))
         return names
 
+    def _probe_gaps(self, lower, upper):
+        # An import can finish between discovering Main's keys and checking coverage. Only
+        # overlapping probes can then lack an address. A pivot fetched directly needs no keys.
+        if lower < pending_floor(self.pending, upper):
+            raise StoreMigrating("Dialogue history is still importing")
+        return self.gaps(lower, upper)
+
     def recent(self, want, counts):
         """Read until quota AND recent window, the import frontier or the read ceiling.
 
@@ -554,10 +546,9 @@ class HistorySource:
         crossing row is read whole and no body past it is decoded. At the import
         frontier nothing older is readable yet: the page is empty and stays at the frontier (the
         request's caller answers "still importing")."""
-        if want <= 0:
+        self.floor = pending_floor(self.pending, before)
+        if want <= 0 or before == self.floor:
             return [], before, set()
-        if 0 < self.floor >= before:
-            return [], self.floor, set()
         return self._page(before, want, counts, _READ_CEILING_ROWS if ceiling is None else ceiling,
                           byte_ceiling=byte_ceiling)
 
@@ -618,14 +609,16 @@ class HistorySource:
                 selected.append(entry)
                 counted += bool(counts(entry))
                 if counted >= want or len(selected) >= ceiling:
-                    return selected, entry["_history_end"], self.gaps(start, entry["_history_end"])
+                    return selected, entry["_history_end"], self._probe_gaps(start, entry["_history_end"])
             if len(rows) < _PROBE_ROWS:
                 break
             position = rows[-1].seq + 1
-        return selected, self.upper, self.gaps(start, self.upper)
+        return selected, self.upper, self._probe_gaps(start, self.upper)
 
     def replay(self, lower, before):
         """Re-read one frozen page by its coordinates: the same room view, the same rows."""
+        if self.pending:  # A jump can end before a later archive. Keep the frontier just below this page.
+            self.floor = pending_floor(self.pending, before)
         rows, start = [], lower
         while start < before:
             page = self._candidates(start, before, newest_first=False)
@@ -633,16 +626,33 @@ class HistorySource:
             if len(page) < _PROBE_ROWS:
                 break
             start = page[-1].seq + 1
-        return self._entries(rows), lower, self.gaps(lower, before)
+        return self._entries(rows), lower, self._probe_gaps(lower, before)
 
 
 def history_source(root, source, lens, upper=None, *, physical=False):
-    """The reader of one stream of a room: in time order for a room holding imported history."""
-    if source == "chat" and getattr(lens, "chrono", False) and not physical:
-        from ouroboros.gateway.history_chronology import ChronologicalSource
+    """Open just the requested stream for search or a narrowed gap read."""
+    return _history_sources(root, {source: lens}, {source: upper}, physical=physical)[source]
 
-        return ChronologicalSource(root, lens, upper)
-    return HistorySource(root, source, lens, upper)
+
+def _history_sources(root, lenses, upper=None, *, physical=False):
+    """Freeze each stream before finding Main's addresses, so an after cursor cannot skip a first arrival."""
+    readers = {}
+    for source, lens in lenses.items():
+        bound = upper[source] if upper is not None else None
+        if source == "chat" and getattr(lens, "chrono", False) and not physical:
+            from ouroboros.gateway.history_chronology import ChronologicalSource
+
+            readers[source] = ChronologicalSource(root, lens, bound)
+        else:
+            readers[source] = HistorySource(root, source, lens, bound)
+    # All streams of one room carry the same reservations, including an empty set for Main.
+    projects = getattr(next(iter(lenses.values())), "main_projects", None)
+    if projects is not None:
+        probes, _ = main_room_probes(root, projects, readers.keys(), browser=True)
+        for source, reader in readers.items():
+            reader.lens = reader.lens._replace(keys=(*probes[source], *reader.lens.keys),
+                                               main_projects=None, main_imports=(reader.floor, reader.pending))
+    return readers
 
 
 def select_history_page(data_dir, thread_id, view, cursor, quotas, predicates, caps, lens, notes="", warm=None,
@@ -655,6 +665,7 @@ def select_history_page(data_dir, thread_id, view, cursor, quotas, predicates, c
     task it shows are selected again with the arrivals, ``repair_ids``, instead of a refusal).
     A chronological room has its own view: its cursors never continue a stored-order chain."""
     repair = repair == REPAIR_SETTLED
+    lens = dict(lens)  # keep the resolved keys for this page's gap and latest-arrival reads only
     if lens["chat"].chrono:
         view = f"{view}{_CHRONOLOGICAL}"
     if around is not None:
@@ -688,11 +699,12 @@ def select_history_page(data_dir, thread_id, view, cursor, quotas, predicates, c
     remainder = {}
     selections, upper, before, page_ends, importing = {}, {}, {}, {}, []
     horizon, chains, chrono = {}, {}, {}
+    # An after read freezes fresh ends. Every other continuation keeps the cuts its cursor froze.
+    readers = _history_sources(data_dir, lens, continuation["upper"] if continuation and not after else None,
+                               physical=after)
     for source, quota in (("chat", "human"), ("progress", "progress")):
-        # Rows an ``after`` read has not seen are everything stored after the window's last read,
-        # so it freezes the stream fresh; every other read keeps the boundary its cursor froze.
-        reader = history_source(data_dir, source, lens[source],
-                                continuation["upper"][source] if continuation and not after else None, physical=after)
+        reader = readers[source]
+        lens[source] = reader.lens
         reader.warm = warm
         timed = source == "chat" and getattr(lens[source], "chrono", False) and not after
         if timed and continuation:
@@ -779,9 +791,10 @@ def _select_around(data_dir, thread_id, view, task_id, quotas, predicates, lens,
             "recent": False, "after": False, "replayed": False, "quiet": False, "lens": lens, "notes": notes,
             "selections": {}, "before": {}, "page_ends": {}, "importing": [], "horizon": {}, "chains": {},
             "chrono": {}}
-    readers, pivots, states, target = {}, {}, set(), None
-    for source in _SOURCES:
-        reader = readers[source] = history_source(data_dir, source, lens[source])
+    readers = _history_sources(data_dir, lens)
+    pivots, states, target = {}, set(), None
+    for source, reader in readers.items():
+        lens[source] = reader.lens
         reader.warm = warm
         page["upper"][source] = reader.upper
         page["horizon"][source], page["chains"][source] = reader.horizon, reader.chain
@@ -813,11 +826,12 @@ def _select_around(data_dir, thread_id, view, task_id, quotas, predicates, lens,
                 page["chrono"][source] = {"lower": None, "top": None, "origin": None}
             continue
         start, older_want = reader.coordinate(pivot), want // _AROUND_OLDER_SHARE
-        if not lens[source].chrono:
+        if lens[source].chrono:
+            reader.pin(pivot)
+            page["chains"][source] = reader.chain  # a time-ordered pivot begins a chain of its own
+        else:
             page.setdefault("pivots", {})[source] = start
-        reader.pin(pivot)
-        page["chains"][source] = reader.chain  # a time-ordered pivot begins a chain of its own
-        older, lower, older_gaps = reader.older(start, older_want, counts) if older_want else ([], start, set())
+        older, lower, older_gaps = reader.older(start, older_want, counts)
         newer, end, newer_gaps = reader.ahead(pivot["_history_end"], want - older_want - bool(counts(pivot)), counts)
         page["selections"][source] = (older + [pivot] + newer, lower, older_gaps | newer_gaps | reader.gaps(start, pivot["_history_end"]))
         page["before"][source], page["page_ends"][source] = lower, end

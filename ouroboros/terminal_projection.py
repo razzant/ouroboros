@@ -2,11 +2,9 @@
 
 The first root terminal transition records provenance; readiness precedes all
 effects and the Project receipt retains Main disposition after readiness retires.
-A separate short-lived projection
-lock serializes callbacks, never holding the result lock across reentrant IO.
-The chat row's token heals append/receipt-write crashes. Main retains its exact addressed event and retry schedule in readiness until
-the strict sender acknowledges it or records an unconfirmed first send. The bounded
-outbox remains a transport cache; its eviction/retry limits never discharge canonical debt.
+A projection lock serializes callbacks without holding the result lock over reentrant IO.
+The chat token heals append/receipt crashes. Readiness keeps Main's exact addressed event and retry
+schedule until a strict ACK or an unconfirmed first send. Outbox eviction never discharges that debt.
 External send/register crash gaps remain at-least-once.
 
 The same rows are the source of a memory page's host stamp (``stamp_facts``,
@@ -608,12 +606,12 @@ def _prepare(root: Any, tid: str, task: dict, event: dict) -> tuple[dict, bool]:
             return None
         chat_id = effective.get("chat_id")
         if chat_id is None:
-            chat_id = event.get("chat_id", 0)
+            chat_id = event.get("chat_id")
         minted = True
         return {"status": current["status"], "canonical_terminal_projection_ready": {
             "summary_id": f"task-terminal:{tid}", "token": uuid.uuid4().hex,
             "attempt": attempt, "task_done_ts": utc_now_iso(),
-            "terminal_time": terminal_time_fact(current), "chat_id": int(chat_id or 0),
+            "terminal_time": terminal_time_fact(current), "chat_id": None if chat_id is None else int(chat_id or 0),
             **({"live_recovery": True} if live_recovery else {}),
         }}
 
@@ -783,8 +781,10 @@ def _project_row(tid: str, row: dict, event: dict, ready: dict, *, delivery: dic
     role = str(row.get("role") or ("root" if is_root else "child"))
     parent = str(lineage["parent_task_id"] or "")
     placement = _placement(row)
-    chat_id = (placement["bound_chat"] if is_root and placement and placement["bound_chat"] is not None
-               else int(ready.get("chat_id", row.get("chat_id", event.get("chat_id", 0))) or 0))
+    chat = ready.get("chat_id", row.get("chat_id", event.get("chat_id")))
+    if is_root and placement:  # Recovery can lack the live event. Explicit zero remains hidden.
+        chat = placement["bound_chat"] if placement["bound_chat"] is not None else placement["chat_id"] if chat is None else chat
+    chat_id = int(chat or 0)
     from ouroboros.presence_recovery import call_start_failure, retained_turn_facts
 
     if failure := call_start_failure(row):
@@ -1377,10 +1377,10 @@ def settle_terminal_projection(drive_root: Any, task_id: str, *, task: dict | No
             # Includes the receipt-only re-entry after the answer ack, when nothing is owed.
             stored, receipts = _bound_from_snapshot(drive_root, tid, stored)
             stored = _place_root(drive_root, tid, task, stored)
-            ready = stored.get("canonical_terminal_projection_ready")
+            ready = (stored or {}).get("canonical_terminal_projection_ready")
             if not isinstance(ready, dict) or is_reconciled_presence_placeholder(stored):
-                waits["on"] = "nothing_owed"
-                return SETTLEMENT_NONE
+                waits["on"] = "project_phase" if stored is None else "nothing_owed"
+                return SETTLEMENT_DEFERRED if stored is None else SETTLEMENT_NONE
             marker = stored.get("canonical_terminal_projection")
             if not isinstance(marker, dict) or marker.get("token") != ready.get("token"):
                 cause, receipts = _publication_inputs(drive_root, tid, task, stored, receipts=receipts)

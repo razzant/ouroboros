@@ -162,7 +162,7 @@ class _Engine(FakeGateway):
         self.engine_version = DELEGATED_REVIEW_THREAD_MIN_VERSION
         self.threads, self.turns, self.keys, self.details = [], [], {}, {}
 
-    def ask_input_limits(self):  # a 20,000-character transport text budget: the long first prompt is paged
+    def ask_input_limits(self, *, capabilities=None):  # a 20,000-character transport text budget: the long first prompt is paged
         return {"fake-review": {"prompt_budget": 20_000}}
 
     def create_thread(self, request, *, idempotency_key):

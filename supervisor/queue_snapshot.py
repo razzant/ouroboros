@@ -30,20 +30,14 @@ from supervisor.task_admission import (
     restore_terminalization_retry_rows,
     restored_handoff_unproven,
 )
-from supervisor.ended_work_helpers import cancelled_after_look
+from supervisor.ended_work_helpers import PRIOR_OWNER_UNCONFIRMED, cancelled_after_look, pending_working_return
 from supervisor.queue_transitions import clear_budget_root_fence_for_settled_tree, sweep_orphaned_budget_fences
 from supervisor.task_lifecycle import restore_queue_fences, snapshot_acceptance_roots
 
 
 def _queue():
-    """The parent module, read at call time.
-
-    The queue owns PENDING/RUNNING, the drive root, the liveness settings and
-    the lock that guards them, and ``init``/``init_queue_refs`` REBIND those
-    names. Reading them through the module is what keeps one binding: a
-    from-import here would freeze the value this module saw at import time
-    (the owner-approved D18/D33 mechanical exception).
-    """
+    """Read the queue at call time. init and init_queue_refs rebind the maps,
+    roots, settings and lock (the owner-approved D18/D33 mechanical exception)."""
     from supervisor import queue
 
     return queue
@@ -143,11 +137,15 @@ def saved_queue_unread() -> bool:
         str(pathlib.Path(_queue().QUEUE_SNAPSHOT_PATH).absolute()) in _RESTORE_FAILED)
 
 
-def saved_queue_undecided() -> bool:
-    """Whether no restore has decided the saved queue while one is owed or running, or the last one waits, stopped or
-    failed: until a restore decides, no supervisor loop assigns work queued meanwhile (#5136)."""
-    key = str(pathlib.Path(_queue().QUEUE_SNAPSHOT_PATH).absolute())
-    return key in _RESTORE_FAILED or (key in _RESTORING and key not in _RESTORED)
+def restore_state(path=None) -> tuple:
+    """In-memory restore facts used by publication and startup (#5136)."""
+    key = str(pathlib.Path(path or _queue().QUEUE_SNAPSHOT_PATH).absolute())
+    return key in _RESTORED, _RESTORING.get(key), _RESTORE_FAILED.get(key)
+
+
+def saved_queue_undecided(path=None) -> bool:
+    restored, restoring, failed = restore_state(path)
+    return failed is not None or (restoring is not None and not restored)
 
 
 def saved_return_unconfirmed(root: Any) -> bool:
@@ -268,12 +266,8 @@ _PENDING_FIELDS = (
 )
 
 def _saved_pending_task(row: dict) -> dict:
-    """A saved PENDING row's task with the queue time its outer row keeps (#1805) and the carrier record a previous
-    release's row lacks, from its own result (``conversation_lane.saved_carrier``, #2870). The outer value decides,
-    an explicit null included; only a row without one falls back to a nested copy. Text and a finite epoch
-    (``direct_pause.retain_direct_hold`` stamps one) are known; a time no row kept stays unknown (``None``), never
-    this restore's clock.
-    """
+    """Restore an older row's carrier from its result (#2870). The outer queue time wins, even null (#1805).
+    Keep text or a finite epoch (direct_pause.retain_direct_hold), leaving an unknown time unknown."""
     task = dict(row["task"])
     task.pop("_folder_wait", None)  # an older build's display note: a wait is computed now, never restored
     value = row["queued_at"] if "queued_at" in row else task.get("queued_at")
@@ -789,15 +783,27 @@ def _refuse_restore_invalid_fences(snapshot_pending: list, *, budget: bool = Fal
     return len(retained)
 
 
-def _append_held_pending_row(task: dict) -> None:
-    """Append one proven-revivable held row to PENDING with queue-order facts (lock held).
+def _guard_split_return(task: dict) -> None:
+    # Even a later Stop or Resume can reach this row before boot verifies the old
+    # pool. Compare spellings here, physical identity off Q in _hold_split_returns.
+    task.pop("_prior_terminal_unchecked", None)  # a previous queue cannot confirm this boot's check
+    if pending_working_return(task) and str(task["drive_root"]) != str(_queue().DRIVE_ROOT):
+        task["_prior_terminal_unchecked"] = PRIOR_OWNER_UNCONFIRMED
+
+
+def _append_held_pending_row(task: dict, *, stopping=False) -> bool:
+    """Keep one held row in PENDING with queue-order facts (lock held).
     Its queue time is the saved one; a row that kept none stays unknown (#1805)."""
+    _guard_split_return(task)
+    if stopping and not task.get("_prior_terminal_unchecked"):
+        return False  # Only a possible split return needs its locator kept for Stop.
     if "_queue_seq" not in task:
         _queue().QUEUE_SEQ_COUNTER_REF["value"] += 1
         task["_queue_seq"] = _queue().QUEUE_SEQ_COUNTER_REF["value"]
     task.setdefault("queued_at", None)
     _queue().PENDING.append(task)
     _queue().sort_pending()
+    return True
 
 
 def _park_pausing_running_rows(running_rows: list, snapshot_pending: list, *,
@@ -998,20 +1004,15 @@ def restore_pending_from_snapshot(
 ) -> Optional[int]:
     """Restore retained pending tasks from the queue snapshot.
 
-    Returns the PENDING count revived; ``terminalized`` separately collects
-    surviving RUNNING ids fenced with cancel intents for the caller to name.
-    While it reads, another thread's publication keeps the saved queue; a
-    snapshot it cannot decide or an interrupted restore never grants the process
-    custody of it, and one it left undecided is kept by every publication
-    (``_keeps_saved_queue``, #5136). The boot's ``waiting(code, detail)`` returns
+    Return the PENDING count. ``terminalized`` collects RUNNING ids fenced with Stop.
+    Publication keeps the saved queue throughout restore and after an undecided or
+    interrupted read (``_keeps_saved_queue``, #5136). The boot's ``waiting(code, detail)`` returns
     whether to retry an undecided look, or confirms the warning before ``set_aside``.
-    ``stop_requested`` is checked after reads and before applying; neither callback
-    interrupts application. None means stopped before application. A stop begun before
-    the spend keeps the decided queue's restart receipt unspent for its door. Without a wait,
-    one look decides or keeps the snapshot (0). A failed application is not attempted
-    again by a waiting boot in this process. Only a decided restore whose every
-    caught direct turn was read, and whose rows reached disk, removes the
-    direct-roots fragment queue init handed over.
+    Check ``stop_requested`` after reads and before applying. Neither callback interrupts
+    application. None means stopped before application or receipt spend. Without a wait,
+    one look decides or keeps the snapshot (0). A waiting boot never retries failed
+    application in this process. Remove the direct-roots fragment only after reading
+    every caught turn, deciding the restore and saving the rows.
     """
     from ouroboros.installation_stop import hold_input
 
@@ -1022,6 +1023,7 @@ def restore_pending_from_snapshot(
     # A revival over a stop's undecided queue, or a boot's owed restore beside rows admitted meanwhile, still restores.
     if _queue().PENDING and key not in _RESTORE_FAILED and _RESTORING.get(key) != _OWED:
         return 0
+    _queue().inherit_worker_pool()  # an explicit restore also takes custody after a standalone init
     _RESTORING[key] = threading.get_ident()
     try:
         restored = _restore_pending(key, max_age_sec, terminalized, waiting=waiting, stop_requested=stop_requested)
@@ -1395,6 +1397,7 @@ def _restore_retained(snapshot_pending, pending_by_id, fenced_running, fences, u
     from ouroboros.budget_pause import RESTORE_REFUSAL_RECORD_UNREADABLE
     from ouroboros.cancel_retry_lineage import discharged_retry_latch
     from ouroboros.delegate_restart_records import receiver_revoked
+    from supervisor.ended_work_helpers import restore_custody_owns
     from supervisor.restart_returns import hold_revoked_return, read_selected_return_result, return_read_gap, returned_ids
     from ouroboros.work_stop import continuation_refusal
     from supervisor.events_budget import HOLD_RESTORE_REFUSED_PREFIX, HOLD_ROOT_ACCEPTANCE_FENCED, hold_restored_budget_pause
@@ -1515,39 +1518,34 @@ def _restore_retained(snapshot_pending, pending_by_id, fenced_running, fences, u
                     "reason": "project_routing_fence_lookup_failed",
                     "detail": "Original no-dispatch or parent evidence is unavailable; automatic recovery is not authorized.",
                 }
-            # Terminal OR cancel-intent — both must not be resurrected as
-            # pending. Intent lives in the durable projection (phase A);
-            # the status check covers legacy latch files.
             if not isinstance(task.get("_terminalization_retry"), dict):
-                from supervisor.ended_work_helpers import restore_custody_owns
+                if (existing_status in _TRULY_TERMINAL_STATUSES or existing_status == STATUS_CANCEL_REQUESTED
+                        or discharged_retry_latch(existing or {})):
+                    skipped_terminal += 1
+                    continue
                 try:
-                    if (existing_status in _TRULY_TERMINAL_STATUSES or existing_status == STATUS_CANCEL_REQUESTED
-                            or discharged_retry_latch(existing or {})
-                            or restore_custody_owns(_queue().DRIVE_ROOT, task_id)):
-                        skipped_terminal += 1
-                        continue
+                    stopping = restore_custody_owns(_queue().DRIVE_ROOT, task_id)
                 except Exception:
-                    # This is an UNKNOWN cancel fact, not a terminal
-                    # outcome. Restore the ordinary row under a durable,
-                    # non-dispatchable hold; the pre-dispatch SSOT later
-                    # resolves it after both authorities are readable.
+                    # Assignment resolves this durable hold once it can read both authorities.
                     task = dict(task)
                     task["_cancel_intent_authority_hold"] = {
                         "reason": "Cancel-intent authority is unreadable; dispatch is blocked.",
                         "held_at": utc_now_iso(),
                     }
                     cancel_authority_unreadable = True
-                    log.debug("Snapshot restore cancel-intent authority check failed for %s",
-                              task.get("id"), exc_info=True)
+                    log.debug("Snapshot restore cancel-intent authority check failed for %s", task_id, exc_info=True)
+                else:
+                    if stopping:
+                        if _append_held_pending_row(task, stopping=True):
+                            restored += 1
+                        else:
+                            skipped_terminal += 1
+                        continue
             if not cancel_authority_unreadable and str(task.get("parent_task_id") or "") and not _exact_pause_row(task) and _descends_from(
                 task, interrupted, pending_by_id
             ):
-                # #1104: a planned shutdown already refuses these (`kill_workers(preserve_pending=True)`).
-                # An unplanned stop left a revivable child here with no parent. The checks above proved it
-                # unowned, so use the same shutdown marker. Boot's kill step reconstructs the cost
-                # from the ledger, settles it and publishes task_done. Rows without parents
-                # (roots, schedules, evolution) never match;
-                # nor does an exact mid-run pause (#1196: saved work, not unstarted).
+                # #1104: as on planned shutdown, boot settles unowned children of interrupted parents
+                # with ledger cost and task_done. Roots and exact mid-run pauses (#1196) are exempt.
                 task = dict(task)
                 task["_terminalization_retry"] = {
                     "reason": "Parent task was interrupted before this child started.",
@@ -1567,6 +1565,7 @@ def _restore_retained(snapshot_pending, pending_by_id, fenced_running, fences, u
                 _append_held_pending_row(task)
                 restored += 1
                 continue
+            _guard_split_return(task)
             admitted = _queue().enqueue_task(task, restoring_snapshot=True)
             if isinstance(admitted, dict) and admitted.get("_admission_blocked"):
                 _queue().restore_invalid_depth_admission(task, admitted, drive_root=_queue().DRIVE_ROOT, pending=_queue().PENDING, blocked=blocked_restore, terminalized=invalid_depth_restore, queue_seq_counter_ref=_queue().QUEUE_SEQ_COUNTER_REF)

@@ -1183,6 +1183,8 @@ def lookup_recorded_continuation_start(root: Any, request: Any, slot: Any, row: 
             state = "in_flight"  # retain the original operation even if the attach or its acknowledgement fails
         if claimed:
             facts = resolution(current.get(RECEIPT))
+            if current.get("state") == "failed_definite":
+                owned = recorded_source_delivery(current)  # a closure reread after the panel write was lost
         elif current.get("state") == "failed_definite" and not current.get(RECEIPT):
             return "", plain_start_closure_actor(root, slot, row, token, current)
         record, run_id, _started = recover_review_start(
@@ -1239,7 +1241,7 @@ def lookup_recorded_continuation_start(root: Any, request: Any, slot: Any, row: 
         if getattr(exc, "engine_claim", "") in {"refused", "unsent"}:
             actor = claim_closure_actor(slot, operation_id, row, str(exc), getattr(exc, "claim_resolution", None),
                                         code=exc.code, reset_at=getattr(exc, "reset_at", ""))
-            return "", actor
+            return "", join_pending_source_delivery(actor, owned)
     except Exception as exc:
         if is_observation_hole(exc) or unanswered_code(exc):
             lookup = "unavailable"
@@ -1313,7 +1315,6 @@ def pending_claim_observation(root, request, slot, row, operation_id, record, *,
         bound_run_pending,
         claim_failure_details,
         join_pending_source_delivery,
-        prompt_page_delivery,
         recorded_source_delivery,
     )
 
@@ -1358,7 +1359,7 @@ def pending_claim_observation(root, request, slot, row, operation_id, record, *,
             record.get("state") == "failed_definite" and CLAIM in record and record[CLAIM] is None and not facts):
         actor = claim_closure_actor(slot, operation_id, row, words({**read, "action": "invocation_closed"}), facts,
                                     code=read.get("reason") or "engine_claim_not_issued", reset_at=read.get("reset_at", ""))
-        return join_pending_source_delivery(actor, gap if facts else prompt_page_delivery(gap)), COLLECTED if facts else NEVER_DISPATCHED
+        return join_pending_source_delivery(actor, gap), COLLECTED if facts else NEVER_DISPATCHED
     accepted = bool((facts or {}).get("accepted_as"))
     actor = with_transport_status(_row_actor(slot, operation_id, row, state="custody_lost" if accepted and not credit else "in_flight",
                                              reason=words({**read, "claim_resolution": facts})), delivery_status,

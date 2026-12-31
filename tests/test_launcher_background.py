@@ -110,6 +110,7 @@ def no_real_server(monkeypatch):
         raise OSError("no server in these tests")
 
     monkeypatch.setattr(lb, "open_url", refused)
+    monkeypatch.setattr(lb, "_bindings_seen", "")
     monkeypatch.setattr(lb, "signin_startup_on", lambda port: True)
 
 
@@ -820,29 +821,45 @@ def work(activity, transition="none", turn=False, confirmed=None):
 ])
 def test_the_state_line_reads_the_servers_own_activity(monkeypatch, body, line):
     def urlopen(url, timeout):
-        assert url == "http://127.0.0.1:1/api/state"
+        assert url == "http://127.0.0.1:1/api/state?view=compact"
         if isinstance(body, Exception):
             raise body
         return Answer(body if isinstance(body, bytes) else json.dumps(body).encode())
 
-    monkeypatch.setattr(lb, "_bindings_seen", "")
     monkeypatch.setattr(lb, "open_url", urlopen)
     assert lb.status_line(1) == line
 
 
 def test_the_state_line_asks_for_no_bindings_map_it_never_reads(monkeypatch):
-    """The line reads the works only. Once an answer named the bindings map's revision, each later read names it
-    back, so the server keeps the map home; an answer naming none (a failed read) is asked whole again."""
-    asked, revisions = [], iter(["r1", "r1", "", "r2"])
+    """Keep asking for compact state and echo the revision only while an older core answers."""
+    asked = []
+    older = projection(work("working"), task_bindings_revision="r1", task_bindings={}, project_chat_ids=[7])
+    unchanged = projection(work("paused"), task_bindings_revision="r1", task_bindings=None, task_bindings_unchanged=True)
+    compact = projection(work("queued"), view="compact", placement_revision="place")
+    seen = "&bindings_since=r1"
+    answers = [
+        ("", older, "working on 1 task"),
+        (seen, OSError("unavailable"), "not responding"),
+        (seen, unchanged, "paused"),
+        (seen, {**older, "task_bindings_revision": "next+/&="}, "working on 1 task"),
+        ("&bindings_since=next%2B%2F%26%3D", {**older, "task_bindings_revision": ""}, "working on 1 task"),
+        ("", older, "working on 1 task"),
+        (seen, {**compact, "task_bindings_revision": "ignored"}, "queued"),
+        ("", compact, "queued"),
+        ("", compact, "queued"),
+    ]
 
     def urlopen(url, timeout):
-        asked.append(url.partition("/api/state")[2])
-        return Answer(json.dumps({**projection(work("working")), "task_bindings_revision": next(revisions)}).encode())
+        _, body, _ = answers[len(asked)]
+        asked.append(url)
+        if isinstance(body, Exception):
+            raise body
+        return Answer(json.dumps(body).encode())
 
-    monkeypatch.setattr(lb, "_bindings_seen", "")
     monkeypatch.setattr(lb, "open_url", urlopen)
-    assert [lb.status_line(1) for _ in range(4)] == ["Ouroboros: working on 1 task"] * 4
-    assert asked == ["", "?bindings_since=r1", "?bindings_since=r1", ""]
+    for _, _, line in answers:
+        assert lb.status_line(1) == "Ouroboros: " + line
+    assert asked == ["http://127.0.0.1:1/api/state?view=compact" + suffix for suffix, _, _ in answers]
 
 
 def test_windows_form_closing_asks_nothing_before_the_first_setup_is_saved(settings, monkeypatch, make):

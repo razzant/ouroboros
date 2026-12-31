@@ -1042,7 +1042,7 @@ def _released_range_wave(a, monkeypatch, budget=1200):
     pages its long fields into that checkout's ignored ``.review-drive``; its exit releases the checkout."""
     import subprocess
 
-    monkeypatch.setattr(FakeGateway, "ask_input_limits", lambda self: _AnyRoute({"*": {"prompt_budget": budget}}),
+    monkeypatch.setattr(FakeGateway, "ask_input_limits", lambda self, *, capabilities=None: _AnyRoute({"*": {"prompt_budget": budget}}),
                         raising=False)
     _git(a.repo, "commit", "-q", "-m", "candidate")
     base, head = (subprocess.run(["git", "rev-parse", rev], cwd=a.repo, capture_output=True, text=True).stdout.strip()
@@ -1359,7 +1359,7 @@ def test_a_legacy_system_index_uses_its_intact_checkout_when_its_diff_spelling_i
     from tests.test_review_change_end_to_end import _legacy_system_index_patch
 
     a = stopped_wave
-    monkeypatch.setattr(FakeGateway, "ask_input_limits", lambda self: _AnyRoute({"*": {"prompt_budget": 1200}}), raising=False)
+    monkeypatch.setattr(FakeGateway, "ask_input_limits", lambda self, *, capabilities=None: _AnyRoute({"*": {"prompt_budget": 1200}}), raising=False)
     with monkeypatch.context() as legacy:
         digest = _legacy_system_index_patch(legacy, a.repo)
         legacy.setattr(review_subject, "checkout_retention", lambda _retain: {"custody_undetermined": True})
@@ -1559,7 +1559,7 @@ def test_a_recorded_continue_successor_continues_its_predecessors_released_seat_
     from ouroboros.tools.review_subject import CHECKOUT_MARKER
 
     a = stopped_wave
-    monkeypatch.setattr(FakeGateway, "ask_input_limits", lambda self: _AnyRoute({"*": {"prompt_budget": 1200}}), raising=False)
+    monkeypatch.setattr(FakeGateway, "ask_input_limits", lambda self, *, capabilities=None: _AnyRoute({"*": {"prompt_budget": 1200}}), raising=False)
     head = _git(a.repo, "rev-parse", "HEAD")
     handback = _commit_json(_commit_call(a))
     reference, offer = handback["review_reference"], handback["continuable_seats"]
@@ -1659,7 +1659,7 @@ def test_an_existing_checkout_is_held_for_the_deciding_task_against_a_pass_that_
     from ouroboros.tools.review_checkout import CHECKOUT_MARKER, _checkout_marker
 
     a = stopped_wave
-    monkeypatch.setattr(FakeGateway, "ask_input_limits", lambda self: _AnyRoute({"*": {"prompt_budget": 1200}}), raising=False)
+    monkeypatch.setattr(FakeGateway, "ask_input_limits", lambda self, *, capabilities=None: _AnyRoute({"*": {"prompt_budget": 1200}}), raising=False)
     with pytest.MonkeyPatch.context() as kept:  # the wave ends with its custody undetermined: isolated_checkout keeps the checkout
         kept.setattr(review_subject, "checkout_retention", lambda _retain: {"custody_undetermined": "scripted"})
         handback = _commit_json(_commit_call(a))
@@ -1710,7 +1710,7 @@ def test_a_gate_continuation_on_the_reviewed_bytes_posts_with_every_paged_view(s
     from ouroboros.tools import git_review_cycle, review_subject
 
     a = stopped_wave
-    monkeypatch.setattr(FakeGateway, "ask_input_limits", lambda self: _AnyRoute({"*": {"prompt_budget": 1200}}), raising=False)
+    monkeypatch.setattr(FakeGateway, "ask_input_limits", lambda self, *, capabilities=None: _AnyRoute({"*": {"prompt_budget": 1200}}), raising=False)
     with monkeypatch.context() as retained:
         if restaged:
             retained.setattr(review_subject, "checkout_retention", lambda _retain: {"custody_undetermined": True})
@@ -3544,7 +3544,7 @@ def test_an_exact_gate_continuation_left_unobserved_keeps_its_checkout_until_its
     a = stopped_wave
     # A real margin for preparing the continuation before its POST; only run-2's poll budget is spent (below).
     monkeypatch.setenv("OUROBOROS_REVIEW_MODEL_TIMEOUT_SEC", "600")
-    monkeypatch.setattr(FakeGateway, "ask_input_limits", lambda self: _AnyRoute({"*": {"prompt_budget": 1200}}), raising=False)
+    monkeypatch.setattr(FakeGateway, "ask_input_limits", lambda self, *, capabilities=None: _AnyRoute({"*": {"prompt_budget": 1200}}), raising=False)
     # Attach-only collection opens its own read connection to the engine: the same scripted one.
     monkeypatch.setattr(claudexor_daemon, "read_owned_gateway", lambda **_kw: FakeGateway())
     # The author's own Git before any gate: HEAD, the hand-staged index and its blob B, byte for byte.

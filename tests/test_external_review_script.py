@@ -229,7 +229,7 @@ def _contributor_fakes(module, monkeypatch, repo: Path, drive: Path) -> None:
     monkeypatch.setattr(module, "_keys_file", lambda: None)
     monkeypatch.setattr(module, "_apply_contributor_review_env", lambda: None)
     monkeypatch.setattr(module, "_resolved_review_config",  # its frozen catalog resolves to the same
-                        lambda *, profile="production_commit_gate", catalog=None, view=None, operator_env=None: json.loads(
+                        lambda *, profile="production_commit_gate", catalog=None, view=None, operator_env=None, session_tiers=None: json.loads(
                             json.dumps(shared.GOLDEN_CONFIG)))
     monkeypatch.setattr(module, "_select_healthy_openrouter_key", lambda **_kwargs: None)
     # The gate's panel is the review pool: the golden's three seats as catalog rows.

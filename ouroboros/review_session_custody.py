@@ -20,11 +20,11 @@ from ouroboros.review_state_custody import (  # noqa: F401 — session collectio
 
 log = logging.getLogger(__name__)
 REVIEW_START_LOOKUP_ONLY = "review_start_lookup_only"  # a new POST is fenced, not the original handoff
+PENDING_START_FIELDS = ("pending_invocation_id", "service_gap", "processing")
 
 
 def _route_unavailable(message: str, *, code: str = "", held_before_send: bool = False, **marks: Any) -> Exception:
-    """A ``ReviewRouteUnavailable`` refusal carrying ``marks`` (its claim fate, lookup or reset) as attributes. Its class
-    is read at call time because ``review_execution`` imports this module."""
+    """Attach claim, lookup or reset marks. Import here: review_execution imports this module."""
     from ouroboros.review_execution import ReviewRouteUnavailable
 
     refusal = ReviewRouteUnavailable(message, code=code, held_before_send=held_before_send)
@@ -290,8 +290,8 @@ def checkpoint_pending_invocation(
             on_failure()
         except Exception as cleanup_error:
             cause += f"; cleanup failed: {type(cleanup_error).__name__}: {cleanup_error}"
-        state.pop("pending_invocation_id", None)
-        state.pop("service_gap", None)  # the gap its start recorded leaves the shared cell with its token
+        for key in PENDING_START_FIELDS:
+            state.pop(key, None)
         if isinstance(exc, ReservedReviewSlotRefused):
             refusal = _route_unavailable(
                 f"the delegated review invocation was refused by its reserved commit-review slot ({exc}); "
@@ -1567,8 +1567,8 @@ def settle_unbound_review_start(custody: Any, custody_drive: Any, state: Dict[st
             definite = definite and not verify_closure  # retain the token if its remote closure was not confirmed
             log.warning("Review start cleanup failed for %s", invocation_id, exc_info=True)
     if definite:
-        state.pop("pending_invocation_id", None)
-        state.pop("service_gap", None)  # with its token; an unknown start keeps both
+        for key in PENDING_START_FIELDS:
+            state.pop(key, None)
     elif invocation_id:
         state["pending_invocation_id"] = invocation_id
     return definite

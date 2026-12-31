@@ -347,8 +347,8 @@ def test_a_rooms_probe_is_its_own_rows_its_tasks_and_its_origins(tmp_path):
     assert [row.row["text"] for row in older] == [f"own {n}" for n in range(12, 2, -1)]
     assert not any("foreign" in row.row["text"] for row in page + older)
     assert [row.row["text"] for row in ds.task_rows(tmp_path, ["t-bound"], stream="chat")] == ["task row", "child row"]
-    main = ds.probe_rows(tmp_path, "chat", chat_chain.main_chat_probes(ds.rooms(tmp_path), {100, 1000, 1001, 1002}),
-                         limit=5)
+    probes, _ = chat_chain.main_room_probes(tmp_path, {100, 1000, 1001, 1002})
+    main = ds.probe_rows(tmp_path, "chat", probes["chat"], limit=5)
     assert [row.row["text"] for row in main] == ["started", "owner", "child row", "task row"]
     replay = list(ds.iter_rows(tmp_path, "chat", lower=page[-1].seq, upper=page[0].seq + 1))
     assert [row.seq for row in replay] == sorted(row.seq for row in replay) and {row.seq for row in page} < {row.seq for row in replay}
@@ -381,8 +381,7 @@ def _metered(monkeypatch):
 @pytest.mark.parametrize("read", [
     lambda root: ds.probe_rows(root, "chat", _ROOM_100, limit=20),
     lambda root: ds.accepted_row(root, 1, "origin-1"),
-    lambda root: ds.probe_rows(root, "chat", chat_chain.main_chat_probes(
-        ds.rooms(root), set(range(1000, 1030))), limit=20),  # Main's page beside 30 Projects
+    lambda root: ds.probe_rows(root, "chat", chat_chain.main_room_probes(root, set(range(1000, 1030)))[0]["chat"], limit=20),
 ])
 def test_a_room_page_costs_the_same_with_one_and_thirty_other_rooms(tmp_path, monkeypatch, read):
     results = {}

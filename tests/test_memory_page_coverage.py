@@ -922,11 +922,11 @@ def test_a_period_in_main_with_many_small_chats_uses_bounded_scalar_pages(tmp_pa
 
 
 def test_a_period_in_mixed_main_probes_only_the_projects_in_each_page(tmp_path, monkeypatch, decodes):
-    from ouroboros import projects_registry
+    from tests._room_archive_world import project_row, write_registry
 
     _dialogue.confirm_first_use(tmp_path)
-    projects = [{"id": f"fixture-{i}", "chat_id": 100_000 + i} for i in range(1100)]
-    monkeypatch.setattr(projects_registry, "list_reserved_projects", lambda *_args, **_kwargs: projects)
+    projects = [project_row(f"fixture-{i}", f"Fixture {i}", chat_id=100_000 + i) for i in range(1100)]
+    write_registry(tmp_path, projects)
     rows = []
     for i in range(5 * len(projects)):
         chat = 1 if i % 5 < 3 else projects[i // 5]["chat_id"]
@@ -958,7 +958,7 @@ def test_a_period_in_mixed_main_probes_only_the_projects_in_each_page(tmp_path, 
 
     def record(conn, stream, keys, **bounds):
         keys = tuple(keys)
-        bridge_keys.append(sum(column == "telegram_inbound_chat" for column, _ in keys))
+        bridge_keys.append({chat for column, chat in keys if column == "telegram_inbound_chat"})
         return probe(conn, stream, keys, **bounds)
 
     monkeypatch.setattr(ds, "_probe_seqs", record)
@@ -967,7 +967,9 @@ def test_a_period_in_mixed_main_probes_only_the_projects_in_each_page(tmp_path, 
     assert list(cc.iter_room_rows(tmp_path, "1", period=period, upper=upper)) == expected
     walked = _pages(len(rows) - 2880)  # the period's days and the one before, of the four these minutes span
     assert statements == [cc._ORDERED_STAMPS] * walked and walked == 4
-    assert bridge_keys == [16]  # the reserved chats of the period's own 80 rows; no other page is asked about its rooms
+    # The bridge index and this page's addresses intersect at three arrivals and the chat whose first
+    # bridge row lies past upper. The frozen coordinates above exclude that row.
+    assert bridge_keys == [{chat} | {row["chat_id"] for row in rows[5420:] if row["direction"] == "in"}]
     assert len(decodes) == len(expected)
 
 
@@ -996,12 +998,12 @@ def test_a_period_in_sparse_main_keeps_bridged_rows_without_walking_project_hist
 @pytest.mark.parametrize("dense_suffix", [False, True], ids=["sparse-throughout", "sparse-then-dense"])
 def test_a_period_resamples_main_after_each_full_indexed_page(tmp_path, monkeypatch, dense_suffix):
     from types import SimpleNamespace
-    from ouroboros import projects_registry
+    from tests._room_archive_world import project_row, write_registry
 
     size = 8
-    projects = [{"id": f"fixture-{i}", "chat_id": 100_000 + i} for i in range(32)]
+    projects = [project_row(f"fixture-{i}", f"Fixture {i}", chat_id=100_000 + i) for i in range(32)]
     _dialogue.confirm_first_use(tmp_path)
-    monkeypatch.setattr(projects_registry, "list_reserved_projects", lambda *_a, **_k: projects)
+    write_registry(tmp_path, projects)
     monkeypatch.setattr(cc, "_PROBES", size)
     monkeypatch.setattr(cc, "_STAMP_PAGE", 2 * size)  # one doubling: the order of the two walks alone
     rows = [{"chat_id": projects[0]["chat_id"], "ts": _stamp(0), "direction": "out", "text": f"prefix {i}"}
@@ -1020,7 +1022,8 @@ def test_a_period_resamples_main_after_each_full_indexed_page(tmp_path, monkeypa
     expected = _whole(tmp_path, 1)
     assert len(expected) == (5 * size if dense_suffix else 20)
 
-    bridge_counts, probe, transaction = [], ds._probe_seqs, ds.transaction
+    bridges = {row["chat_id"] for row in rows if row["direction"] == "in"}
+    probe, transaction = ds._probe_seqs, ds.transaction
     active = 0
 
     @contextlib.contextmanager
@@ -1042,7 +1045,9 @@ def test_a_period_resamples_main_after_each_full_indexed_page(tmp_path, monkeypa
 
     def record(conn, stream, keys, **bounds):
         keys = tuple(keys)
-        bridge_counts.append(sum(column == "telegram_inbound_chat" for column, _ in keys))
+        pending = bounds.get("only")
+        selected = sorted(chat for column, chat in keys if column == "telegram_inbound_chat")
+        assert selected == sorted(bridges if pending is None else bridges.intersection(pending.values()))
         return probe(conn, stream, keys, **bounds)
 
     monkeypatch.setattr(ds, "transaction", leases)
@@ -1053,8 +1058,6 @@ def test_a_period_resamples_main_after_each_full_indexed_page(tmp_path, monkeypa
     ordered, indexed = cc._ORDERED_STAMPS, cc._STAMPS
     if dense_suffix:
         assert statements[:3] == [ordered, indexed, ordered] and statements.count(indexed) == 1
-        assert bridge_counts.count(len(projects)) == 1
-        assert all(count <= size for count in bridge_counts if count != len(projects))
     else:
         assert statements == [ordered, indexed] * 3
 

@@ -28,6 +28,7 @@ from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import Any, Dict, Optional
 
+from ouroboros.routing_dialogue import _recent_routing_dialogue
 from ouroboros.server_process import log
 from ouroboros.store import acquisition_budget
 
@@ -612,64 +613,6 @@ def _latest_project_task_result(ctx: Any, project_id: str) -> Optional[Dict[str,
         except Exception:
             log.debug("project last-task-result pointer write-back failed", exc_info=True)
     return row
-
-
-def _recent_routing_dialogue(root: pathlib.Path, dialogue_rows: list, gaps: set) -> None:
-    """Project the history part independently of Main's routing facts.
-
-    A reader names a room that shows the row by the rule memory_read uses (``chat_chain.room_keys``): a work
-    moved from Main keeps its ``row:1@…`` address while its Project shows it. ``chat_id`` stays the written chat.
-    A row no room shows (A2A) is read there, and that reader says it did not return the row. While a segment
-    imports or failed, the room rule may be unable to read a Reply's saved target (``room_membership.reply_target``):
-    keep that row's written chat and the reader before the rule, and name the gap rather than assuming a projection.
-    """
-    from ouroboros import dialogue_store as ds
-    from ouroboros.chat_chain import _row_chat_id, row_address, format_address
-    from ouroboros.projects_registry import RoomResolver, list_reserved_projects
-    from ouroboros.room_membership import row_rooms
-
-    upper = before = ds.stream_end(root, "chat")
-    rows = []
-    while before and len(rows) < 20:
-        page = ds.newest(root, "chat", before=before, limit=20)
-        if not page:
-            before = 0
-            break
-        rows.extend(entry for entry in reversed(page) if str(entry.row.get("text") or "").strip())
-        before = page[0].seq
-    coverage = ds.range_coverage(root, "chat", lower=rows[19].seq if len(rows) >= 20 else 0, upper=upper)
-    if not coverage["imported"]:
-        gaps.add("a segment could not be imported" if coverage["mismatch"] else "history is still importing")
-    if coverage["gaps"]:
-        gaps.add("recorded invalid intervals")
-    rows = [entry.row for entry in reversed(rows[:20])]
-    reserved, rule = {int(project["chat_id"]) for project in list_reserved_projects(root)}, RoomResolver(root)
-    # The rows' task lineages in one read a generation (``RoomResolver.warm``), not one read per task.
-    rule.warm({str(row.get(key) or "") for row in rows for key in ("task_id", "parent_task_id", "root_task_id")} - {""})
-    for row in rows:
-        text = str(row.get("text") or "").strip()
-        if text:
-            written, address = _row_chat_id(row), format_address(row_address(row))
-            try:
-                shown = row_rooms(written, row, reserved, rule)
-            except ds.StoreError as exc:  # importing or failed (``require_imported``) in a stream the rule reads
-                held = [c for c in (ds.range_coverage(root, stream) for stream in ds.STREAMS) if not c["imported"]]
-                if not held or type(exc) not in (ds.StoreError, ds.HistoryGap, ds.StoreMigrating):
-                    raise
-                gaps.update("a segment could not be imported" if c["mismatch"] else "history is still importing"
-                            for c in held)
-                shown = frozenset()
-            room = written if written in shown or not shown else min(shown)
-            dialogue_rows.append({
-                "ts": str(row.get("ts") or ""),
-                "direction": str(row.get("direction") or ""),
-                "chat_id": row.get("chat_id", 1),
-                "chars": len(text),
-                "reader": {"tool": "memory_read", "arguments": {"room_id": str(room), "rows": True,
-                                                                "from": address, "to": address}},
-                "task_id": str(row.get("task_id") or ""),
-                "client_message_id": str(row.get("client_message_id") or ""),
-            })
 
 
 def _routing_projects(root, *, foreground: bool) -> tuple[list[dict], int | None, bool]:

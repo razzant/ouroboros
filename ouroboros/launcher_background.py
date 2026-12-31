@@ -35,8 +35,8 @@ import re
 import signal
 import sys
 import threading
-import urllib.parse
 from contextlib import contextmanager
+from urllib.parse import urlencode
 
 from ouroboros.config import PANIC_EXIT_CODE, read_version
 from ouroboros.desktop_autostart import BACKGROUND_ENV, keep_running_choice, set_keep_running
@@ -65,7 +65,7 @@ PERSISTENT_WEBVIEW_STORAGE = True
 _SHELL_VERSION = read_version()  # the loaded code; a later in-place Update is not a new shell
 STATUS_POLL_SEC = 15.0
 _active = None  # the started indicator, for the exit and Panic paths (a Windows icon outlives its process)
-_bindings_seen = ""  # the task-bindings revision of the last state answer (``status_line`` echoes it)
+_bindings_seen = ""  # An older core ignores view=compact but can omit an unchanged bindings map.
 
 
 def indicator_class():
@@ -98,13 +98,15 @@ def status_line(port: int) -> str:
     what waits for the owner is counted (gateway/work_status.py)."""
     global _bindings_seen
     try:
-        # The line reads no task bindings: it names the revision the server last sent, so that map stays home.
-        seen = f"?bindings_since={urllib.parse.quote(_bindings_seen)}" if _bindings_seen else ""
-        with open_url(f"http://127.0.0.1:{int(port)}/api/state{seen}", timeout=5) as response:
+        url = f"http://127.0.0.1:{int(port)}/api/state?view=compact"
+        if _bindings_seen:
+            url += "&" + urlencode({"bindings_since": _bindings_seen})
+        with open_url(url, timeout=5) as response:
             state = json.loads(response.read().decode("utf-8"))
         works = [work for work in state["works"] if isinstance(work, dict)]
         summary = state["work_summary"]
-        _bindings_seen = str(state.get("task_bindings_revision") or "")
+        token = state.get("task_bindings_revision") if state.get("view") != "compact" else None
+        _bindings_seen = token if isinstance(token, str) else ""
     except Exception:
         return "Ouroboros: not responding"
     if state.get("supervisor_error"):

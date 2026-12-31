@@ -32,14 +32,16 @@ from ouroboros.consciousness_authority import (CONSCIOUSNESS_CATEGORY, CONSCIOUS
                                                normalize_level, runtime_mode_cap_for)
 from ouroboros.consciousness_observation_views import (INTERRUPTED_MAIN_TURN, INTERRUPTED_PROJECT_TURN,
                                                        INTERRUPTION_KINDS, RegistryRead, RoomRuleRead,
-                                                       TransitionUnreadable, WakeMessageViews, interrupted_turn,
-                                                       link_wake_events, safety_event)
-from ouroboros.consciousness_standing import (StandingFacts, StandingSection, _answered_card_line, _card_line,
+                                                       TransitionUnreadable, WakeMessageViews, _binding,
+                                                       announcement_status, interrupted_turn, link_wake_events, safety_event,
+                                                       separate_attempts)
+from ouroboros.consciousness_standing import (FALLEN_KIND, WORK_DOCUMENT_ERRORS, StandingFacts, StandingSection,
+                                              WakeProjects, _answered_card_line, _card_line,
                                               _clip_preview, _closed_card_line, _parse_iso, outstanding_cards,
-                                              standing_sections)
+                                              project_labels, standing_sections)
 from ouroboros.consciousness_transitions import (CHAT_BOUNDARY_KEYS, TRANSITIONS_VERSION, TransitionChain,
                                                  accepted_transitions, bind_link)
-from ouroboros.chat_chain import row_address, source_row_id
+from ouroboros.chat_chain import format_address, row_address, source_row_id
 from ouroboros.context_health import safe_read
 from ouroboros.deadline_utils import ago_text
 from ouroboros.dialogue_provenance import (dialogue_speaker, is_presence_task, owner_speech, program_source,
@@ -431,10 +433,174 @@ def _presence_failure(result: Dict[str, Any]) -> bool:
         or result.get("terminal_origin") in HOST_AUTHORED_TERMINAL_ORIGINS)
 
 
+@dataclass(frozen=True)
+class _WorkProject:
+    """The work's own binding, or its recorded Project on confirmed absence. Neither determines delivery."""
+    project_id: str
+    binding: dict
+    reservation: Optional[dict] = None
+    error: str = ""
+
+    @property
+    def name(self):
+        if self.error:
+            return "unknown"
+        if self.reservation and self.reservation["lifecycle"] == "active":
+            return str(self.reservation.get("name") or self.project_id)
+        return self.project_id
+
+
+def _publication_matches(row, result):
+    """An execution_owner ordinal need not travel in the published terminal_time."""
+    from ouroboros.project_completion_facts import publication_for_attempt
+    from ouroboros.terminal_time import same_attempt_witness, task_attempt_witness
+
+    token = row.get("terminal_projection_token")
+    if not isinstance(token, str) or not token.strip():
+        return False
+    if marker := publication_for_attempt(result):
+        return token == marker.get("token")
+    # The chat append can already be visible while the receipt is still owed.
+    ready = result.get("canonical_terminal_projection_ready")
+    return (isinstance(ready, dict) and token == ready.get("token")
+            and same_attempt_witness(task_attempt_witness(result), ready.get("attempt")))
+
+
+def _chat_events(chat_rows, accounts, transitions, known, fresh, results):
+    """Keep the first compatible position and origin. A Project hint and a final outcome have their own witnesses."""
+    from ouroboros.project_completion_facts import recorded_attempt
+
+    events, announced = [], set()
+    for offset, row in chat_rows:
+        kind = _row_kind(row, accounts)
+        if not kind:
+            continue
+        tid = str(row.get("task_id") or "")
+        facts = transitions.get(tid, {})
+        quiz = row.get("quiz") if isinstance(row.get("quiz"), dict) else {}
+        key = next((key for key, fact in facts.items() if (
+            kind == "task_terminal" and fact["kind"] == "task_terminal")
+            or (kind == "card_answer" and key == f"card:{row.get('task_id')}:{quiz.get('quiz_id')}:answered")
+            or (kind == "card_state" and key == f"card:{row.get('task_id')}:{quiz.get('quiz_id')}:closed")),
+            None)
+        if key is not None:
+            if key in known and key not in fresh:
+                continue
+            fact = facts[key]
+            if kind == "task_terminal":
+                result = results[tid]
+                attempt, current = recorded_attempt(row), recorded_attempt(result)
+                if attempt is not None and current is not None and attempt != current:
+                    continue  # a delayed callback for another attempt cannot introduce or position this ending
+                if row.get("project_id"):
+                    fact.setdefault("project_announcement", row)
+                if row.get("outcome_final") is True and row.get("outcome") and row.get("status") == result["status"]:
+                    if attempt == current or (attempt is None and _publication_matches(row, result)):
+                        fact["announced_outcome"] = row["outcome"]
+            # A late announcement can bring a result older than the time bootstrap into this window.
+            fresh[key] = fact
+            if key in announced:
+                continue
+            announced.add(key)
+        events.append((offset, row, kind, key))
+    return events, announced
+
+
+def _chat_only_tasks(root, candidates, signatures, gaps):
+    """Only an unbound announcement with no document needs proof that its task is absent.
+
+    The importer keeps all refusals in one meta value. Capture it at most once, alongside a keyed check for
+    tasks that appeared since the window, and decode it outside the transaction. Never reread a body.
+    """
+    from ouroboros import store, task_store
+
+    if signatures is None:
+        return set()  # the task window already reported the outage
+    absent = {tid for tid in candidates if tid not in signatures}
+    if absent:
+        try:
+            with store.published_transactions(), store.open_store(root, write=False) as txn:
+                absent.difference_update(task_store.signatures(root, absent, txn=txn))
+                raw = task_store.occupied_in(txn) if absent else None
+            if absent:
+                occupied = task_store.decode_occupied(raw)
+                if occupied is None:
+                    raise ValueError("invalid occupied identities")
+                absent = {tid for tid in absent if tid not in occupied}
+        except Exception as exc:
+            gaps.add(f"task identity check unreadable: {type(exc).__name__}")
+            absent.clear()
+    for tid in candidates - absent:
+        gaps.add(f"task result of {tid} unavailable for announcement")
+    return absent
+
+
+def _work_projects(root, registry, results, fresh, chat_events, fallen, signatures):
+    """Borrow the standing probes' confirmed bindings, or read only the terminals' addresses.
+    An announcement can be the only Project clue even when the result records a start or an ending."""
+    from ouroboros import store, store_bindings
+    from ouroboros.dialogue_provenance import RoomLabelResolver
+
+    tasks = {f["task_id"] for f in fresh.values() if f["kind"] == "task_terminal"}
+    chats, hints = set(), []
+    for _, row, kind, key in chat_events:
+        if kind == "task_terminal":
+            tid = str(row.get("task_id") or "")
+            tasks.add(tid)
+            hint = fresh[key].get("project_announcement") if key is not None else row
+            if hint and hint.get("project_id") and not results.get(tid, {}).get("project_id"):
+                hints.append((tid, str(hint["project_id"])))
+        elif kind not in _SYSTEM_ROW_KINDS.values() and not RoomLabelResolver.is_telegram_chat(row):
+            if (chat := RoomLabelResolver._chat_id(row)[0]) is not None and chat > 1:
+                chats.add(chat)
+    tasks.discard("")
+    works, bindings = {}, fallen.bindings
+    if tasks and bindings is None:
+        try:
+            legacy = store_bindings.legacy_present(root)
+            with store.published_transactions(), store.open_store(root, write=False) as txn:
+                captured = store_bindings.display_rows_in(txn, {tid.strip() for tid in tasks}, legacy=legacy)
+            bindings = captured.slim(isolate_errors=True)
+        except Exception as exc:
+            works = {tid: _WorkProject("", {}, error=type(exc).__name__) for tid in tasks}
+    if bindings is not None:
+        for tid in tasks:
+            try:
+                binding = _binding(root, tid, bindings)
+            except TransitionUnreadable as exc:
+                works[tid] = _WorkProject("", {}, error=str(exc))
+                continue
+            pid = binding.get("project_id") or (results.get(tid) or {}).get("project_id")
+            works[tid] = _WorkProject(str(pid or ""), binding)
+
+    pids = {w.project_id for w in works.values() if w.project_id}
+    pids.update(pid for pid, _ in fallen.rows or ())
+    candidates = set()
+    for tid, pid in hints:
+        if tid not in works or not (works[tid].binding or works[tid].error):
+            pids.add(pid)
+            if tid and tid not in results:
+                candidates.add(tid)
+    chat_only = _chat_only_tasks(root, candidates, signatures, registry.gaps)
+    labels = project_labels(registry.document["projects"], pids, chats, gaps=registry.gaps)
+    for tid, work in works.items():
+        if work.project_id:
+            works[tid] = replace(work, reservation=labels.by_id.get(work.project_id))
+    physical, ambiguous = [], set()
+    for chat in chats:
+        try:
+            if row := labels.room(chat):
+                physical.append(row)
+        except store.StoreError:
+            ambiguous.add(chat)
+    rooms = RoomLabelResolver(root, projects=physical, ambiguous=ambiguous)
+    return works, rooms, labels.by_id, chat_only
+
+
 def _event_line(kind: str, row: Dict[str, Any], results: Dict[str, Dict[str, Any]],
-                rooms: Any, projects: Dict[str, str], now: float, *, when: str = "", accounts: Any = None,
+                rooms: Any, project: Optional[_WorkProject], now: float, *, when: str = "", accounts: Any = None,
                 attention: Optional[Dict[str, Any]] = None, root: pathlib.Path | None = None,
-                presentation: Optional[Dict[str, Any]] = None) -> str:
+                presentation: Optional[Dict[str, Any]] = None, published: Optional[str] = None) -> str:
     """One chat-row event, or (``when`` given) a task terminal read from its result. ``attention``: a place arrival's
     heard decision (``place_arrivals.heard_attention``), said beside it; absent says nothing."""
     stamp = _parse_iso(row.get("ts"))
@@ -471,12 +637,14 @@ def _event_line(kind: str, row: Dict[str, Any], results: Dict[str, Dict[str, Any
         return f"- retained Presence observation in {rooms.label(row)}, {when}: {render_row_text(row)}"
     result = results.get(task_id) or {}
     metadata = result.get("metadata") if isinstance(result.get("metadata"), dict) else {}
-    status = str(row.get("status") or result.get("status") or "settled")
+    report = announcement_status(row, result)
+    status = report or str(row.get("status") or result.get("status") or "settled")
+    if published and published != status:
+        status += f" (published: {published})"
     cost = result.get("accounted_upper_bound_usd", result.get("cost_usd"))
     cost_text = f", ${float(cost):.2f}" if isinstance(cost, (int, float)) else ""
     title = _clip_preview(work_shown_name(result) or result.get("description") or result.get("text") or row.get("text"), 100)
-    project = str(row.get("project_id") or result.get("project_id") or "")
-    where = f" in project {projects.get(project, project)}" if project else ""
+    where = f" in project {name}" if project and (name := project.name) else ""
     summary = f": {result['wake_summary']}" if result.get("wake_summary") else ""
     opened = _continue_open(result, task_id)
     if kind in {"direct_turn", "direct_turn_summary"}:
@@ -498,14 +666,16 @@ def _event_line(kind: str, row: Dict[str, Any], results: Dict[str, Dict[str, Any
     parent = str(row.get("parent_task_id") or result.get("parent_task_id") or "")
     role = str(row.get("delegation_role") or result.get("delegation_role") or "")
     noun = f"child task {task_id} of {parent}" if role == "subagent" and parent else f"task {task_id}"
-    outcome, cause = str(row.get("outcome") or status), ""
+    outcome, cause = str(report or row.get("outcome") or status), ""
     if result:  # the card's word and recorded cause (an explicit stop's own reason too), never a bare lifecycle
         from ouroboros.outcome_ending import told_outcome
         from ouroboros.project_dialogue import _completion_verdict
 
         settled = {**result, "root_phase_checkpoint": {}}  # an open post-task synthesis is not how the work ended
-        outcome = told_outcome(settled)
+        outcome = report or told_outcome(settled)
         cause = _completion_verdict(settled, {}, include_review_details=False)
+        if published and published != outcome:
+            outcome += f" (published: {published})"
     return (f"- {noun} {outcome}{cost_text}{where}, {when}: {title}".rstrip(": ") + summary
             + (f" ({cause})" if cause else "") + opened)
 
@@ -574,7 +744,7 @@ def _transitions_since(transitions: Dict[str, Dict[str, Dict[str, Any]]], accept
 
 
 def _transition_line(fact: Dict[str, Any], results: Dict[str, Dict[str, Any]], rooms: Any,
-                     now: float, projects: Dict[str, str], *, root: Optional[pathlib.Path],
+                     now: float, project: Optional[_WorkProject], *, root: Optional[pathlib.Path],
                      room_rule: Optional[RoomRuleRead] = None,
                      registry: Optional[RegistryRead] = None) -> Tuple[str, str]:
     """``(kind, line)`` for one canonical transition; ``root`` None leaves an interruption unasked (a fact deciding it
@@ -592,12 +762,15 @@ def _transition_line(fact: Dict[str, Any], results: Dict[str, Dict[str, Any]], r
         return kind, _card_line(task_id, fact["quiz_id"], block, now=now, owner_wait=wait, closed=closed)
     result = results.get(task_id) or {}
     when = ago if fact["proven"] or stamp is None else f"completion time not recorded (last updated {ago})"
-    if root is not None and (interrupted := interrupted_turn(root, task_id, result, projects, when, room_rule,
+    if root is not None and project and project.error:
+        raise TransitionUnreadable("project binding", project.error)
+    if root is not None and (interrupted := interrupted_turn(root, task_id, result, project, when, room_rule,
                                                              registry))[1]:
         return interrupted
     if result.get("_is_direct_chat") and not _presence_failure(result):
         kind = "direct_turn_summary" if result.get("wake_summary") or _continue_open(result, task_id) else "direct_turn"
-    return kind, _event_line(kind, {"task_id": task_id}, results, rooms, projects, now, when=when)
+    return kind, _event_line(kind, {"task_id": task_id}, results, rooms, project, now, when=when,
+                             published=fact.get("announced_outcome"))
 
 
 _TRANSITION_BASIS = {
@@ -667,7 +840,7 @@ class WakeObservation:
         return text + (f"; gaps: {', '.join(self.gaps)}" if self.gaps else "")
 
     def full_text(self) -> str:
-        """The observation when it fits; a direct turn with no authored line and no open Continue stays counted."""
+        """A direct turn stays counted unless it has a summary, an open Continue or an announcement gap."""
         lines = [self.trigger] if self.trigger else []
         if self.events:
             lines.append(f"Observed since the last accepted wake ({self.composition()}; {self._coverage()}):")
@@ -778,9 +951,7 @@ def observe_wake(drive_root: Any, *, boundary: Any, since: float, now: float, re
     ``now``, taken before this scan, anchors the next wake's transition window. An unreadable source is a disclosed
     gap, and what the wake accepts for it stays where it was.
     """
-    from ouroboros.dialogue_provenance import RoomLabelResolver
     from ouroboros.places import PlaceError, place_owner_accounts  # D15->D20 is lazy-only
-    from ouroboros.projects_registry import list_reserved_projects, PROJECT_ACTIVE
 
     root, gaps = pathlib.Path(drive_root), set()
     accepted = boundary if isinstance(boundary, dict) else {}
@@ -817,18 +988,15 @@ def observe_wake(drive_root: Any, *, boundary: Any, since: float, now: float, re
         fresh, known, state, basis = {}, set(), prior, "unreadable_task_results"
     window["transitions_basis"] = basis
     try:
-        registry = list_reserved_projects(root)
-    except Exception as exc:
-        registry = None
-        gaps.add(f"project names unreadable: {type(exc).__name__}")
-    rooms = RoomLabelResolver(root, projects=registry or [])
-    try:
         accounts = place_owner_accounts(root)  # one read: whose place rows are my human's, now
     except PlaceError as exc:
         accounts = {}
         gaps.add(f"place owner confirmations unreadable: {exc.code}")
-    projects = {str(row["id"]): str(row.get("name") or row["id"]) for row in registry or []
-                if row.get("lifecycle") == PROJECT_ACTIVE}
+    chat_events, announced = _chat_events(chat_rows, accounts, transitions, known, fresh, results)
+    registry = WakeProjects(root, gaps)
+    fallen = registry.select_fallen()
+    projects, rooms, labels, chat_only = _work_projects(
+        root, registry, results, fresh, chat_events, fallen, signatures if scanned else None)
     if basis == "partial_inventory_upgrade":
         gaps.add("previous_transition_inventory_incomplete")
     try:  # why each arrival woke nothing, from its own dedup record, one read for the window
@@ -837,30 +1005,33 @@ def observe_wake(drive_root: Any, *, boundary: Any, since: float, now: float, re
     except Exception as exc:
         heard = {}
         gaps.add(f"place attention unreadable: {type(exc).__name__}")
-    events, announced, views, host_rows = [], set(), WakeMessageViews(chat_rows), {}
+    events, views, host_rows = [], WakeMessageViews(chat_rows), {}
     safety_rows, standing_inputs = ([] if safety_mask is not None else None), {}
     named, unasked = set(), {}  # tasks an interrupted project work line names; transitions a wake asks again
-    room_rule, deliveries = RoomRuleRead(root), RegistryRead(root)  # each read at its first need, by this wake alone
+    room_rule, deliveries = RoomRuleRead(root, registry), RegistryRead(root)
 
     def transition(key: str, fact: Dict[str, Any]) -> Tuple[str, str]:
+        project = projects.get(fact["task_id"])
         try:
-            kind, line = _transition_line(fact, results, rooms, now, projects, root=root, room_rule=room_rule,
+            kind, line = _transition_line(fact, results, rooms, now, project, root=root, room_rule=room_rule,
                                           registry=deliveries)
         except TransitionUnreadable as exc:
             unasked[key] = fact["task_id"]
-            gaps.add(f"{exc.fact} of {fact['task_id']} unreadable ({exc}): the next wake decides its interruption "
-                     f"line again; get_task_result(task_id='{fact['task_id']}')")
-            kind, line = _transition_line(fact, results, rooms, now, projects, root=None)
+            subject = "project" if project and project.error else "interruption line"
+            gaps.add(f"{exc.fact} of {fact['task_id']} unreadable ({exc}): the next wake decides its {subject} "
+                     f"again; get_task_result(task_id='{fact['task_id']}')")
+            kind, line = _transition_line(fact, results, rooms, now, project, root=None)
         if kind == INTERRUPTED_PROJECT_TURN:
             named.add(fact["task_id"])
         return kind, line
 
-    def add(kind, offset, line, row, result, *, fact=None):
+    def add(kind, offset, line, row, result, *, fact=None, project=None):
         nonlocal safety_rows
         events.append((kind, offset, line))
         if safety_rows is not None:
             try:
-                data = safety_event(kind, row, result, fact=fact, now=now, accounts=accounts)
+                data = safety_event(kind, row, result, fact=fact, now=now, accounts=accounts,
+                                    project=projects.get(fact["task_id"]) if fact else project)
                 stamp = (fact or {}).get("stamp")
                 if stamp is None:
                     stamp = _parse_iso(row.get("ts"))
@@ -870,43 +1041,65 @@ def observe_wake(drive_root: Any, *, boundary: Any, since: float, now: float, re
             except Exception:
                 safety_rows = None  # a gap for Safety alone, not a change to the wake or its boundary
 
-    for offset, row in chat_rows:
-        kind = _row_kind(row, accounts)
-        if not kind:
-            continue
-        # The canonical transition this row announces, when its task result records it.
-        facts = transitions.get(str(row.get("task_id") or ""), {})
-        quiz = row.get("quiz") if isinstance(row.get("quiz"), dict) else {}
-        key = next((key for key, fact in facts.items() if (
-            kind == "task_terminal" and fact["kind"] == "task_terminal")
-            or (kind == "card_answer" and key == f"card:{row.get('task_id')}:{quiz.get('quiz_id')}:answered")
-            or (kind == "card_state" and key == f"card:{row.get('task_id')}:{quiz.get('quiz_id')}:closed")),
-            None)
-        if key is not None:
-            if key in announced or (key in known and key not in fresh):
-                continue  # announced earlier in this window, or already accepted by a previous wake
-            # A row for a transition the identity window classed as old (a result first
-            # written late under an older stamp) is still new to this position: at least once.
-            fact = fresh.setdefault(key, facts[key])
-            announced.add(key)
+    def add_transition(key, fact, offset=None, row=None, evidence=""):
+        tid = fact["task_id"]
+        try:
             kind, line = transition(key, fact)
-            add(kind, offset, line, row, results.get(fact["task_id"], {}), fact=fact)
+        except WORK_DOCUMENT_ERRORS as exc:
+            if fact["kind"] != "task_terminal":
+                raise
+            # The same damaged fields can be needed before the standing section on the first wake.
+            unasked[key] = tid
+            gaps.add(f"terminal of {tid} unreadable ({type(exc).__name__}); get_task_result(task_id='{tid}')")
+            return
+        if evidence and kind == "direct_turn":
+            kind = "direct_turn_summary"
+        add(kind, offset, line + evidence, row or {}, results.get(tid, {}), fact=fact)
+
+    for offset, row, kind, key in chat_events:
+        tid = str(row.get("task_id") or "")
+        result = results.get(tid) or {}
+        project, evidence = projects.get(tid), ""
+        if kind == "task_terminal":
+            error = project and project.error
+            if error and key is None:
+                gaps.add(f"project binding of {tid} unreadable ({error})")
+            hint = fresh[key].get("project_announcement", row) if key is not None else row
+            parts = separate_attempts(row, result) if key is None else None
+            if hint.get("project_id") and (parts or not (project and project.project_id)):
+                pid = str(hint["project_id"])
+                announced_project = _WorkProject(pid, {}, None if error else labels.get(pid))
+                if tid in chat_only:
+                    project = announced_project
+                else:
+                    evidence = f"; unverified project in announcement: {recorded_json(hint['project_id'])}"
+                    if announced_project.name != pid:
+                        evidence += f" ({recorded_json(announced_project.name)})"
+            if (error or evidence or parts) and rooms._chat_id(hint)[0] is not None and hint.get("ts"):
+                evidence += f"; {format_address(row_address(hint))}"
+            if key is None and result.get("_is_direct_chat") and not _presence_failure(result):
+                listed = (parts or error or evidence or announcement_status(row, result)
+                          or result.get("wake_summary") or _continue_open(result, tid))
+                kind = "direct_turn_summary" if listed else "direct_turn"
+            if parts:
+                old, current = parts
+                # No fallback to the old row for the current title, parent or timestamp.
+                line = _event_line(kind, {"task_id": tid}, results, rooms, project, now, when=f"at this wake ({current})")
+                add(kind, offset, line + f"; {old}" + evidence, row, result, project=project)
+                continue
+        if key is not None:
+            add_transition(key, fresh[key], offset, row, evidence)
             continue
-        result = results.get(str(row.get("task_id") or "")) or {}
-        if kind == "task_terminal" and result.get("_is_direct_chat") and not _presence_failure(result):
-            listed = result.get("wake_summary") or _continue_open(result, str(row.get("task_id") or ""))
-            kind = "direct_turn_summary" if listed else "direct_turn"
         if kind == "host_notice":
             host_rows[offset] = row
         presentation = (views.presentation(row) if kind == "correspondent_message"
                         and row_author(row, owner_accounts=accounts)["kind"] != "ouroboros" else {})
-        line = _event_line(kind, row, results, rooms, projects, now, accounts=accounts,
+        line = _event_line(kind, row, results, rooms, project, now, accounts=accounts,
                            attention=heard.get(offset), root=root, presentation=presentation)
-        add(kind, offset, line, row, result)
+        add(kind, offset, line + evidence, row, result, project=project)
     for key, fact in sorted(((key, fact) for key, fact in fresh.items() if key not in announced),
                             key=lambda item: (item[1]["stamp"] is None, item[1]["stamp"] or 0.0, item[0])):
-        kind, line = transition(key, fact)
-        add(kind, None, line, {}, results.get(fact["task_id"], {}), fact=fact)
+        add_transition(key, fact)
     if unasked and isinstance(state, dict):
         # Only those transitions stay new: out of the accepted inventory, and their tasks' signatures dropped so the
         # unchanged-result reuse fetches them again; every other key of the task stays accepted.
@@ -927,9 +1120,9 @@ def observe_wake(drive_root: Any, *, boundary: Any, since: float, now: float, re
         changes, knowledge_boundary = knowledge_changes(root, knowledge_boundary, knowledge_gaps)
         events.extend(changes)
         gaps |= knowledge_gaps
-    standing = standing_sections(StandingFacts(root=root, now=now, registry=registry, clock=clock,
-                                named_above=frozenset(named),
-                                safety_lines=standing_inputs if safety_rows is not None else None), gaps)
+    standing = standing_sections(StandingFacts(
+        root=root, now=now, registry=registry, fallen=fallen, labels=labels, clock=clock,
+        named_above=frozenset(named), safety_lines=standing_inputs if safety_rows is not None else None), gaps)
     if safety_rows is not None:
         try:
             from ouroboros.safety_wake import mask_events
@@ -942,7 +1135,8 @@ def observe_wake(drive_root: Any, *, boundary: Any, since: float, now: float, re
             for line in outstanding_cards(results, now=now, for_safety=True):
                 safety_rows.append(["outstanding_card", {"text": line}])
             for section in standing:
-                for line in standing_inputs.get(section.kind, section.lines):
+                lines = standing_inputs[section.kind] if section.kind == FALLEN_KIND else section.lines
+                for line in lines:
                     safety_rows.append([section.kind, {"text": line}])
             mask_events(safety_rows, question_mask, safety_mask, _iso(now), capture=True)
         except Exception:

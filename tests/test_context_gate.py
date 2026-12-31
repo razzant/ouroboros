@@ -55,7 +55,8 @@ def test_workflow_filters_cover_the_lane_and_request_builders():
                  "scripts/nano_reference_requirements.txt",
                  # the Web frame it measures and the pinned instruction it installs (review 29.11)
                  "ouroboros/client_surface.py", "ouroboros/contracts/skill_manifest.py", "ouroboros/skill_loader.py",
-                 "ouroboros/server_routing_context.py", "ouroboros/queue_observation.py",
+                 "ouroboros/server_routing_context.py", "ouroboros/routing_dialogue.py", "ouroboros/project_routing_reads.py",
+                 "ouroboros/queue_observation.py",
                  # the default-on built-ins a new install gets (Opus r1, K1), their tool registrations too (Astra r2)
                  "ouroboros/skill_builtin.py", "skills/builtin.json", "skills/ui_design/SKILL.md",
                  "skills/templates/SKILL.md", "skills/ui_look/plugin.py", "skills/unix_computer_use/plugin.py"):

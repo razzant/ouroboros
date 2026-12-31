@@ -20,9 +20,13 @@ At its start the server chooses its interface until the next start: the built-in
 
 A page keeps each room's newest messages and drafts in the browser. If it was closed when my human's sign-in ended, the messages stay on that device.
 
-`GET /api/state` can omit running work when `works_complete` is false (§3.1). Reuse checks the dialogue file, stream ends and revisions without starting import.
+Both views of `GET /api/state` share a Project feed and a census that can omit live work when `works_complete` is false (§3.1). Reuse checks source revisions, the dialogue file and both stream ends without starting import. The built-in page and `status --json` use the default view. Other CLI state reads, the tray, Android status and the built-in Telegram skill request compact state, which never waits for the separate export of bindings and reservations.
 
-Code: `server_web.py`, `gateway/state_publication.py`.
+Building the feed still scans `state/projects.json` and checks bindings for activity in otherwise quiet rooms. A chat lookup can also check every registry identity (§6.15).
+
+Task lookups read bindings and Continue records by id. The server checks the legacy import's `occupied` map once per batch, only if an otherwise verified chain needs a successor's absence to establish that a Continue is pending. Broken links and missing admitted successors already leave the latest episode unknown (CLIENT_CONTRACT §5).
+
+Code: `server_web.py`, `gateway/state_publication.py`, `gateway/state_addresses.py`.
 
 ### How to read the route tables
 
@@ -42,7 +46,8 @@ The files under a table are in `gateway/` or beside it.
 | WS | `/ws/call/{call_id}` | Media of an admitted call |
 | GET | `/api/health` | 200 even while I still start |
 | GET | `/api/contract` | Shapes of routes and socket messages |
-| GET | `/api/state` | Rooms, works and open questions |
+| GET | `/api/state` | Rooms, works and open questions, optionally `view=compact` |
+| POST | `/api/state/resolve` | Look up task bindings, admitted episodes and chat reservations |
 | GET | `/api/consciousness` | Background thinking |
 | GET | `/onboarding` | The setup page |
 | GET | `/api/onboarding` | The built-in one, to embed; 204: a model is set up |

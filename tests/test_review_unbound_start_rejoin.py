@@ -402,18 +402,19 @@ def test_addressed_adviser_recollects_a_closed_empty_claim_after_a_panel_save_ga
     start = custody.invocation_record(a.data, token)
     assert start["state"] == "pending" and start[CLAIM] is None and start[CLAIM_RETURNED] is True
     assert engine.claim_requests == ["/v2/start-claims/runs"] and not engine.creates and not engine.settle_requests
-    skipped = []
+    assert start["processing"]["requested"] == ""
+    observations, settle = [], review_ledger.settle_from_collected
 
-    def lose_panel_save(_root, record_id, outcomes, **_kwargs):
+    def lose_first_save(root, record_id, outcomes, **kwargs):
         assert record_id == before["record_id"]
-        skipped.extend(outcomes)
-        return None
+        observations.extend(outcomes)
+        if len(observations) > 1:
+            return settle(root, record_id, outcomes, **kwargs)
 
-    with monkeypatch.context() as patch:
-        patch.setattr(review_ledger, "settle_from_collected", lose_panel_save)
-        collector, _ = _reissue(a, ref)
-        _join(collector)
-    [lost] = skipped
+    monkeypatch.setattr(review_ledger, "settle_from_collected", lose_first_save)
+    collector, _ = _reissue(a, ref)
+    _join(collector)
+    [lost] = observations
     assert (lost["operation_id"], lost["operation_state"], lost["failure_code"]) == (
         adviser["operation_id"], "not_dispatched", "engine_claim_not_issued")
     closed = custody.invocation_record(a.data, token)
@@ -428,6 +429,11 @@ def test_addressed_adviser_recollects_a_closed_empty_claim_after_a_panel_save_ga
     assert (receipt["aggregate"], receipt["record_id"], seat["operation_id"],
             seat["operation_state"], seat["failure_code"]) == (
         "PASS", before["record_id"], adviser["operation_id"], "not_dispatched", "engine_claim_not_issued")
+    [first, reread] = observations
+    for usage in (first["usage"], reread["usage"]):
+        assert usage["processing_preference"] == ""
+        assert "processing" not in usage.get("review_source_delivery", {})
+        assert (usage["engine_claim"], usage["cost"], usage["cost_final"]) == ("unsent", 0.0, True)
     assert record["rows"][0] == before["rows"][0] and record["verdict"]["quorum"] == before["verdict"]["quorum"]
     assert receipt["cost"] == {"usd": 0.0, "unknown": False}
     assert custody.invocation_record(a.data, token) == closed and len(FakeGateway.instances) == gateway_count

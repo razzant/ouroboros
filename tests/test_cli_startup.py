@@ -253,7 +253,7 @@ def test_boot_gates_the_room_and_a_moved_binding_does_not_reconnect_the_old_orig
             return {"status": "ok", "abi_version": "fixture", "boot": {"dialogue_ready": health_ready.is_set()}}
         if path.startswith("/api/chat/history?"):
             return {"messages": []}
-        assert path == "/api/state"
+        assert path == "/api/state?view=compact"
         return {"works": []}
 
     monkeypatch.setattr(cli_local_http.LocalOwnerClient, "request", request)

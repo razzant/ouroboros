@@ -415,4 +415,4 @@ def test_actions_names_off_page_unknown_answer_and_the_existing_app_door(chat):
         assert f"{question} [storage/backup]" in owner.text and "Project Planning" in owner.text
         assert "Do not resend. Open Main" in owner.text and "Remove from pending" in owner.text
     assert "Answer a question" not in owner.text and not s.view.questions
-    s.gateway.call.assert_awaited_once_with("GET", "/api/state")
+    s.gateway.call.assert_awaited_once_with("GET", "/api/state?view=compact")

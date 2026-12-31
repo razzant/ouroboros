@@ -290,12 +290,13 @@ class TestRunSystemReview:
         assert record["dispatch_refusal"] == {"kind": "reviewer_unavailable", "message": refusal}
         assert (system_ctx.drive_root / "memory" / "deep_review.md").read_text(encoding="utf-8") == "PREVIOUS REPORT"
 
-    def _session_row(self, monkeypatch):
+    def _session_row(self, monkeypatch, **options):
         """An unmarked enabled session row with its own effort and credential pin."""
         from tests.review_pool_rosters import mixed_pool_rows, pool_roster, pool_seat, set_review_pool
 
         set_review_pool(monkeypatch, pool_roster(*mixed_pool_rows(), pool_seat(
-            "deep-session", "codex=gpt-5.6-sol", kind="agent_session", effort="xhigh", profile_id="prof-1", marked=False)))
+            "deep-session", "codex=gpt-5.6-sol", kind="agent_session", effort="xhigh", profile_id="prof-1",
+            marked=False, **options)))
         return "deep-session"
 
     def test_session_governance_uses_its_own_window_not_the_local_main(self, system_ctx, monkeypatch):
@@ -353,17 +354,19 @@ class TestRunSystemReview:
         """D1-04 / V11 / D2-03: the system seat is written in the wave's shared ``rows``
         contract, so the record carries the row's route, effort, profile, session
         target and catalog id — not a seat rebuilt from the answer's model name."""
-        from ouroboros.review_ledger import load_record
+        from ouroboros.review_ledger import load_record, seat_engine_handle
         from ouroboros.tools.review_change import run_review_change
 
-        row = self._session_row(monkeypatch)
-        self._stub(monkeypatch, ("REPORT", {"resolved_model": "codex=gpt-5.6-sol", "cost": 0.5}))
+        row = self._session_row(monkeypatch, processing_preference="fast")
+        seen = self._stub(monkeypatch, ("REPORT", {"resolved_model": "codex=gpt-5.6-sol", "cost": 0.5}))
         result = run_review_change(system_ctx, subject="system", surface="system", reviewers=[row])
+        assert seen["slot"].processing_preference == ""  # historical Fast without payer proof
         [seat] = load_record(system_ctx.drive_root, result["record_id"])["rows"]
         assert seat["seat_id"] == row and seat["subagent_id"] == row
         assert seat["requested"] == {"route": "agent_session", "model": "codex=gpt-5.6-sol", "effort": "xhigh",
                                      "profile": "prof-1", "delivery": "retrieving", "session_target": "codex=gpt-5.6-sol",
-                                     "processing_preference": "", "subagent_id": row}
+                                     "processing_preference": "fast", "subagent_id": row}
+        assert seat_engine_handle(seat).endswith("/fast")
         assert seat["effective"]["route"] == "agent_session" and seat["parts_answered"] == ["report"]
 
     @pytest.mark.parametrize("failed", [False, True], ids=["answered", "failed"])
@@ -388,22 +391,97 @@ class TestRunSystemReview:
         actor = self._report_alone(record, result, "error" if failed else "responded")
         assert actor["semantic_verdict"] == ("unanswered" if failed else "report")
 
-    def test_a_refused_review_still_records_the_seat_it_chose(self, system_ctx, monkeypatch):
+    @pytest.mark.parametrize("catalog", ["empty", "unreadable"])
+    def test_a_refused_review_still_records_the_seat_it_chose(self, system_ctx, monkeypatch, catalog):
+        from ouroboros.gateways.claudexor import ClaudexorUnavailable
         from ouroboros.review_ledger import load_record
         from ouroboros.tools.review_change import run_review_change
 
         row = self._session_row(monkeypatch)
-        self._stub(monkeypatch, ("❌ Deep self-review unavailable: no harness.",
-                                 {"execution_status": "infra_failed", "reason_code": "deep_self_review_unavailable"}))
+        gateway = mock.Mock()
+        if catalog == "unreadable":
+            gateway.agent_capabilities.side_effect = ClaudexorUnavailable(
+                "daemon_unreachable", "private transport detail")
+        else:
+            gateway.agent_capabilities.return_value = {"harnesses": []}
+        monkeypatch.setattr("ouroboros.execution_domain.native_gateway", lambda **_: gateway)
         result = run_review_change(system_ctx, subject="system", surface="system", reviewers=[row])
         record = load_record(system_ctx.drive_root, result["record_id"])
         assert record["dispatch_refusal"]["kind"] == "reviewer_unavailable"
+        gateway.agent_capabilities.assert_called_once_with()
+        gateway.close.assert_called_once_with()
+        gateway.start_run.assert_not_called()
+        assert "private transport detail" not in repr(record)
+        assert (system_ctx.drive_root / "memory" / "deep_review.md").read_text(encoding="utf-8") == "PREVIOUS REPORT"
+        assert result["usage"]["cost_final"] is True and result["usage"]["cost"] == 0.0
+        assert result["cost"] == result["wave_cost"] == record["cost"] == {"usd": 0.0, "unknown": False}
         [seat] = record["rows"]
+        for saved in (seat, result["rows"][0]):
+            assert (saved["cost_kind"], saved["cost_usd"]) == ("measured", 0.0)
+            assert saved["operation_state"] == "not_dispatched" and not saved["effective"]["route"]
         assert (seat["seat_id"], seat["status"], seat["parts_answered"]) == (row, "not_dispatched", [])
         assert (seat["requested"]["route"], seat["requested"]["effort"], seat["requested"]["profile"]) == (
             "agent_session", "xhigh", "prof-1")
         assert record["verdict"]["aggregate"] == "NOT_DISPATCHED"
         assert self._report_alone(record, result, "not_dispatched")["semantic_verdict"] == "NOT_DISPATCHED"
+
+    @pytest.mark.usefixtures("provider_catalog_offline")
+    @pytest.mark.parametrize("case", ["pending-claim", "unbooked-run"])
+    def test_failed_session_keeps_its_price_gap(self, system_ctx, monkeypatch, case):
+        from ouroboros import delegate_engine_claims, review_execution, reviewer_slot_config as settings
+        from ouroboros.gateways.claudexor import ClaudexorUnavailable
+        from ouroboros.review_ledger import load_record
+        from ouroboros.review_session_usage import session_usage_chain
+        from ouroboros.tools.review_change import run_system_review
+
+        row = self._session_row(monkeypatch, access="readonly")
+        monkeypatch.setattr("ouroboros.deep_self_review._session_route_reason", lambda _row: "")
+        monkeypatch.setattr(settings, "_last_execution_path", lambda: system_ctx.drive_root / "last.json")
+        if case == "unbooked-run":
+            # Fail publication before the optional Settings receipt is attached to the caller.
+            publish = mock.Mock(side_effect=OSError("no execution receipt"))
+            monkeypatch.setattr(settings, "record_reviewer_slot_executions", publish)
+
+        def fail(*, invocation, **_kwargs):
+            if case == "pending-claim":
+                invocation.retry_state["pending_invocation_id"] = "pending-key"
+                decision = delegate_engine_claims.resolution({
+                    "status": "accepted_unretained", "accepted_as": {"kind": "job", "id": "accepted-job"},
+                    "claim_id": "private-claim",
+                })
+                raise delegate_engine_claims._error("accepted_start_unbound", "Cannot bind the run", "accepted",
+                                                    resolution=decision)
+            error = ClaudexorUnavailable("run_failed", "No report")
+            error.delegated_run_id = "run-1"
+            error.delegated_usage = session_usage_chain(
+                "run-1", requested_route="codex", observed_attempt={"profile_id": "private-attempt"},
+                summary={"state": "failed", "spendUsd": 0.25}, attempt_execution=None,
+                previous=[], ledger_recorded=False,
+            )
+            raise error
+
+        monkeypatch.setattr(review_execution, "run_delegated_review_session", fail)
+        result = run_system_review(system_ctx, reviewer=row, llm=object())
+        usage = result["usage"]
+        record = load_record(system_ctx.drive_root, result["record_id"])
+        assert not result["report_delivered"] and usage["cost"] is None and usage["cost_final"] is False
+        assert record["cost"] == result["wave_cost"] == result["cost"] == {"usd": 0.0, "unknown": True}
+        assert "private-claim" not in repr(record) and "private-attempt" not in repr(record)
+        for seat in (record["rows"][0], result["rows"][0]):
+            assert (seat["status"], seat["cost_kind"], seat["cost_usd"]) == ("error", "unknown", None)
+            assert seat["requested"]["profile"] == "prof-1"
+        if case == "pending-claim":
+            assert usage["pending_invocation_id"] == "pending-key" and not usage["delegated_run_id"]
+            last = settings.reviewer_slot_last_executions()[row]
+            for saved in (last, record["rows"][0]):
+                assert saved["failure_code"] == "accepted_start_unbound"
+                assert saved["failure_details"]["engine_claim"] == "accepted"
+                assert saved["failure_details"]["claim_resolution"]["accepted_as"]["id"] == "accepted-job"
+                assert saved["cost_kind"] == "unknown"
+        else:
+            publish.assert_called_once()
+            assert usage["cost_partial"] and usage["delegated_run_id"] == "run-1"
+            assert usage["cost_disclosed_usd"] == 0.25
 
     def test_the_calls_goal_questions_and_reason_reach_the_executor_and_the_record(self, system_ctx, monkeypatch):
         """D1-03 / V10: one typed ask (``SystemReviewAsk``) goes to the brief builder and

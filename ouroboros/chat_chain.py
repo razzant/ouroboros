@@ -20,7 +20,7 @@ import re
 import threading
 from collections import deque
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager, nullcontext, suppress
 from contextvars import copy_context
 from functools import cache
 from itertools import islice, pairwise
@@ -29,7 +29,7 @@ from typing import Any, Callable, Dict, Iterable, Iterator, Optional, Tuple
 from ouroboros import dialogue_store as ds, dialogue_positions as dp, store
 from ouroboros.contracts.chat_id_policy import is_a2a_chat_id
 from ouroboros.deadline_utils import parse_deadline_ts
-from ouroboros.recorded_text import recorded_json
+from ouroboros.recorded_text import has_surrogate, recorded_json
 
 _TEXT_ADDRESS = re.compile(r"row:(-?\d+)@(.*)#([0-9a-f]{12,64})")
 _DIGEST = re.compile(r"[0-9a-f]{12,64}")
@@ -72,6 +72,10 @@ def retain_memory_source(context: Any, source_id: str, data: bytes, extension: s
     path = task_artifact_dir_path(root, task_id, create=False) / ref["path"]
     return {**ref, "task_id": task_id, "canonical_root": str(root), "read": {"tool": "read_file",
             "arguments": {"root": "runtime_data", "path": path.relative_to(root).as_posix(), "start_line": 1}}}
+
+
+class MalformedRowAddress(ValueError):
+    """The saved text is not a row address. No lookup was possible."""
 
 
 class RowAddressError(LookupError):
@@ -189,9 +193,14 @@ def written_out(ctx: Any, text: Any) -> Any:
 def parse_address(text: str) -> Dict[str, Any]:
     match = _TEXT_ADDRESS.fullmatch(str(text or "").strip())
     if match is None:
-        raise ValueError("a chat row address reads row:<chat_id>@<ts>#<first 12 hex of row_sha256>, copied whole as "
-                         "memory_read or owner_quote_handles prints it, or r<number>#<4 hex> alone, as my memory view does")
-    return {"kind": "chat_row", "chat_id": int(match[1]), "ts": match[2], "row_sha256": match[3], "hint": {}}
+        raise MalformedRowAddress(
+            "a chat row address reads row:<chat_id>@<ts>#<first 12 hex of row_sha256>, copied whole as "
+            "memory_read or owner_quote_handles prints it, or r<number>#<4 hex> alone, as my memory view does")
+    try:
+        chat = int(match[1])
+    except ValueError as exc:  # the interpreter's decimal digit limit
+        raise MalformedRowAddress(str(exc)) from exc
+    return {"kind": "chat_row", "chat_id": chat, "ts": match[2], "row_sha256": match[3], "hint": {}}
 
 
 def row_slot(row: Dict[str, Any]) -> Tuple[Optional[int], str]:
@@ -304,6 +313,9 @@ def resolve_row(root: Any, address: Any, *, stream: str = "chat") -> Tuple[Optio
     for entry in hinted:
         if _hint_answers(entry.row, wanted):
             return entry.row, _resolved(root, entry)
+    # The room/time index binds a signed SQLite integer and UTF-8 text. The stamp is otherwise opaque.
+    if not -(1 << 63) <= wanted["chat_id"] < 1 << 63 or has_surrogate(wanted["ts"]):
+        raise MalformedRowAddress("A row address needs a signed 64-bit chat id and a UTF-8 timestamp")
     candidates = sorted((entry for room in _slot_rooms(wanted) for key in indexed_stamps(wanted["ts"])
                          for entry in ds.rows_by_identity(root, room, key, stream=stream)
                          if _same_row(entry.row, wanted)), key=lambda entry: entry.seq)
@@ -631,6 +643,10 @@ ROOM_RULE_GAPS = {
     "rooms_unreadable_bindings": "One or more task bindings could not be placed",
     "rooms_unreadable_lineage": "Some room membership could not be checked against task lineage",
     "rooms_unreadable_opening": "A saved room opening could not be resolved",
+    "rooms_unreadable_reply": "A Reply's saved target could not be placed",
+    "rooms_importing": "history is still importing",
+    "rooms_import_failed": "a segment could not be imported",
+    "rooms_unreadable_registry": "Project reservations unavailable; recent dialogue rooms unknown",
     "lineage_positions_unknown": "Some positions needed to identify chat authors could not be read",
 }
 
@@ -666,17 +682,108 @@ def _checked_room_origins(root, bindings, gaps):
     return confirmed, found.values()
 
 
-def main_chat_probes(stored_rooms, projects, *, chat_stream=True):
-    """Ordinary Main candidates and bridge appearances. With no reservations only Main's
-    own storage and the positive inbound bridge probes can be identified independently."""
-    physical = [r["chat_id"] for r in stored_rooms if r["chat_id"] >= 0]
-    ordinary = (r for r in physical if r not in projects) if projects is not None else (1,)
-    keys = [("chat_id", r) for r in ordinary] + [("chat_id", None)]
-    if chat_stream:
-        bridges = sorted(projects) if projects is not None else physical
-        keys.extend(("telegram_inbound_chat", r) for r in bridges)
-        keys.append(("appearance", "room:1"))
-    return keys
+_PENDING = ("SELECT base, base + size AS stop FROM import_ledger INDEXED BY ledger_state "
+            "WHERE stream=? AND state='pending'")
+
+
+def import_floor(root: pathlib.Path, source: str, *, snapshot=None) -> int:
+    """A re-cutover can keep an earlier base and extend past a later segment. Only pending ends count."""
+    with (nullcontext(snapshot) if snapshot is not None else ds.transaction(root, write=False)) as conn:
+        return conn.execute(f"SELECT coalesce(max(stop), 0) FROM ({_PENDING})", (source,)).fetchone()[0]
+
+
+def pending_floor(spans, before=None) -> int:
+    """Rightmost pending end in [0, before). A range ending at before overlaps if it starts below this cut."""
+    before = ds._bound(before)
+    return min(before, max((stop for base, stop in spans if base < before), default=0))
+
+
+def pending_imports(root, source, *, before=None):
+    """The backward paging floor and spans that can acquire new addresses (None until cutover is planned)."""
+    from ouroboros.store_capture import capture
+
+    with ds.transaction(root, write=False) as conn:
+        if not ds._planned(conn, root):
+            return 0, None
+        spans = capture(conn, _PENDING, (source,), ("base", "stop"))
+    pending = tuple(spans.tuples())
+    return pending_floor(pending, before), pending
+
+
+def _distinct_chats(conn, seek, first, last):
+    """Jump to the next address in the index, skipping repeats. NULL ends the walk."""
+    seek += " AND chat_id<=:last"
+    return conn.execute(
+        f"WITH RECURSIVE room(chat_id) AS (SELECT ({seek} AND chat_id>=:first ORDER BY chat_id LIMIT 1) UNION ALL "
+        f"SELECT ({seek} AND chat_id>room.chat_id ORDER BY chat_id LIMIT 1) FROM room WHERE chat_id IS NOT NULL) "
+        "SELECT json_group_array(chat_id) FROM room WHERE chat_id IS NOT NULL",
+        {"first": first, "last": last}).fetchone()[0]
+
+
+def main_addresses(physical, projects, inbound):
+    """Ordinary addresses and potential Telegram collisions. Intersect before any probe LIMIT so other
+    conversations cannot displace a collision. Only the room rule can distinguish a web tg: id from a DM.
+    With unreadable reservations only Main itself and the independent bridge probes are known.
+    With no reliable inbound list (None), keep the full set that could have bridge rows."""
+    if projects is None:
+        return [1], physical if inbound is None else inbound
+    if not projects:
+        return physical, ()
+    bridges = projects if inbound is None else (chat for chat in inbound if chat in projects)
+    return (chat for chat in physical if chat not in projects), bridges
+
+
+def main_room_probes(root, projects, streams=("chat",), *, browser=False):
+    """Main's keys by stream and, for memory, the last reserved chat coordinate for appearance gaps.
+
+    Freeze the requested stream ends first. Later arrivals can add harmless addresses but cannot enter
+    the frozen page. An archive can still fill earlier coordinates. Browser readers hold their import
+    floor with these keys. Other readers keep all reservations while chat rows can still arrive,
+    including across a skill's conversation pages. Memory also checks place chats and room zero.
+    """
+    from ouroboros.room_membership import ReservedChatIds
+    from ouroboros.store_capture import capture
+
+    low, high = ds.PLACE_ROOMS
+    rooms = "SELECT chat_id, last_seq FROM rooms"
+    need_bridges = "chat" in streams and (projects is None or bool(projects))
+    with ds.transaction(root, write=False) as conn:
+        planned = need_bridges and (browser or ds._planned(conn, root))
+        if browser:
+            stored = capture(conn, f"{rooms} WHERE chat_id>0 AND chat_id<? UNION ALL {rooms} WHERE chat_id>?",
+                             (low, high), ("chat_id", "last_seq"))
+        else:
+            stored = capture(conn, f"{rooms} WHERE chat_id>=0", columns=("chat_id", "last_seq"))
+        places = "[]"
+        if browser and "progress" in streams:
+            places = _distinct_chats(conn, "SELECT chat_id FROM dialogue INDEXED BY dialogue_room "
+                                     "WHERE stream='progress'", low, high)
+        inbound = "[]"
+        if need_bridges:
+            # Older stores use dialogue_inbound until maintenance builds the selective index.
+            inbound = None
+            if planned and ds.has_telegram_inbound_index(conn) and (
+                    browser or not import_floor(root, "chat", snapshot=conn)):
+                first, last = 0, (1 << 63) - 1  # all nonnegative SQLite addresses without a proven range
+                if isinstance(projects, ReservedChatIds):
+                    first, last = min(projects.first, last), min(projects.last, last)
+                inbound = _distinct_chats(conn, "SELECT chat_id FROM dialogue INDEXED BY dialogue_telegram_inbound "
+                                          f"WHERE stream='chat' AND {ds._TELEGRAM_INBOUND}", first, last)
+
+    rows = stored.tuples()
+    ordinary, bridges = main_addresses((chat for chat, _ in rows), projects,
+                                       json.loads(inbound) if inbound is not None else None)
+    keys = [("chat_id", chat) for chat in ordinary] + [("chat_id", None)]
+    probes = {stream: keys.copy() for stream in streams}
+    if "chat" in probes:
+        probes["chat"].extend(("telegram_inbound_chat", chat) for chat in bridges)
+        probes["chat"].append(("appearance", "room:1"))
+    if browser and "progress" in probes:
+        probes["progress"].extend(("chat_id", chat) for chat in json.loads(places) if chat not in projects)
+    last = -1
+    if not browser and projects and "chat" in streams:
+        last = max((seq for chat, seq in rows if seq is not None and chat in projects), default=-1)
+    return probes, last
 
 
 def room_keys(root: Any, room_id: Any, *, stream: str = "chat", lower: int = 0, upper: Optional[int] = None,
@@ -700,7 +807,7 @@ def room_keys(root: Any, room_id: Any, *, stream: str = "chat", lower: int = 0, 
     checked = current and gaps is not None
     resolver = resolver if resolver is not None else RoomResolver(root, strict=strict, indexed=True)
     index = resolver.index or history_reservations(root, resolver.reserved, strict)
-    projects = index.by_chat.keys()
+    projects = index.chat_ids
     selection = None
     if chat in projects:
         if binding is not None:
@@ -735,12 +842,10 @@ def room_keys(root: Any, room_id: Any, *, stream: str = "chat", lower: int = 0, 
     identities = {}
     upper = ds.stream_end(root, stream) if upper is None else upper
     if chat == 1 and chat not in projects:
-        stored_rooms = ds.rooms(root)
-        keys = main_chat_probes(stored_rooms, projects, chat_stream=stream == "chat")
+        probes, last_collision = main_room_probes(root, projects, (stream,))
+        keys = probes[stream]
         if checked and strict and stream == "chat":
             # Only a Project's physical chat rows may be missed by Main's ordinary and inbound probes.
-            last_collision = max((r["last_seq"] for r in stored_rooms
-                                  if r["chat_id"] in projects and r["last_seq"] is not None), default=-1)
             collision_upper = min(upper, last_collision + 1)
             if lower < collision_upper:
                 from ouroboros.room_appearances import APPEARANCES_DERIVING, pending_below
@@ -1252,22 +1357,38 @@ def _dated_range(root: Any, after: Optional[_dt.datetime], before: Optional[_dt.
     return (lower, lower) if least is None else (max(lower, least), min(upper, most + 1))
 
 
+def _pinned_member(root: Any, chat: int, entry: ds.Row, gaps: Optional[set]) -> bool:
+    """One physical row supplies the candidate, even after a later admission without a binding."""
+    from ouroboros import project_routing_reads, room_appearances
+
+    row = entry.row
+    unknown = set()
+    index, (shown,) = project_routing_reads.dialogue_rooms(root, [(_row_chat_id(row), row)], unknown, requested=chat)
+    if index.room(chat) is not None and gaps is not None:
+        # Derivation is independent of proof that this particular row belongs here.
+        gaps.update(room_appearances.read_gaps(root, chat, (), entry.seq, entry.seq + 1))
+    if chat not in shown and gaps is not None:
+        gaps.update(unknown)
+    return chat in shown
+
+
 def iter_room_rows(root: Any, room_id: Any, *, from_addr: Any = None, to_addr: Any = None,
                    task_ids: Optional[Iterable[str]] = None, period: Any = None,
                    lower: int = 0, upper: Optional[int] = None, gaps: Optional[set] = None,
+                   pin_exact: bool = False,
                    ) -> Iterator[Tuple[Dict[str, Any], Dict[str, Any], int]]:
     """One room's rows with inclusive content-address bounds and original stream positions (``gaps``: ``room_rows``).
-    A task filter reads only the tasks' lineage candidates and a period the candidates' stored stamps before their bodies
-    (``room_rows``); both keep the same rows, order and positions."""
-    first, last = _bound(root, from_addr), _bound(root, to_addr)
+    For ``memory_read``, ``pin_exact`` takes a single repeated address as a candidate. For ranges, a task filter reads
+    only the tasks' lineage candidates and a period the candidates' stored stamps before their bodies (``room_rows``)."""
+    first = _bound(root, from_addr)
+    pinned = pin_exact and first is not None and from_addr == to_addr
+    last = first if pinned else _bound(root, to_addr)
     lower = lower if first is None else first
     upper = (ds.stream_end(root, "chat") if upper is None else upper) if last is None else last + 1
     ds.require_imported(root, "chat", lower=lower, upper=upper)
     tasks = None if task_ids is None else {str(task) for task in task_ids}
     after, before = _period_bounds(period)
     dated = after is not None or before is not None
-    if dated and tasks is None and str(room_id) == "1":  # tasks are read by their own indexes
-        lower, upper = _dated_range(root, after, before, lower, upper)
 
     def in_period(stamp: Any) -> bool:
         moment = parse_deadline_ts(stamp)
@@ -1279,6 +1400,14 @@ def iter_room_rows(root: Any, room_id: Any, *, from_addr: Any = None, to_addr: A
             return False
         return not dated or in_period(row.get("ts"))
 
+    if pinned:
+        entry = ds.row_at(root, "chat", first)
+        if entry is None or not _hint_answers(entry.row, _normalized(from_addr)):
+            raise RowAddressError({"status": "row_missing" if entry is None else "row_mismatch"})
+        return _addressed(root, [entry], lambda item: selected(item) and _pinned_member(root, int(room_id), item, gaps))
+
+    if dated and tasks is None and str(room_id) == "1":  # tasks are read by their own indexes
+        lower, upper = _dated_range(root, after, before, lower, upper)
     return _addressed(root, room_rows(root, room_id, lower=lower, upper=upper, gaps=gaps, only_tasks=tasks,
                                       stamp_matches=in_period if dated else None),
                       selected if tasks is not None or dated else None)

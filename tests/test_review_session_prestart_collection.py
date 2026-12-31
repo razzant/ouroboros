@@ -24,10 +24,11 @@ def fail(message):
     return raise_error
 
 
-@pytest.mark.parametrize('stage', ['unconfigured', 'target', 'root'])
+@pytest.mark.parametrize('stage', ['unconfigured', 'target', 'root', 'catalog'])
 def test_actual_prestart_failures_collect_without_new_start(tmp_path, monkeypatch, fake_route, stage):  # noqa: F811
-    from ouroboros import budget_pause
+    from ouroboros import budget_pause, reviewer_slot_config as settings
 
+    monkeypatch.setattr(settings, '_last_execution_path', lambda: tmp_path / 'last.json')
     stamps = []
     request = _agent_request(task_id='presend', task_attempt=1, retry_key='one-review',
                              session_root=str(tmp_path), session_task='Review the fixture.')
@@ -39,6 +40,8 @@ def test_actual_prestart_failures_collect_without_new_start(tmp_path, monkeypatc
         monkeypatch.setattr(subagents, 'parse_subagent_harness', lambda *_: None)
     elif stage == 'root':
         request = replace(request, session_root='')
+    elif stage == 'catalog':
+        fake_route.catalog_entry['processingPreferences'] = ['standard', None]
     elif stage == 'gateway':
         monkeypatch.setattr('ouroboros.claudexor_daemon.ensure_owned_gateway', fail('gateway unavailable'))
     elif stage == 'health':
@@ -95,6 +98,14 @@ def test_actual_prestart_failures_collect_without_new_start(tmp_path, monkeypatc
         assert recovered.error == row['error'] and recovered.operation_state == 'not_dispatched'
         assert recovered.status == 'error' and not recovered.raw_text and before == 0
         assert stamps == []
+        if stage == 'catalog':
+            assert row['failure_code'] == 'review_capability_unread'
+        for usage in (row['usage'], payload['usage'], recovered.usage):
+            assert usage['cost'] == 0.0 and usage['cost_final'] is True
+        saved = settings.reviewer_slot_last_executions()
+        last = settings.public_slot_executions(saved)[slot.slot_id]
+        assert last['status'] == 'error' and last['effective'] == {'route': '', 'model': ''}
+        assert last['cost'] == {'kind': 'usd', 'usd': 0.0}
         # The organ's reading of this seat: a positive pre-dispatch refusal, never a reached reviewer (scope R1 F1).
         from ouroboros.tools.plan_ask import reply_facts_from_row
         from ouroboros.tools.plan_review_runtime import _plan_row_from_actor

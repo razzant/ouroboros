@@ -30,7 +30,7 @@ from ouroboros.gateway.claudexor_contracts import (  # noqa: F401 -- public re-e
 )
 from ouroboros.gateway.work_contracts import (  # noqa: F401 -- public re-exports
     ComputersFields, MainChatChoice, ProcessingTier, ProcessingTiers, RecipientConfirmation, TaskCancelRequest, WorkLeadFields,
-    WorkStateFields, ModelRoutingResult, ModelRoutingResultFields,
+    WorkStateFields, ModelRoutingResult, ModelRoutingResultFields, StateMaps, StateResolveRequest, StateResolveResponse,
 )
 from ouroboros.gateway.project_folder_contracts import FsDirsEntry, FsDirsResponse  # noqa: F401 -- public re-exports
 from ouroboros.gateway.history_contracts import ActivityRunTitle, AgentNoteFields, CallEngineField, ChatHistoryResponse, ChildEndingFields, CompletionLineFields, PeerLetterCardFact, PresenceContact, ProjectEndingFields, RequestedExecutorRoute, WorkTitleField  # noqa: F401 -- public re-exports
@@ -783,8 +783,8 @@ class OwnerSubagentsModeResponse(TypedDict):
     cognition: ProjectCognition
 
 
-class StateResponse(WorkStateFields, ComputersFields):
-    """Shape of ``GET /api/state`` (happy path); work and recovery fields come from ``WorkStateFields``."""
+class _StateFields(WorkStateFields, ComputersFields):
+    """Both views carry the same work, room, readiness and recovery facts."""
 
     uptime: int
     workers_alive: int  # live worker slots of both lanes; inline carriers may be thread-backed.
@@ -821,31 +821,25 @@ class StateResponse(WorkStateFields, ComputersFields):
     skills_repo_configured: bool
     github_token_configured: bool
     accounting: Dict[str, Any]  # physical-attempt ledger projection.
-    # Multi-project sidebar feed: the pins and the 50 newest others by last_message_at (ProjectEntry rows).
-    projects: list
+    projects: list  # Sidebar feed of pins and the 50 newest others by last_message_at (ProjectEntry rows).
     project_messages_revision: Optional[str]  # moves with any Project's last_message_at or source; null while undated
     project_listable_count: Optional[int]  # Projects the sidebar can list; null when unavailable or rooms unknown
-    project_chat_ids: Optional[list]  # COMPLETE (uncapped) registered chat_ids, the live WS fan-out isolation SSOT; null: unknown, keep the previously observed set
-    # Main's room revision (its standalone messages, the kind a Project's visible_revision counts); null while unreadable.
-    main_visible_revision: NotRequired[Optional[int]]
-    # Task->project bindings ({task_id: {project_id, chat_id}}; a Project's name is in the census rows and
-    # ``projects``): a bound card hides the stray "turn into project" button and opens its project. Null only when
-    # ``?bindings_since`` named the current opaque ``task_bindings_revision`` (the map's digest; "" after a failed read).
-    task_bindings: Optional[dict]
-    task_bindings_revision: str  # The map digest, empty after a read failure; an empty value is not a cache hit.
-    task_bindings_unchanged: bool  # The request named the current bindings_since revision; keep the held map.
-    active_direct_turns: NotRequired[List[ActiveDirectTurn]]
-    # Combined activity snapshot (direct, root managed and live inline Presence turns). Additive beside
-    # active_direct_turns, which stays unchanged for compatibility; new clients hydrate from this field.
+    main_visible_revision: NotRequired[Optional[int]]  # Main's standalone messages, null while unreadable.
+    active_direct_turns: NotRequired[List[ActiveDirectTurn]]  # Compatibility. New clients use active_chat_activities.
     active_chat_activities: NotRequired[List[ActiveChatActivity]]
     active_chat_activities_complete: NotRequired[bool]
-    current_questions: NotRequired[List[Dict[str, Any]]]  # canonical forms independent of history window; Project and Main unanswered questions alike, by identity
-    current_questions_complete: NotRequired[bool]  # False retains previously observed questions its gaps name.
-    current_questions_gaps: NotRequired[List[Dict[str, Any]]]  # typed source gaps, no read-side repair; each gives reason and, where known, task_id or quiz_id
-    main_attention: NotRequired[List[Dict[str, Any]]]  # live human recovery owners, including children; census stays root-only
-    main_attention_complete: NotRequired[bool]  # False retains previously observed actions.
-    main_attention_gaps: NotRequired[List[Dict[str, Any]]]  # Typed gaps in current action evidence.
     served_ui: NotRequired[ServedUiState]  # this generation's main interface; absent on older cores
+
+
+class StateResponse(_StateFields, StateMaps):
+    """Default GET /api/state. A matching bindings_since lets the client keep its binding map."""
+
+
+class CompactStateResponse(_StateFields):
+    """GET /api/state?view=compact. Resolve individual addresses through POST /api/state/resolve."""
+
+    view: Literal["compact"]
+    placement_revision: Optional[str]
 
 
 from ouroboros.gateway.client_contracts import (  # noqa: E402,F401
@@ -1528,7 +1522,8 @@ __all__ = [
     "ProjectCreateRequest", "ProjectEntry", "ProjectClosure", "ProjectDeleteResponse", "ProjectCognition",
     "FsDirsEntry", "FsDirsResponse",
     "TaskNamedOutbound",
-    "ErrorResponse", "StatusResponse", "HealthResponse", "StateResponse",
+    "ErrorResponse", "StatusResponse", "HealthResponse", "StateResponse", "CompactStateResponse",
+    "StateResolveRequest", "StateResolveResponse",
     "BootStep", "BootJob", "BootDocument",
     "ActiveDirectTurn", "ActivityRunTitle", "ActiveChatActivity",
     "EvolutionStateSnapshot",

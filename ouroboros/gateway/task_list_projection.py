@@ -35,6 +35,7 @@ LIST_ROW_DROPPED_FIELDS = frozenset({
     "context",
     "continuation_narrative",
     "owner_mailbox",
+    "resume_notice",
     "read_spans",
     "origin_message_text",
     "plan_review_state",

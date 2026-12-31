@@ -456,19 +456,27 @@ def test_root_final_send_carries_finalizing_phase_marker(tmp_path, monkeypatch):
 
 
 def test_completed_checkpoint_suppresses_finalizing_marker(tmp_path, monkeypatch):
-    from ouroboros.task_results import STATUS_COMPLETED, write_task_result
+    """The work still awaits its first ending, but its synthesis is already settled. A repeated ending of
+    the finished work publishes no second answer: only ``task_done`` of the stored row."""
+    from ouroboros.task_results import STATUS_RUNNING, load_task_result, write_task_result
+    from supervisor.terminal_delivery import pending_deliveries
 
+    task = {"id": "root-done", "root_task_id": "root-done", "type": "task", "chat_id": 1, "text": "verify"}
     write_task_result(
-        tmp_path, "root-done", STATUS_COMPLETED,
+        tmp_path, "root-done", STATUS_RUNNING,
         root_phase_checkpoint={"post_task_synthesis": "completed"},
     )
-    events = _emit_final(tmp_path, monkeypatch, {
-        "id": "root-done", "root_task_id": "root-done",
-        "type": "task", "chat_id": 1, "text": "verify",
-    })
+    events = _emit_final(tmp_path, monkeypatch, dict(task))
 
-    send = next(evt for evt in events if evt["type"] == "send_message")
-    assert "task_phase" not in (send.get("progress_meta") or {})
+    send, = [evt for evt in events if evt["type"] == "send_message"]
+    assert send["text"] == "the answer" and "task_phase" not in (send.get("progress_meta") or {})
+    ended, owed = load_task_result(tmp_path, "root-done", signed=True), pending_deliveries(tmp_path)
+    assert ended[0]["status"] == "completed" and ended[0]["root_phase_checkpoint"]["post_task_synthesis"] == "completed"
+    assert [row["delivery_id"] for row in owed] == [send["delivery_id"]]
+
+    repeated = _emit_final(tmp_path, monkeypatch, dict(task))
+    assert [evt["type"] for evt in repeated] == ["task_done"]
+    assert load_task_result(tmp_path, "root-done", signed=True) == ended and pending_deliveries(tmp_path) == owed
 
 
 

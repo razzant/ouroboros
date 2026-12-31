@@ -883,3 +883,23 @@ def test_the_offline_entry_exports(root, capsys):
     assert sb.main(["export", str(root)]) == 0
     assert json.loads(capsys.readouterr().out)["status"] == "completed" and sb.legacy_path(root).is_file()
     assert sb.main(["export"]) == 2
+
+
+def test_activity_pins_the_import_proof_before_the_lock_even_on_a_warm_map(root, monkeypatch):
+    def forbidden(*args, **kwargs):
+        pytest.fail("activity probed the file or store under the lock")
+
+    def pinned():
+        with sb.read_before(root), monkeypatch.context() as locked:
+            locked.setattr(sb, "legacy_present", forbidden)
+            locked.setattr(store, "open_store", forbidden)
+            return sb.display_activity(root, {"room-a"})
+
+    assert pinned() == (frozenset(), True)
+    _legacy(root, {"t": _row("t")})
+    assert pinned() == (frozenset(), False)
+    assert sb.import_legacy(root)["state"] == "done"
+    assert pinned() == ({"room-a"}, True)
+    assert sb.export_for_older_body(root)["status"] == "completed"
+    _legacy(root, {"t": _row("t"), "other": _row("other", project="room-b")})
+    assert sb.display_activity(root, {"room-b"}) == (frozenset(), False)

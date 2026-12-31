@@ -21,6 +21,11 @@ from types import SimpleNamespace
 import pytest
 
 import ouroboros.agent_task_pipeline as pipeline
+from ouroboros import obligations, project_naming
+from ouroboros.task_results import load_task_result, write_task_result
+from tests._post_task_synthesis import _charge, _end, _rows, room as _room
+
+room = _room
 
 
 def test_root_phase_checkpoint_is_durable_and_completion_is_idempotent(tmp_path):
@@ -99,6 +104,57 @@ def test_root_checkpoint_reconciles_exact_subtree_and_late_namer_cost(tmp_path):
     assert stored["accounted_upper_bound_usd_with_children"] == 3.25
 
 
+# A Project naming charge can arrive on either side of the root's ending (#6936).
+def _expect_no_write(root, tid):
+    before = load_task_result(root, tid, strict=True, signed=True)
+    project_naming._refresh_root_cost_after_naming(root, tid)
+    assert load_task_result(root, tid, strict=True, signed=True) == before
+
+
+@pytest.mark.parametrize("running", [False, True], ids=["absent", "running"])
+def test_naming_before_the_answer_leaves_the_executor_its_first_ending(room, running):
+    root, tid = room.root, "seeds"
+    if running:
+        write_task_result(root, tid, "running", task_attempt=1, project_id="garden", chat_id=room.chat)
+    _expect_no_write(root, tid)
+    assert not room.sent and not dialogue_test.chat_rows(root)
+
+    row = _end(root, tid, _attempt=1, project_id="garden", chat_id=room.chat)
+    assert row["status"] == "completed" and row["result"] == "Harvested."
+    assert row["root_phase_checkpoint"] == {"post_task_synthesis": "pending_once", "project_result": None}
+    assert tid in obligations.members(root, "synthesis") and tid in obligations.members(root, "project_letters")
+
+
+@pytest.mark.parametrize("phase", ["pending_once", "running", "paused"])
+def test_naming_cannot_rewrite_an_open_phase(room, phase):
+    root, tid = room.root, "sprouts"
+    row = _end(root, tid, project_id="garden", chat_id=room.chat)
+    checkpoint = {**row["root_phase_checkpoint"], "post_task_synthesis": phase}
+    if phase == "paused":
+        checkpoint["post_task_pause"] = {"payload_ref": {"sha256": "kept"}}
+    write_task_result(root, tid, row["status"], root_phase_checkpoint=checkpoint)
+    _expect_no_write(root, tid)
+    assert tid in obligations.members(root, "synthesis") and not room.sent and not _rows()
+
+
+@pytest.mark.parametrize("phase", ["completed", "degraded"])
+def test_late_naming_refreshes_the_settled_cost_only(room, phase):
+    root, tid = room.root, "peas"
+    _end(root, tid, project_id="garden", chat_id=room.chat)
+    before = pipeline._set_root_post_task_checkpoint(
+        SimpleNamespace(drive_root=root), {"id": tid}, phase, strict=True)
+    _charge(root, tid)
+    project_naming._refresh_root_cost_after_naming(root, tid)
+    row = load_task_result(root, tid, strict=True)
+    checkpoint = row["root_phase_checkpoint"]
+    assert row["accounted_upper_bound_usd"] == row["accounted_upper_bound_usd_with_children"] == 0.25
+    assert checkpoint["accounting"]["accounted_upper_bound_usd"] == 0.25
+    assert checkpoint["post_task_synthesis"] == phase
+    assert checkpoint["project_result"] == before["root_phase_checkpoint"]["project_result"]
+    assert row["canonical_terminal_projection"] == before["canonical_terminal_projection"]
+    assert len(room.sent) == len(_rows()) == 1
+
+
 def test_retry_root_checkpoint_preserves_logical_subtree_cost(tmp_path):
     from ouroboros import usage_accounting as accounting
 
@@ -174,6 +230,7 @@ def test_startup_recovery_reuses_pending_root_result_checkpoint(tmp_path, monkey
     def fake_run(env, task, usage, trace, drive_logs, *, blocking=False,
                  sealed_final=None, **_recovery):
         calls.append((env.drive_root, task, usage, trace, drive_logs, blocking))
+        pipeline._record_task_facts(env, task, usage, trace, drive_logs)
         pipeline._set_root_post_task_checkpoint(env, task, "completed")
 
     monkeypatch.setattr(pipeline, "_run_post_task_processing_async", fake_run)
@@ -182,7 +239,107 @@ def test_startup_recovery_reuses_pending_root_result_checkpoint(tmp_path, monkey
     assert calls[0][2]["rounds"] == rounds
     assert calls[0][3]["recovered_post_task_synthesis"] is True
     assert calls[0][-1] is False
+    [row] = [r for r in dialogue_test.chat_rows(tmp_path) if r.get("summary_kind") == "host_task_facts"]
+    assert row["tool_calls"] is None and row["tool_errors"] is None and row["rounds"] == rounds
     assert pipeline.recover_pending_root_post_task_synthesis(tmp_path, tmp_path / "repo") == 0
+
+
+@pytest.mark.parametrize("case", [
+    "counted-wait", "measured-zero", "trace-unavailable", "older-counts", "older-lane",
+    "no-contract", "withheld", "evolution", "opted-out", "moved-after-finish", "legacy-refresh",
+])
+def test_split_finish_recovers_its_facts_and_only_its_own_chooser(tmp_path, monkeypatch, case):
+    """The dispatch reached attempt 2 but its running mirror never replaced attempt 1."""
+    from ouroboros import config, headless, post_task_evolution, projects_registry
+    from ouroboros.task_status import execution_owner_record
+
+    root, tid = tmp_path.resolve(), "late-harvest"
+    monkeypatch.setattr(config, "DATA_DIR", root)
+    monkeypatch.setattr(config, "get_post_task_evolution_enabled", lambda: case != "opted-out")
+    monkeypatch.setattr(config, "get_post_task_evolution_cadence", lambda: "every_n:1")
+    monkeypatch.setattr(config, "get_runtime_mode", lambda: "pro")
+    monkeypatch.setattr(pipeline, "in_worker_process", lambda: True)
+    monkeypatch.setattr("ouroboros.llm.LLMClient", object)
+    drafts, choices = [], []
+    monkeypatch.setattr(pipeline, "_run_memory_fallback_draft", lambda env, *_: drafts.append(env.drive_root))
+    monkeypatch.setattr(post_task_evolution, "_decide_promotion",
+                        lambda env, view, sealed, _: choices.append((env.drive_root, view, sealed)))
+    room = projects_registry.create_project(root, "garden")
+    drive = headless.prepare_task_drive(root, tid, "empty")
+    task = {"id": tid, "root_task_id": tid, "type": "evolution" if case == "evolution" else "task",
+            "chat_id": room["chat_id"], "project_id": room["id"], "text": "Private project request",
+            "drive_root": str(drive), "budget_drive_root": str(root), "_attempt": 2, "_phase_generation": "retry",
+            "metadata": {"work_kind": "owner", "private": "Project context"},
+            "task_contract": {"disabled_tools": ["toggle_evolution"] if case == "withheld" else []}}
+    if case == "moved-after-finish":
+        task.update(project_id="", chat_id=1)
+    pipeline.write_task_result(root, tid, "interrupted", task_attempt=1, admitted_dispatch_attempt=2,
+                               child_drive_root=str(drive), project_id=task["project_id"], chat_id=task["chat_id"])
+    obligations.drive_started(root, task)
+    task["_execution_owner"] = execution_owner_record(root, task, "pooled")
+    pipeline.write_task_result(drive, tid, "running", task_attempt=2, execution_owner=task["_execution_owner"])
+    calls = [{"tool": "tell_task"}, {"tool": "read_file", "is_error": True, "status": "timeout",
+                                      "wait_ended_invocation_id": "wait-2"},
+             {"tool": "finish_task", "completion_control": True}]
+    trace = {"tool_calls": [] if case == "measured-zero" else calls,
+             "loop_evidence_unavailable": case == "trace-unavailable"}
+    events = []
+    pipeline.emit_task_results(SimpleNamespace(drive_root=drive, repo_dir=root), None, None, events, task,
+                               "Harvested.", {"rounds": 3}, trace, 0.0, drive / "logs")
+    assert pipeline.load_task_result(root, tid)["task_attempt"] == 1 and not drafts and not choices
+    [live] = [event for event in events if event["type"] == "task_metrics"]
+    copied = headless.copy_child_task_result(root, task)
+    assert (copied["task_attempt"], copied["status"], copied["root_phase_checkpoint"]["post_task_synthesis"]) == (
+        2, "completed", "pending_once")
+    if case == "older-counts":
+        observations = copied["completion_observations"]
+        observations["tool_metrics"]["task_attempt"] = 1
+        pipeline.write_task_result(root, tid, "completed", completion_observations=observations)
+    elif case == "older-lane":
+        copied["loop_outcome"]["split_project"]["task_attempt"] = 1
+        pipeline.write_task_result(root, tid, "completed", loop_outcome=copied["loop_outcome"])
+    elif case == "no-contract":
+        pipeline.write_task_result(root, tid, "completed", task_contract=None)
+    elif case == "moved-after-finish":
+        projects_registry.bind_task_to_project(root, tid, room["id"], origin={"absent": "system"})
+    elif case == "legacy-refresh":
+        pipeline.write_task_result(root, tid, "completed", root_phase_checkpoint={
+            **copied["root_phase_checkpoint"], "post_task_synthesis": "refresh"})
+
+    # Only make the worker synchronous. Keep the real claim, facts writer, cadence and terminal checkpoint.
+    dispatch = pipeline._run_post_task_processing_async
+    monkeypatch.setattr(pipeline, "_run_post_task_processing_async",
+                        lambda *a, **kw: dispatch(*a, **{**kw, "blocking": True}))
+    assert pipeline.recover_pending_root_post_task_synthesis(root) == 1
+    assert pipeline.recover_pending_root_post_task_synthesis(root) == 0
+    phase = pipeline.load_task_result(root, tid)["root_phase_checkpoint"]
+    facts = [row for row in dialogue_test.chat_rows(root) if row.get("summary_kind") == "host_task_facts"]
+    counter = root / "state" / "post_task_evolution_counter.json"
+    if case == "legacy-refresh":
+        assert phase["post_task_stop_reason"] == "legacy_refresh_indeterminate"
+        assert not facts and not drafts and not choices and not counter.exists()
+        return
+    assert phase["post_task_synthesis"] == "completed" and drafts == [root]
+    [row] = facts
+    assert row["task_attempt"] == 2 and row["rounds"] == 3
+    keys = ("tool_calls", "tool_errors", "routing_tool_calls", "completion_tool_calls", "tool_call_counts")
+    if case in ("trace-unavailable", "older-counts"):
+        assert all(row[key] is None for key in keys) and "wait_ended_invocation_ids" not in row
+    else:
+        assert all(row[key] == live[key] for key in keys)
+        if case == "measured-zero":
+            assert (row["tool_calls"], row["tool_errors"], row["tool_call_counts"]) == (0, 0, {})
+        else:
+            assert tuple(row[key] for key in keys[:4]) == (3, 1, 1, 1)
+            assert row["wait_ended_invocation_ids"] == ["wait-2"]
+    if case in ("older-lane", "no-contract", "withheld", "evolution", "opted-out", "moved-after-finish"):
+        assert not choices and not counter.exists()
+    else:
+        assert json.loads(counter.read_text())["n"] == 1
+        [(target, view, sealed)] = choices
+        assert target == root and view["metadata"] == {"work_kind": "owner", "globalized_from_project_task": True}
+        assert not {"project_id", "text", "workspace_root"}.intersection(view)
+        assert "Private project request" not in json.dumps(view) and sealed["final_result_text"] == "Harvested."
 
 
 def test_startup_recovery_never_replays_indeterminate_paid_post_task_phase(tmp_path, monkeypatch):
