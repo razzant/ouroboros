@@ -569,6 +569,13 @@ class _Projection(dict):
     stamp: BindingStamp
 
 
+def projection_matches(txn: Any, rows: _Projection, *, legacy: bool | str) -> bool:
+    """Confirm the import and revision before using a decoded map with this task snapshot."""
+    state = _readable_state(txn, legacy=legacy)
+    _check_table(txn, state)
+    return rows.stamp == BindingStamp.observed(txn, txn.root, state, _identity)
+
+
 def _check_table(txn, state: Dict[str, Any]) -> bool:
     """Only a pre-15 store lacks both witnesses. An absent root has an empty in-memory schema."""
     if _present(txn):

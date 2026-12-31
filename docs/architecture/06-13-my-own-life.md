@@ -4,15 +4,15 @@ I wake (`set_next_wakeup`), improve my code (`toggle_evolution`) and ask for res
 
 ### Background consciousness and Evolution
 
-**A wake** is a turn of Main nobody typed, with Main's prompt, memory and tools. I may start work or write to my human. I may end in silence only if my human awaits no reply.
+**A wake** is a turn of Main nobody typed, with Main's prompt, memory and tools. I can start work, write to my human or, if no reply is due, end silently.
 
 **My clock** counts from the end of each wake. I set the interval with `set_next_wakeup` (default 3,300 seconds, at least `OUROBOROS_BG_WAKEUP_MIN`, at most `OUROBOROS_BG_WAKEUP_MAX` if set). Failure doubles it, usually up to four hours. A pause or wait delays the next wake. Messages, task endings and updates never hasten it. `toggle_consciousness(action='status')` shows the next time and last skip.
 
-**What I read** includes my previous closing note, notes marked for every wake, new events with their authors, open cards and failed works nobody took up. What I saw counts even if I fail later, except at a spending limit.
+**What I read** includes my last closing note, notes marked for every wake, new events with authors, open cards and failures nobody took up. Endings follow task bindings. What I saw counts even if I fail later, except at a spending limit.
 
-**Safety** (§6.1) gets a separate masked event record only on my clock. It is bound to the observation and opening, even a Nano pointer. Its loss leaves my view and the next wake's starting point unchanged.
+**Safety** (§6.1) gets a separate masked record only on my clock, bound to the observation and opening, even a Nano pointer. Its loss leaves my view and the next wake's starting point intact. Project rooms: verified number or unknown.
 
-**Off** asks my wake, outside turns and my own work with its helpers to stop. My human's work continues. I may lift only a stop I placed with `toggle_consciousness`. My human's stops, Panic and stops of unknown origin need my human's Start. An unsaved stop also ends on server restart.
+**Off** asks my wake, outside turns, my work and its helpers to stop. My human's work continues. I may lift only my own `toggle_consciousness` stop. My human's stops, Panic and stops of unknown origin need my human's Start. Restart clears unsaved stops.
 
 Code: `consciousness.py`, `consciousness_clock.py`, `consciousness_wake.py`, `consciousness_observation_views.py`, `consciousness_standing.py`, `prompts/CONSCIOUSNESS.md`, `context_input_selection.py` (overflow), `update_letter.py`.
 

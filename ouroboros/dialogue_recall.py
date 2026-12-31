@@ -821,7 +821,8 @@ def room_label(row: Mapping[str, Any], chat: int, labels: Any) -> str:
     name the room too."""
     from ouroboros.chat_chain import _row_chat_id
 
-    return labels.label({**row, "chat_id": chat} if chat == _row_chat_id(dict(row)) else {"chat_id": chat})
+    entry = {**row, "chat_id": chat} if chat == _row_chat_id(dict(row)) else {"chat_id": chat}
+    return labels.label(entry, showing=True)
 
 
 def row_signature(row: Mapping[str, Any], author: Mapping[str, Any], rooms: List[int], labels: Any) -> str:

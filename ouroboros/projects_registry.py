@@ -457,9 +457,9 @@ class RoomResolver:
             None if self.reserved is None else frozenset(row["chat_id"] for row in self.reserved.values()) - {0})
 
     @classmethod
-    def for_tasks(cls, root, task_ids, *, reserved=None, read_reserved=None):
+    def for_tasks(cls, root, task_ids, *, reserved=None, read_reserved=None, history_chats=None):
         """Before Q, snapshot tasks, hints and ancestors. Walks reject unprepared keys and do no I/O.
-        After SQLite, read reservations as needed or use the caller's whole registry reader.
+        After SQLite, read reservations as needed or borrow verified ones (history also supplies chats).
         Unread ``home_reservations`` is None, never proof of a free chat."""
         store_bindings.require_independent_read()
         wanted = {str(tid or "").strip() for tid in task_ids} - {""}
@@ -477,7 +477,7 @@ class RoomResolver:
             needed = any(binding_address(row)[1] for row in rows.values()) or any(
                 (row.get("chat_id") or 0) > 0 for tid, row in facts.items() if tid.strip() not in rows)
             reserved = {p["id"]: p for p in reserved_rooms(root)} if needed else {}
-        rooms = cls.from_selection(root, lineage=facts, bindings=rows, reserved=reserved)
+        rooms = cls.from_selection(root, lineage=facts, bindings=rows, reserved=reserved, history_chats=history_chats)
         if not needed:
             rooms.reserved = rooms._reply_homes = None
         return rooms
