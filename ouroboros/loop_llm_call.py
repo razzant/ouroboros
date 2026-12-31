@@ -1132,10 +1132,10 @@ def _send_main_candidate(
         return llm.chat(**kwargs)
 
 
-def _take_response_facts(usage: Dict[str, Any], msg: Dict[str, Any], accumulated_usage: Dict[str, Any]) -> str:
+def _take_response_facts(usage: dict, msg: dict, accumulated_usage: dict, *, ordinary_round: bool = False) -> str:
     """Move one response's facts from its usage to the round; returns the Chat adapter's later output limit."""
     model_facts = usage.get("claudexor") or {}
-    if usage.get("provider") == "claudexor" and usage.get("response_finish_reason") == "incomplete":
+    if ordinary_round and usage.get("provider") == "claudexor" and usage.get("response_finish_reason") == "incomplete":
         usage["response_status"] = "incomplete"  # no ordinary route may execute a non-limit fragment
     accumulated_usage["_model_route"] = dict(model_facts.get("route") or {})
     accumulated_usage["_model_limits"] = model_facts.get("model_limits")  # this answer's own, or none
@@ -1464,7 +1464,7 @@ def call_llm_with_retry(
             note_prefix_answer(accumulated_usage, usage, model, use_local)  # a reply that read its input moves its route's base
             physical_context, send_options, max_tokens = _take_main_reprepare(accumulated_usage, physical_context, send_options, max_tokens)
             context_fit_event_fields = _context_fit_event_fields(accumulated_usage, usage) if physical_context is not None else {}
-            later_output_limit = _take_response_facts(usage, msg, accumulated_usage)
+            later_output_limit = _take_response_facts(usage, msg, accumulated_usage, ordinary_round=ordinary_round)
             cost, display_model, provider, cost_estimated = _normalize_usage_cost(
                 usage, model=model, use_local=use_local, provider=getattr(physical, "provider", "") or "unknown")
             accumulated_usage["_observed_route"] = observed_route_stamp(usage)

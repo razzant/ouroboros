@@ -199,6 +199,26 @@ def _cut():
     row.update(outcome="incomplete", problem={"code": "incomplete", "context": {"reason": "max_output_tokens"}})
     return row, "response_received"
 
+def test_forced_closing_does_not_retry_nonlimit_claudexor_text(main_call, monkeypatch):
+    from ouroboros import loop_llm_call
+
+    monkeypatch.setenv(OPTION, 'false')
+    ctx, gateway, *_ = main_call
+    partial, state = _cut()
+    partial['problem']['context'] = {}
+    partial['message']['content'] = 'partial closing text'
+    gateway.results = [partial, _says('unwanted repair')[0]]
+    gateway.dispatch = [state, 'response_received']
+    monkeypatch.setattr(loop_llm_call, '_sleep_within_deadline', lambda *_: True)
+    facts = {}
+    msg, _ = loop_llm_call.call_llm_with_retry(
+        ctx.llm, ctx.messages, MODEL, ctx.tool_schemas, ctx.active_effort, ctx.max_retries,
+        ctx.drive_logs, ctx.task_id, ctx.round_idx, ctx.event_queue, ctx.accumulated_usage,
+        ctx.task_type, response_meta_out=facts, transport_reserve_sec=0.0, initial_messages=ctx.messages)
+    assert len(gateway.uploads) == 1
+    assert msg['content'] == 'partial closing text' and facts['finish_reason'] == 'incomplete'
+
+
 @pytest.mark.parametrize("calls", [False, True])
 def test_partial_trial_never_transfers_authorship_or_executes_calls(main_call, monkeypatch, clock, calls):
     row, state = _cut()
