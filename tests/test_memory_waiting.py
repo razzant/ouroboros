@@ -475,6 +475,8 @@ def test_event_counts_use_the_full_catalogue_offset_and_remain_ordinary(tmp_path
     expected = identity_line(next(g for g in groups if g["key"] == group["key"]))
     assert catalogue[offset:].startswith(expected)
     assert expected in _read_rooms(tmp_path, store, offset, 10_000)
+    # A place an older view named may lie past the end of a list that has grown shorter since: it reads from its start.
+    assert _read_rooms(tmp_path, store, len(catalogue) + 1, 10_000) == _read_rooms(tmp_path, store, 0, 10_000) and catalogue in _read_rooms(tmp_path, store, 0, 10_000)
     for prefix in ("all:", "last:"):
         assert "Events: 3 rooms, 5 arrivals" in draw({"F6g": {prefix + group["key"]}})
     physical = draw({"F6a": {group["key"]}})

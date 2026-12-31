@@ -137,7 +137,7 @@ When the view does not fit, memory steps down in this order (`memory_forms.STAGE
 
 1. My other conversations: events, replies whose focus left a gist, and unread words become a line each.
 2. This room: the lines of tasks become a number, except those that alone hold a gist, and the intermediate replies of a finished focus become its gist, except protected ones.
-3. Untold words elsewhere become openings and then a number. All replies of a finished focus in this room become its gist, if none is protected.
+3. Untold words elsewhere become openings and then a number. All replies of a finished focus in this room become its gist, if none is protected. Then another conversation has one line of a kind for all of its rooms and no longer one for each room: words that no focus of mine considered, what was read and folded, notices of the host, tasks without a gist. Of its gists the last one stands.
 4. My story: the records with a lead become their first sentences.
 5. Emergency forms, which may keep no telling: openings, bare addresses, numbers and ranges, for my story, the rows of this room and my other conversations.
 6. My human's words: those I passed on, their open words elsewhere and their quotes on my records. A long message elsewhere steps down to its first words. After that a message is one of a count: one line says how many stand without words and in how many rooms, and `memory_read(room_id='untold')` lists every room that holds messages I have not told. A quote leaves unless its record stands whole; what an account I selected, or a telling across conversations that I wrote or accepted, quotes itself always stays. Their other open words in this room yield only when the window itself cannot hold them.

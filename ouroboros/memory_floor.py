@@ -45,7 +45,7 @@ _ORDINARY = ("F1",)  # task lines collapsed: the form a view takes before any cu
 _LIST_FORMS = {'F7a': ('F2', 'F7p', 'F7'), 'F5a': ('F5',), 'F8a': ('F8',)}
 # The forms a floor fact names (``view_facts``): a change to what a step's elements are or how they are listed raises
 # it, so a fact of other forms is read anew (``kept_level``). A fact without one names the forms before it, version 1.
-FORMS_VERSION = 7
+FORMS_VERSION = 8
 PREPARATION_LIMIT = "preparation limit (this route states no window)"  # what frames a start while no window is known
 
 

@@ -561,6 +561,8 @@ def _group_counts(group, data, sources, state, aggregate_unread):
     def add(kind, name, lines, n):
         if n:
             facts.append((kind, name, lines, n))
+    def of_rooms(counts):  # the last form and a counted conversation have one line of a kind for all of their rooms
+        return int(any(counts)) if form >= 3 else sum(map(bool, counts))
     event_rooms, arrivals = totals(group["rooms"])
     if not count:
         add("host", "event counts" if event_count else "events", int(bool(event_rooms)) if event_count else event_rooms, arrivals)
@@ -573,9 +575,9 @@ def _group_counts(group, data, sources, state, aggregate_unread):
             missing = data["untold"] + len(gists) - len(shown) + sum(len(r["notes"]) for r in group["rooms"])
             add("emergency", "untold by count under gists" if form == 2 else "untold and older gists by count", 1, missing)
             host_rooms = [sum(int(w.get("occurrences", 1)) for w in data["rooms"][r["room_id"]]["host"]) for r in group["rooms"]]
-            add("host", "host notices", sum(map(bool, host_rooms)), sum(host_rooms))
+            add("host", "host notices", of_rooms(host_rooms), sum(host_rooms))
         no_gist = [sum(not t.get("gist") for t in r["tasks"]) for r in group["rooms"]]
-        add("host", "tasks without gist", sum(map(bool, no_gist)), sum(no_gist))  # one line per room holding them
+        add("host", "tasks without gist", of_rooms(no_gist), sum(no_gist))
     elif not count and data["gists"]:
         n = len(_visible_gists(group, data, words))
         add("retold", "work gists", n, n)
@@ -584,6 +586,7 @@ def _group_counts(group, data, sources, state, aggregate_unread):
         under = [w for w in data["words"] if w["id"] in words and data["kinds"][w["id"]] == "told"
                  and (w.get("work_id") or w.get("task_id")) in lined]
         add("retold", "task gists", len({w.get("work_id") or w.get("task_id") for w in under}), len(under))
+    unconsidered, overheard, folded = [], 0, []
     for remote in group["rooms"]:
         unread, owner, rest = sources[remote["room_id"]]
         if count:
@@ -597,10 +600,11 @@ def _group_counts(group, data, sources, state, aggregate_unread):
             unread = [w for w in unread if w["id"] in words]
         if aggregate_unread:
             global_unread += len(unread)
-        elif not (form and remote.get("overheard")):
-            add("host", "unread", int(bool(unread)), len(unread))
-        for fold in folds(remote) if not count else ():
-            add("retold", "read and folded", 1, fold["count"])
+        elif form and remote.get("overheard"):
+            overheard += len(unread)
+        else:
+            unconsidered.append(len(unread))
+        folded.append([int(fold["count"]) for fold in folds(remote)] if not count else [])
         for word in owner:
             if word["id"] in owners and "count:" + word["id"] not in owners:
                 add("emergency", "other owner openings", 1, 1)
@@ -609,7 +613,8 @@ def _group_counts(group, data, sources, state, aggregate_unread):
                 raw, bare = word["id"] in words, "bare:" + word["id"] in words
                 if (raw or bare) and data["kinds"][word["id"]] == "untold":
                     add("emergency", "other addresses" if bare else "other openings", 1, 1)
-    if form and not aggregate_unread:
-        add("host", "unread in rooms without my human's word or my reply",
-            int(bool(data["overheard"][1])), len(data["overheard"][1]))
+    add("host", "unread", of_rooms(unconsidered), sum(unconsidered))
+    add("host", "unread in rooms without my human's word or my reply", int(bool(overheard)), overheard)
+    many = list(map(len, folded))  # drawn: the newest fold, and one line for those before it (``_fold_lines``, ``_folds_of``)
+    add("retold", "read and folded", min(2, sum(many)) if form == 3 else sum(min(2, n) for n in many), sum(map(sum, folded)))
     return tuple(facts), lost, global_unread

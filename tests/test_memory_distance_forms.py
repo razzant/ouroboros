@@ -845,7 +845,7 @@ def test_two_finished_threads_keep_their_gists_and_unread_fold_owner_lines():
     snap = syn.snapshot(conversations=[group])
     for form in (1, 2, 3):
         text = conv.render_group(group, set(), set(), form)
-        assert text.count('No recorded consideration:') == 2
+        assert text.count('No recorded consideration:') == (1 if form == 3 else 2)  # the last form: one line of a kind
         assert '3 words read and folded' in text and owner['line'] in text
         assert 'Unique result 1.' in text and ('Unique result 0.' in text) is (form != 3)
         assert 'More detail.' not in text
@@ -854,8 +854,161 @@ def test_two_finished_threads_keep_their_gists_and_unread_fold_owner_lines():
     text = mv.render_room(snap, level)
     assert 'read-and-folded rows by count' in text and 'previous reading' not in text
     assert 'last gist' not in counts['emergency'] and 'read and folded' not in counts['retold']
-    assert counts['host']['unread'] == {'lines': 2, 'sources': 2}
+    assert counts['host']['unread'] == {'lines': 1, 'sources': 2}
     assert counts['emergency']['conversation count']['lines'] == 1
+
+
+def many_rooms(count, *, told=False):
+    """An outside conversation of ``count`` rooms, each with all that has a line of its own there: two words nobody
+    considered, three folds, a task without a gist and, unless all of it is ``told``, a notice of the host, a note and a
+    reply of mine that no telling holds. In the last room neither my human nor I spoke."""
+    rooms = []
+    for n in range(count):
+        room = syn.conversation(100 + n, words=4, notes=1)['rooms'][0]
+        room['words'][2].update(kind='host', rank=1)
+        room['words'][3].update(kind='ouroboros')
+        room['tasks'] = [syn.task_line(n, room['room_id'])]
+        room['folds'] = [dict(task=f'read-{n}-{i}', sentence=f'Reading {i} of room {n} settled. More of it.', count=3 + i,
+                              ts=syn._ts(90 + i, (n * 7) % count), first_ts=syn._ts(80, n), last_ts=syn._ts(80, n),
+                              **{'from': f"row:{room['room_id']}@a{i}", 'to': f"row:{room['room_id']}@b{i}"}) for i in range(3)]
+        rooms.append(room)
+        if told or n == count - 1:
+            del room['words'][3]
+        if told:
+            del room['words'][2]
+            room['notes'] = []
+    rooms[-1]['overheard'] = True
+    return dict(syn.conversation(99), key='place:many', label='Many rooms', place=True, rooms=rooms, catalogue_start=40)
+
+
+EVERY_ROOM = "memory_read(room_id='*', start=40)"
+KINDS = {'conversation_host': ('host notices',), 'conversation_fold': ('read and folded',), 'conversation_tasks': ('tasks without gist',),
+         'conversation_unread': ('unread', "unread in rooms without my human's word or my reply")}
+
+
+def drawn_kinds(group, *gone):
+    """The block, how many lines of each of ``KINDS`` it draws and from which sources, as it says of its own lines, and how
+    many lines the receipt counts."""
+    from ouroboros.memory_form_facts import memory_composition
+
+    snap, level = syn.snapshot(conversations=[group]), mv.FloorLevel(tuple(gone))
+    counts, lines, sources = forms.form_counts(snap, level), dict.fromkeys(KINDS, 0), {kind: [] for kind in KINDS}
+    for part in memory_composition(snap, level)['blocks']['room']['parts']:
+        if part['kind'] in KINDS:
+            lines[part['kind']] += part['line_joins'] + 1
+            sources[part['kind']] += part['sources']
+    receipt = {kind: sum(counts[place].get(name, {}).get('lines', 0) for place in ('host', 'retold') for name in names)
+               for kind, names in KINDS.items()}
+    return mv.render_room(snap, level), lines, sources, receipt
+
+
+@pytest.mark.parametrize('told', [False, True], ids=['with untold words', 'all of it told'])
+@pytest.mark.parametrize('count', [2, 200])
+def test_a_conversation_of_hundreds_of_rooms_has_one_line_of_each_kind_in_its_last_form(count, told):
+    """Each room kept its own lines of unread words, folds, notices and tasks there: one place of hundreds of rooms weighed more
+    than all other conversations together. Each kind is one line now, whose numbers are of all the rooms and whose reader
+    names every one of them. The forms before it keep a line for each room, and where all is told there is a last form too."""
+    from ouroboros.memory_view_conversation_forms import floor_steps, render_group
+
+    group = many_rooms(count, told=told)
+    key, first, last = group['key'], group['rooms'][0]['room_id'], group['rooms'][-1]['room_id']
+    listed = {ident: short for ident, _whole, short in floor_steps([group])['F6g']}
+    assert list(listed) == ([key, 'last:' + key] if told else ['all:' + key, 'last:' + key])
+    assert listed['last:' + key] == render_group(group, set(), set(), 3)
+    lines = listed['last:' + key].splitlines()
+    newest = max(range(count), key=lambda n: (n * 7) % count)
+    fold = next(n for n, line in enumerate(lines) if f'«Reading 2 of room {newest} settled. More of it.»: 5 words read and folded' in line)
+    assert lines[fold + 1] == f'{3 * count - 1} more folds of {12 * count - 5} words read and folded; {EVERY_ROOM}'
+    unread, overheard, tasks = lines[fold - 1], lines[fold + 2], lines[fold + 3]
+    assert tasks == f'{count} tasks without a gist; {EVERY_ROOM}' and lines[0].endswith(EVERY_ROOM)
+    assert lines[1:fold - 1] == ([] if told else [
+        f'Emergency: {count - 1} untold rows; {count} notes by count.', f'{count} host notices; {EVERY_ROOM}'])
+    assert unread.startswith(f'No recorded consideration: {2 * count - 2} words')
+    if count == 2:  # one room alone holds them: its own run of rows
+        assert f'row:{first}@' in unread and 'memory_read(' not in unread
+    else:
+        assert f'in {count - 1} rooms; ' in unread and unread.endswith(EVERY_ROOM)
+    assert ', in 1 room with no recorded word' in overheard and overheard.endswith(f"memory_read(room_id='{last}', rows=true)")
+
+    def held(kind, name):  # every room's own
+        return sorted((room['room_id'], item[name]) for room in group['rooms'] for item in room[kind])
+    human = {word['id'] for room in group['rooms'] for word in room['words'] if word['kind'] == 'human'}
+    every = {'conversation_host': [pair for pair in held('words', 'id') if 'host' in {
+                 word['kind'] for room in group['rooms'] for word in room['words'] if word['id'] == pair[1]}],
+             'conversation_fold': held('folds', 'task'), 'conversation_tasks': held('tasks', 'task'),
+             'conversation_unread': [pair for pair in held('words', 'id') if pair[1] in human]}
+    # The receipt counts the lines the block draws, and the block names every row and room behind them, in each form.
+    for gone, rooms in ((None, count), (('F6g', (key if told else 'all:' + key,)), count), (('F6g', ('last:' + key,)), 1), (('F6a', (key,)), 1)):
+        _shown, drawn, sources, receipt = drawn_kinds(group, *([gone] if gone else []))
+        whole, counted = gone is None, gone is not None and gone[0] == 'F6a'
+        assert receipt == drawn == {
+            'conversation_host': 0 if whole or counted or told else rooms, 'conversation_fold': 0 if counted else 2 * rooms,
+            'conversation_tasks': 0 if whole or counted else rooms, 'conversation_unread': 0 if whole else 2 if rooms == 1 else count}, gone
+        for kind, lines_drawn in drawn.items():
+            named = [(source['room_id'], source.get('id') or source.get('task')) for source in sources[kind]]
+            assert sorted(named) == (every[kind] if lines_drawn else []), (gone, kind)
+        if gone == ('F6g', ('last:' + key,)):
+            assert sources['conversation_fold'][-1]['task'] == f'read-{newest}-2'  # the one that is drawn stands last
+    shown, drawn, _sources, receipt = drawn_kinds(group, ('F6a', (key, 'unread')))
+    assert drawn['conversation_unread'] == 1 and not receipt['conversation_unread'] and f'{2 * count} words without recorded consideration' in shown
+
+
+def test_the_lines_drawn_once_follow_nothing_that_yields_beside_them():
+    """The lines of a conversation's shorter forms are drawn once for all the measures of a fit. My human's words there stand
+    whole, by their first words or as one of the count beside the same lines, and a counted conversation has its own."""
+    group = many_rooms(5)
+    theirs = [syn.conversation(100 + n, words=1, owner=True, word_chars=900)['rooms'][0]['words'][0] for n in (0, 2)]
+    for n, word in zip((0, 2), theirs):
+        word.update(id=f"{word['id']}-mine", pos=word['pos'] + 50)
+        group['rooms'][n]['words'].append(word)
+    key, ids = group['key'], [word['id'] for word in theirs]
+    levels = [mv.FloorLevel(tuple(pair for pair in (('F6g', form), ('F7', mine), ('F6a', counted)) if pair[1]))
+              for mine in ((), (ids[0],), tuple(ids), (f'count:{ids[0]}', ids[1]), tuple(f'count:{ident}' for ident in ids))
+              for form, counted in ((('all:' + key,), ()), (('last:' + key,), ()), ((), (key,)), ((), (key, 'unread')), ((), ()))]
+    warm = syn.snapshot(conversations=[group])
+    for level in [*levels, *reversed(levels)]:
+        assert mv.render_room(warm, level) == mv.render_room(syn.snapshot(conversations=[deepcopy(group)]), level), level.addressed
+    counted = mv.render_room(warm, mv.FloorLevel((('F6a', (key,)),)))
+    named = [line.startswith('Many rooms: ') for line in counted.splitlines() if 'No recorded consideration:' in line]
+    assert named == [False, True]  # the run of each says its chat or its reader; the others' line has only the name to go by
+
+
+@pytest.mark.parametrize('told', [False, True], ids=['with untold words', 'all of it told'])
+def test_a_conversation_of_many_rooms_takes_no_line_from_the_others_and_more_room_shows_more_of_them(told):
+    """The line of a conversation of many rooms weighed as many lines as it has rooms. Where the window left just enough
+    room for it, it came back first and took the whole part of my other conversations: of 25 rooms, it left 3 of the others
+    by a line where a window a little tighter had shown 28."""
+    others = [syn.conversation(n, words=2, notes=1, word_chars=900) for n in range(60)]
+    talk = [syn.spoken(n, 'ouroboros' if n % 2 else 'human', 700) for n in range(120)]
+    shown = {}
+    for count in (2, 25):
+        snap = syn.snapshot(room_facts=syn.room(lane1=talk), story=syn.placed_pages(20, 1_500),
+                            conversations=[*others, many_rooms(count, told=told)])
+        for bound in range(14_000, 27_000, 3_000):
+            counted = dict(mf.fit_memory_view(snap, {'margin': bound, 'physical': 10**9, 'budget': None}).addressed).get('F6a', ())
+            shown.setdefault(count, []).append(sum(group['key'] not in counted for group in others))
+    assert shown[25] == sorted(shown[25]) and shown[25][-1] > 40, shown
+    assert all(abs(few - many) <= 2 for few, many in zip(shown[2], shown[25])), shown
+
+
+def test_the_lines_of_many_rooms_read_right_in_a_view_saved_before_they_named_their_parts():
+    """Such a view kept no place in the room catalogue, no author of a row and one fold a room; a row may have no time."""
+    from ouroboros.memory_view_conversation_forms import render_group
+
+    group = many_rooms(3)
+    del group['catalogue_start']
+    for room in group['rooms']:
+        room['folded'] = room.pop('folds')[-1]
+    row = group['rooms'][0]['words'][0]
+    row.update(ts=None, head=f"[time not recorded; Sasha; {row['address']}]")
+    text = render_group(group, set(), set(), 3)
+    assert '4 words from 1 person, ' in text and 'None' not in text and text.count("memory_read(room_id='*')") == 5
+    assert '2 more folds of 10 words read and folded' in text
+    for room in group['rooms']:
+        for word in room['words']:
+            word.update(ts=None, head=f"[time not recorded; Sasha; {word['address']}]")
+    counted = mv.render_room(syn.snapshot(conversations=[group]), mv.FloorLevel((('F6a', (group['key'], 'unread')),)))
+    assert ', 3 rooms, time not recorded; latest by Sasha at a time not recorded: ' in counted and 'None' not in counted
 
 
 def test_capture_protects_last_outgoing_and_reply_target_of_unanswered_owner(tmp_path):

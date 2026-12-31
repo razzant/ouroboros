@@ -912,6 +912,8 @@ def _read_rooms(root: Path, store: ChronicleStore, start: int, limit: int, *, ro
         body = "\n".join(line for group in groups for line in catalogue_lines(group))
     if gap := lost.get("room_gap"):
         head += f"; incomplete: {chat_chain.ROOM_RULE_GAPS[gap]}"
+    if int(start or 0) >= len(body):  # a place an older view named, past the end of a list that has grown shorter since
+        start = 0
     return _window(head, body, start, limit, lambda n: f"memory_read(room_id='{room_id}', start={n})")
 
 
