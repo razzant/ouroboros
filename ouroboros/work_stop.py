@@ -567,9 +567,10 @@ def restored_row_class(drive_root: Any, row: dict, fences: dict) -> str:
     ``project_admission.HOLD_LABELS``, its host is retrying the write of its outcome, or it is an Evolution cycle that a
     Python package preserves but cannot resume; it needs the source checkout), ``expired``
     (stopped past its hard deadline: Resume refuses, Close or the deadline reaper ends it) or ``unknown`` (a fact it
-    needs is unreadable)."""
+    needs is unreadable, or the update that stopped its sleep has yet to be confirmed)."""
     from ouroboros.project_admission import HOLD_LABELS, project_hold_fact
     from supervisor.evolution_lifecycle import waits_for_checkout
+    from supervisor.restart_returns import awaited_update
 
     control = queue_control(drive_root, row, fences)
     if control["phase"] == "unknown":
@@ -578,7 +579,9 @@ def restored_row_class(drive_root: Any, row: dict, fences: dict) -> str:
         # Only the result write is retried, or no worker here takes it.
         if isinstance(row.get("_terminalization_retry"), dict) or waits_for_checkout(row):
             return "not_starting"
-        return "not_starting" if project_hold_fact(row).get("reason") in HOLD_LABELS else "continues"
+        if project_hold_fact(row).get("reason") in HOLD_LABELS:
+            return "not_starting"
+        return "unknown" if awaited_update(row) else "continues"
     cause = (control["view"].get("stop") or {}).get("cause")
     if (deadline := task_deadline(row)) is not None and deadline <= datetime.now(timezone.utc):
         return "expired"

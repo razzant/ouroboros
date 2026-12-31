@@ -36,7 +36,7 @@ Code: `supervisor/queue_publication.py`, `supervisor/queue_snapshot.py`, `queue_
 
 **Resume answers one Pause.** A later Pause wins. Stop, restart, update, limits, unreadable state or unsettled runs can block Resume. A failed save restores the pause. Refused before using Resume, a root keeps its pause and unsent answer. Only a helper can end on that refusal. Its saved notice enters the outbox on acceptance under the matching grant and handoff, even after a crash.
 
-**Restart** closes browsers and services. Answer and review waits usually keep their id. Warm sleep resumes after updates or my Restart. My human's Restart holds it for Resume. A server crash holds all three (§9). A worker crash after waiting in place bars retry to avoid repeating actions. Without a saved Pause the task fails and my human may Continue. Sleep and Pause stop the clock. Answer and review waits count.
+**Restart** closes browsers and services. Answer and review waits usually keep their id. Warm sleep resumes after updates or my Restart. With open sessions, Update needs proof of the new code (§2) and session ownership (§6.9), or sleep needs Resume. Only ownership is required if the update aborts in place or awaits a merge decision, and for a letter to a linked Ouroboros. My human's Restart holds it for Resume. A server crash holds all three (§9). A worker crash after waiting in place bars retry to avoid repeating actions. Without a saved Pause the task fails and my human may Continue. Sleep and Pause stop the clock. Answer and review waits count.
 
 Code: `owner_wait.py`, `owner_wait_store.py`, `supervisor/worker_owner_wait.py`, `supervisor/park_confirmation.py`, `pause_notices.py`.
 

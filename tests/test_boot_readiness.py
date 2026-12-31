@@ -1995,6 +1995,7 @@ def test_a_lifespan_entered_again_waits_for_its_own_supervisor_before_its_update
 
     def supervisor(_settings):
         started.set()
+        srv._bootstrap_ok = True
         return _ready_supervisor(srv)
 
     monkeypatch.setattr(extension_loader, "reload_all", slow_reload)

@@ -60,6 +60,8 @@ def observe_exact_resume(q, task, task_id, result_root, *, gaps, fence=None):
     from supervisor.owner_pause_resume import observe_resume_task_runs
     from supervisor.events_budget import _root_resume_grants, _root_resume_state
 
+    if task.get("_prior_terminal_unchecked"):  # its worker may have ended on its own drive, which has yet to answer
+        return None, {"ok": False, "error": "saved_work_unverified"}
     tree = str(task.get("root_task_id") or task_id)
     try:
         fence = read_fence(result_root, tree) if fence is None else fence
@@ -77,8 +79,7 @@ def observe_exact_resume(q, task, task_id, result_root, *, gaps, fence=None):
     owner_paused = closed or reason == "owner"  # the owner's fence can overlay a budget/sleep checkpoint
     external = observe_resume_task_runs(result_root, task_id, task=task, tree=tree, fence=fence,
         reason="budget_resume_uncovered_cost", request_stop=not (owner_paused or reason in RETAINED_REASONS))
-    fence_id = str(fence.get("fence_id") or "")
-    external["resume_fence_id"] = fence_id
+    external["resume_fence_id"] = fence_id = str(fence.get("fence_id") or "")
     if source is not None:
         external["app_stop_basis"] = (source["basis"], lent)  # a held root's own Resume lends under the same basis
     if app_stop:

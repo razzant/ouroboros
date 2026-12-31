@@ -80,6 +80,9 @@ def _tick_parked_work(queue: Any) -> None:
     from supervisor.worker_owner_wait import retry_pending_owner_waits
 
     retry_pending_owner_waits(_pool())
+    from supervisor.restart_returns import settle_update_waits
+
+    settle_update_waits(queue)  # waits an update stopped: asks about their sessions and, where one can come, its word
     queue.release_read_receipts()  # a written receipt read back unknown: read again off Q, decided once under Q
     try:
         from supervisor.sleep_wake import wake_ready_sleepers

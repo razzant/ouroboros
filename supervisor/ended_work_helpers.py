@@ -745,18 +745,6 @@ def cancelled_after_look(q: Any, task: Dict[str, Any], task_id: str, *, result: 
                                  artifact_capture=captured)
 
 
-def pending_working_return(task: dict) -> bool:
-    """A queued successor can locate its own prior attempt even while it owes an ending. Compare drives off Q."""
-    source = task.get("_working_recovery")
-    if not isinstance(source, dict) or not task.get("drive_root"):
-        return False
-    from ouroboros.owner_wait import governing_continuation
-    from supervisor.restart_retention import exact_pause_row
-
-    return (governing_continuation(task) == "working" and not exact_pause_row(task)
-            and source.get("continued_from_task_id", source.get("source_task_id")) == task["id"])
-
-
 def recover_split_ending(root: pathlib.Path, task: dict, *, observed=None) -> Optional[dict]:
     """Boot and Stop after confirmed exit. Only the old handoff identifies the producer.
     Return None for verified absence and raise while the source or publication is uncertain."""

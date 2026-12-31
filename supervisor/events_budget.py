@@ -1141,6 +1141,8 @@ def observe_held_budget_selection(q: Any, task_id: str, picked: Optional[tuple] 
 
             if candidate.get("_owner_hold"):
                 safe, error, basis = False, "owner_held", ""
+            elif candidate.get("_prior_terminal_unchecked"):  # a start would replace what its last worker ended with
+                safe, error, basis = False, "dispatch_outcome_unknown", "saved_work_unverified"
             else:
                 root = pathlib.Path(candidate.get("budget_drive_root") or q.DRIVE_ROOT)
                 safe = restore_owner_wait_allowed(root, candidate, strict=True)

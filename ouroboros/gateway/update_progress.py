@@ -15,6 +15,10 @@ known ``failed`` recovery names no checkout, so it needs no served commit and a
 later restored generation may still conclude it. Missing, unbound or unreadable
 evidence is a named ``unknown``, never success. A request refused before
 admission stays its own HTTP answer.
+
+One reader takes a refusal from the record, never a permission: while an attempt
+is open under another transaction, a finished update gives the sleeps it returned
+no word (``supervisor.restart_returns.confirm_update_returns``).
 """
 
 from __future__ import annotations
@@ -431,9 +435,15 @@ def _finish(response, error: Exception | None) -> None:
         log.debug("Could not finish update progress", exc_info=True)
 
 
+def serves(seen: dict) -> bool:
+    """Whether this very server started from the source the finalizer named, whatever its checkout holds by now."""
+    from ouroboros.server_process import server_source_baseline
+
+    return bool(seen.get("commit")) and server_source_baseline() == seen["commit"]
+
+
 def _conclude(seen: dict, result: dict, bootstrap_ok: bool, *, halted) -> None:
     global _current
-    from ouroboros.server_process import server_source_baseline
 
     outcome, reason, note, failure = str(seen["outcome"]), "", str(result.get("stash_note") or ""), {}
     if outcome == "failed":
@@ -443,7 +453,7 @@ def _conclude(seen: dict, result: dict, bootstrap_ok: bool, *, halted) -> None:
         note = "" if note == error else note
     elif outcome == "applied" and not bootstrap_ok:
         outcome, reason = "unknown", "startup_unconfirmed"
-    elif not (seen.get("commit") and server_source_baseline() == seen["commit"]):
+    elif not serves(seen):
         outcome, reason = "unknown", "running_source_mismatch"
     change = {"active": False, "outcome": outcome, "outcome_at": utc_now_iso(), "concluded_by": "boot",
               "restart_required": False, **({"reason": reason} if reason else {}), **failure,

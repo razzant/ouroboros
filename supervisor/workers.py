@@ -449,8 +449,12 @@ def repo_writer_admission_fact(*, quiz: bool = False) -> tuple[str, str, dict]:
 def repo_writer_task_allowed(task: Dict[str, Any]) -> bool:
     """Only the tx-authorized resolver may dispatch while the gate is closed, and beside it, as a new conversation
     does, one its lane continues or a closed door saved (``worker_chat_lane.owner_conversation_gate_open``)."""
+    from supervisor.restart_returns import awaited_update
+
     metadata = task.get("metadata")
     if not isinstance(metadata, dict) or "managed_update" not in metadata:
+        if awaited_update(task):
+            return False  # a wait an update stopped, before the tick that asks whether it may go on (``settle_update_waits``)
         if not repo_writer_admission_closed():
             return True
         from supervisor.conversation_lane import resumes_on_lane
@@ -1520,7 +1524,8 @@ def kill_workers(
     retain_saved_work: bool = False,  # an application stop: saved work survives it (#1563)
     lanes: Optional[frozenset] = None,  # the slot lanes this stop owns; None = every slot (Panic, update)
     launches_named: bool = False,  # the update named them itself and refused what it could not (``remember_launch_groups``)
-) -> bool:
+    update_return_id: str = "",  # its receipt: None, with nothing touched, while a helper's wait is being saved
+) -> Optional[bool]:
     """Stop the pool's workers and settle the rows they carried.
 
     ``lanes`` scopes a PROJECT fence (readiness exhaustion) to the project slots:
@@ -1531,9 +1536,11 @@ def kill_workers(
     The boot's old-workers sweep (``startup=True``, #3149) leaves a live Host Presence author its slot and row.
     """
     global _WORKER_POOL_DISABLED_REASON
-    from supervisor import conversation_lane, events_budget, queue, restart_retention as retention
+    from supervisor import conversation_lane, events_budget, queue, restart_retention as retention, worker_owner_wait
     lane_spared = lanes is not None and LANE_CONVERSATION not in lanes  # a project fence: the lane's rows stay
     with _queue_lock:
+        if update_return_id and worker_owner_wait.park_owed():
+            return None  # the slots marked under this hold start no later one
         if disable_reason:
             previous_disable_reason, _WORKER_POOL_DISABLED_REASON = _WORKER_POOL_DISABLED_REASON, str(disable_reason)
             # Publish the admission fence before slow process-tree teardown so
@@ -1555,6 +1562,7 @@ def kill_workers(
     if not launches_named:
         remember_launch_groups(doomed, startup=startup)
     _tear_down_slots(doomed)
+    preserve_running = worker_owner_wait.hand_off_late_waits(DRIVE_ROOT, preserve_running_task_ids, update_return_id)
     with events_budget._parking_lock() as revoked:
         # The spared rows are chosen under THIS hold, the one the terminalization below runs under:
         # a lane turn admitted during the teardown is spared with the rest.
@@ -1571,7 +1579,6 @@ def kill_workers(
         cleanup_ok = True
         try:
             done_status = terminal_status or "failed"
-            preserve_running = set(preserve_running_task_ids or ())
             sleep_hold_reason = retention.saved_sleep_hold_reason(
                 DRIVE_ROOT, owner_restart=hold_never_started or stop_source == "owner_restart")
             retention.park_saved_running_rows(RUNNING, PENDING, preserve_running, DRIVE_ROOT,
@@ -1586,23 +1593,6 @@ def kill_workers(
                 for task_id, meta in RUNNING.items()
                 if isinstance(meta, dict) and task_id not in kept_running
             }
-
-            def _retain_killed_pending(
-                task: Dict[str, Any], *, reason: str, status: str, trigger: str,
-            ) -> Dict[str, Any]:
-                """Keep failed pending settlement in non-dispatchable custody."""
-                task_id = str(task.get("id") or "").strip()
-                retry = _retain_terminalization_retry_task(
-                    task,
-                    task_id,
-                    reason=reason,
-                    status=status,
-                    trigger=trigger,
-                    reconcile_delegate_custody=reconcile_delegate_custody,
-                    stop_source=stop_source,
-                )
-                terminalization_retry_ids.append(task_id or "<missing-task-id>")
-                return retry
 
             def _settle_existing_retry(task: Dict[str, Any]) -> Optional[bool]:
                 """Process a marker without allowing the current kill reason to replace it."""
@@ -1743,7 +1733,10 @@ def kill_workers(
                 else:
                     # Failed durable settlement keeps non-dispatchable retry
                     # custody, never a lost row or permission to run it again.
-                    PENDING.append(_retain_killed_pending(task, reason=reason, status=status, trigger=trigger))
+                    PENDING.append(_retain_terminalization_retry_task(
+                        task, tid, reason=reason, status=status, trigger=trigger,
+                        reconcile_delegate_custody=reconcile_delegate_custody, stop_source=stop_source))
+                    terminalization_retry_ids.append(tid or "<missing-task-id>")
             if (orphaned_ids or drained_ids or terminalization_retry_ids or retained_paused_ids
                     or retained_running_ids or preserved_successors or retention.held_ids(PENDING)):
                 append_jsonl(

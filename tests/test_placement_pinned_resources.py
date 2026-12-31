@@ -14,8 +14,8 @@ from tests.body_candidate_support import make_ctx
 from ouroboros.projects_registry import create_project, project_binding_for_task
 from ouroboros.project_lease import spell_folders
 from ouroboros.project_placement import (
-    append_placement_notice, move_task_to_project, placement_basis, prepare_moved_workspace, readmit_placement,
-    refresh_pending_placement,
+    append_placement_notice, move_task_to_project, placement_basis, prepare_moved_workspace, queued_lane_folders,
+    readmit_placement, refresh_pending_placement,
 )
 from supervisor.events_project_routing import _handle_promote_chat_to_task
 from supervisor import workers
@@ -186,6 +186,34 @@ def test_a_granted_warm_return_moved_into_a_room_still_writes_in_its_body(body, 
     assert ctx.project_id == "room" and body_candidate.is_bound(ctx) and Path(ctx.system_repo_dir) == candidate
     _assert_defaults(agent, ctx, task, candidate, "system_repo", monkeypatch)
     assert not list(destination.iterdir())
+
+
+@pytest.mark.parametrize("sessions", [["own-session"], []], ids=["its session", "a letter alone"])
+def test_a_wait_an_update_returned_keeps_the_folder_its_sessions_write(host, tmp_path, sessions):
+    """A sleep an update stopped returns by itself once its open sessions are proved against the work as it stopped.
+    Moved before it starts, it joins the room, and its folder, contract and lane stay the ones they write by. Where
+    nothing it left open can write here, the room's folder replaces them, as for any moved work."""
+    from ouroboros.contracts.task_contract import attach_task_contract
+
+    destination = _room(host.root, tmp_path)
+    (started_in := tmp_path / "started-in").mkdir()
+    task = attach_task_contract({
+        "id": "one", "type": "task", "text": "Go on after the update", "chat_id": 1, "root_task_id": "one",
+        "workspace_root": str(started_in), "workspace_mode": "external",
+        "metadata": {"resource_intent": {"kind": "room_default", "project_id": "old"}},
+        "_owner_wait_resume": {"state": "waiting", "reason": "sleep",
+                               "observed_runs": {"observed_at": 1.0, "sessions": sessions, "runs": []}}})
+    contract = copy.deepcopy(task["task_contract"])
+    move_task_to_project(host.root, "one", "room", origin=ORIGIN, basis=placement_basis(host.root, "one", "room"),
+                         running={}, pending=[task])
+    expected = str(started_in if sessions else destination)
+    assert refresh_pending_placement(host.root, task, lane=True) and task["project_id"] == "room"
+    assert queued_lane_folders(host.root, task)[0] == (expected,)
+    spell_folders([task])
+    task["_placement_workspace_check"] = prepare_moved_workspace(host.root, task, repo_dir=workers.REPO_DIR)
+    assert readmit_placement(host.root, task, running={}, pending=[task])
+    assert task["workspace_root"] == task["task_contract"]["workspace"]["root"] == expected
+    assert (task["task_contract"] == contract) is bool(sessions)
 
 
 def test_ordinary_room_author_keeps_the_room_default_beside_its_candidate(body, tmp_path, monkeypatch):

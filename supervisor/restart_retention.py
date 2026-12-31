@@ -38,7 +38,7 @@ from functools import partial
 from typing import Any, Dict, Iterable, List, Optional
 
 from ouroboros.utils import utc_now_iso
-from supervisor.restart_returns import record_named_returns
+from supervisor.restart_returns import record_named_returns, waits_of_door
 
 log = logging.getLogger(__name__)
 
@@ -1191,7 +1191,7 @@ def prepare_restart_returns(drive_root: Any, running: Dict[str, Any], pending: L
         reader = door.get(QUIZ_READER)
     quiz_ids = {tid for tid, task, _ in active if requires_quiz_reader(task)}
     blocked = quiz_ids if reader is False else set()
-    owner_wait_ids = set(owner_wait_ids) - blocked
+    owner_wait_ids = set(owner_wait_ids) - blocked | (waits_of_door(pending, transaction_id) if reader else set())
     for task_id, task, attempt in active:
         root = pathlib.Path(task.get("budget_drive_root") or drive_root)
         if not task_id or task_id in blocked or task_id in owner_wait_ids or call_turn(task):

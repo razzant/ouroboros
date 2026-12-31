@@ -156,6 +156,48 @@ def test_worker_gone_between_the_durable_grant_and_the_put_rolls_the_wait_back(p
     assert pool.meta.get("owner_wait_resume_requested")  # the request stands for custody to settle
 
 
+@pytest.mark.parametrize("failure", ["a busy store", "a broken disk"])
+def test_an_update_ends_nobody_before_a_refused_resume_has_its_park_back(pool, generation, monkeypatch, failure):
+    """The put is refused after the durable grant, and ``waiting`` cannot go back at once. A stop now would find no
+    saved wait and take an older step, so the update waits until the store has the park again. A write that fails for
+    good ends that wait too."""
+    request_resume(pool)
+    original = worker_owner_wait.set_owner_wait
+    refused, free = threading.Event(), threading.Event()
+
+    def write(root, task_id, wait, **kwargs):
+        if wait.get("state") == "resumed":
+            result = original(root, task_id, wait, **kwargs)
+            with queue._queue_lock:
+                pool.original.reaping = True  # the stack's worker died meanwhile
+            return result
+        refused.set()
+        if failure == "a broken disk":
+            assert free.wait(_WAIT_SEC)
+            raise OSError("no such device")
+        if not free.is_set():
+            raise store.StoreBusy("another writer", reason="contention")
+        return original(root, task_id, wait, **kwargs)
+
+    monkeypatch.setattr(worker_owner_wait, "set_owner_wait", write)
+    maintain_capacity()
+    assert refused.wait(_WAIT_SEC)
+    assert load_task_result(pool.root, "owner")["owner_wait"]["state"] == "resumed"
+    asked = []
+
+    def stop():
+        asked.append(worker_owner_wait.park_owed())
+        return None if asked[-1] else []
+
+    monkeypatch.setattr(worker_owner_wait, "time", SimpleNamespace(
+        monotonic=lambda: 0.0, sleep=lambda seconds: (free.set(), time.sleep(seconds))))
+    assert worker_owner_wait.after_park_writes(stop) == [] and asked == [True, False]
+    assert generation.wait_idle(_WAIT_SEC)
+    assert pool.original.in_q.empty() and "_resume_claim" not in pool.meta
+    assert load_task_result(pool.root, "owner")["owner_wait"]["state"] == (
+        "waiting" if failure == "a busy store" else "resumed")
+
+
 def test_refused_authority_writes_nothing(pool, generation, monkeypatch):
     from ouroboros.cancel_intents import request_cancel
 
@@ -219,7 +261,8 @@ def test_two_warm_returns_past_the_cap_are_both_granted_on_their_own_processes(p
     with busy_lane(generation):
         worker_owner_wait.grant_warm_returns()  # both ask in one tick: neither waits for a slot
         assert all(m.get("_resume_claim") for m in (pool.meta, second_meta))
-    assert pool.original.active_capacity and second.active_capacity
+        assert not worker_owner_wait.park_owed()  # queued on the lane they have written nothing to wait for
+    assert pool.original.active_capacity and second.active_capacity and not worker_owner_wait.park_owed()
     assert all(m["owner_wait"]["state"] == "resumed" for m in (pool.meta, second_meta))
     assert (_pool_counts()["max_workers"], _pool_counts()["acting_worker_count"]) == (1, 2)
 

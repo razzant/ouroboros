@@ -18,7 +18,9 @@ Code: `supervisor/update_merge.py`, `update_qualification.py`; `tests/test_updat
 
 ### Stopping work and giving it back
 
-**Keep the order in `_stop_repo_writers`.** Close the gate, drain server turns and maintenance children. Refuse on timeout or if a conversation still awaits handoff under Q. Otherwise record returns, stop workers then services and check for survivors. Panic returns nothing.
+**Keep the order in `_stop_repo_writers`.** Close the gate, drain server turns and maintenance children. Refuse on timeout, a conversation awaiting handoff (under Q), or while the store still lacks a wait the supervisor took or the outcome of a Resume it began (`worker_owner_wait.park_owed`). Otherwise record returns, stop workers, name waits saved meanwhile, stop services and check for survivors. Such a late wait is handed over only once the receipt holds its name, and no older step stands in for it. Panic returns nothing.
+
+**Exit 42 proves only an exit.** A sleep an update stopped beside open sessions goes on once each is proved its own and observed, and the next boot's finalizer confirms `applied`: for that very update, with the supervisor ready and the server started from its commit. An older version's receipt owes the same word. An update given up in its own process, or a merge still being resolved, can send no such word: there the sessions alone decide, until an owner Restart begins. A return in the very process that stopped the work checks its original Project as boot does and lends a later boot nothing. No wait starts over a worker whose own drive has yet to say how it ended: ticks ask again, and an exit nobody proved is left to the next boot. Other waits return as after any restart (`supervisor/restart_returns.py`, `tests/test_warm_restart_retention.py`, `tests/test_retry_resume.py`).
 
 **One lock keeps two changes of the files apart.** Update, Replace, Restore, the factory Reset, saving a recovery point, Restart and Evolution's cleanup take `acquire_update_lock`, and refuse while a transaction is open; only the Restart that lands the change may pass.
 

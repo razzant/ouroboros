@@ -21,7 +21,7 @@ import time
 from typing import Any, Callable, Optional
 
 from ouroboros.utils import utc_now_iso
-from supervisor.restart_returns import pending_boot_stop, restore_prepared_stop, spend_queue_return, unread_work_words
+from supervisor.restart_returns import restore_prepared_stop, spend_queue_return, split_return_attempt, unread_work_words
 from supervisor.work_stop_migration import normalize_for_restore
 from supervisor.restart_retention import exact_pause_row as _exact_pause_row
 from supervisor.task_admission import (
@@ -30,7 +30,7 @@ from supervisor.task_admission import (
     restore_terminalization_retry_rows,
     restored_handoff_unproven,
 )
-from supervisor.ended_work_helpers import PRIOR_OWNER_UNCONFIRMED, cancelled_after_look, pending_working_return
+from supervisor.ended_work_helpers import PRIOR_OWNER_UNCONFIRMED, cancelled_after_look
 from supervisor.queue_transitions import clear_budget_root_fence_for_settled_tree, sweep_orphaned_budget_fences
 from supervisor.task_lifecycle import restore_queue_fences, snapshot_acceptance_roots
 
@@ -396,15 +396,14 @@ def _retain_snapshot_pending(snapshot_pending: list, running_rows: list, *, stal
     """
     from ouroboros.budget_pause import (RESTORE_REFUSAL_RECORD_UNREADABLE, RESTORE_REFUSAL_SOURCE_MISSING,
                                         budget_pause_restore_refusal)
-    from ouroboros.owner_wait import restore_owner_wait_allowed
     from ouroboros.project_admission import host_unscoped
     from ouroboros.task_results import load_task_result
     from supervisor.budget_resume import resume_hold_requires_fence, revoke_exact_budget_resume
     from supervisor.direct_roots import caught_restore_rows
     from supervisor.events_budget import (HOLD_OWNER_RESTART, HOLD_PANIC, HOLD_RESTORE_REFUSED_PREFIX,
                                           budget_hold_fact, hold_budget_row, hold_restored_budget_pause)
-    from supervisor.restart_returns import (ends_with_its_place, hold_stopped_queue, require_return_read_answer,
-                                            return_read_gap, return_reader)
+    from supervisor.restart_returns import (ends_with_its_place, hold_stopped_queue, pending_boot_stop,
+                                            require_return_read_answer, return_read_gap, return_reader, returned_wait_allowed)
     from supervisor.restart_retention import (hold_after_stop, never_started, park_saved_pause, pause_ids,
                                               recover_saved_running, resettle_pause, returned_before_body, retained_pending,
                                               saved_step_refusal, HOLD_SAVED_SLEEP_RECOVERY, unseen_pause)
@@ -480,9 +479,10 @@ def _retain_snapshot_pending(snapshot_pending: list, running_rows: list, *, stal
         manual_sleep = isinstance(wait, dict) and owner_restart and wait.get("reason") == "sleep"
         if wait and not manual_sleep:
             try:
-                wait_allowed = not panicked and restore_owner_wait_allowed(_queue().DRIVE_ROOT, task,
-                                                                          boot_look=receipt.get("look"))
+                wait_allowed = not panicked and returned_wait_allowed(_queue().DRIVE_ROOT, task, receipt)
             except (OSError, ValueError, TypeError, RuntimeError) as exc:
+                if strict and return_read_gap(exc):
+                    raise  # no answer yet is no refusal: the next tick asks again
                 retained.append(hold_restored_budget_pause(task, _queue().DRIVE_ROOT,
                     reason=HOLD_RESTORE_REFUSED_PREFIX + "owner_wait_source_unavailable", detail=str(exc),
                     wait_look=receipt.get("look")))
@@ -496,7 +496,7 @@ def _retain_snapshot_pending(snapshot_pending: list, running_rows: list, *, stal
             before = pause_ids(task)
             paused = park_saved_pause(task, int(task.get("_attempt") or 1),
                 pathlib.Path(task.get("budget_drive_root") or _queue().DRIVE_ROOT),
-                pause_source="restart_owner_wait_handoff", sleep_hold_reason=sleep_hold_reason)
+                pause_source="restart_owner_wait_handoff", sleep_hold_reason=sleep_hold_reason, strict=strict)
             if paused is not None:
                 task = paused
                 if unseen_pause(task, before):
@@ -787,7 +787,7 @@ def _guard_split_return(task: dict) -> None:
     # Even a later Stop or Resume can reach this row before boot verifies the old
     # pool. Compare spellings here, physical identity off Q in _hold_split_returns.
     task.pop("_prior_terminal_unchecked", None)  # a previous queue cannot confirm this boot's check
-    if pending_working_return(task) and str(task["drive_root"]) != str(_queue().DRIVE_ROOT):
+    if split_return_attempt(task) is not None and str(task["drive_root"]) != str(_queue().DRIVE_ROOT):
         task["_prior_terminal_unchecked"] = PRIOR_OWNER_UNCONFIRMED
 
 
@@ -1398,7 +1398,8 @@ def _restore_retained(snapshot_pending, pending_by_id, fenced_running, fences, u
     from ouroboros.cancel_retry_lineage import discharged_retry_latch
     from ouroboros.delegate_restart_records import receiver_revoked
     from supervisor.ended_work_helpers import restore_custody_owns
-    from supervisor.restart_returns import hold_revoked_return, read_selected_return_result, return_read_gap, returned_ids
+    from supervisor.restart_returns import (await_updates, hold_revoked_return, read_selected_return_result,
+                                            return_read_gap, returned_ids)
     from ouroboros.work_stop import continuation_refusal
     from supervisor.events_budget import HOLD_RESTORE_REFUSED_PREFIX, HOLD_ROOT_ACCEPTANCE_FENCED, hold_restored_budget_pause
     from supervisor.program_turn import recover_note_binding
@@ -1408,6 +1409,7 @@ def _restore_retained(snapshot_pending, pending_by_id, fenced_running, fences, u
         load_task_result, task_result_ended, write_task_result,
     )
 
+    await_updates(snapshot_pending)
     fenced_roots, malformed_fences, malformed_budget = fences
     if not malformed_budget:
         _raise_parked_root_fences(snapshot_pending, unseen, prior)

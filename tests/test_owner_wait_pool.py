@@ -542,15 +542,15 @@ def test_stale_snapshot_keeps_only_verified_planned_owner_handoff(pool, monkeypa
     stamp_path.write_text(json.dumps(stamp), encoding="utf-8")
     workers.PENDING.clear()
 
-    def verified(root, task, *, boot_look):
-        assert boot_look.root == root
+    def verified(root, task, *, strict, boot_look):
+        assert boot_look.root == root and not strict
         return task["id"] == "resume"
 
     monkeypatch.setattr(owner_wait, "restore_owner_wait_allowed", verified)
     monkeypatch.setattr(queue, "enqueue_task", lambda task, **kwargs: workers.PENDING.append(task))
     assert queue.restore_pending_from_snapshot(max_age_sec=900) == 1
     assert [task["id"] for task in workers.PENDING] == ["resume"]
-    assert workers.PENDING[0]["_attempt"] == 3
+    assert workers.PENDING[0]["_attempt"] == 3 and "refusal" not in workers.PENDING[0]["_owner_wait_resume"]
 
 
 def test_cold_assignment_restores_old_clock_without_budget_replay_classification(pool, monkeypatch):

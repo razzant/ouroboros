@@ -705,7 +705,7 @@ def _stop_repo_writers(reason: str) -> list[str]:
     """Close new writers, drain in-process turns, settle the server's own maintenance, then prove the pool stopped."""
     from ouroboros.server_maintenance import check_stopped_update_returns
     from supervisor.git_ops import DRIVE_ROOT
-    from supervisor import conversation_lane, restart_retention as returns, workers as worker_state
+    from supervisor import conversation_lane, restart_retention as returns, worker_owner_wait, workers as worker_state
     from supervisor.worker_health import observe_stopping_calls
 
     restart_transaction_id = uuid.uuid4().hex if reason != "manual_rollback" else ""
@@ -767,11 +767,11 @@ def _stop_repo_writers(reason: str) -> list[str]:
                 captured["returning"] = task_id in return_ids
     update_progress.advance("stopping_workers")
     with observe_stopping_calls(DRIVE_ROOT, worker_state.RUNNING) as interrupted:
-        survivors = worker_state.kill_workers_for_update(
-            result_reason="Task interrupted by an owner-requested managed update.",
-            terminal_status="interrupted", preserve_running_task_ids=preserve_running_task_ids)
+        survivors = worker_owner_wait.after_park_writes(lambda: worker_state.kill_workers_for_update(
+            result_reason="Task interrupted by an owner-requested managed update.", terminal_status="interrupted",
+            preserve_running_task_ids=preserve_running_task_ids, update_return_id=restart_transaction_id))
     if survivors:
-        if survivors[0].startswith("services: "):
+        if survivors[0].startswith(("services: ", "owner_wait_handoff: ")):
             undo_gate()  # refused before any work was asked to end
         return survivors
     check_stopped_update_returns(DRIVE_ROOT, update_returns)

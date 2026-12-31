@@ -1051,7 +1051,16 @@ def _isolate_restart_generation(monkeypatch, request):
         server_control,
         store_checkpoint,
     )
-    from supervisor import dispatch_choice, pool_admission, queue, schedule_occurrence, task_lifecycle, worker_assignment
+    from supervisor import (
+        dispatch_choice,
+        pool_admission,
+        queue,
+        restart_returns,
+        schedule_occurrence,
+        task_lifecycle,
+        worker_assignment,
+        worker_owner_wait,
+    )
 
     monkeypatch.setattr(server_control, "_restart_successors", [])
     monkeypatch.setattr(server_control, "_restart_stop_requested", False)
@@ -1076,6 +1085,9 @@ def _isolate_restart_generation(monkeypatch, request):
     monkeypatch.setattr(queue, "RETURNS_NAMED", {})
     monkeypatch.setattr(queue, "UNREAD_RECEIPTS", {})  # a host admission's unread receipts and withdrawals: this test's
     monkeypatch.setattr(queue, "WITHDRAWING", {})
+    monkeypatch.setattr(restart_returns, "AWAITING_UPDATE", set())  # the waits this boot's restore or stop marked
+    monkeypatch.setattr(restart_returns, "UNAPPLIED_HERE", set())  # and the receipts it found under an open merge
+    monkeypatch.setattr(worker_owner_wait, "_RESUMES_BEGUN", set())  # the Resumes that are writing their grant
     # Even an unrelated fence makes the dispatcher index the queue for child ancestry.
     monkeypatch.setattr(task_lifecycle, "CANCELLED_ROOT_FENCES", {})
     monkeypatch.setattr(task_lifecycle, "_ACTIVE_CASCADE_FENCES", {})

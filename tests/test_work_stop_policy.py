@@ -310,6 +310,11 @@ def test_restored_row_class_names_what_a_restored_row_needs(tmp_path, monkeypatc
         "project_assignment_unproven", "project_dispatch_unconfirmed", "project_routing_fence_lookup_failed"))
     assert needs(unproven) == needs(unsent) == "not_starting" and needs(lookup) == "continues"
     assert needs(unproven, owner) == "paused"
+    # A sleep an update stopped may still come to wait for Resume, until that update is confirmed.
+    returned = {"_owner_wait_resume": {"state": "waiting", "reason": "sleep"}}
+    asked = {"_owner_wait_resume": {**returned["_owner_wait_resume"], "awaits_update": "update"}}
+    assert needs(returned) == "continues" and needs(asked) == "unknown"
+    assert restored_rows_text(tmp_path, [row, {**row, "id": "asked", **asked}], {}) == ""  # the count alone
     # A held row whose failure its host already records (a passed deadline, a changed placement) promises no start
     # either, whatever it was held for; a Pause beside it still reads as its own stop.
     ending = {"_terminalization_retry": {"status": "failed"}}

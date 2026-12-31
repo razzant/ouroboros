@@ -28,6 +28,27 @@ def returned_ids(receipt: dict) -> set[str]:
     return set().union(*(receipt.get(key) or () for key in ("task_ids", "return_ids", "queue_ids")))
 
 
+def split_return_attempt(task: dict) -> Any:
+    """The attempt whose ending may still lie on this queued return's own drive, else None. A saved step returns as the
+    attempt after it. A warm wait goes on in its own, and so does the pause a refused return of its sleep left. The
+    worker of either may have ended before it saved anything new. Compare drives off Q."""
+    from ouroboros.owner_wait import governing_continuation
+    from ouroboros.work_stop import pause_marker, saved_warm_sleep
+    from supervisor.restart_retention import exact_pause_row
+
+    if not task.get("drive_root"):
+        return None
+    own, source, carrier = task.get("_attempt") or 1, task.get("_working_recovery"), governing_continuation(task)
+    if exact_pause_row(task):
+        return own if saved_warm_sleep(pause_marker(task)) else None
+    if carrier == "owner_wait":
+        return own
+    if (carrier == "working" and isinstance(source, dict)
+            and source.get("continued_from_task_id", source.get("source_task_id")) == task["id"]):
+        return source.get("continued_from_attempt", source.get("from_attempt")) or 0
+    return None
+
+
 def return_read_gap(exc: Exception) -> bool:
     """The selected return's policy: a store that did not answer is not evidence of absence."""
     from ouroboros.store import StoreError
@@ -588,7 +609,9 @@ def record_named_returns(root: Any, transaction_id: str, *, extension_only: bool
                          **names: set[str]) -> bool:
     from ouroboros import delegate_recovery as restart
     from supervisor.queue_snapshot import saved_return_basis
+    from supervisor.workers import repo_writer_admission_closed
 
+    updating = not extension_only and repo_writer_admission_closed().startswith("managed_update")
     with records.transition:
         if revoked_at_selection is False and records.receiver_revoked():
             raise OSError("Restore revoked the receiver while Restart was choosing returns")
@@ -605,7 +628,8 @@ def record_named_returns(root: Any, transaction_id: str, *, extension_only: bool
             raise ValueError("An acknowledged restart receipt cannot take new names")
         row = dict(row) if row else {
             "schema": 1, "transaction_id": transaction_id, "status": "prepared", "supervisor_pid": os.getpid(),
-            "generation": restart._PROCESS_GENERATION, "prepared_at": utc_now_iso(), "expected_exit_code": 42}
+            "generation": restart._PROCESS_GENERATION, "prepared_at": utc_now_iso(), "expected_exit_code": 42,
+            **({records.UPDATE_CONFIRMED: ""} if updating else {})}
         if not same:
             row.update(unrestored_returns(root, look=look))
         from supervisor.update_quiz_turn import QUIZ_READER
@@ -672,3 +696,207 @@ def consume_return_transaction(root: Any, row: dict) -> None:
                     # The applied selection can include names carried through its own predecessor.
                     current[records.QUIZ_RETURN_NAMES] = row[records.QUIZ_RETURN_NAMES]
                 records.write(root, current)
+
+
+def waits_of_door(pending: Any, transaction_id: str) -> set[str]:
+    """The queued waits this very door stopped and could not name until its receiver was known to read quiz words."""
+    from supervisor.events_budget import budget_hold_fact
+
+    return {str(task.get("id")) for task in pending or () if isinstance(task, dict)
+            and isinstance(wait := task.get("_owner_wait_resume"), dict)
+            and wait.get("restart_transaction_id") == transaction_id
+            and budget_hold_fact(task) is None and not task.get("_owner_hold")}
+
+
+AWAITING_UPDATE: set[str] = set()  # waits a restore, boot's check or an update's stop marked: a tick looks for no other
+UNAPPLIED_HERE: set[str] = set()  # receipts whose merge this boot found still being resolved: no word can reach them here
+
+
+def awaited_update(task: dict) -> str:
+    """The update receipt that a tick must still ask about this returned wait before it may start."""
+    wait = task.get("_owner_wait_resume")
+    return wait.get("awaits_update", "") if isinstance(wait, dict) else ""
+
+
+def await_updates(rows: Any) -> None:
+    """One look of a restore or a stop over its own waits, so that an ordinary tick has none to look through. The first
+    tick keeps those that still owe an answer."""
+    AWAITING_UPDATE.update(str(task.get("id")) for task in rows if task.get("_owner_wait_resume"))
+
+
+def _update_door(look: records.RestartLook, returns: dict, marked: str, origin: str) -> dict:
+    """The nearest receipt an update wrote, from the door this process received back to the one that first stopped a
+    wait. An update an earlier start waited for still owes its word when its receipt is gone."""
+    from ouroboros.delegate_recovery import received_restart_door
+
+    doors = (lambda: received_restart_door(look), lambda: returns,
+             lambda: marked and (look.read(marked) or {"transaction_id": marked, records.UPDATE_CONFIRMED: ""}),
+             lambda: look.read(origin))
+    return next((row for read in doors if records.UPDATE_CONFIRMED in (row := read())), {})
+
+
+def returned_wait_allowed(root: Any, task: dict, receipt: dict) -> bool:
+    """``restore_owner_wait_allowed`` by this look; a sleep an update stopped may need two proofs more.
+
+    While a session of its own can still ask or write, every such session must be proven this attempt's and observed
+    (``sleep_custody.observe_update_return``), and the update confirmed. Boot can be ahead of the finalizer, so it only
+    marks the sleep with the receipt that has or owes the word; the tick's look takes the answer
+    (``settle_update_waits``). No word can come while a merge is being resolved or once an update was given up: there
+    the sessions alone decide. A wait for an answer or a review, and a sleep whose open sessions can write nothing
+    here, ask nothing of the update. No wait returns by itself over a worker that may have ended. Where this very
+    process stopped the work no boot looked at it, so its scope is still to be verified."""
+    from ouroboros.delegate_recovery import _preparing_here
+    from ouroboros.owner_wait import restore_owner_wait_allowed
+    from ouroboros.project_admission import host_unscoped
+    from ouroboros.sleep_custody import observe_update_return
+    from supervisor.update_merge import assisted_checkout_active
+
+    look = receipt.get("look")
+    boot = look is None or look.boot
+    wait = task["_owner_wait_resume"] = dict(task["_owner_wait_resume"])
+    marked = wait.pop("awaits_update", "")  # also from a refused wait: a mark left on its row would refuse Resume too
+    wait.pop("observed_runs", None)
+    if task.get("_prior_terminal_unchecked"):
+        return False
+    observed = observe_update_return(root, task) if not boot and wait.get("reason") == "sleep" else {}
+    if observed is None or not restore_owner_wait_allowed(root, task, strict=not boot, boot_look=look):
+        return False
+    if boot:
+        door = wait.get("reason") == "sleep" and _update_door(
+            look or records.RestartLook(root), receipt.get("returns") or {}, marked, wait["restart_transaction_id"])
+        if door:
+            wait["awaits_update"] = door["transaction_id"]
+            if assisted_checkout_active():
+                UNAPPLIED_HERE.add(door["transaction_id"])
+        return True
+    door = look.read(marked) if marked else {}
+    here = _preparing_here(door)
+    if observed.get("sessions") and not (here or marked in UNAPPLIED_HERE or door.get(records.UPDATE_CONFIRMED)):
+        return False
+    if observed:
+        wait["observed_runs"] = observed
+    if (here and (task.get("project_id") or "_project_admission" in task or host_unscoped(task))
+            and not task.get("_project_admission_restore_hold")):  # a snapshot row carries None
+        task["_project_admission_restore_hold"] = {
+            "reason": "project_routing_fence_lookup_failed",
+            "detail": "The wait an update stopped here awaits original admission verification."}
+    return True
+
+
+def confirm_update_returns(root: Any, result: dict) -> None:
+    """The boot finalizer's word: only an applied update that this very server runs lets a sleep it stopped go on beside
+    its open sessions. It goes on the same receipt ``_update_door`` finds. An ordinary Restart before this boot finished
+    the update leaves it on the update's own. Another running source or an attempt still open under another transaction
+    refuses the word, as it refuses the outcome (``update_progress._conclude``); an attempt that could not be saved or
+    bound says nothing against it."""
+    seen = result.get("observed") or {}
+    if result.get("finalized") is not True or seen.get("outcome") != "applied":
+        return
+    try:
+        # Only here: after any other ending the files on disk need not be the version this process runs.
+        from ouroboros.gateway import update_progress
+
+        if not update_progress.serves(seen):
+            raise ValueError(f"this server does not run {seen.get('commit')}")
+        from ouroboros.delegate_recovery import _handoff_basis, received_restart_door
+
+        attempt = update_progress.snapshot({})
+        if not attempt.get("concluded_by") and attempt.get("tx_attempt_id") not in (None, "", seen.get("attempt_id")):
+            raise ValueError(f"the work was stopped for update {attempt['tx_attempt_id']}, not {seen.get('attempt_id')}")
+        with records.transition:
+            look, passed = records.RestartLook(root), set()
+            door = received_restart_door(look) or _handoff_basis(look)[0]
+            while door and records.UPDATE_CONFIRMED not in door and door["transaction_id"] not in passed:
+                passed.add(door["transaction_id"])
+                door = look.carried(door, "received_from") or look.carried(door)
+            row = look.read(door["transaction_id"]) if door else {}
+            if row.get(records.UPDATE_CONFIRMED) == "":
+                records.write(root, {**row, records.UPDATE_CONFIRMED: utc_now_iso()})
+    except Exception:
+        log.warning("The applied update could not be confirmed on its receipt; sleeps with open sessions need Resume",
+                    exc_info=True)
+
+
+def _left_ending(q: Any, task: dict) -> bool:
+    """Boot's other question to a returned wait or its saved pause, asked again off Q: its last worker is gone, but the
+    file that tells its ending did not answer then. No ending there frees the row. One found is published, and
+    assignment drops the settled row. One that can be neither identified nor published leaves the row to Stop and the
+    next boot."""
+    from supervisor.ended_work_helpers import recover_split_ending
+
+    try:
+        ended = recover_split_ending(pathlib.Path(q.DRIVE_ROOT), task) is not None
+    except Exception as exc:
+        if return_read_gap(exc) or str(exc).startswith(("CustodyBusy:", "StoreBusy:")):
+            raise  # ``headless.prepare_terminal_task_files`` names a busy publisher so
+        log.warning("The last worker of %s may have ended; the next start looks again", task["id"], exc_info=True)
+        return False
+    with q._queue_lock:
+        settled = ended and not isinstance(task.get("_terminalization_retry"), dict)  # as boot releases a retry
+        if not settled and any(row is task for row in q.PENDING):  # a Stop that took this row still needs its gate
+            task.pop("_prior_terminal_unchecked", None)
+    return settled
+
+
+def settle_update_waits(q: Any) -> None:
+    """Each tick, off Q: once no update is open here, ask boot's question again for the waits an update returned. A
+    conversation's own turn may start beside a merge being resolved, so it is asked then.
+
+    The finalizer writes its word on the receipt before it frees the update lock. So a gate seen open and then a lock
+    seen free make that word final, and none means the update was not applied: a sleep with a session open is then
+    held for Resume. So is any returned wait whose last worker may have ended and cannot be cleared here
+    (``_left_ending``). The tick never waits for the store: what it cannot read now is asked again next time."""
+    if not AWAITING_UPDATE:
+        return
+    from ouroboros.delegate_recovery import owner_restart_in_progress
+    from ouroboros.server_control import panic_termination_requested
+    from ouroboros.store import acquisition_budget
+    from supervisor import update_merge, workers
+    from supervisor.conversation_lane import resumes_on_lane
+    from supervisor.queue_publication import mark_dirty_locked
+    from supervisor.queue_snapshot import _RESTORING, _retain_snapshot_pending
+    from supervisor.restart_retention import _latch_unseen_pause, exact_pause_row
+    from supervisor.worker_chat_lane import owner_conversation_gate_open
+
+    if panic_termination_requested() or owner_restart_in_progress(q.DRIVE_ROOT):
+        return  # this process starts nothing more: the next one asks under that stop's own door
+    beside = bool(workers.repo_writer_admission_closed())
+    if beside and not owner_conversation_gate_open() or update_merge._UPDATE_LOCK_HELD:
+        return
+    look = records.RestartLook(q.DRIVE_ROOT)
+    with q._queue_lock:
+        marked = {str(task.get("id")): task for task in q.PENDING if awaited_update(task)
+                  or task.get("_prior_terminal_unchecked") and str(task.get("id")) in AWAITING_UPDATE
+                  and (task.get("_owner_wait_resume") or exact_pause_row(task))}
+        if not _RESTORING:  # a restore names its rows before they are all here, a stop before they leave RUNNING
+            AWAITING_UPDATE.intersection_update({*marked, *(
+                task_id for task_id, meta in q.RUNNING.items() if awaited_update(meta.get("task") or {}))})
+    for task_id, task in marked.items():
+        try:
+            with q._queue_lock:
+                if beside and not resumes_on_lane(task):
+                    continue
+            with acquisition_budget(0):
+                if task.get("_prior_terminal_unchecked") is True and _left_ending(q, task):
+                    continue
+                with q._queue_lock:
+                    seen = deepcopy(task)
+                    gated = seen.get("_prior_terminal_unchecked") and not exact_pause_row(seen)
+                    if not (gated or awaited_update(seen)):  # boot decided the rest of this row
+                        AWAITING_UPDATE.discard(task_id)
+                        continue
+                asked = {"look": look, "returns": {"queue_ids": [task_id]}}
+                settled, unseen, *_ = _retain_snapshot_pending([deepcopy(seen)], [], stale=False, door="",
+                                                               strict=True, receipt=asked)
+            with q._queue_lock:
+                place = next((n for n, row in enumerate(q.PENDING) if row is task), None)
+                if not settled or awaited_update(settled[0]) or place is None or task != seen:
+                    continue  # not answered yet, or a Stop or another control has this row now
+                q.PENDING[place] = settled[0]
+                if unseen:
+                    _latch_unseen_pause(settled[0])
+                mark_dirty_locked("update_wait_settled")
+                AWAITING_UPDATE.discard(task_id)
+        except Exception as exc:
+            log.log(logging.DEBUG if return_read_gap(exc) else logging.WARNING,
+                    "The sleep of %s an update returned is asked about again next tick", task_id, exc_info=True)

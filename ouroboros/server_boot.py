@@ -684,6 +684,8 @@ def finalize_boot_update(server, finalize, *, colab, body_stop, stopping) -> Opt
                  server._wait_for_supervisor_update_finalize(stopping=lambda: stopping() or BOOT.phase() == "failed"))
         bootstrap_ok = server._bootstrap_ok is True
         adopted = bool(ready and bootstrap_ok)
+    if ready and not adopted:  # the code is in place, this start is not: it confirms no update to a returned sleep
+        finalize = partial(finalize, adopted=False)
     if stopping():
         return None
     if ready is None:
