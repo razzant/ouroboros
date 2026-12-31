@@ -961,7 +961,7 @@ class BodyRuntime:
         # unchanged question or terminal does not wake the pass again; set only AFTER the fetch.
         self.seen: dict[str, str] = {}
         self._watched: set[str] = set()
-        self._ungranted: dict[str, None] = {}  # runs found before the wait was known, owing their grant one detail
+        self._ungranted: dict[str, None] = {}  # runs whose grant one detail has not yet held them to (``hold_found_runs``)
         self._holding: tuple = ()  # the last such detail begun (``hold_found_runs``)
         # The held set as this tick last listed it (run id -> ``_Held``), and the instant and this process's custody
         # writes at that listing (``_held``).
@@ -1307,8 +1307,17 @@ class BodyRuntime:
                 # the question from custody. Every other quiet row stays read-free.
                 self._read(entry)
             else:
+                # A quiet row names no access. A run with a recorded grant that this pass has not observed yet still
+                # owes its grant the one detail read (``hold_found_runs``), so a later run the engine ran wider is held
+                # within seconds, not only at its first question, a problem or its end. A run already observed -- a
+                # question fetched, a hole, an earlier row -- has been held or is owed by another route, and a row with
+                # a pending question earns its read through the question, not here.
+                with self.lock:
+                    owed = row.pending is False and entry.access and entry.run_id not in self.observed
                 self._remember(entry, None, row=row)
                 c.bind_daemon_store(self.root, gateway, entry)
+                if owed:
+                    self._ungranted[entry.run_id] = None
 
     def _unanswered(self, entries, hole, gateway):
         """Nothing was learned about these runs this pass: the hole is each run's execution fact."""
