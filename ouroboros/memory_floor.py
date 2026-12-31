@@ -767,7 +767,7 @@ def _story_places(snapshot: mv.MemoryViewSnapshot) -> Dict[Tuple[str, str], List
         orders = {str(entry["id"]): entry["floor_order"] for entry in snapshot.story
                   if isinstance(entry.get("floor_order"), list)}
         orders |= {ident: row["place"] for ident, row in mv.story_quote_rows(snapshot).items()
-                   if ident.removeprefix("quote:").rpartition(":")[0] in orders}
+                   if mv.quote_holder(ident) in orders}
         places = {(step, ident): [STAGES.index(table.stages[step, ident]), *orders[ident]]
                   for step in PLACED_STEPS for ident in table.ids.get(step, ()) if ident in orders}
         object.__setattr__(snapshot, "_story_places", (table, places))
@@ -795,7 +795,8 @@ def story_floor_of(plan: Any, mode: Optional[str]) -> Dict[str, Any]:
         runs: List[List[List[Any]]] = []
         last = None  # the position of the run's last form in this step's order; a run never spans two stages
         for n, ident in enumerate(table.ids.get(step, ())):
-            if ident in chosen.get(step, ()) and ident not in chosen.get(BESIDE, ()) and (step, ident) in places:  # whole beside my talk: whole there
+            if (ident in chosen.get(step, ()) and (step, ident) in places  # whole beside my talk: whole there, its quotes with it
+                    and (mv.quote_holder(ident) if step == "F7" else ident) not in chosen.get(BESIDE, ())):
                 if last == n - 1 and places[step, ident][0] == runs[-1][1][0]:
                     runs[-1][1] = places[step, ident]
                 else:
@@ -897,7 +898,7 @@ def level_with(snapshot: mv.MemoryViewSnapshot, kept: mv.FloorLevel, addresses: 
         lists.update([(step, ident)] if refused is not None and step in _LIST_FORMS else ())
         if not owner_note and (step == 'F7a' and any(
                 ('F7', row['address']) in taken and not row.get('carried') for row in snapshot.room['lane1'])
-                or step == 'F7' and not owner_rows(snapshot)[ident.removeprefix('bare:')].get('carried')):
+                or step == 'F7' and not owner_rows(snapshot)[ident.removeprefix('count:')].get('carried')):
             raise ValueError("Uncovered owner commitments require an authored working_note before changing their form")
         taken.add((step, ident))
         if step in ('F5l', 'F5'):
@@ -971,7 +972,7 @@ def capsule_rows(plan, addresses, mode="max") -> Dict[str, str]:
     """My human's uncovered rows a note of mine keeps with the forms ``addresses`` select on ``plan``'s view in ``mode``
     (``owner_note_capsule``), by id with their lines: the rows I name (``F7``) and, beside a range of rows (``F7a``),
     the open rows the selected range actually groups, the window's cut included. Sealed words stand outside the range."""
-    wanted = {address[3:].removeprefix("bare:") for address in addresses if address.startswith("F7:")}
+    wanted = {address[3:].removeprefix("count:") for address in addresses if address.startswith("F7:")}
     ranged = any(address.startswith("F7a:") for address in addresses)
     snap = getattr(getattr(plan, "core", None), "memory_view", None)
     if snap is None or not (wanted or ranged):

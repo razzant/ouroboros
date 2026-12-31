@@ -64,7 +64,7 @@ def stage_of(snapshot, step, ident):
         if ident in cached["finals"]:
             return "protected_replies" if any(w.get("protected_reply") for w in cached["finals"][ident]) else "work_final"
         own = cached["own"][ident]
-        if own.get("owner_quoted"):  # a relay of my human's words yields with my human's own words, last
+        if own.get("owner_quoted"):  # a relay that alone holds my human's words here yields with their own words, last
             return "owner"
         return "protected_replies" if own.get("protected_reply") else "room_emergency"
     if step == "F6w":
@@ -109,7 +109,9 @@ def ordinary_pairs(snapshot, elements=None, stages_of=ORDINARY_STAGES):
 
 
 def supersedes(step, ident):
-    if step in ("F2", "F6w", "F7p", "F7") and ident.startswith("bare:"):
+    if step == "F7" and ident.startswith("count:"):  # one of a count: no first words either
+        return ((step, ident[6:]),)
+    if step in ("F2", "F6w", "F7p") and ident.startswith("bare:"):
         return ((step, ident[5:]), *(supersedes(step, ident[5:]) if ident.startswith("bare:work:") else ()))
     if step == "F5":
         return (("F5l", ident),)
@@ -443,13 +445,13 @@ def restore(snapshot, table, taken, added, target, current, level, measure, pric
 def _sides(snapshot, table, taken, added, price, needed=(), laid=(), tellings=False, beside=False):
     """Who shares the room a tight window leaves (``by_turns``), each queue from its newest piece, which stands last: this
     conversation's own rows, the replies my human's words need (``needed``) before all others; a line for each of its
-    finished works, then my notes here; my human's words elsewhere, which take two turns; my story; a line for each of my
-    other conversations, then its earlier results. A piece is ``(the forms to lift together, what then stands in words,
-    whether it stood by my telling)``; a finished work's replies are two, the last one and those before it, and a long
-    message of my human's elsewhere is two, its first words and then the rest. ``tellings``: they take their turn, not my
-    accounts alone, and ``beside`` the talk (``BESIDE``), so that the story reads the same in every room; ``laid``: those
-    the view had there. My human's words on my records (``quote:``) are no side: they stand as long as nothing had to go
-    below my tellings, and with a record that comes back whole."""
+    finished works, then my notes here; my human's words elsewhere; my story; a line for each of my other conversations,
+    then its earlier results. A piece is ``(the forms to lift together, what then stands in words, whether it stood by my
+    telling)``; a finished work's replies are two, the last one and those before it, and a long message of my human's
+    elsewhere is two, all of it or its first words. ``tellings``: they take their turn, not my accounts alone, and
+    ``beside`` the talk (``BESIDE``), so that the story reads the same in every room; ``laid``: those the view had there.
+    My human's words on my records (``quote:``) are no side: below my tellings they stand with a record that comes back
+    whole, or where no side waits any more."""
     form, line, text = _catalogued(snapshot), {}, {}
     unread = _unread_return_prices(snapshot, price) if ("F6a", "unread") in taken else {}
     for step, ident, whole, short in table.priced:  # what a conversation's shortest line, listed last, adds to its count
@@ -459,28 +461,29 @@ def _sides(snapshot, table, taken, added, price, needed=(), laid=(), tellings=Fa
             line[ident] = line.get(ident, whole) - short + unread.get(ident, 0)
         elif step in ("F5l", "F5"):
             text.setdefault(ident, whole)
-    talk, results, labels, notes, theirs, records, others, earlier = {}, [], [], [], [], {}, [], []
+    talk, results, labels, notes, theirs, records, others, earlier = {}, [], [], [], {}, {}, [], []
     for pair, saving in added:
         step, ident = pair
         if step in ("F2", "F7p"):
             reply = ident.removeprefix("bare:")
             rows = form["finals"].get(reply) or form["progress"].get(reply) or [form["own"][reply]]
+            if pair in needed and rows[-1].get("owner_quoted"):
+                continue  # a relay that alone holds my human's words here: the room kept for the work pays for it, not the talk
             if work := reply.rpartition(":")[0] if reply.startswith("work:") else "":
                 before = [r for r in rows[:-1] if not r.get("protected_reply")]
                 rows = (before if reply == work + ":progress" else rows if ("F2", work + ":progress") not in taken else
                         [r for r in rows if r not in before])
                 results += [(rows[-1]["pos"], ([pair], price(work_line(rows)), False))] if reply != ident else []
             if (step, reply) not in taken.old:  # else it stood shorter before this walk: only that form comes back
-                lead = pair in needed and not rows[-1].get("owner_quoted")  # what passes their words on waits for the work's room
-                talk.setdefault(reply, (rows, [], bool(work) and pair not in needed, lead))[1].append(pair)
+                talk.setdefault(reply, (rows, [], bool(work) and pair not in needed, pair in needed))[1].append(pair)
         elif step == "F1" and table.stages[pair] not in TELLING_STAGES:
             results.append((form["tasks"][ident]["last_pos"], ([pair], price(form["tasks"][ident]["line"]), False)))
         elif step == "F8a" or step == "F8" and not saving:  # labels that weigh more than their notes go back with the list
             labels.append((pair, saving))
         elif step == "F8":
             notes.append(([pair], saving, True))
-        elif step == "F7" and (word := form["words"].get(ident.removeprefix("bare:"))):
-            theirs.append((word["pos"], ident.startswith("bare:"), ([pair], saving, False)))
+        elif step == "F7" and (word := form["words"].get(ident.removeprefix("count:"))):
+            theirs.setdefault(word["pos"], []).append((pair, saving))
         elif (step == "F5l" or step == "F5" and ident not in table.positions.get("F5l", ())) and (  # one sentence: only an address
                 tellings or form["records"][ident].get("kind") == "account"):
             apart = beside and ident in table.positions.get(BESIDE, ())
@@ -493,12 +496,12 @@ def _sides(snapshot, table, taken, added, price, needed=(), laid=(), tellings=Fa
             for rows, pairs, told, _first in sorted(talk.values(), key=lambda piece: (piece[3], piece[0][-1]["pos"]))]
     results = notes + [piece for _pos, piece in sorted(results, key=lambda entry: entry[0])] + (
         [([pair for pair, _saving in labels], sum(saving for _pair, saving in labels), False)] if labels else [])
-    places = sorted({pos for pos, _bare, _piece in theirs})
-    first, second = ([piece for pos, _bare, piece in sorted(theirs, key=lambda entry: entry[:2]) if pos in turn]
-                     for turn in map(set, (places[::-2], places[-2::-2])))
+    theirs = [piece for _pos, forms in sorted(theirs.items()) for piece in (  # a long one's first words where not all of it fits
+        *([([forms[-1][0]], forms[-1][1], False)] if len(forms) > 1 else ()),
+        ([pair for pair, _saving in forms], sum(saving for _pair, saving in forms), False))]
     records.update({ident: ([(BESIDE, ident)], text[ident], True) for _step, ident in laid if ident in text})
     story = [records[ident] for ident in sorted(records, key=lambda ident: tuple(form["records"][ident].get("floor_order", ())))]
-    return [queue for queue in (talk, results, first, second, story, earlier + others) if queue]
+    return [queue for queue in (talk, results, theirs, story, earlier + others) if queue]
 
 
 class _Lifted:
@@ -528,8 +531,8 @@ def _equal_part(room, needs):
 def by_turns(snapshot, table, taken, added, target, current, level, measure, price, work_room=None, missing=None, laid=()):
     """How a view that had to step down gives back what the room still holds. The sides (``_sides``) share it by turns, each
     from its newest end, and nothing goes before the turns. Always the piece that leaves its side with the least, so each
-    may have an equal part and what one does not need goes to the others: a side that only grows takes nothing from the
-    rest. A piece that does not fit is passed over, and one larger than an equal part comes after all of its side: a huge
+    may have an equal part and what one does not need goes to the others: a side that only grows never takes more than its
+    part. A piece that does not fit is passed over, and one larger than an equal part comes after all of its side: a huge
     paste holds up nothing. Inside my story alone no older telling goes before a newer one. What stood by a telling of mine
     (whole replies of a finished work, accounts, earlier results elsewhere) takes no more than was ``missing`` when what is
     told nowhere began to go: at the edge of a window almost nothing changes, and the tighter it is, the more of the fresh
@@ -537,23 +540,29 @@ def by_turns(snapshot, table, taken, added, target, current, level, measure, pri
     my human's words on it, while a side still waits: its crumbs would change the beginning of every request (``missing``
     is None where my tellings fit). A reply my human's words need (``work_room_replies``) is the first of its side, and where
     its turn did not come the room kept for the work pays for it (``work_room``: the window's own bound), so that a long one
-    takes nothing from all the rest; only where that room could not pay do these replies go before the turns. No day, no
-    count and no share anyone set: a part follows from the room and from what there is."""
-    for step in ("F7", "F6a"):  # a few of a kind can weigh less than what their shorter form needs beside them
-        group = [pair for pair, _saving in added if pair[0] == step]
-        for pair in group:
-            taken.discard(pair)
-        if group and (whole := measure(level(taken))) > current:
+    takes nothing from all the rest; a relay that alone holds words of theirs here takes no turn at all, that room pays for
+    it. Only where that room could not pay do these replies go before the turns. No day, no count and no share anyone set: a
+    part follows from the room and from what there is."""
+    def few(current, bound):  # a few of a kind can weigh less than what their shorter form needs beside them
+        for step in ("F7", "F6a"):
+            group = [pair for pair, _saving in added if pair[0] == step and pair in taken and not pair[1].startswith("quote:")]
             for pair in group:
-                taken.add(pair)
-        elif group:
-            current = whole
+                taken.discard(pair)
+            if group and (whole := measure(level(taken))) <= max(current, bound):
+                current = whole
+            else:
+                for pair in group:
+                    taken.add(pair)
+        return current
+    current = few(current, 0)
     needed = work_room_replies(snapshot, table)
-    def replies(current):
-        return restore(snapshot, table, taken, added, max(target, work_room or 0), current, level, measure, price, needed)
-    held = [entry for entry in added if entry[0] in taken]
-    if sum(saving for pair, saving in held if pair in needed) > (work_room or 0) - target:  # nothing could pay after the turns
-        current = replies(current)
+    def replies(current, only=needed):
+        return restore(snapshot, table, taken, added, max(target, work_room or 0), current, level, measure, price, only)
+    held, own = [entry for entry in added if entry[0] in taken], _catalogued(snapshot)["own"]
+    # However many relays there are, the room kept for the work is all they may take: with it, they never go before the turns.
+    lead = {pair for pair in needed if work_room is None or not own.get(pair[1].removeprefix("bare:"), {}).get("owner_quoted")}
+    if sum(saving for pair, saving in held if pair in lead) > (work_room or 0) - target:  # nothing could pay after the turns
+        current = replies(current, lead)
     if current > target:
         return replies(current)
     fits, apart, missing, lifted = missing is None, missing not in (None, math.inf), math.inf if missing is None else missing, _Lifted(taken)
@@ -562,9 +571,9 @@ def by_turns(snapshot, table, taken, added, target, current, level, measure, pri
     def in_order(piece):  # a telling that comes back inside my story
         step, ident = piece[0][0]
         return step == "F5l" and _catalogued(snapshot)["records"][ident].get("kind") != "account"
-    part, spent = _equal_part(target - current, [
-        sum(cost for _p, cost, told in queue if not told) + min(missing, sum(cost for _p, cost, told in queue if told))
-        for queue in queues]), [0] * len(queues)
+    part, spent = _equal_part(target - current, [  # the two pieces of one message are one need, the larger
+        sum({pairs[-1]: cost for pairs, cost, told in queue if not told}.values())
+        + min(missing, sum(cost for _p, cost, told in queue if told)) for queue in queues]), [0] * len(queues)
     queues = [sorted(queue, key=lambda piece: 0 if in_order(piece) else 1 + (piece[1] <= part)) for queue in queues]
     def waiting(pairs, cost, told):  # too large now, or replies before a last one that stays short, which would not show
         return cost > (min(left, missing) if told else left) or swallowed(snapshot, *pairs[-1], taken)
@@ -598,7 +607,7 @@ def by_turns(snapshot, table, taken, added, target, current, level, measure, pri
                 for pair in pairs:
                     lifted.add(pair)
             current, waits = _return_counted_prefix(batch, lifted, current, target, actual, lambda held: level(held.taken), measure), True
-        below = waits and not fits
+        current, below = few(current, target), waits and not fits
         story = ("F3", "F5l", "F5", "F5a") if below else ("F5l",) if apart else ()  # whole only beside the talk
         beside = {("F5", i) for i in taken.by_step.get(BESIDE, ()) if ("F5l", i) not in taken}  # one sentence, once
         return replies(restore(snapshot, table, taken, [
@@ -607,8 +616,8 @@ def by_turns(snapshot, table, taken, added, target, current, level, measure, pri
 
 
 def work_room_replies(snapshot, table):
-    """The forms of my replies here that may spend the work's room beside my human's words: one that passes those words
-    on, my last one, and each that their protected words answer."""
+    """The forms of my replies here that may spend the work's room beside my human's words: one that alone holds such words
+    here, my last one, and each that their protected words answer."""
     own = {r["address"] for r in (snapshot.room or {}).get("lane1", ()) if r.get("protected_reply") or r.get("owner_quoted")}
     return {("F2", i) for i in table.ids.get("F2", ())
             if (reply := i.removeprefix("bare:")) in own or table.stages.get(("F2", reply)) == "protected_replies"}

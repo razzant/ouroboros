@@ -46,7 +46,7 @@ from ouroboros.contracts.chat_id_policy import WEB_UI_CHAT_ID
 from ouroboros.dialogue_provenance import (RoomLabelResolver, is_presence_task, memory_row_header, render_memory_row,
                                            render_row_text, stamp_summary, row_class, warm_lineage)
 from ouroboros.memory_view_account import (account_entries, account_lines, accounts_line, change_lines, fix_map, kept_quotes,
-                                         page_quote_lines, quote_line as quote_line, story_quote_rows as story_quote_rows,
+                                         page_quote_lines, quote_holder as quote_holder, quote_line as quote_line, story_quote_rows as story_quote_rows,
                                          told_here, told_here_line, told_lines, told_map)
 from ouroboros.memory_view_legacy import INDENT, TRANSFER_LABEL, indented as _indented, retelling_status_runs, retold_runs
 from ouroboros.memory_view_marks import (_capture_marks, _late_reviews_text, _marks_text, _portable_ref, journal_alone,

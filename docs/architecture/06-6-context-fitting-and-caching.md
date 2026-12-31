@@ -65,7 +65,7 @@ The order goes from what the host can write again to what my human said. Each st
 3. The Body Map becomes titles and addresses, but never in Max: there DESIGN yields first, and then the focus starts in Low.
 4. DESIGN becomes headings.
 5. The news from elsewhere since my human's previous message becomes shorter.
-6. My memory steps down below my tellings, and my human's open words in other conversations become one number with a list of their rooms, where the room does not bring them back (§6.11).
+6. My memory steps down below my tellings, and my human's open words in other conversations become one number with a reader that lists their rooms, where the room does not bring them back (§6.11).
 7. My map of the world, then the indexes of knowledge and the registry of sources, then the notes I hold open become headings, outlines and the summaries I wrote.
 8. Usually last, and only when the window itself cannot hold them: my human's words in this room that no telling covers.
 

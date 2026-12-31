@@ -15,17 +15,13 @@ AUDIENCE = "Whether any of it belongs where I answer is my judgment of who reads
 _INTRO = ("One group per conversation, rooms oldest first: a recorded person or my reply makes a conversation; "
           "elsewhere arrivals stand as event facts. Whole forms keep notes and words; shorter forms below name their "
           "telling, host facts or recorded emergency. Tasks stand as lines.")
-# Said once for the block's short lines of my human's words (``owner_opening``), each message still one line.
-OWNER_ADDRESSES = ("A message of my human's shown by its time, row address, size and first words reads whole that way, its "
-                   "address as both endpoints.")
 OPENING = 160  # characters of a message's first words, as every opening of a row shows
 
 
 def owner_pointer(word: Mapping[str, Any]) -> str:
     """What leads the first words of my human's message in another room: its time, id and size. The room's line above says
-    where, ``OWNER_ADDRESSES`` once for the block whose it is and how it reads."""
-    head = f"[{word['mark']}]" if "mark" in word else word["head"]  # in a view saved before
-    return f"{head} (reaction)" if word.get("kind") == "place_fact" else f"{head} ({sized(word)})"
+    where, ``row_reader`` once for the block how it reads."""
+    return f"[{word['mark']}] ({sized(word)})" if "mark" in word else f"{word['head']} ({sized(word)})"  # in a view saved before
 
 
 def owner_opening(word: Mapping[str, Any]) -> str:
@@ -47,7 +43,7 @@ def _by_room(rooms, gone, emit, named=True):
     stand by their newest such row, the freshest last. ``named``: each under a line that names it once for them all; a room
     whose rows leave their route to such a line has one anyway, with that route. A row that is one of a count (``pieces``) stands
     under none."""
-    lines, rooms = [], [(room, [word for word in words if "bare:" + word["id"] not in gone]) for room, words in rooms]
+    lines, rooms = [], [(room, [word for word in words if "count:" + word["id"] not in gone]) for room, words in rooms]
     for room, words in sorted((pair for pair in rooms if pair[1]), key=lambda pair: max(word["pos"] for word in pair[1])):
         if named or room.get("via"):
             lines += emit([f"#### {room_name(room)}" + (f" via [{room['via']}]" if room.get("via") else "")], "conversation_room",
@@ -253,7 +249,7 @@ def _sources(group):
                                  word if rank > word_reader_rank(last) else last)
             if kind == "owner":
                 owners.append(word)
-                ids.add("bare:" + ident)
+                ids.add("count:" + ident)
             elif kind == "untold":
                 ids.add("bare:" + ident)
                 untold += 1
@@ -302,9 +298,9 @@ def floor_steps(groups: Iterable[Mapping[str, Any]], *, index=None) -> Dict[str,
                      for word, kind in others]
                     + [("bare:" + w["id"], _row_opening(w, "words"), _row_pointer(w, "words"))
                        for w, kind in others if kind == "untold"],
-            # ``bare:``: one of a count, whose one line the walk measures.
+            # ``count:``: one of a count, whose one line the walk measures.
             "F6g": lines, "F7": [(word["id"], word["line"], short) for word, _kind in owner if (short := owner_opening(word))]
-                    + [("bare:" + word["id"], owner_opening(word) or word["line"], "") for word, _kind in owner],
+                    + [("count:" + word["id"], owner_opening(word) or word["line"], "") for word, _kind in owner],
             "F6a": counts
                     + ([("unread", "", "")] if any(kind == "unread" for _w, kind in others) else [])}
 
@@ -406,7 +402,7 @@ def render_group(group: Mapping[str, Any], gone: Set[str], owners_gone: Set[str]
         if unread:
             lines += emit([_unread_line(unread)], "conversation_unread", unread, "host_fact", room["room_id"])
         for word in room["words"]:
-            if "bare:" + word["id"] in owners_gone:
+            if "count:" + word["id"] in owners_gone:
                 continue  # one of a count (``pieces``)
             if word["id"] in owners_gone:
                 line, form = _owner_line(word, owners_gone)
@@ -439,7 +435,7 @@ def counted_unread_lines(group, data, part=None):
 
 
 def _by_count(kind, words, said, tail, listed, part=None):
-    """One line for every such word of these rooms, and the list (``listed``) that names each of them with its reader."""
+    """One line for every such word of these rooms, and the list (``listed``) of all such rooms, each with its reader."""
     days = sorted(str(word["ts"])[:10] for _room, word in words)
     line = (f"Emergency window form: {len(words)} {said}, {len({room['room_id'] for room, _word in words})} rooms, "
             f"{days[0]} → {days[-1]}{tail}; memory_read(room_id='{listed}')")
@@ -494,20 +490,19 @@ def pieces(groups: List[Mapping[str, Any]], gone: Mapping[str, Iterable[str]],
     counted = [group for group in groups if group["key"] in counts]
     states = [(group, local_key(group, choices, index[group["key"]])) for group in groups]
     reader = any(_has_compact_rows(group, index[group["key"]], state, "unread" in counts) for group, state in states)
-    addressed = any(not ident.startswith("bare:") for group in groups for ident in owners & index[group["key"]]["ids"])
+    opened = any(not ident.startswith("count:") for group in groups for ident in owners & index[group["key"]]["ids"])
     legend = rows_legend(groups[0] if groups else {})
-    parts = [piece(("conversations", "head", reader, addressed), lambda: "\n".join([
+    parts = [piece(("conversations", "head", reader or opened), lambda: "\n".join([
         "## Other conversations", "", f"{AUTHORITY} {AUDIENCE}",
-        " ".join([_INTRO, *legend]) + (" " + row_reader() if reader or addressed else "")
-        + (" " + OWNER_ADDRESSES if addressed else "")]))]
+        " ".join([_INTRO, *legend]) + (" " + row_reader() if reader or opened else "")]))]
     if counted:
         ids = {ident for g in counted for ident in index[g["key"]]["ids"]}
         parts.append(piece(("conversations", "counted", tuple(g["key"] for g in counted), frozenset(ids & owners),
                             "unread" in counts), lambda: _counted_text(counted, owners, "unread" in counts, index=index, part=part)))
-    if bare := [(room, word) for group in groups for room in group["rooms"]
-                for word in index[group["key"]]["rooms"][room["room_id"]]["owner"] if "bare:" + word["id"] in owners]:
-        parts.append(piece(("conversations", "by count", frozenset(word["id"] for _room, word in bare)), lambda: "\n".join(
-            _by_count("conversation_rows", bare, "messages of my human's I have not told", "", "untold", part))))
+    if one_of := {word["id"]: (room, word) for group in groups for room in group["rooms"]
+                  for word in index[group["key"]]["rooms"][room["room_id"]]["owner"] if "count:" + word["id"] in owners}:
+        parts.append(piece(("conversations", "by count", frozenset(one_of)), lambda: "\n".join(_by_count(
+            "conversation_rows", [*one_of.values()], "messages of my human's, not told and not shown here", "", "untold", part))))
     for group, key in states:
         if group["key"] in counts:
             continue
@@ -613,6 +608,6 @@ def owner_items(groups: Iterable[Mapping[str, Any]]) -> Dict[str, Mapping[str, A
 
 
 def _whole_owner(word: Mapping[str, Any]) -> bool:
-    """My human's words whole in this block: the one instance ``_once`` keeps, which F6 never takes and only F7
-    turns into its address; a repeated row's fixed address line stays until the whole group yields."""
+    """My human's words whole in this block: the one instance ``_once`` keeps, which F6 never takes and only F7 turns into
+    its first words or one of a count; a repeated row's fixed address line stays until the whole group yields."""
     return bool(word["owner_side"]) and not word.get("again")

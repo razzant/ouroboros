@@ -459,7 +459,9 @@ def _count_forms(snapshot, level):
             entry = counts[kind].setdefault(form, {"lines": 0, "sources": 0})
             entry["lines"] += lines
             entry["sources"] += sources
-    add("emergency", "story quotes", 0, len(set(gone.get("F7", ())) & mv.story_quote_rows(snapshot).keys()))
+    beside = gone.get("F5w", set())  # a record whole beside the talk carries its quotes there
+    add("emergency", "story quotes", 0, sum(mv.quote_holder(ident) not in beside for ident in
+                                            gone.get("F7", set()) & mv.story_quote_rows(snapshot).keys()))
     room, listed = snapshot.room or {}, snapshot_works(snapshot)
     hidden, by_address = work_folds(listed, gone)[0], works_by_address(listed, gone)
     addressed = by_address | gone.get("F2", set()) | gone.get("F7", set()) | gone.get("F7p", set())
@@ -534,7 +536,7 @@ def _remote_counts(snapshot, gone, add):
         key = (*state, count and "unread" in gone["F6a"])
         if key not in cache:
             cache[key] = _group_counts(group, data, sources, state, key[-1])
-        global_owned += sum(ident.startswith("bare:") for ident in state[5])
+        global_owned += sum(ident.startswith("count:") for ident in state[5])
         facts, missing, unread = cache[key]
         for kind, name, lines, n in facts:
             add(kind, name, lines, n)
@@ -600,7 +602,7 @@ def _group_counts(group, data, sources, state, aggregate_unread):
         for fold in folds(remote) if not count else ():
             add("retold", "read and folded", 1, fold["count"])
         for word in owner:
-            if word["id"] in owners and "bare:" + word["id"] not in owners:
+            if word["id"] in owners and "count:" + word["id"] not in owners:
                 add("emergency", "other owner openings", 1, 1)
         if not form:
             for word in rest:

@@ -118,15 +118,18 @@ def owed_listing(groups):
 
 
 def untold_listing(groups):
-    """``(head, body)`` of the rooms that hold messages of my human's I have not told, the oldest first: how many, from
-    when to when, and the reader of what is untold there: what a tight view shows of my other rooms as one number."""
+    """``(head, body)`` of every room that holds messages of my human's I have not told, the oldest first, those a view shows
+    whole among them: how many, from when to when, and the reader of what is untold there from the first to the last."""
     from ouroboros import memory_view as mv
     from ouroboros.memory_view_conversation_forms import _kind
+    from ouroboros.memory_view_rows import printed
 
     held = sorted(((words, room) for group in groups for room in group["rooms"]
-                   if (words := [word for word in room["words"] if _kind(word) == "owner"])), key=lambda pair: pair[0][0]["pos"])
-    lines = [f"{room['label']}; {len(words)} messages, {mv._minute(words[0]['ts'])} → {mv._minute(words[-1]['ts'])}; "
-             f"memory_read(room_id='{room['room_id']}', rows=true, untold=true)" for words, room in held]
+                   if (words := [*{word["id"]: word for word in room["words"] if _kind(word) == "owner"}.values()])),
+                  key=lambda pair: pair[0][0]["pos"])
+    lines = ["{}; {} messages, {} → {}; memory_read(room_id='{}', rows=true, untold=true, from='{}', to='{}')".format(
+        room["label"], len(words), mv._minute(words[0]["ts"]), mv._minute(words[-1]["ts"]), room["room_id"],
+        *printed(words, words[0]["address"], words[-1]["address"])) for words, room in held]
     return f"My human's messages I have not told: {sum(len(words) for words, _room in held)} in {len(held)} rooms", "\n".join(lines)
 
 

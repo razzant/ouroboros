@@ -3,7 +3,7 @@
 The sending task, not a relay's recipient, owns its speech. A work's last reply
 stays whole after its intermediate replies have yielded to its recorded gist.
 A reply's recorded attempt changes no telling: it only marks what that telling proves.
-A relay that alone brings my human's words into its room belongs to no work: no gist stands for them.
+A relay that alone holds words of my human's in its room belongs to no work: no gist stands for them.
 """
 from __future__ import annotations
 
@@ -96,19 +96,21 @@ def gist_address(gist, rooms):
 
 
 def speech_facts(row, author):
-    """A spoken row's author facts; ``owner_quoted`` names a relay that alone brings words of my human's into its room: a
-    quote of a row of this very chat copies a message that stands here itself until I tell it (``memory_coverage.owner_words``)."""
+    """A spoken row's author facts; ``owner_quoted`` lists the rows whose words of my human's a relay holds, "" for a quote
+    that names none: ``bind`` drops it where all of them stand in that room themselves."""
     from ouroboros.answer_facts import OWNER_CARD_INPUT, OWNER_FORWARD, OWNER_PRESS, word_spans
     from ouroboros.dialogue_provenance import agent_note_text, dialogue_speaker, program_source, relay_quotes, render_row_text
 
     def quotes_words(quote):
-        kind, copied = quote.get("input_source"), str((quote.get("source") or {}).get("address") or "")
-        if kind in (OWNER_CARD_INPUT, OWNER_FORWARD, OWNER_PRESS) or copied.startswith(f"row:{row.get('chat_id')}@"):
+        kind = quote.get("input_source")
+        if kind in (OWNER_CARD_INPUT, OWNER_FORWARD, OWNER_PRESS):
             return False
         if any(k in quote for k in ("card_id", "form", "submitted_values", "entered_fields")):
             return kind == "owner_mailbox" and any(word_spans("", quote))
         return True
 
+    quoted = [str(source.get("address") or "") if isinstance(source := quote.get("source"), dict) else ""
+              for quote in relay_quotes(row) if quotes_words(quote)]
     transport = row.get("transport") or {}
     relay = row.get("relay") or {}
     task = ((relay.get("sender") or {}).get("task_id") if row.get("type") == "relay_entry" else
@@ -127,7 +129,7 @@ def speech_facts(row, author):
             "speaker": [str(transport.get(k) or "") for k in ("provider", "account_id")] + [dialogue_speaker(row)],
             "text": words, "reply_to": (row.get("reply_to") or {}).get("address", ""),
             "author": author.get("label", ""), "relay_summary": str(relay.get("summary") or ""),
-            **({"owner_quoted": True} if any(map(quotes_words, relay_quotes(row))) else {}),
+            **({"owner_quoted": quoted} if quoted else {}),
             **({"act": True} if typed_on_card(row) is not None else {}),
             **({"program_source": source} if source else {}),
             **({"program_words": render_row_text(row, model_reply=True)}
@@ -312,7 +314,8 @@ def present_view(view):
 def bind(room, groups, summaries, proofs=None):
     """Project each row and copy its author facts in the same pass, leaving cached store metadata alone. Every reply takes its
     work's newest gist, a relay its own line; a word's copy also says whether that gist is ``established`` for it
-    (``proofs``: ``gists``; without them nothing is)."""
+    (``proofs``: ``gists``; without them nothing is). A relay whose quoted rows of my human's all stand in the same room
+    copies them and is a reply like any other."""
     proofs = proofs or {}
     for item in _rooms(room, groups):
         for fold in item.get("folds", ()):
@@ -321,15 +324,18 @@ def bind(room, groups, summaries, proofs=None):
         for key in ("first", "last", "unknown_first"):
             if sample := event.get(key):
                 sample["author"], sample["opening"] = display_text(sample["author"]), display_text(sample["opening"])
-        for word in item.get("lane1", item.get("words", ())):
+        words = item.get("lane1", item.get("words", ()))
+        here = {word["address"] for word in words if word.get("owner_side") and word.get("address")}
+        for word in words:
             for key in ("text", "author", "program_words", "mark"):
                 if word.get(key) and has_surrogate(word[key]):
                     word[key] = display_text(word[key])
             if word.get("kind") != "ouroboros":
                 continue
-            if word.get("owner_quoted"):  # my human's quoted words stand whole: no gist of mine stands for them
-                word["work_id"] = "relay:" + word["address"]
+            if (quoted := word.get("owner_quoted")) and (quoted is True or not here.issuperset(quoted)):
+                word["work_id"] = "relay:" + word["address"]  # their only copy here stands whole: no gist of mine stands for it
                 continue
+            word.pop("owner_quoted", None)
             gist = summaries.get(word.get("task_id"))
             if word.get("relay_summary"):
                 gist = {**_gist_words(word["relay_summary"]), "ts": word["ts"],
