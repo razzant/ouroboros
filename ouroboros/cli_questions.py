@@ -9,6 +9,7 @@ from __future__ import annotations
 from collections import Counter
 from dataclasses import dataclass, replace
 from typing import Any, Iterator
+from urllib.parse import urlencode
 
 from ouroboros import cli_interactive_wire as wire
 from ouroboros.cli_interactive_view import (
@@ -290,7 +291,8 @@ async def _read_question(session: Any, view: Any, ws: Any, key: QuizKey, ref: di
     task, quiz = key
     prior = view.questions.get(key)
     read_order = session.next_observation()
-    detail = await session.gateway.call("GET", wire.task_path(task))
+    # Older servers ignore quiz_id and can return a physical retry's full detail. Verify both ids below.
+    detail = await session.gateway.call("GET", wire.task_path(task) + "?" + urlencode({"quiz_id": quiz}))
     if not session.same(view, ws):
         raise wire.WireError("The room connection changed. No answer sent.")
     home = wire.mapping(wire.mapping(detail.get("question_rooms")).get(quiz))

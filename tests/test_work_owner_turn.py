@@ -10,7 +10,7 @@ from __future__ import annotations
 import pytest
 
 from ouroboros import projects_registry
-from ouroboros.gateway import work_projection as wp
+from ouroboros.gateway import work_projection as wp, work_status as ws
 from ouroboros.gateway.main_decisions import main_decisions_snapshot
 from ouroboros.owner_quiz import record_asked, record_publication
 from ouroboros.projects_registry import bind_task_to_project, create_project
@@ -76,6 +76,27 @@ def test_a_nested_helpers_action_lights_the_room_it_is_offered_in_not_its_roots(
     assert body["works_gaps"] == []
 
 
+def test_a_changed_root_chat_does_not_overrule_the_nearer_binding(gateway):  # noqa: F811
+    import json
+
+    outer, nearer = _nested(gateway)
+    path = projects_registry._registry_path(gateway.root)
+    registry = json.loads(path.read_text(encoding="utf-8"))
+    next(p for p in registry["projects"] if p["id"] == outer["id"])["chat_id"] = 9001
+    path.write_text(json.dumps(registry), encoding="utf-8")
+    body = read_state(gateway)
+    assert body["main_attention_gaps"] == []
+    [offer] = body["main_attention"]
+    assert (offer["task_id"], offer["project_id"], offer["chat_id"]) == ("atlas-helper", nearer["id"], nearer["chat_id"])
+    assert _amber(body, nearer) == (True, [("action", "atlas-helper")])
+    assert body["work_summary"]["turn"] == 1
+    recovery = {"atlas-helper": {}}
+    main_decisions_snapshot(gateway.root, [parked("atlas-helper", parent_task_id="atlas-parent",
+                            root_task_id="atlas-root", project_id=outer["id"], chat_id=outer["chat_id"])],
+                            {}, recovery_rooms=recovery)
+    assert recovery["atlas-helper"] == {"project_id": nearer["id"], "chat_id": nearer["chat_id"]}
+
+
 def test_a_read_that_cannot_prove_the_address_advertises_none_and_names_it(gateway, monkeypatch):  # noqa: F811
     """While the census cannot read the bindings the helper's room is the census's alone (``main_attention`` offers
     none). Its root's room is no proof either: no amber stands there, and the gap names the task."""
@@ -119,18 +140,19 @@ def test_an_old_body_gives_way_to_the_fresh_one_when_a_binding_lands(gateway):  
 def test_the_projection_reads_the_registry_no_more_for_more_helpers(gateway, monkeypatch):  # noqa: F811
     """The strict room rule is warmed once per measurement and the work projection adds no read of its own: nine held
     helpers cost the registry and bindings exactly what one does."""
-    from ouroboros import store_bindings
+    from ouroboros import project_admission, store_bindings
 
     outer, nearer = _nested(gateway)
     counts = {"registry": 0, "bindings": 0, "resolver": 0}
     # Count at the transaction boundary. _read covers single, batched and content reads alike.
     bindings_readers = ("_current", "_read", "revision", "rooms_since")
-    for module, name, key in ((projects_registry, "list_reserved_projects", "registry"),
+    for module, name, key in ((project_admission, "_registry_snapshot", "registry"),
                               *((store_bindings, reader, "bindings") for reader in bindings_readers)):
         real = getattr(module, name)
 
         def counted(*args, _real=real, _key=key, **kwargs):
-            counts[_key] += 1
+            if _key != "registry" or kwargs.get("require_known_absence"):
+                counts[_key] += 1
             return _real(*args, **kwargs)
         monkeypatch.setattr(module, name, counted)
     real_resolver = projects_registry.RoomResolver
@@ -278,6 +300,106 @@ def test_rooms_the_measurement_does_not_cover_keep_what_the_census_says(tmp_path
     assert measured == census_only
     assert [measured["rooms"][chat]["amber"] for chat in ("0", "9")] == [True, True]
     assert measured["work_summary"]["turn"] == 3 and measured["works_gaps"] == []
+
+
+def test_scope_without_an_action_address_is_a_stable_gap_until_bound(gateway, monkeypatch):  # noqa: F811
+    from ouroboros import utils
+
+    monkeypatch.setattr(utils, "_RACY_NS", 0)
+    project = create_project(gateway.root, "garden")
+    for tid, address in (("missing", {}), ("hidden", {"chat_id": 0})):
+        write_task_result(gateway.root, tid, STATUS_RUNNING, project_id=project["id"], **address)
+        gateway.running[tid] = {"attempt": 1, "task": {"id": tid, "project_id": project["id"],
+                                                       "model_waits": {"w1": WAIT}, **address}}
+
+    first = read_state(gateway)
+    publisher = gateway.client.app.state.state_publication
+    held = publisher.held
+    assert not first["main_attention"] and not first["main_attention_complete"]
+    assert first["main_attention_gaps"] == [{"reason": "action_room_unknown", "task_id": "missing"}]
+    assert first["works_gaps"] == [{"reason": "owner_action_unconfirmed", "task_id": "missing"}]
+    assert _turn(first["rooms"]["0"]) == [("action", "hidden")]
+    # Only the proven turn counts. An action gap must not erase the known activity summary.
+    assert first["work_summary"]["confirmed"] and first["work_summary"]["turn"] == 1
+    assert read_state(gateway)["main_attention_gaps"] == first["main_attention_gaps"]
+    assert publisher.held is held
+    bind_task_to_project(gateway.root, "missing", project["id"], origin={"absent": "system"})
+    placed = read_state(gateway)
+    assert placed["main_attention_complete"] and not placed["main_attention_gaps"]
+    assert _amber(placed, project) == (True, [("action", "missing")])
+
+
+def test_missing_handoffs_keep_live_waits_and_exclude_parks_and_hidden_rows(tmp_path):
+    actors = [row("live", model_waits={"w1": WAIT}), parked("park"), row("hidden", chat_id=0)]
+    reads = {"details": [(actor, {"unavailable": True, "invalid": True}) for actor in actors]}
+    body = main_decisions_snapshot(tmp_path, actors, {}, question_reads=reads)
+    assert body["main_attention_gaps"] == [{"reason": "model_wait_action_unknown", "task_id": "live"}]
+    live, park = body["main_attention"]
+    assert live["model_waits"] == {"w1": WAIT} and park["can_resume"]
+    assert not reads, "stored damage is a gap at this revision"
+
+
+def test_transient_signed_doc_gap_keeps_project_live_wait_turn_without_weakening_unknown(tmp_path, monkeypatch, adapter):
+    from ouroboros import task_store
+    from ouroboros.gateway import state as gateway_state
+
+    project = create_project(tmp_path, "live-room", name="Live room")
+    control = create_project(tmp_path, "control-room", name="Control room")
+    for tid, room in (("live", project), ("gap", control), ("auto", control), ("unconfirmed", control)):
+        write_task_result(tmp_path, tid, STATUS_RUNNING, chat_id=room["chat_id"], project_id=room["id"])
+        bind_task_to_project(tmp_path, tid, room["id"], origin={"absent": "system"})
+    write_task_result(tmp_path, "park", STATUS_RUNNING, chat_id=1)
+    write_task_result(tmp_path, "hidden", STATUS_RUNNING, chat_id=0)
+    real_read = task_store.read_document
+    missed = set()
+
+    def flaky_read(root, task_id, *args, **kwargs):
+        if kwargs.get("signed") and task_id not in missed:
+            missed.add(task_id)
+            raise OSError("signed document temporarily unavailable")
+        return real_read(root, task_id, *args, **kwargs)
+
+    monkeypatch.setattr(task_store, "read_document", flaky_read)
+    calm = {**WAIT, "wait_id": "w2", "reason": "quota", "requires_owner_action": False}
+    ended = {**WAIT, "wait_id": "w3", "state": "resolved"}
+    actors = [
+        row("live", chat_id=project["chat_id"], project_id=project["id"], model_waits={"w1": WAIT}),
+        row("gap", chat_id=control["chat_id"], project_id=control["id"]),
+        row("auto", chat_id=control["chat_id"], project_id=control["id"], model_waits={"w2": calm, "w3": ended}),
+        row("unconfirmed", "unknown", chat_id=control["chat_id"], project_id=control["id"], model_waits={"w1": WAIT}),
+        parked("park"),
+        row("hidden", chat_id=0),
+    ]
+    reads, verdicts = {}, {}
+    gateway_state._row_details(tmp_path, actors, {}, True, {}, reads)
+    assert all(actor.get("required_question_unavailable") is True for actor in actors)
+    decisions = main_decisions_snapshot(tmp_path, actors, {}, verdicts=verdicts, question_reads=reads)
+    assert reads == {"unread": True}
+    assert decisions["main_attention_gaps"] == [
+        {"reason": "model_wait_action_unknown", "task_id": tid} for tid in ("live", "gap", "auto")
+    ]
+    assert [(item["task_id"], item.get("project_id", ""), item["chat_id"]) for item in decisions["main_attention"]] == [
+        ("live", project["id"], project["chat_id"]),
+        ("park", "", 1),
+    ]
+    works = wp.works_snapshot(tmp_path, actors, {}, questions=decisions["current_questions"], verdicts=verdicts)
+    by_id = {work["work_id"]: work for work in works["works"]}
+    assert _amber(works, project) == (True, [("action", "live")])
+    live_work = by_id["live"]
+    assert (live_work["activity"], live_work["confirmed"], live_work["release"], live_work["because"], live_work["turn"]) == (
+        "unknown", False, "owner", [], [{"kind": "action", "task_id": "live", "wait_id": "w1", "code": "model_access"}],
+    )
+    assert live_work["members"]["states"]["live"]["confirmed"] is False
+    assert _amber(works, control) == (False, [])
+    for tid in ("gap", "auto", "unconfirmed"):
+        assert (by_id[tid]["activity"], by_id[tid]["confirmed"], by_id[tid]["release"], by_id[tid]["because"],
+                by_id[tid]["turn"]) == ("unknown", False, "self", [], []), tid
+    assert _turn(works["rooms"]["1"]) == [("action", "park")] and works["rooms"]["0"]["amber"] is False
+    assert not works["rooms"][str(project["chat_id"])]["confirmed"]
+    assert not works["rooms"][str(control["chat_id"])]["confirmed"]
+    assert works["work_summary"]["turn"] == 2 and not works["work_summary"]["confirmed"] and works["works_gaps"] == []
+    closed = ws.classify_member(row("closed", "completed", required_question_unavailable=True, model_waits={"w1": WAIT}))
+    assert (closed["activity"], closed["confirmed"], closed["release"], closed["turn"]) == ("unknown", False, "self", [])
 
 
 def test_real_stop_and_review_states_are_nobodys_turn_with_or_without_the_measurement(tmp_path, monkeypatch):

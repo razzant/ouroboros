@@ -1298,7 +1298,7 @@ _REGISTRY_READS = {
     "fence": "project_admission.project_admission_guard",
     "sidebar": "projects_registry.list_sidebar_projects",
     "reservations": "projects_registry.readable_rooms",
-    "questions": "main_decisions.main_decisions_snapshot",
+    "questions": "main_decisions.registry",
     "history": "room_archive.registry_reservations",
     "memory": "memory_inventory._membership_facts",
     "cold": "projects_registry._project_thread_lens",

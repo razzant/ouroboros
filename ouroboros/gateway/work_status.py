@@ -246,6 +246,10 @@ def earlier_starts(task_id: str, raw: Mapping[str, Any]) -> bool:
                 and all(map(unconfirmed, blockers)))
 
 
+_RUNNING_PHASES = {"working", "thinking", "preparing", "finalizing"}
+_ACTIVE_PHASES = _RUNNING_PHASES | {"queued"}
+
+
 def classify_member(row: Mapping[str, Any], raw: Optional[Mapping[str, Any]] = None,
                     names: Optional[Mapping[str, str]] = None,
                     works: Optional[Mapping[str, str]] = None) -> Dict[str, Any]:
@@ -329,13 +333,21 @@ def classify_member(row: Mapping[str, Any], raw: Optional[Mapping[str, Any]] = N
         if state["resumable"] and (returns := view["stop"].get("returns_on")):
             state["returns_on"] = returns
         return state
+    if phase not in _ACTIVE_PHASES:
+        state["confirmed"] = False
+        return state
+    human = sorted(_owner_actions(row)[0]) if isinstance(row.get("model_waits"), dict) and row["model_waits"] else []
+    if human:
+        state["release"] = "owner"
+        state["turn"].extend({"kind": "action", "task_id": task_id, "wait_id": key, "code": "model_access"}
+                             for key in human)
     wait = _owner_wait(row)
     if wait == "owner_wait":
         question = row.get("owner_wait") if isinstance(row.get("owner_wait"), dict) else row.get("required_question")
         quiz = str((question or {}).get("quiz_id") or "")
         state.update(activity="waiting", release="owner")
         state["reasons"].append(reason("owner_answer"))
-        state["turn"].append({"kind": "question", "task_id": task_id, **({"quiz_id": quiz} if quiz else {})})
+        state["turn"].insert(0, {"kind": "question", "task_id": task_id, **({"quiz_id": quiz} if quiz else {})})
         return state
     if wait == "unknown":
         state["confirmed"] = False
@@ -364,15 +376,9 @@ def classify_member(row: Mapping[str, Any], raw: Optional[Mapping[str, Any]] = N
     # Its requests cannot reach the model (``loop_transport``): it redials by itself, and Wrap up or Hurry wakes it.
     state["redials"] = raw.get("connection_wait") == "connection_wait" and not waits
     if waits or state["redials"]:
-        human = sorted(_owner_actions(row)[0])
         state["activity"] = "waiting"
-        if human:
-            state["release"] = "owner"
-            state["reasons"].append(reason("model_access", ids=human))
-            state["turn"].extend({"kind": "action", "task_id": task_id, "wait_id": key, "code": "model_access"}
-                                 for key in human)
-        else:
-            state["reasons"].append(reason("model_wait", ids=[key for key, _ in waits]))
+        state["reasons"].append(reason("model_access", ids=human) if human
+                                else reason("model_wait", ids=[key for key, _ in waits]))
         if phase == "finalizing":
             state["transition"] = "finalizing"
         return state
@@ -417,9 +423,6 @@ def member_with_words(row: Mapping[str, Any], raw: Mapping[str, Any], names: Map
     started = row.get("started_at") if raw.get("running") or raw.get("owner_pause_warm") else None
     said = last_words(row, started) if started or int(row.get("task_attempt") or 1) <= 1 else {}
     return {**state, **said, **({"started_at": started} if started else {}), "controls": helper_controls(state, row, raw)}
-
-
-_RUNNING_PHASES = {"working", "thinking", "preparing", "finalizing"}
 
 
 def _can_wrap_up(member: Mapping[str, Any], row: Mapping[str, Any]) -> bool:

@@ -637,33 +637,33 @@ def historical_secret_answer(root: Any, task_id: str, quiz_id: str) -> Dict[str,
 
 
 def quiz_history_view(root: Any, quiz_source: Any) -> Tuple[Any, Any]:
-    """``project(row, answer)``: the block a native card and Project pointer show, live, else its row's history without
-    delivery (``_archived``); ``evidence(row)``: the frame its replayed row applies, delivery only as current."""
+    """Card and pointer projection (live or settled archive) and replay evidence. Only a live block proves delivery."""
     from functools import cache
 
     from ouroboros.owner_quiz import SECRET_FIELDS, question_delivery_now
     from ouroboros.skill_grant_follow import read_consent_outcomes
 
-    @cache
-    def owed():
-        return read_consent_outcomes(root)
+    owed = cache(lambda: read_consent_outcomes(root))
+
+    def settled(row):
+        return isinstance(quiz := row.get("quiz"), dict) and quiz.get("state") == _SETTLED_ROWS[row["type"]][0]
 
     def live(row):
         return quiz_source(str(row.get("task_id") or ""))["quizzes"].get(str(row["quiz"].get("quiz_id") or ""))
 
     def project(row, answer):
         task_id, quiz = str(row.get("task_id") or ""), row["quiz"]
-        current = live(row)
-        if not quiz.get("secret_request"):  # an archived row tells its outcome, never today's delivery
-            return current or (_archived(answer) if isinstance((answer or {}).get("quiz"), dict) else None)
-        block = current or _answer_snapshot(root, task_id, str(quiz.get("quiz_id") or ""), answer, chat_id=row.get("chat_id", 1))
+        if not quiz.get("secret_request"):  # Only a live legacy question may omit its state.
+            return live(row) or (_archived(answer) if answer and settled(answer) else None)
+        block = live(row) or _answer_snapshot(root, task_id, str(quiz.get("quiz_id") or ""), answer, chat_id=row.get("chat_id", 1))
         block = _history_allow(root, task_id, block)
         return project_consent_result(block, task_id, owed()) if consent_result_pending(block) else block
 
     def evidence(row):
         late = row.get("type") == _ALLOW_HISTORY  # a result after the answer: the answered card as it is now
         block = (project(row, None if late else row) or {}) if late or row["quiz"].get("secret_request") else {}
-        if late and (block.get("state") != "answered" or not block.get("secret_outcome")):
+        valid = (block.get("state") == "answered" and block.get("secret_outcome")) if late else settled(row)
+        if not valid:
             return None
         quiz = {key: block[key] for key in ("quiz_id", "state", *SECRET_FIELDS) if key in block} if late else dict(row["quiz"])
         if block.get("secret_outcome"):

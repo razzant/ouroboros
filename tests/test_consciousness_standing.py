@@ -395,7 +395,7 @@ def test_an_unreadable_binding_store_is_the_sections_gap_never_the_copy_a_root_s
     unread = _observe(tmp_path)
     [gap] = [gap for gap in unread.gaps if gap.startswith("fallen_work unreadable: ")]
     assert unread.standing == () and gap == "fallen_work unreadable: " + (
-        "ValueError" if damage in rows else "StoreMigrating"), gap
+        "InvalidBinding" if damage in rows else "StoreMigrating"), gap
     if damage == "malformed":
         legacy.unlink()
     heal_bindings(tmp_path)

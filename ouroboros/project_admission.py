@@ -349,6 +349,10 @@ def read_mark_rooms(root: Any, ids: Iterable[str], chat_ids: Iterable[int]) -> t
     return active, {row["chat_id"]: row["id"] for row in rows}
 
 
+class InvalidRoomRoute(ValueError):
+    """A prepared reservation names the room but fails its routing check."""
+
+
 def reserved_project_for_chat(drive_root: Any, chat_id: int, *, rows: Optional[list] = None) -> dict:
     """Strict execution chat routing: every row's identity, then the matched room's routing; ``rows`` is a
     ``reserved_rooms`` read the caller already holds.
@@ -357,8 +361,16 @@ def reserved_project_for_chat(drive_root: Any, chat_id: int, *, rows: Optional[l
     """
     if rows is None and type(chat_id) is int:
         return by_chats(drive_root, (chat_id,)).get(chat_id, {})
-    rows = reserved_rooms(drive_root) if rows is None else rows
-    return next((_routing_row(row) for row in rows if row["chat_id"] == chat_id), {})
+    candidates = reserved_rooms(drive_root) if rows is None else rows
+    selected = next((row for row in candidates if row["chat_id"] == chat_id), None)
+    if selected is None:
+        return {}
+    try:
+        return _routing_row(selected)
+    except ValueError as exc:
+        if rows is None:
+            raise
+        raise InvalidRoomRoute(str(exc)) from exc
 
 
 def routed_reservation(root, chat, *, rows):

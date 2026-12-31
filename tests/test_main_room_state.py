@@ -4,13 +4,16 @@ from __future__ import annotations
 import json
 from types import SimpleNamespace
 
-from ouroboros import dialogue_store as ds
+import pytest
+
+from ouroboros import chat_references, dialogue_store as ds, obligations, store, task_store
 from ouroboros.context_budget import HOST_CONTEXT_KIND_KEY, bound_host_row
 from ouroboros.context_view_facts import CONTEXT_FACTS_NAME
+from ouroboros.gateway.main_decisions import main_decisions_snapshot, question_waits
 from ouroboros.gateway.ui_preferences import record_model_recent
 from ouroboros.main_room_state import main_room_part, main_room_snapshot
 from ouroboros.obligations import add as record_obligation
-from ouroboros.projects_registry import bind_task_to_project, create_project
+from ouroboros.projects_registry import RoomResolver, bind_task_to_project, create_project
 from ouroboros.task_results import write_task_result
 
 
@@ -216,7 +219,58 @@ def test_main_room_snapshot_unread_feed_false_rows_corrupt_prefs_and_cli_surface
     assert snap_cli["web_unread"] == "stale_non_web_activity"
 
 
-def test_main_room_snapshot_open_questions_matches_main_forms_and_active_works(tmp_path):
+def _question_counts(root):
+    snap = main_room_snapshot(root)
+    return snap["open_questions"], snap["unanswered_finished"], snap["unconfirmed_answers"]
+
+
+def test_question_counts_are_unknown_exactly_while_their_reading_fails(tmp_path, monkeypatch):
+    """The counts are the census's one reading: refused its set, its documents or its rooms, they say so, never zero."""
+    write_task_result(tmp_path, "asker", "waiting", chat_id=1, owner_quiz={"q": {
+        "quiz_id": "q", "state": "open", "question": "Proceed?", "publication_chat_id": 1,
+        "publication_evidence": "pre_exposure"}})
+    assert _question_counts(tmp_path) == ("1", "0", "0")
+    for owner, name in ((obligations, "members_in"), (task_store, "question_documents"), (RoomResolver, "for_tasks")):
+        with monkeypatch.context() as refused:
+            refused.setattr(owner, name, lambda *_a, **_k: (_ for _ in ()).throw(store.StoreBusy("busy")))
+            assert _question_counts(tmp_path) == ("unknown",) * 3, name
+        assert _question_counts(tmp_path) == ("1", "0", "0")
+
+
+def test_question_counts_share_reservations_but_only_require_the_askers_route(tmp_path, monkeypatch):
+    from ouroboros import project_admission, projects_registry
+    from ouroboros.owner_quiz import record_asked, record_publication
+
+    home = create_project(tmp_path, "home")
+    create_project(tmp_path, "neighbour")
+    write_task_result(tmp_path, "asker", "running", chat_id=home["chat_id"], project_id=home["id"])
+    record_asked(tmp_path, "asker", quiz_id="q", question="Proceed?", options=["Yes"], chat_id=home["chat_id"])
+    record_publication(tmp_path, "asker", "q", home["chat_id"])
+    path = projects_registry._registry_path(tmp_path)
+    original = path.read_text(encoding="utf-8")
+    reads, read = [], project_admission._registry_snapshot
+
+    def counted(*args, **kwargs):
+        reads.append(1)
+        return read(*args, **kwargs)
+
+    monkeypatch.setattr(project_admission, "_registry_snapshot", counted)
+    for damaged in ("neighbour", "home"):
+        data = json.loads(original)
+        next(row for row in data["projects"] if row["id"] == damaged)["lifecycle"] = False
+        path.write_text(json.dumps(data), encoding="utf-8")
+        reads.clear()
+        snap = main_room_snapshot(tmp_path)
+        assert len(reads) == 1
+        counts = snap["open_questions"], snap["unanswered_finished"], snap["unconfirmed_answers"]
+        assert counts == (("1", "0", "0") if damaged == "neighbour" else ("unknown",) * 3)
+        assert {snap[key] for key in ("web_unread", "last_human", "active_works")} == {"unknown"}
+        listed = main_decisions_snapshot(tmp_path, [], {})
+        assert listed["current_questions_complete"] is (damaged == "neighbour")
+        assert [row["task_id"] for row in listed["current_questions"]] == (["asker"] if damaged == "neighbour" else [])
+
+
+def test_main_room_snapshot_open_questions_matches_main_forms_and_active_works(tmp_path, monkeypatch):
     proj = create_project(tmp_path, "work-proj", name="Work Project", origin="owner_ui")
 
     # Open questions visible & answerable in Main (matching gateway/main_decisions.py):
@@ -325,10 +379,14 @@ def test_main_room_snapshot_open_questions_matches_main_forms_and_active_works(t
     )
     record_obligation(tmp_path, "owner_questions", "q-finished-unanswered")
 
-    snap = main_room_snapshot(tmp_path)
-    assert snap["open_questions"] == "3"
-    assert snap["unanswered_finished"] == "1"
-    assert snap["active_works"] == "2"
+    with monkeypatch.context() as counting:
+        counting.setattr(chat_references, "published_question_addresses",
+                         lambda *_a, **_k: pytest.fail("a count sought a card's address"))
+        assert _question_counts(tmp_path) == ("3", "1", "0")
+    assert main_room_snapshot(tmp_path)["active_works"] == "2"
+    listed = main_decisions_snapshot(tmp_path, [], {})
+    waiting = [row["quiz_state"] for row in listed["current_questions"] if question_waits(row)]
+    assert listed["current_questions_complete"] is True and sorted(waiting) == ["expired_terminal", "open", "open", "open"]
 
     # Missing publication_evidence fails closed to "unknown" for both counters (matches main_decisions.py).
     write_task_result(
@@ -817,3 +875,56 @@ def test_round2_o1_deep_tail_16_excluded_rooms_and_exact_512_cap(tmp_path, monke
             seen_cap[i + 1] = main_room_snapshot(r_cap)["web_unread"]
         ds.append(r_cap, "chat", {"direction": "system", "chat_id": 1, "type": "task_summary", "text": "card", "ts": "2026-12-06T18:00:00Z"})
     assert seen_cap == {511: "stale_non_web_activity", 512: "stale_non_web_activity", 513: "unknown"}, seen_cap
+
+
+def test_registry_change_after_topology_never_drops_new_admitted_project_question(tmp_path, monkeypatch):
+    """If a Project is created between ``_classify_recipient`` and ``main_room_snapshot(..., topology=...)``,
+    B publishes an open question there on its admitted chat alone, and A closes before ``read_current_questions``,
+    the stale ``projects`` map cannot drop B to zero: the boundary stamp fails closed to ``unknown``."""
+    from ouroboros import main_room_state as mrs
+    from ouroboros.owner_quiz import record_asked, record_closed, record_publication
+
+    existing = create_project(tmp_path, "existing", name="Existing")
+    write_task_result(tmp_path, "asker-a", "waiting", chat_id=1)
+    record_asked(tmp_path, "asker-a", quiz_id="qa", question="Keep A?", options=["Yes"], chat_id=1)
+    record_publication(tmp_path, "asker-a", "qa", 1)
+
+    tool_ctx = SimpleNamespace(
+        current_chat_id=existing["chat_id"], task_metadata={"work_kind": "owner"},
+        task_contract={}, drive_root=tmp_path, budget_drive_root=tmp_path,
+    )
+    ctx = SimpleNamespace(tools=SimpleNamespace(_ctx=tool_ctx), messages=[], drive_root=tmp_path)
+    assert _question_counts(tmp_path) == ("1", "0", "0")
+    part_before, _ = main_room_part(ctx)
+    assert part_before is not None and "open_questions=1, unanswered_finished=0, active_works=0" in part_before
+
+    seen = []
+    real_snapshot = mrs.main_room_snapshot
+
+    def interleave_before_snapshot(root, *, topology=None):
+        fresh = create_project(tmp_path, "fresh", name="Fresh")
+        write_task_result(tmp_path, "asker-b", "waiting", chat_id=fresh["chat_id"])
+        record_asked(tmp_path, "asker-b", quiz_id="qb", question="Ship B?", options=["Yes"], chat_id=fresh["chat_id"])
+        record_publication(tmp_path, "asker-b", "qb", fresh["chat_id"])
+        closed = record_closed(tmp_path, "asker-a", quiz_id="qa", reason="Superseded by B", actor_task_id="asker-a")
+        snap = real_snapshot(root, topology=topology)
+        seen.append((
+            topology is not None,
+            closed["ok"],
+            (snap["open_questions"], snap["unanswered_finished"], snap["unconfirmed_answers"]),
+        ))
+        return snap
+
+    with monkeypatch.context() as racing:
+        racing.setattr(mrs, "main_room_snapshot", interleave_before_snapshot)
+        part_during, _ = main_room_part(ctx)
+
+    assert seen == [(True, True, ("unknown", "unknown", "unknown"))]
+    assert part_during is not None and (
+        "open_questions=unknown, unanswered_finished=unknown, unconfirmed_answers=unknown" in part_during
+    )
+    assert _question_counts(tmp_path) == ("1", "0", "0")
+    assert main_room_part(ctx)[0] == part_before
+    listed = main_decisions_snapshot(tmp_path, [], {})
+    assert listed["current_questions_complete"] is True
+    assert [row["task_id"] for row in listed["current_questions"] if question_waits(row)] == ["asker-b"]

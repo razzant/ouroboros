@@ -1672,6 +1672,7 @@ def test_a_rejoin_reports_an_unreadable_coverage_as_unconfirmed(tmp_path, monkey
     from ouroboros.gateway import task_decision as td
     from ouroboros.store import StoreError
 
+    dialogue_import.cutover(tmp_path)  # a fresh profile without a ledger answers from its files
     body = {"request_id": "tg:9:m:42:7", "decision_id": "quiz:task-1:q1", "rejoin": True}
     read_streams = []
 

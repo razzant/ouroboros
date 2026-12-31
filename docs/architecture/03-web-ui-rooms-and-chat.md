@@ -51,13 +51,13 @@ Code: `room_membership.py`, `projects_registry.py` (`mirrored_answer`), `project
 
 #### Questions and quiz cards
 
-Questions follow their work (§6.15), never a `project_id` on the form. Work can continue or end with a question open. Main mirrors Project questions and shows a hidden chat's question (§12) only with proof it appeared there. `GET /api/state` lists open questions and settled ones still owed delivery. `current_questions_complete` flags gaps. Omission proves neither closure nor delivery: my human can dismiss an uncertain delivery.
+Questions follow their work's current room (§6.15), never a `project_id` on the form. Work can continue or end with questions open. Main mirrors Project questions. Hidden authors (§12) need proof of publication there. Private Presence questions stay in Main and appear in the work's confirmed Project.
 
-**Sending an answer.** The page keeps the draft and the sent answer, but nothing from a field for secrets, in this browser, or only in the open window if the browser cannot store them. If the request breaks off, the server fails or 15 seconds pass, the outcome is unknown until the server's record shows it: the page then only checks and never resends by itself, also after a reload. **Retry same answer** first reads the question and sends the same bytes once if it is still open. **Forget** deletes only this browser's copy, not a saved answer. Only a definite refusal gives the words back for a new answer, and only if no other sending of it is still in doubt.
+`GET /api/state` lists open questions and settled ones awaiting delivery. With gaps, `current_questions_complete` is false and counts unconfirmed. Omission proves neither closure nor delivery. My human can dismiss uncertain delivery. List and counts read members and fields together so changing askers cannot hide both questions. They share the room rule (§6.15) with waits and detail. Failed reads prevent reuse.
 
-**When a form may be used.** A press needs proof that the question is still open, newer than the last break of the connection or return to the page; without it the page reads the question first. A question that my human or I close without an answer always gets a reason. The card shows it, and at most one work, chosen by the host, is told.
+**Sending an answer.** This browser keeps drafts and sent answers except secret fields, in memory alone if storage fails. After a broken request, server failure or 15 seconds, only the server record can settle the outcome. Even after reload the page checks but never resends on its own. **Retry same answer** rereads the question and sends identical bytes once if still open. **Forget** deletes only the browser copy. Only a definite refusal with no other send in doubt returns the draft for editing.
 
-The server retries what it still has to deliver, but never repeats a late answer whose delivery is in doubt; a line on the card says so.
+**Using a form.** A press needs proof the question is open, newer than the last disconnect or return to the page. Otherwise the page reads it first. When my human or I close a question unanswered, the card shows why and the host tells at most one work. The server retries owed deliveries except late answers whose delivery is in doubt. The card says so.
 
 Code: `gateway/main_decisions.py`, `owner_quiz.py`, `quiz_submission.js`, `state_snapshots.js`, `panic_recovery.js` (works held by a Panic). Fields: CLIENT_CONTRACT §7.
 

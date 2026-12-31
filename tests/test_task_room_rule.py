@@ -1113,6 +1113,7 @@ def test_for_tasks_keeps_hints_local_and_requires_their_ids_up_front(tmp_path, m
 
 
 def test_for_tasks_needs_a_legacy_body_only_for_its_own_admitted_address(tmp_path):
+    from ouroboros.gateway.main_decisions import CurrentQuestions
     from ouroboros.store_binding_rows import InvalidBinding
 
     a, b = (pr.create_project(tmp_path, pid)["chat_id"] for pid in ("a", "b"))
@@ -1138,9 +1139,14 @@ def test_for_tasks_needs_a_legacy_body_only_for_its_own_admitted_address(tmp_pat
     assert rooms("leaf") == rooms("via-root") == a
     assert rooms("child") == rooms("healthy") == b
     assert rooms("absent") == 0
+    current = CurrentQuestions(rooms=rooms)
+    assert current.place("via-root", actor_chat=b)[0]["id"] == "a"
+    assert current.place("absent", actor_chat=b)[0]["id"] == "b"
     for tid in broken:
         with pytest.raises(InvalidBinding):
             rooms(tid)
+        assert current.place(tid, actor_chat=b) is None
+    assert not current.unread, "the store answered with a known defect"
     facts = pr._read_lineage(tmp_path, ["healthy", "old"], strict=True)
     assert facts["healthy"]["chat_id"] == b and facts["old"]["chat_unavailable"]
     with pytest.raises(ValueError, match="project_source_unknown"):
@@ -1472,6 +1478,29 @@ def test_from_selection_supplies_the_reservation_key_to_both_room_readers(tmp_pa
     project = pr.routed_reservation(tmp_path, 8, rows=rooms.home_reservations(8))
     assert project["id"] == rooms.reserved["garden"]["id"] == "garden"
     assert project["name"] == "Garden" and "id" not in reserved["garden"]
+
+
+def test_invalid_room_route_distinguishes_a_bad_reservation_from_a_failed_read(tmp_path, monkeypatch):
+    from ouroboros import project_admission
+
+    failure = ValueError("registry read failed")
+
+    def unavailable(*args, **kwargs):
+        raise failure
+
+    monkeypatch.setattr(project_admission, "_registry_snapshot", unavailable)
+    with pytest.raises(ValueError) as caught:
+        project_admission.reserved_project_for_chat(tmp_path, 1)
+    assert caught.value is failure
+
+    broken = {"id": "legacy", "chat_id": 1, "working_dir": False}
+    assert pr.routed_reservation(tmp_path, 1, rows=[]) is None
+    assert pr.routed_reservation(tmp_path, 2, rows=[broken]) is None
+    with pytest.raises(RuntimeError, match="not prepared"):
+        pr.routed_reservation(tmp_path, 1, rows=None)
+    with pytest.raises(project_admission.InvalidRoomRoute, match="legacy") as damaged:
+        pr.routed_reservation(tmp_path, 1, rows=[broken])
+    assert isinstance(damaged.value.__cause__, ValueError)
 
 
 def test_for_tasks_reads_only_addressed_rows_and_keeps_project_names_for_main(tmp_path, monkeypatch):
