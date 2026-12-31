@@ -1505,8 +1505,8 @@ class ChronicleStore(RecordRules):
                                            "metadata": {"candidate": candidate}}) not in ("rejected", "candidate")
                        for ident, kind, candidate in look.acting_parts())
 
-    def waiting_drafts(self) -> List[Tuple[str, str]]:
-        """``(room, published)`` of each acting helper draft no decision of mine met (a retired candidate is none,
+    def waiting_drafts(self) -> List[Tuple[str, str, str]]:
+        """``(room, published, id)`` of each acting helper draft no decision of mine met (a retired candidate is none,
         and neither is a telling offered: an offer acts on nothing and returns in its author's result)."""
         with self._reading() as look:
             # Only a helper's record can be a draft (``undecided``): the inventory's author kind skips the rest.
@@ -1517,9 +1517,9 @@ class ChronicleStore(RecordRules):
             records += [({"room_id": room, "ts": ts}, {"id": i, "kind": "telling", "author": {"kind": "helper"},
                                                        "metadata": {"candidate": c}})
                         for _s, room, i, ts, c in look.helper_tellings()]
-            drafts = [facts or look.get(record["id"]) or {} for facts, record in records
+            drafts = [(facts or look.get(record["id"]) or {}, record["id"]) for facts, record in records
                       if self._status(look, record) == "draft"]
-            return [(str(facts.get("room_id") or ""), str(facts.get("ts") or "")) for facts in drafts]
+            return [(str(facts.get("room_id") or ""), str(facts.get("ts") or ""), ident) for facts, ident in drafts]
 
     def sealed_row_refs(self, room_id: Any) -> set:
         """Row refs (``row_sha256`` and ``note:<id>``) the room's acting pages seal; the rest is open."""

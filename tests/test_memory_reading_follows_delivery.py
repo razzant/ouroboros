@@ -1499,7 +1499,9 @@ def test_the_fallback_writer_and_a_delegated_writer_share_one_coverage_rule():
 
 # --- waiting drafts -------------------------------------------------------------------------------
 
-def test_helper_drafts_awaiting_my_decision_are_counted_with_their_rooms_and_dates(tmp_path):
+def test_helper_drafts_awaiting_my_decision_are_counted_and_listed_by_id_until_i_decide(tmp_path):
+    """The start counted them and sent me to every record of their room: a work of mine paged a listing of 1.7 million
+    characters for two drafts and left them undecided. The reader its line names lists exactly them, each by its id."""
     from ouroboros.memory_waiting import measure, text as waiting_text
     from ouroboros.tools.chronicle import page_covers
 
@@ -1518,11 +1520,23 @@ def test_helper_drafts_awaiting_my_decision_are_counted_with_their_rooms_and_dat
                               expected_sequence=store.room_head(room))
     assert part.ok
     waiting = store.waiting_drafts()
-    assert len(waiting) == 3 and all(r == room and ts for r, ts in waiting)  # the part has its room and date too
+    assert len(waiting) == 3 and all(r == room and ts for r, ts, _id in waiting)  # the part has its room and date too
     facts = measure([], {}, (), waiting)["drafts"]
     assert facts["count"] == 3 and facts["in_rooms"] == 1 and facts["oldest"] != "unknown" and facts["rooms"] == [[room, 3]]
-    assert "members=true" in waiting_text({"drafts": facts})
+    roomless = measure([], {}, (), [("", waiting[0][1], "part"), *waiting])["drafts"]
+    assert roomless["count"] == 4 and roomless["rooms"] == [[room, 3]]
+    assert "4 in 1 room, 1 without a room" in waiting_text({"drafts": roomless})
+    assert "memory_read(room_id='drafts', start=0)" in waiting_text({"drafts": facts})
     assert "drafts" not in measure([], {}, ())
+    ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path)
+    owed, listed = [*(d.record["id"] for d in drafts[1:]), part.record["id"]], _memory_read(ctx, room_id="drafts", start=0)
+    assert all(f"{ident}; room {room}; " in listed and f"memory_read(node_id='{ident}')" in listed for ident in owed)
+    assert "awaiting my decision: 3" in listed and drafts[0].record["id"] not in listed
+    assert [listed.index(ident) for ident in owed] == sorted(listed.index(ident) for ident in owed)  # as they were written
+    assert all(words in _memory_read(ctx, node_id=ident) for ident, words in zip(owed, ["A helper's telling."] * 2 + ["Both."]))
+    for ident in reversed(owed):  # the part first: what it holds is free only then
+        assert store.decide(ident, False, shared.MIND, "Told better elsewhere.").ok
+    assert "awaiting my decision: 0" in _memory_read(ctx, room_id="drafts")
 
 
 def test_works_that_share_one_summary_are_credited_only_when_the_request_holds_a_gist_for_each(tmp_path):
