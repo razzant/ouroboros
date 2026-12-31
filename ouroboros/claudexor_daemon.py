@@ -1144,7 +1144,8 @@ class OwnedClaudexorDaemon:
         authorizes only measured custody rows. Pin references between two full fingerprint checks;
         later requests use those references, never a descriptor PID or port.
         """
-        if (endpoint is not None and endpoint == self._panic_endpoint and self._panic_targets) or self._panic_requested:
+        if self._panic_requested or (endpoint is not None and endpoint == self._panic_endpoint
+                                     and self._panic_targets and not self._panic_capture_error):
             return
         from ouroboros.config import DATA_DIR
         from ouroboros.platform_layer import IS_WINDOWS, capture_process_stop_target, pid_provably_gone
@@ -1157,6 +1158,8 @@ class OwnedClaudexorDaemon:
             missed = []
             for entry in process_stop_snapshot(pathlib.Path(DATA_DIR), {CUSTODY_PURPOSE}):
                 if not _fingerprint_matches(entry, require_measured=True):
+                    if IS_WINDOWS:
+                        missed.append(f"pid {entry['pid']}: identity unavailable")
                     continue
                 try:
                     target = capture_process_stop_target(int(entry["pid"]))
@@ -1168,14 +1171,17 @@ class OwnedClaudexorDaemon:
                 if _fingerprint_matches(entry, require_measured=True):
                     target["custody"] = entry
                     targets.append(target)
+                elif IS_WINDOWS:
+                    missed.append(f"pid {entry['pid']}: identity changed during capture")
             with self._lock:  # merge concurrent normal captures; Panic itself never takes this lock
+                measured = bool(targets)
                 if IS_WINDOWS:
                     # A lost probe cannot revoke a pinned OS handle. A handle keeps its number reserved.
                     seen = {target['pid'] for target in targets}
                     targets.extend(old for old in self._panic_targets
                                    if old['pid'] not in seen and not pid_provably_gone(old['pid']))
                 self._panic_targets = tuple(targets)
-                self._panic_capture_error = '; '.join(missed) or ("" if targets else "no measured attached process identity")
+                self._panic_capture_error = '; '.join(missed) or ("" if measured else "no measured attached process identity")
                 if endpoint is not None:
                     self._panic_endpoint = endpoint
             if self._panic_requested:  # publication raced the immediate request

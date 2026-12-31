@@ -697,3 +697,36 @@ def test_zero_wait_cannot_reuse_a_probe_and_one_missed_handle_does_not_hide_anot
     request, = manager.panic_stop(request_only=True)
     assert request['pid'] == peer.pid and request['requested']
     assert peer.wait(timeout=5) == 1
+
+
+def test_same_endpoint_retries_incomplete_winner_capture(windows_manager, monkeypatch):
+    from ouroboros import platform_layer as platform
+
+    endpoint = windows_manager.ensure_running(startup_wait_sec=10)
+    peer = windows_manager._proc
+    manager = claudexor_daemon.OwnedClaudexorDaemon()
+    snapshot = process_custody.process_stop_snapshot
+    match = process_custody._fingerprint_matches
+    with monkeypatch.context() as first:
+        def contenders(*args):
+            return [{'pid': 0}, *snapshot(*args)]
+
+        def miss_winner(pid):
+            if pid == peer.pid:
+                raise PermissionError('temporary measurement failure')
+            return {'pid': 0}  # synthetic loser, never signalled
+
+        first.setattr(process_custody, 'process_stop_snapshot', contenders)
+        first.setattr(process_custody, '_fingerprint_matches', lambda row, **kw: not row['pid'] or match(row, **kw))
+        first.setattr(platform, 'capture_process_stop_target', miss_winner)
+        assert manager.ensure_running(startup_wait_sec=10) == endpoint
+        assert [row['pid'] for row in manager._panic_targets] == [0]
+        assert 'PermissionError' in manager._panic_capture_error
+    gone = platform.pid_provably_gone
+    monkeypatch.setattr(platform, 'pid_provably_gone', lambda pid: pid == 0 or gone(pid))
+    assert manager.ensure_running(startup_wait_sec=10) == endpoint
+    assert [row['pid'] for row in manager._panic_targets] == [peer.pid]
+    assert not manager._panic_capture_error
+    request, = manager.panic_stop(request_only=True)
+    assert request['pid'] == peer.pid and request['requested']
+    assert peer.wait(timeout=5) == 1
