@@ -660,9 +660,9 @@ def test_history_cancelled_with_open_checkpoint_stays_terminal(tmp_path):
 def test_owner_project_message_survives_into_history_with_annotation(tmp_path, monkeypatch):
     import server
     import supervisor.message_bus as message_bus
-    from ouroboros.projects_registry import create_project
+    from ouroboros.projects_registry import create_project, update_project
 
-    project = create_project(tmp_path, "racer")
+    project = create_project(tmp_path, "racer", name="Race day")
     chat_id = int(project["chat_id"])
     # The room's sole reader is a live executor (D6); a queued root no longer
     # consumes ordinary room input (tests/test_room_reader.py pins that half).
@@ -716,6 +716,8 @@ def test_owner_project_message_survives_into_history_with_annotation(tmp_path, m
     server._process_bridge_updates(Bridge(), 0, ctx)
 
     assert acks and acks[-1][1]["status"] == "delivered"
+    # The receipt keeps the room name it showed, even without a project_id on the unnamed reader.
+    assert update_project(tmp_path, "racer", name="Next season")["name"] == "Next season"
     from ouroboros.gateway.history import make_chat_history_endpoint
 
     endpoint = make_chat_history_endpoint(tmp_path)
@@ -729,7 +731,7 @@ def test_owner_project_message_survives_into_history_with_annotation(tmp_path, m
     assert row["role"] == "user"
     assert row["text"] == "please also fix the failing test"
     destination = {  # #968: the live work the words reached and its room; a nameless work is never named by its id
-        "project_id": "racer", "project_chat_id": chat_id, "project_name": "racer",
+        "project_id": "racer", "project_chat_id": chat_id, "project_name": "Race day",
         "target_task_ids": ["running-root"], "target_titles": [],
     }
     # The receipt names the physical row it belongs to (CLIENT_CONTRACT "Annotation receipts"): the address is
@@ -742,7 +744,7 @@ def test_owner_project_message_survives_into_history_with_annotation(tmp_path, m
         "source_row_address": address,
         "action": "mailbox_delivery",
         "target": "running-root",
-        "target_label": "Task",
+        "target_label": "Race day",
         "status": "delivered",
         "attachment_manifest": [],
         **destination,

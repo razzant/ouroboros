@@ -1,4 +1,5 @@
 """The addresses in Main's recent dialogue survive a move, an import and changes to other work."""
+import contextlib
 import json
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -419,6 +420,76 @@ def test_a_newly_filled_chat_segment_cannot_erase_the_gap_of_a_prior_read(tmp_pa
         race.setattr(ds, "newest", finish_after_last_page)
         assert _read(tmp_path) == ([_expected(latest, 1)], {"history is still importing"})
     assert _read(tmp_path) == ([_expected(older, 1), _expected(latest, 1)], set())
+
+
+def test_an_interrupted_cutover_finishing_after_the_first_lease_still_leaves_a_gap(tmp_path):
+    _world(tmp_path)
+    assert _read(tmp_path) == ([], set())
+    old = _row("before-cutover")
+    seed(tmp_path, live={"chat": [old]})
+    ds.create(tmp_path)  # The file exists; the first plan did not commit.
+    assert chat_chain.import_floor(tmp_path, "chat") == 0
+    assert chat_chain.import_floor(tmp_path, "chat", before=0) is None
+    transaction, finished = ds.transaction, False
+
+    @contextlib.contextmanager
+    def finish_after_read(*args, **kwargs):
+        nonlocal finished
+        with transaction(*args, **kwargs) as conn:
+            yield conn
+        if not finished:
+            finished = True
+            dialogue_import.cutover(tmp_path)
+
+    with patch.object(ds, "transaction", finish_after_read):
+        assert _read(tmp_path) == ([], {"history is still importing"})
+    assert finished and _read(tmp_path) == ([_expected(old, 1)], set())
+
+
+def test_an_import_just_outside_the_twenty_rows_does_not_leave_a_gap(tmp_path):
+    _world(tmp_path)
+    tail = [_row(f"after-{i}") for i in range(20)]
+    seed(tmp_path, archives={"chat_20261016T000000.jsonl": [_row("older")]}, live={"chat": tail})
+    dialogue_import.cutover(tmp_path)
+    [pending] = dialogue_import.pending_segments(tmp_path)
+    first = ds.newest(tmp_path, "chat", limit=20)[0]
+    assert first.seq == pending["base"] + pending["size"]
+    assert _read(tmp_path) == ([_expected(row, 1) for row in tail], set())
+
+
+def test_spoken_window_keeps_the_gap_when_an_earlier_archive_reaches_farther(tmp_path):
+    _world(tmp_path)
+    first, delayed, extra = _row("first"), _row("delayed"), _row("backfilled")
+    seed(tmp_path, archives={"chat_99991231T235959.jsonl": [delayed]}, live={"chat": [first]})
+    dialogue_import.cutover(tmp_path)
+    [pending] = dialogue_import.pending_segments(tmp_path)
+    base = pending["base"]
+    assert base > 0 and pending["size"] > 1
+    assert chat_chain.import_floor(tmp_path, "chat", before=base) == 0
+    assert chat_chain.import_floor(tmp_path, "chat", before=base + 1) == base + 1
+    web = ds.append(tmp_path, "chat", _row("web", direction="in"), emit_live=False)
+    tail = [_row(f"after-{i}") for i in range(19)]
+
+    # The matching first line keeps base zero. The extra row lands at web.end.
+    seed(tmp_path, archives={"chat_00010101T000000.jsonl": [first, delayed, web.row, extra]},
+         live={"chat": tail})
+    dialogue_import.cutover(tmp_path)
+    later, earlier = dialogue_import.pending_segments(tmp_path)
+    assert earlier["base"] == 0 < later["base"]
+    assert later["base"] + later["size"] == web.seq
+    assert earlier["size"] > web.end
+    newest = ds.newest
+
+    def finish_after_page(*args, **kwargs):
+        page = newest(*args, **kwargs)
+        assert page[0].seq == web.seq
+        assert dialogue_import.run_dialogue_import(tmp_path)["state"] == "done"
+        return page
+
+    expected_tail = [_expected(row, 1) for row in tail]
+    with patch.object(ds, "newest", finish_after_page):
+        assert _read(tmp_path) == ([_expected(web.row, 1), *expected_tail], {"history is still importing"})
+    assert _read(tmp_path) == ([_expected(extra, 1), *expected_tail], set())
 
 
 @pytest.mark.parametrize("when, room", [

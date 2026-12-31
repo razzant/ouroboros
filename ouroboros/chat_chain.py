@@ -78,6 +78,10 @@ class MalformedRowAddress(ValueError):
     """The saved text is not a row address. No lookup was possible."""
 
 
+class RowChatOutOfRange(MalformedRowAddress):
+    """No signed SQLite room key can name this chat."""
+
+
 class RowAddressError(LookupError):
     """A range bound that does not resolve; ``resolution`` carries the typed status."""
 
@@ -314,8 +318,10 @@ def resolve_row(root: Any, address: Any, *, stream: str = "chat") -> Tuple[Optio
         if _hint_answers(entry.row, wanted):
             return entry.row, _resolved(root, entry)
     # The room/time index binds a signed SQLite integer and UTF-8 text. The stamp is otherwise opaque.
-    if not -(1 << 63) <= wanted["chat_id"] < 1 << 63 or has_surrogate(wanted["ts"]):
-        raise MalformedRowAddress("A row address needs a signed 64-bit chat id and a UTF-8 timestamp")
+    if not -(1 << 63) <= wanted["chat_id"] < 1 << 63:
+        raise RowChatOutOfRange("Row address chat id is out of range")
+    if has_surrogate(wanted["ts"]):
+        raise MalformedRowAddress("A row address needs a UTF-8 timestamp")
     candidates = sorted((entry for room in _slot_rooms(wanted) for key in indexed_stamps(wanted["ts"])
                          for entry in ds.rows_by_identity(root, room, key, stream=stream)
                          if _same_row(entry.row, wanted)), key=lambda entry: entry.seq)
@@ -686,10 +692,28 @@ _PENDING = ("SELECT base, base + size AS stop FROM import_ledger INDEXED BY ledg
             "WHERE stream=? AND state='pending'")
 
 
-def import_floor(root: pathlib.Path, source: str, *, snapshot=None) -> int:
-    """A re-cutover can keep an earlier base and extend past a later segment. Only pending ends count."""
+def import_floor(root: pathlib.Path, source: str, *, snapshot=None, before: Optional[int] = None) -> Optional[int]:
+    """Rightmost pending end. For a frozen window, report None until its cutover is planned.
+
+    A re-cutover can keep an earlier base and extend past a later segment. A reader with
+    one upper bound needs just the maximum, not a copy of all pending spans.
+    """
     with (nullcontext(snapshot) if snapshot is not None else ds.transaction(root, write=False)) as conn:
-        return conn.execute(f"SELECT coalesce(max(stop), 0) FROM ({_PENDING})", (source,)).fetchone()[0]
+        if before is None:
+            return conn.execute(f"SELECT coalesce(max(stop), 0) FROM ({_PENDING})", (source,)).fetchone()[0]
+        # The process cache can have seen cutover on a newer snapshot.
+        if ds._meta(conn, "cutover") is None and ds.present(root):
+            return None
+        return conn.execute(f"SELECT min(?, coalesce(max(stop), 0)) FROM ({_PENDING} AND base<?)",
+                            (before, source, before)).fetchone()[0]
+
+
+def import_window(root: pathlib.Path, source: str) -> Tuple[int, Optional[int]]:
+    """Freeze the end and the pending floor together, before the first cutover can finish between reads."""
+    with ds.transaction(root, write=False) as conn:
+        row = conn.execute("SELECT next_seq FROM streams WHERE stream=?", (source,)).fetchone()
+        end = int(row[0]) if row else 0
+        return end, import_floor(root, source, snapshot=conn, before=end)
 
 
 def pending_floor(spans, before=None) -> int:
