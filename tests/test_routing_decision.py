@@ -1649,8 +1649,9 @@ def test_an_event_copy_keeps_each_routing_lists_length_and_the_task_keeps_the_li
 
     room = create_project(tmp_path, "room", name="Room")
     _ended(tmp_path, "r-stop", "2026-11-10T11:23:57Z", stop=True)
-    live = {"task_id": "live-1", "status": "running", "project_id": "room"}
-    roots = RootSnapshot(pairs=((live, frozenset({1, int(room["chat_id"])})),))
+    live = {"task_id": "live-1", "status": "running", "chat_id": 1}
+    other = {"task_id": "live-2", "status": "running", "chat_id": room["chat_id"], "project_id": "room"}
+    roots = RootSnapshot(pairs=((live, frozenset({1})), (other, frozenset({room["chat_id"]}))))
     ctx, lists = _decision_ctx(tmp_path), ("main_routing_manifest", "project_routing_manifest", "current_chat")
     main = _decision_turn_metadata(ctx, 1, "cm-main", {}, roots)
     project = _decision_turn_metadata(ctx, int(room["chat_id"]), "cm-room", {"project_id": "room"}, roots)

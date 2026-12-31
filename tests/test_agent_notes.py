@@ -418,19 +418,20 @@ def test_project_owner_reply_reaches_its_ordinary_reader_beside_a_local_return(t
     from ouroboros.projects_registry import create_project
 
     _, ctx, _, _, _ = _room(tmp_path, monkeypatch)
-    room = create_project(tmp_path, "example-project")["chat_id"]
-    readers = [{"task_id": tid, "room_reader": True} for tid in ("returner", "ordinary")]
-    ctx.RUNNING = {"returner": {"task": {"admission_author": {"late_report_ref": "example-return"}}},
-                   "ordinary": {"task": {"id": "ordinary"}}}
+    room = create_project(tmp_path, "example-project")
+    address = {"chat_id": room["chat_id"], "project_id": room["id"]}
+    ctx.RUNNING = {"returner": {"task": {"id": "returner", **address,
+                                         "admission_author": {"late_report_ref": "example-return"}}},
+                   "ordinary": {"task": {"id": "ordinary", **address}}}
     observed = []
 
-    def deliver(_ctx, reader, message, client_message_id, **kwargs):
-        observed.append((reader["task_id"], message, client_message_id, kwargs.get("note")))
-        return reader["task_id"]
+    def deliver(_ctx, candidate, message, client_message_id, **kwargs):
+        observed.append((candidate["task_id"], message, client_message_id, kwargs.get("note")))
+        return candidate["task_id"]
 
     monkeypatch.setattr(server_owner_routing, "_deliver_to_reader", deliver)
     routed = server_owner_routing._route_project_chat_to_running_task(
-        ctx, room, "Which example is ready?", "owner-example-7", roots=SimpleNamespace(rows=lambda _: readers))
+        ctx, room["chat_id"], "Which example is ready?", "owner-example-7")
     assert routed == "ordinary"
     assert observed == [("ordinary", "Which example is ready?", "owner-example-7", None)]
 

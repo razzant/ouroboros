@@ -658,8 +658,6 @@ def _route(bridge, root, monkeypatch, row, *, open_turn="", live=None, chat=42, 
     monkeypatch.setattr(routing, "_route_project_chat_to_running_task", running_work)
     monkeypatch.setattr(routing, "_route_main_followup",
                         lambda _ctx, chat, *_args, **_kwargs: followups.append(chat) or open_turn)
-    monkeypatch.setattr(routing, "addressable_roots", lambda _ctx: SimpleNamespace(
-        rows=lambda chat=None: [dict(root) for root in (live or {}).get(chat, [])], gap=None))
     if not real_metadata:
         monkeypatch.setattr(routing, "_decision_turn_metadata", lambda _ctx, _room, _cmid, meta, _roots, **_kw: meta)
     if real_ack:
@@ -669,7 +667,12 @@ def _route(bridge, root, monkeypatch, row, *, open_turn="", live=None, chat=42, 
     monkeypatch.setattr("ouroboros.owner_relay.carry_row_at_receipt", lambda *_args, **_kwargs: None)
     source = build_owner_message_ref(chat_id=chat, client_message_id=row["client_message_id"], ts=row["ts"],
                                      text=row["text"])
-    ctx = SimpleNamespace(DRIVE_ROOT=root, handle_chat_direct=lambda *args, **kwargs: started.append((args, kwargs)))
+    ctx = SimpleNamespace(
+        DRIVE_ROOT=root, PENDING=[],
+        RUNNING={item["task_id"]: {"task": {"id": item["task_id"], "chat_id": room, **item}}
+                 for room, items in (live or {}).items() for item in items},
+        handle_chat_direct=lambda *args, **kwargs: started.append((args, kwargs)),
+    )
     routing._route_owner_message(bridge, ctx, {
         "chat_id": chat, "text": row["text"], "log_text": row["text"], "image_caption": "", "image_data": None,
         "client_message_id": row["client_message_id"], "task_constraint": None, "origin_message_ref": source,
@@ -710,7 +713,7 @@ def test_a_confirmed_project_reply_opens_its_own_turn_there_and_an_unavailable_o
     assert row["reply_to"]["telegram_room_chat_id"] == project["chat_id"]
     if target == "retired":  # retired after its acceptance: the dispatch reads its room again
         pr.begin_project_deletion(tmp_path, project["id"])
-    live = {project["chat_id"]: [{"task_id": "project-root"}], 42: [{"task_id": "telegram-turn"}]}
+    live = {project["chat_id"]: [{"task_id": "project-root", "chat_id": 1}], 42: [{"task_id": "telegram-turn"}]}
     started, followups, receipts = _route(bridge, tmp_path, monkeypatch, row, open_turn="turn-open", live=live)
     assert followups == [], "never this chat's running turn, nor the helper it asked about"
     carried = {tid: [entry for entry in _mail(tmp_path, tid) if entry.get("host_carried")]
@@ -1006,7 +1009,7 @@ def test_d4_confirmed_project_context_goes_to_members_only_at_a_colliding_number
         source="skill:telegram", transport={"kind": "telegram", "conversation_id": str(chat), "bot_id": "123",
                                            "owner_message_id": 50}, task_metadata={"reply_to": "task:helper"})
     assert row["reply_to"]["telegram_room_chat_id"] == chat
-    live = {chat: [{"task_id": "private-turn"}, {"task_id": "project-root"},
+    live = {chat: [{"task_id": "private-turn"}, {"task_id": "project-root", "chat_id": 1},
                    {"task_id": "admitted-project", "project_id": project["id"]}]}
     started, followups, receipts = _route(bridge, tmp_path, monkeypatch, row, live=live, chat=chat)
     assert len(started) == 1 and not followups and not receipts

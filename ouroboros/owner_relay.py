@@ -1522,11 +1522,9 @@ def _delivery_source(root, client_message_id: str, *, source_ref=None, rooms=Non
 
 
 def carry_held_at_receipt(drive_root, work_id: str, row, *, reply=None, tree: str = "") -> Any:
-    """``carry_at_receipt`` of my human's quotable ``row`` (or a callable reading it) quoted as the work that received it
-    will hold it (``retain_owner_message``: beside its source root), with a replied passage's source (``captured_selection``;
-    ``reply``: the reference as delivery carried it, holding that source as acceptance captured it, so members name it
-    whole when history cannot be read). An unquotable row carries nothing and logs nothing; a failure (the row's read,
-    its quote, a session's placement) is logged, the delivery stands and the work's drain carries."""
+    """Quote the row (or call its reader) as ``retain_owner_message`` will hold it, with its source root and the
+    passage captured in ``reply`` even if history is unavailable. Ignore unquotable rows. Log failed reads, quotes
+    and placements: delivery stands and the work's drain carries."""
     try:
         row = row() if callable(row) else row
         if not quotable_owner_row(row, drive_root):
@@ -1541,10 +1539,11 @@ def carry_held_at_receipt(drive_root, work_id: str, row, *, reply=None, tree: st
 
 
 def carry_row_at_receipt(drive_root, work_id: str, chat_id: int, client_message_id: str, reply=None, *,
-                         source_ref=None, accepted_row=None) -> Any:
-    """``carry_held_at_receipt`` of the accepted chat row the room delivered to ``work_id`` (``server_owner_routing``)."""
+                         source_ref=None, accepted_row=None, tree: str = "") -> Any:
+    """Carry the room's accepted row from the physical reader to its logical tree."""
     return carry_held_at_receipt(drive_root, work_id, lambda: _delivery_source(
-        drive_root, client_message_id, source_ref=source_ref, rooms={chat_id}, accepted_row=accepted_row), reply=reply)
+        drive_root, client_message_id, source_ref=source_ref, rooms={chat_id}, accepted_row=accepted_row),
+        reply=reply, tree=tree)
 
 
 def carry_relay_at_receipt(root, target: str, entry: dict) -> Any:
@@ -1566,10 +1565,9 @@ def carry_relay_at_receipt(root, target: str, entry: dict) -> Any:
 
 
 def carry_room_context(drive_root, chat_id: int, client_message_id: str, roots: list, went_to: str,
-                       reply=None, *, source_ref=None, delivery_unconfirmed=False, accepted_row=None) -> None:
-    """After Project routing, carry the accepted row to the other live roots (``addressable_roots``) and their trees.
-    ``went_to`` names the recipient; ``ROUTED_BY_HEAD`` names fallback to a head. Unconfirmed routing leaves passive
-    copies. Failure for one root stops neither the others nor the original delivery; each drain catches up its tree."""
+                       reply=None, *, source_ref=None, delivery_unconfirmed=False, accepted_row=None, admit=None) -> None:
+    """Other Project roots hear the row as context. A refused observer's tree hears nothing;
+    unconfirmed delivery leaves passive copies. Each drain catches up its own tree."""
     from ouroboros.owner_mailbox import PROJECT_REPLY_CONTEXT
     from supervisor.queue_timeouts import _task_drive_for_task
 
@@ -1591,9 +1589,12 @@ def carry_room_context(drive_root, chat_id: int, client_message_id: str, roots: 
         if not tid or tid == went_to:
             continue
         try:
-            write_relay(_task_drive_for_task(root, tid, canonical=drive_root), tid, relay_id=f"carry-context:{address}",
-                        note="", quotes=[quote], chat_id=int(chat_id), teller_task_id=tid, canonical_root=drive_root,
-                        host_carried={"went_to": destination, **quiet})
-            carry_at_receipt(drive_root, tid, [quote], went_to=destination, quiet=quiet)
+            entry, _ = write_relay(_task_drive_for_task(root, tid, canonical=drive_root), tid,
+                relay_id=f"carry-context:{address}", note="", quotes=[quote], chat_id=int(chat_id), teller_task_id=tid,
+                canonical_root=drive_root, host_carried={"went_to": destination, **quiet},
+                admit=(lambda: admit(tid)) if admit is not None else None)
+            if entry:
+                carry_at_receipt(drive_root, tid, [quote], went_to=destination,
+                                 tree=root.get("root_task_id", ""), quiet=quiet)
         except Exception:
             log.warning("Carriage: room %s row %s could not be carried to root %s", chat_id, address, tid, exc_info=True)
