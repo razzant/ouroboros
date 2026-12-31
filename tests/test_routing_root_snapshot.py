@@ -327,6 +327,16 @@ def test_a_room_row_reaches_the_other_live_roots_as_context_once_whatever_the_ro
     assert len(mail("root-a")) == 5 and len(mail("root-b")) == 4
 
 
+def test_a_split_reader_observes_canonical_pause_before_the_queue_latch(main_host):
+    from ouroboros import owner_pause
+
+    ctx, _ = main_host
+    write_task_result(ctx.DRIVE_ROOT, "run-split", "running", child_drive_root=str(ctx.DRIVE_ROOT / "child-drive"))
+    owner_pause.install_fence(ctx.DRIVE_ROOT, "run-split", request_id="pause-reader")
+    readers = {r["task_id"] for r in routing.addressable_roots(ctx).rows() if r["room_reader"]}
+    assert readers == {"run-a"}
+
+
 def test_settlement_is_read_on_the_actors_own_drive(tmp_path):
     child = tmp_path / "child"
     child.mkdir()
@@ -375,6 +385,107 @@ def test_a_reading_direct_turn_replaces_its_own_queue_row(tmp_path, monkeypatch)
     monkeypatch.setattr(routing, "_active_direct_roots", lambda _ctx: [{**direct, "room_reader": False}])
     assert [(row["task_id"], bool(row.get("direct_chat"))) for row in routing.addressable_roots(ctx).rows(1)] == [
         ("same", False), ("other", False)]
+
+
+def test_root_bindings_cost_one_addressed_read_with_unrelated_history(main_host, monkeypatch):
+    from unittest.mock import Mock
+
+    from ouroboros import conversation_lease, store_bindings
+    from tests._bindings import _traced, save_bindings
+
+    ctx, _ = main_host
+    ctx.PENDING.extend([_root("helper", delegation_role="subagent"), _root("carrier", _presence_turn=True)])
+    direct = [{"task_id": tid, "direct_chat": True, "chat_id": 0, "room_reader": True}
+              for tid in ("run-a", "direct")]
+    monkeypatch.setattr(routing, "_active_direct_roots", lambda _ctx: direct)
+    turns = [{"task_id": tid, "local": local, "state": "running", "row": {"chat_id": 77}}
+             for tid, local in (("local", True), ("closed", True), ("remote", False), ("unmoved", False))]
+    monkeypatch.setattr(conversation_lease, "resolved_presence_turns", lambda _root: {"roots": turns})
+    monkeypatch.setattr(conversation_lease, "author_intake_open", lambda _root, tid: tid == "local")
+    monkeypatch.setattr(conversation_lease, "author_intake_accepting", lambda _root, tid: tid in {"remote", "unmoved"})
+
+    keys = {"direct", "local", "pend-c", "remote", "run-a", "run-split", "unmoved"}
+    costs = []
+    placed = {"project_id": "atlas", "project_chat_id": 101}
+    for count in (10, 2000):
+        # Cold each time. A whole-map read also takes one statement, but steps over every unrelated row.
+        save_bindings(ctx.DRIVE_ROOT, {"bindings": {
+            **{f"old-{i}": placed for i in range(count)},
+            **{tid: placed for tid in ("run-split", "pend-c", "direct", "local", "remote")},
+            "closed": None, "done-d": None,
+        }})
+        steps = []
+        with monkeypatch.context() as patch:
+            reads = Mock(wraps=store_bindings.slim_rows)
+            patch.setattr(store_bindings, "slim_rows", reads)
+            statements = _traced(patch, steps=steps)
+            snapshot = routing.addressable_roots(ctx)
+        assert not snapshot.gap
+        reads.assert_called_once_with(ctx.DRIVE_ROOT, keys, strict=True)
+        assert sum("FROM task_bindings" in sql for sql in statements) == 1
+        assert not any("binding_texts" in sql for sql in statements)
+        costs.append(len(steps))
+        assert [row["task_id"] for row in snapshot.rows()] == ["run-split", "pend-c", "run-a", "direct", "local", "remote"]
+        assert [row["task_id"] for row in snapshot.rows(0)] == ["run-a", "direct"]
+        assert [row["task_id"] for row in snapshot.rows(101)] == ["run-split", "pend-c", "direct", "local", "remote"]
+        assert [(row["task_id"], row["project_id"], row["inline_presence"]) for row in snapshot.rows(77)] == [
+            ("local", "atlas", True), ("remote", "atlas", True)]
+    assert 0 < costs[0] and 0 < costs[1] <= 2 * costs[0], costs
+
+    # A busy read after success must not reuse remembered addresses or retry by role.
+    busy = Mock(side_effect=store.StoreBusy("bindings busy", reason="contention"))
+    monkeypatch.setattr(store_bindings, "slim_rows_in", busy)
+    assert routing.addressable_roots(ctx) == routing.RootSnapshot(gap="StoreBusy")
+    busy.assert_called_once()
+
+
+def test_presence_intake_precedes_binding_and_only_a_move_exposes_a_status_gap(tmp_path, monkeypatch):
+    from ouroboros import conversation_lease, store_bindings
+    from tests._bindings import save_bindings
+
+    ctx = _ctx(tmp_path)
+    fact = {"task_id": "author", "local": False, "state": "unreadable", "error": "StoreBusy", "row": {}}
+    monkeypatch.setattr(conversation_lease, "resolved_presence_turns", lambda _root: {"roots": [fact]})
+    monkeypatch.setattr(conversation_lease, "author_intake_accepting", lambda *_: False)
+    calls = []
+    _count(monkeypatch, store_bindings, "slim_rows", calls, key="bindings")
+    assert routing.addressable_roots(ctx) == routing.RootSnapshot()
+    assert calls == []  # no candidate keys
+
+    monkeypatch.setattr(conversation_lease, "author_intake_accepting", lambda *_: True)
+    assert routing.addressable_roots(ctx) == routing.RootSnapshot()  # unbound
+    assert calls == ["bindings"]
+    save_bindings(tmp_path, {"bindings": {"author": {"project_id": "atlas", "project_chat_id": 101}}})
+    assert routing.addressable_roots(ctx) == routing.RootSnapshot(gap="OSError")
+    fact["state"] = "preparing"
+    assert routing.addressable_roots(ctx) == routing.RootSnapshot()
+
+
+@pytest.mark.parametrize("damaged", [
+    None, {"project_id": "atlas", "project_chat_id": "101"},
+    {"task_id": "other", "project_id": "atlas", "project_chat_id": 101},
+])
+def test_a_damaged_direct_binding_makes_the_whole_snapshot_unknown(tmp_path, damaged):
+    from tests._bindings import save_bindings
+
+    save_bindings(tmp_path, {"bindings": {"damaged": damaged}})
+    ctx = _ctx(tmp_path, pending=[_root("ordinary"), _root("damaged")])
+    assert routing.addressable_roots(ctx) == routing.RootSnapshot(gap="InvalidBinding")
+
+
+def test_root_rooms_respect_an_outer_binding_snapshot_and_a_later_failure(tmp_path):
+    from ouroboros import store_bindings
+    from tests._bindings import break_bindings, save_bindings
+
+    ctx = _ctx(tmp_path, pending=[_root("task"), _root("retry", root_task_id="task")])
+    save_bindings(tmp_path, {"bindings": {"task": {"project_id": "atlas", "project_chat_id": 101}}})
+    with store_bindings.one_read():
+        assert "task" in store_bindings.projection(tmp_path)
+        break_bindings(tmp_path)
+        snapshot = routing.addressable_roots(ctx)
+        assert [row["task_id"] for row in snapshot.rows(101)] == ["task"]
+        assert [row["task_id"] for row in snapshot.rows(0)] == ["retry"]  # no inherited binding
+    assert routing.addressable_roots(ctx) == routing.RootSnapshot(gap="StoreMigrating")
 
 
 def test_one_field_readers_take_the_typed_column_not_the_body(tmp_path, monkeypatch):

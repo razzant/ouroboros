@@ -175,6 +175,27 @@ def test_a_tail_stored_without_the_door_and_first_row_facts_is_read_live_and_bot
     assert not mi.tail_owed(tmp_path)
 
 
+def test_a_tail_refilled_without_reply_room_proof_cannot_hide_the_reply_after_return(tmp_path, monkeypatch):
+    from ouroboros.chat_references import reference_from_row
+
+    chat = shared.world(tmp_path)["beta"]
+    original = ds.append(tmp_path, "chat", shared.msg("2026-09-04T00:00:01Z", "Plant", chat_id=chat, source="web"))
+    ref = reference_from_row(original.row, tmp_path)
+    assert ref["room_verified"] is True
+    ds.append(tmp_path, "chat", shared.msg("2026-09-04T00:00:02Z", "Tomorrow", source="web", reply_to=ref))
+    ds.revise_text(tmp_path, "chat", original.seq, "Plant the seeds")
+    with monkeypatch.context() as old:  # an older projector revisited the corrected prefix
+        old.setattr(mi, "_META_VERSION", 17)
+        old.setattr(mi, "_REPLY_FIELDS", tuple(k for k in mi._REPLY_FIELDS if k != "room_verified"))
+        assert _fill(tmp_path)["state"] == "done"
+        assert "room_verified" not in mi.rows_after_frontier(tmp_path)[-1][1]["reply_to"]
+    assert mi.tail_owed(tmp_path)
+    for _ in range(2):  # first live read, then the new prefix
+        assert mi.open_rows_by_room(tmp_path)[str(chat)][-1][1]["reply_to"]["room_verified"] is True
+        assert _fill(tmp_path)["state"] == "done"
+    assert not mi.tail_owed(tmp_path)
+
+
 def test_a_binding_made_after_the_facts_were_stored_moves_their_rows_and_writes_none(tmp_path, monkeypatch):
     from ouroboros.projects_registry import bind_task_to_project
 

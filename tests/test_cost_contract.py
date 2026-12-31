@@ -1291,7 +1291,7 @@ _REGISTRY_READS = {
     "project": "message_ingress.reopen_for_owner_message",
     "pointer": "server_routing_context._latest_project_task_result",
     "bindings": "projects_registry.all_task_project_bindings",
-    "reply": "work_reply._admissible",
+    "reply": "room_membership.history_reservations",
     "admission": "project_admission.project_scope_admission",
     "folder": "project_admission.project_scope_admission",
     "fence": "project_admission.project_admission_guard",
@@ -1353,6 +1353,12 @@ def _registration_sample(root, size, axis):
         with project_admission.project_admission_guard(root, folder) as current:
             assert current["id"] == p.ADMIT and current["working_dir"] == path
 
+    def reply():
+        task = dict(id="live-author", chat_id=target, project_id=p.TARGET)
+        room, project = work_reply._room(root, task["id"], task, logical=task["id"])
+        assert (room, project["id"]) == (target, p.TARGET)
+        return work_reply._admissible(room, task, {}, project=project)
+
     def history():
         # Project page candidate selection. Main's extra Telegram probes are
         # measured separately in tests._registration_stand (main_history).
@@ -1387,7 +1393,7 @@ def _registration_sample(root, size, axis):
             room = tagged("results", lambda: routing._project_routing_manifest(ctx, p.WAITING, routing.RootSnapshot()))
             assert [row["task_id"] for row in room["final_results"]] == [p.ASKER]
             tagged("project", lambda: reopen_for_owner_message(root, inbound))
-            assert tagged("reply", lambda: work_reply._admissible(ctx, target, {}, {})) is True
+            assert tagged("reply", reply) is True
             basis = tagged("admission", lambda: project_admission.project_scope_admission(root, project_id=p.ADMIT))
             assert basis["project"]["id"] == p.ADMIT and basis["project"]["chat_id"] == p.project_chat_id(p.ADMIT)
             path = str(root.parent / "folders" / p.ADMIT)

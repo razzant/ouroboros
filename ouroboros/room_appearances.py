@@ -53,6 +53,18 @@ def import_speakers(rows: Iterable[Mapping[str, Any]]) -> set[str]:
     return room_messages.placement_tasks(row for row in rows if not _main_stamp(row) and _candidate(row))
 
 
+def _write_rule(root, row):
+    if row.get("direction") != "in" or row.get("source") != "web" or not isinstance(row.get("reply_to"), dict):
+        return (*_rule(root), None)
+    from ouroboros.room_membership import reply_keys, reply_placement, reply_rooms
+
+    rooms = reply_rooms(root, reply_keys(root, row))
+    # Index and live frame must see the same opening, including a temporary gap.
+    ref = row["reply_to"]
+    placement = None if ref.get("unresolved") else reply_placement(rooms, ref)
+    return frozenset(p["chat_id"] for p in rooms.reserved.values()), rooms, placement
+
+
 def write_facts(root: Any, row: Mapping[str, Any]) -> Tuple[Optional[List[str]], List[int]]:
     """``(index keys, other Projects that show it)`` for one chat row about to be written.
 
@@ -65,10 +77,11 @@ def write_facts(root: Any, row: Mapping[str, Any]) -> Tuple[Optional[List[str]],
     from ouroboros.room_membership import appearance_keys, row_rooms
 
     try:
-        projects, rooms = _rule(root)
+        projects, rooms, placement = _write_rule(root, row)
         written = int(row.get("chat_id", 1))
-        shown = sorted(chat for chat in row_rooms(written, row, projects, rooms) if chat in projects and chat != written)
-        return appearance_keys(row, projects, rooms), shown
+        visible = row_rooms(written, row, projects, rooms, placement=placement)
+        shown = sorted(chat for chat in visible if chat in projects and chat != written)
+        return appearance_keys(row, projects, rooms, placement=placement), shown
     except Exception:
         log.debug("appearance facts unavailable for a %s row; the job derives them", row.get("type"), exc_info=True)
         return None, []

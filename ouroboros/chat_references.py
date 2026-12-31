@@ -20,6 +20,7 @@ from ouroboros.chat_chain import resolve_history_row as resolve_history_row
 from ouroboros.chat_uploads import delivery_failures, web_attachment_caption
 from ouroboros.contracts.chat_id_policy import HIDDEN_CHAT_ID
 from ouroboros.delegated_owner_projection import AUTHORED_SOURCE
+from ouroboros.room_membership import progress_home, reply_chat
 from ouroboros.store import StoreBusy, StoreError, StoreMigrating, acquisition_budget
 
 TELEGRAM_SOURCE = "skill:telegram"  # the bundled owner bridge's authenticated ingress identity
@@ -83,8 +84,7 @@ def _visible_history_row(root, address, *, strict_transient=False):
     row, found = (resolve_history_row(root, address, strict_transient=True) if strict_transient
                   else resolve_history_row(root, address))
     if found.get("source") == "progress" and found["address"]["chat_id"] <= HIDDEN_CHAT_ID:
-        facts = _strict_room(root, 1, {}, strict_transient=strict_transient)
-        if not facts or history_row_destination(root, row, 1, *facts)["state"] not in {"found", "moved"}:
+        if progress_home(root, row, 1, strict_transient=strict_transient) not in {"found", "moved"}:
             return None, {}  # an internal address alone proves no owner-visible home
     return row, found
 
@@ -425,10 +425,8 @@ def _legacy_progress_text(row: dict) -> str:
 def reference_from_row(row: dict, root=None, *, shown=None, progress: bool = False) -> dict:
     """The stored row as a Reply quotes it; ``progress`` comes from its physical stream, ``shown`` from a question card."""
     kind = str(row.get("type") or "message")
-    # The address still hashes the raw System row of an authored lifecycle answer.
-    answer = project_answer_text(row)
-    # My human's recorded answer to a card reads as their choice, never the host frame the System row stores;
-    # its role and address stay the row's, which room membership and saved stamps read.
+    answer = project_answer_text(row)  # The address still hashes the original System row.
+    # A card answer shows the choice, but membership and stamps still read the host row's role and address.
     from ouroboros.dialogue_provenance import agent_note_text, program_source
     from ouroboros.host_notice import project_notice_skill
     from ouroboros.owner_relay import owner_text, quotable_owner_row
@@ -438,8 +436,8 @@ def reference_from_row(row: dict, root=None, *, shown=None, progress: bool = Fal
             "system" if "system" in (row.get("direction"), row.get("role")) else "message")
     role = reply_role(row, progress=progress)
     body = card_reply_display(root, row)  # the host's account of a card display, for its preview alone: the row is still its sender's
-    from ouroboros.room_membership import reply_target_home
-    address = row_address(row)
+    from ouroboros.room_membership import TARGET_ROOM, reply_target_home
+    address, home = row_address(row), reply_target_home(row)
     failures = delivery_failures(row.get("attachments"))
     program = program_source(row)
     project_notice = bool(project_notice_skill(row))
@@ -467,7 +465,7 @@ def reference_from_row(row: dict, root=None, *, shown=None, progress: bool = Fal
             "kind": kind, **_preview(preview, shown),
             "ts": str(row.get("ts") or ""), "task_id": str(row.get("task_id") or ""),
             **({"attachment_failures": failures} if failures else {}),
-            "target_home": reply_target_home(row)}
+            "target_home": home, **({"room_verified": True} if home == TARGET_ROOM and role == "user" else {})}
 
 
 def resolve_reply(root, address: str, *, strict_transient: bool = False) -> dict:
@@ -488,7 +486,8 @@ def resolve_reply(root, address: str, *, strict_transient: bool = False) -> dict
                 raise
             task = None
         if task:
-            return {"address": address, "chat_id": int(task.get("chat_id") or 1), "role": "assistant",
+            chat = reply_chat(task)
+            return {"address": address, **({"chat_id": chat} if chat is not None else {}), "role": "assistant",
                     "author_label": "Ouroboros", "author_default": True, "kind": "work_card",
                     **_preview(task.get("title") or task.get("text")),
                     "ts": str(task.get("updated_at") or task.get("started_at") or ""), "task_id": task_id,
@@ -686,8 +685,7 @@ def _quotable(root, row: dict) -> bool:
 
 def _letter_reference(root, row, chat_id):
     """Prove the progress row is here and stamp its local route before reading the part's words."""
-    room = _strict_room(root, chat_id, {}, strict_transient=True)
-    if room and history_row_destination(root, row, chat_id, *room)["state"] == "found":
+    if progress_home(root, row, chat_id, strict_transient=True) == "found":
         return _with_reply_work(root, row, reference_from_row(row, root, progress=True))
     return {}
 
@@ -790,9 +788,7 @@ def _origin_bindings(bindings, ts, client_id="", chat_id=None):
 
 def visible_source_reply(root, ref, chat_id, *, reply=None, row=None, display_row=None, visibility=None):
     """Main can quote its owner's local Project original. Other rooms need membership or a permitted copy.
-
-    The preview's words cannot prove membership. History may lend its ``visibility`` cache for reservations only.
-    """
+    Previews prove no membership. History lends only reservations through ``visibility``."""
     from ouroboros.chat_chain import _row_chat_id
     from ouroboros.owner_relay import quotable_owner_row
     from ouroboros.project_dialogue import (owner_message_ref_is_valid, project_origin_rows,
@@ -813,6 +809,10 @@ def visible_source_reply(root, ref, chat_id, *, reply=None, row=None, display_ro
                 destinations.update(row_rooms(chat_id, display_row, projects, rooms))
             if source is not None:
                 written = _row_chat_id(source)
+                # In its written room the target of a Web Reply is immaterial.
+                if (destinations == {written} and source.get("source") == "web" and source.get("direction") == "in"
+                        and source.get("reply_to") and written in row_rooms(written, {**source, "reply_to": None}, projects, rooms)):
+                    return reference_from_row(source, root)
                 for room in destinations - row_rooms(written, source, projects, rooms):
                     if room == 1 and supplied_row:
                         # A carried quote alone cannot establish a home in this store.

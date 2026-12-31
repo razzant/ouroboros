@@ -742,6 +742,7 @@ def _record_routing_receipt(
     detail: str = "",
     attachment_manifest: Optional[list] = None,
     task: Optional[Dict[str, Any]] = None,
+    work_reply: Any = None,
     unnamed_label: str = "Task",
     notice_transport: Optional[Dict[str, Any]] = None,
     source_ref: Optional[Dict[str, Any]] = None,
@@ -770,6 +771,7 @@ def _record_routing_receipt(
     fields = _routing_receipt_fields(
         ctx, event, action=action, target=target, target_label=target_label, status=status,
         reason=reason, options=options, attachment_manifest=attachment_manifest, unnamed_label=unnamed_label,
+        work_reply=work_reply,
     )
     if client_message_id and not origin_suppressed and not ingress_unkept and "source_row_address" not in fields:
         from ouroboros.chat_chain import format_address, row_address
@@ -1037,7 +1039,6 @@ def _address_work_reply(ctx: Any, reply: Dict[str, Any], origin_ref: Dict[str, A
     if delivery.outcome == "fallback":
         task_metadata["work_reply_fallback"] = work_reply_fallback(delivery)
         return delivery
-    task_metadata["_routing_target"] = delivery.task
     if delivery.outcome == "delivered":
         from ouroboros.owner_relay import carry_held_at_receipt
 
@@ -1299,12 +1300,10 @@ def _route_owner_message(bridge: Any, ctx: Any, incoming: Dict[str, Any]) -> Non
         carry_reply_context(ctx, roots, ingress_chat, delivery, source_project=project_id,
                             exclude=(routed_to_task,) if work_fallback and routed_to_task else ())
     if routed_to_task:
-        # A direct Reply has one recipient: the addressed work answers it. Its tree heard it at receipt above, as any
-        # row that reached the work, reconciled by the work's own drain (``owner_mailbox.member_carriage``); an
-        # ordinary room delivery carries its accepted row at receipt below: my human's words alone, never an agent's
-        # note (inv. 26).
-        if (not origin_suppressed and not note and delivery_status == "delivered"
-                and (delivery is None or work_fallback)):
+        # A direct Reply reached its own tree above (reconciled by owner_mailbox.member_carriage).
+        # An ordinary reader, including one taking a fallback, gets my human's words here, never a note (inv. 26).
+        work_reply = None if work_fallback else delivery
+        if not origin_suppressed and not note and delivery_status == "delivered" and work_reply is None:
             from ouroboros.owner_relay import carry_row_at_receipt
 
             carry_row_at_receipt(ctx.DRIVE_ROOT, routed_to_task, chat_id, client_message_id,
@@ -1315,7 +1314,7 @@ def _route_owner_message(bridge: Any, ctx: Any, incoming: Dict[str, Any]) -> Non
             status=delivery_status, reason="mailbox_write_unconfirmed" if delivery_status == "unconfirmed" else "",
             detail=str(task_metadata.get("_attachment_report") or ""),
             attachment_manifest=list(task_metadata.get("_attachment_manifest") or []),
-            task=task_metadata.get("_routing_target"), unnamed_label=unnamed_label)
+            task=task_metadata.get("_routing_target"), unnamed_label=unnamed_label, work_reply=work_reply)
         settle_after_receipt(ctx, routed_to_task, client_message_id, delivery_status, origin_ref, bridge=bridge)  # #5099
         return
 

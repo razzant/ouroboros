@@ -54,7 +54,7 @@ from ouroboros.project_completion_facts import (
     same_attempt_ending,
 )
 from ouroboros.project_dialogue import ORIGIN_ADDRESSED_NOTICE_TYPES, SUBJECT_ROW_TYPES
-from ouroboros.room_appearances import frame_project, room_project
+from ouroboros.room_appearances import REPLY_TARGET_UNREADABLE, frame_project, room_project
 from ouroboros.store import StoreBusy, StoreError, StoreMigrating
 from ouroboros.subagent_messages import DELIVERY_KINDS, SUBAGENT_MESSAGE_FIELDS, delegated_activity_meta, executor_observation_meta, show_requested_executor_route, subagent_message_meta, terminal_subagent_execution_evidence
 from ouroboros.task_results import TASK_COST_META_FIELDS as _TASK_COST_META_FIELDS
@@ -1377,11 +1377,7 @@ def _render_history_response(
     data_dir: pathlib.Path, thread_id: int, n_human: int, n_progress: int,
     cursor: Optional[str], around: Optional[str], profile_scope: str, live: dict | None, repair: str,
 ) -> bytes:
-    """Select and project recent/archive history in the endpoint's one worker.
-
-    Room lenses, source reads, projection, terminal truth and JSON encoding all
-    stay off the event loop. Both selectors use the same row transformers.
-    """
+    """Both selectors read and project in the endpoint's one worker, off the event loop."""
     if around is not None:
         parse_around(around)
     exact = bool(around and around.startswith("row:"))
@@ -1544,6 +1540,9 @@ def _render_history_response(
                              chain(filter(in_room, carded), evidence_anchors), carded, _LINEAGE_CAP)
     stream_gaps = delivered_history_gaps(data_dir, page, {
         "chat": chat_gaps | selections["chat"][2], "progress": progress_gaps | selections["progress"][2]})
+    if thread_id in rooms.reply_gaps:  # a prior index can predate the missing target evidence
+        stream_gaps["chat"].add(REPLY_TARGET_UNREADABLE)
+        page.update(arrival_incomplete=True, quiet_below=False)
     if page.get("arrival_incomplete"):
         arrival = {"latest_message": None}
     uncertain = not rooms.complete or page.get("speaker_unavailable")
@@ -1553,7 +1552,6 @@ def _render_history_response(
     if uncertain:  # even the cursor's held rows can need lineage
         reads.projection_failed = partial = True
         arrival = {"latest_message": None}
-        # The same selection can be retried. Neither direction can advance past an unplaced row.
         tokens.update(has_more=False, next_cursor=None)
         tokens.pop("continues_page", None)
     messages.extend(quiet)
