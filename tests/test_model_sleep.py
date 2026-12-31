@@ -307,6 +307,34 @@ def test_every_named_task_ended_by_its_effective_result_answers_at_once_while_it
     assert not getattr(ctx, "_model_sleep", None)
 
 
+def test_a_sleep_on_a_task_whose_record_is_gone_reports_it_lost_instead_of_waiting_forever(tmp_path):
+    """#6668 defect 17: an ordinary sleep (``await_messages``) names a task whose record existed at arming and is
+    gone by the next poll. The indexed readiness read used to leave the missing id out, so the sleep waited on it
+    forever; it now ends the way a sleeping ``wait_task`` ends a lost source — reported lost
+    (``task_wait:unknown:<id>``, unknown, never success) — also through the warm park's own reader. A lost
+    source never hides a ready fact: a settled sibling's end still wakes the sleep as its end."""
+    from ouroboros import model_sleep, task_store
+    from ouroboros.owner_wait import _sleep_wake
+    from ouroboros.tools.control_task_results import _await_messages
+
+    for task_id in ("sleeper", "watched", "sibling"):
+        _result(tmp_path, task_id)
+    ctx = _ctx(tmp_path)
+    armed = json.loads(_await_messages(ctx, mode="warm", tasks=["watched", "sibling"]))
+    assert armed["reason"] == "sleep_armed" and ctx._model_sleep["tasks"] == ["watched", "sibling"]
+    assert not model_sleep.wake_reason(ctx, ctx._model_sleep), "both records are readable: the sleep waits"
+    # The record is gone after arming: the sleep ends by reporting it lost, never a missing id left out.
+    assert task_store.delete_document(tmp_path, "watched")
+    assert model_sleep.wake_reason(ctx, ctx._model_sleep) == "task_wait:unknown:watched"
+    assert _sleep_wake(ctx, {"wait_id": "w", "sleep": ctx._model_sleep}) == "task_wait:unknown:watched"
+    notice = model_sleep.wake_notice(ctx._model_sleep, "task_wait:unknown:watched", 1.0, ctx=ctx)["content"]
+    assert "task watched you named having no readable record" in notice and "unknown, not success" in notice
+    assert "of the task wait you chose" not in notice, "an ordinary sleep did not choose a task wait"
+    # A ready fact still wakes first: the sibling's settled end, not the lost report.
+    _result(tmp_path, "sibling", "completed")
+    assert model_sleep.wake_reason(ctx, ctx._model_sleep) == "task:sibling:completed"
+
+
 def test_the_arming_answer_says_the_sleep_as_the_work_line_does_and_a_cold_root_gives_its_folders_turn_up(
         tmp_path, monkeypatch):
     """One wording (#4536): the armed answer says what wakes the sleep in the work line's clauses, a task named by the
