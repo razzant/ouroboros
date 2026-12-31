@@ -213,9 +213,24 @@ def list_candidates(data_dir: Optional[Any] = None) -> List[Dict[str, Any]]:
 
 
 def find(owner: str, data_dir: Optional[Any] = None, *, strict: bool = False) -> Optional[Dict[str, Any]]:
-    owner = str(owner or "").strip()  # ``strict``: an unreadable copy record raises
-    return next((row for row in (_rows(data_dir, strict=strict) if owner else [])
-                 if row.get("task_id") == owner and not row.get("retiring")), None)
+    """The owner's open candidate, if any. ``strict``: an unreadable copy record of THIS owner's registry raises when
+    no readable match answers — never a silent "none" that would move the work off the candidate it may still own.
+    Another copy's damage never raises at all: the scan reads every record, and a readable match for this owner
+    answers regardless (#7037, the registry's per-copy isolation)."""
+    owner = str(owner or "").strip()
+    if not owner:
+        return None
+    if not strict:
+        return next((row for row in _rows(data_dir) if row.get("task_id") == owner and not row.get("retiring")), None)
+    damaged: List[str] = []
+    rows = [row for row in _wt._records(data_dir, op="find_body_candidate", strict=True, damaged=damaged)
+            if row.get("kind") == KIND]
+    match = next((row for row in rows if row.get("task_id") == owner and not row.get("retiring")), None)
+    if match is None and damaged:
+        raise _wt.SubagentWorktreeRegistryCorrupt(
+            f"no readable candidate record for {owner} and {len(damaged)} copy record(s) are unreadable "
+            f"({', '.join(damaged)}); ownership cannot be established")
+    return match
 
 
 def context_fact(owner: str = "", data_dir: Optional[Any] = None, *, limit: int = 8) -> List[Dict[str, Any]]:
