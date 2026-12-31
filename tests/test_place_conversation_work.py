@@ -549,6 +549,12 @@ def _by_whole_path(manifest):
     return [{key: value for key, value in row.items() if key not in ("root", "relpath")} for row in manifest]
 
 
+def _copied_manifest_identity(manifest):
+    """#6813: the identity fields of a manifest copied into the recipient's store."""
+    return [{key: row[key] for key in ("ordinal", "status", "reason", "label", "mime", "is_image", "size", "sha256")
+             if key in row} for row in manifest]
+
+
 def test_the_handover_carries_the_captured_attachments_facts_and_actor_not_a_paraphrase(host, tmp_path, monkeypatch):
     from ouroboros.tools.control_relay import _tell_task
 
@@ -564,7 +570,10 @@ def test_the_handover_carries_the_captured_attachments_facts_and_actor_not_a_par
     assert "exactly as captured" in _tell_task(ctx, work["id"], arrival=True)
     words = json.loads(place_rows(world.data, work["id"])[0]["text"])
     assert words["event"] == "See the file", "the immutable room row decides, not a later copy"
-    assert words["attachment_manifest"] == _by_whole_path(task["attachment_manifest"])
+    # #6813: the manifest is copied into the recipient's store; verify identity and that root/relpath point there.
+    assert _copied_manifest_identity(words["attachment_manifest"]) == _copied_manifest_identity(task["attachment_manifest"])
+    assert all(row.get("root") == "artifact_store" and row.get("relpath", "").startswith("attachments/")
+               for row in words["attachment_manifest"])
     assert words["facts"] == ["any_message", "mention"] and words["actor"]["platform_actor_id"] == "U2"
 
 
@@ -1379,7 +1388,10 @@ def test_a_later_arrival_the_focus_received_is_handed_on_exactly_by_its_source_e
     assert len(rows) == 1 and rows[0]["msg_id"] == "place-event:" + third["metadata"]["presence_event_identity"]
     words = json.loads(rows[0]["text"])
     assert words["event"] == "The third message."
-    assert words["attachment_manifest"] == _by_whole_path(third["attachment_manifest"])
+    # #6813: the manifest is copied into the recipient's store; verify identity and that root/relpath point there.
+    assert _copied_manifest_identity(words["attachment_manifest"]) == _copied_manifest_identity(third["attachment_manifest"])
+    assert all(row.get("root") == "artifact_store" and row.get("relpath", "").startswith("attachments/")
+               for row in words["attachment_manifest"])
     assert words["facts"] == ["any_message"] and words["actor"]["platform_actor_id"] == "U2"
     assert rows[0]["place_arrival"]["source_event_id"] == "third-message" and rows[0]["place_arrival"]["wake"] is True
     assert "arrival_held_by:" + work["id"] in _tell_task(ctx, other["id"], arrival="third-message"), "one holder"
@@ -1826,3 +1838,234 @@ def test_a_handed_off_roots_final_is_its_record_where_its_connector_declares_a_d
                       metadata={**stored["metadata"], "presence_outcome": "message", "presence_result_text": HANDED_FINAL})
     old = world.client.get(f"/presence/work/{legacy}", headers=HEADERS, params=params).json()
     assert (old["status"], old["outcome"], old["text"]) == ("completed", "message", HANDED_FINAL)
+
+
+# --- #6813: later-message files reach the turn as files, not just paths -------------------------
+
+def test_later_arrival_files_are_copied_into_the_recipient_store(host, tmp_path, monkeypatch):
+    """#6813: a place event's staged files are materialized into the recipient's artifact store,
+    and the manifest rides the mail entry as a typed field so the drain can show photos and
+    view_media finds its record."""
+    import threading as _threading
+
+    from ouroboros.artifacts import task_artifact_dir_path
+    from ouroboros.conversation_lease import PresenceTurnGate
+    from ouroboros.owner_mailbox import drain_owner_entries
+    from ouroboros.place_intake import offer_arrival
+    from ouroboros.tools.control_relay import _tell_task
+
+    world = host()
+    work = reading(world, objective="Open")
+    upload = tmp_path / "doc.pdf"
+    upload.write_bytes(b"%PDF-1.4 fake pdf bytes for testing")
+    source_event = event_of(world, "with-doc", text="See the document", facts=("any_message", "mention"))
+    ctx, focus = _focus_ctx(world, source_event, staged=(upload,))
+    assert focus["attachment_manifest"], "the captured event holds its file"
+    monkeypatch.setattr("ouroboros.tool_access.canonical_data_root", lambda _ctx: world.data)
+
+    # Bind the focus as the current author so offer_arrival can deliver to it.
+    lease = PresenceTurnGate(state_root=world.data / "state").acquire(
+        focus["metadata"]["presence"]["event"]["conversation_key"])
+    lease.bind_author(focus["id"])
+    lease.intake_agent = SimpleNamespace(_owner_message_admission_lock=_threading.RLock(),
+                                         _accepting_owner_messages=True, _busy=True, _current_task_id=focus["id"])
+    try:
+        # Post a burst so the conversation has a work that reads, then offer the arrival.
+        second, _ = post(world, 9701, text="The second message.")
+        assert attention(world, second)["reason"] == "current_author"
+        # Now create a new event with a file and offer it.
+        upload2 = tmp_path / "doc2.pdf"
+        upload2.write_bytes(b"%PDF-1.4 second doc")
+        third_event = event_of(world, "with-doc2", text="Second document", facts=("any_message",))
+        admission = admit_presence_turn(drive_root=world.data, authenticated_transport_skill=world.skill,
+                                        provider=world.provider, account_id=world.account,
+                                        conversation_id="C1", thread_id="1.0")
+        third = capture_presence_event(admission, third_event, drive_root=world.data, staged_files=(upload2,))
+        assert offer_arrival(world.data, third, third_event, wake=True) == ("current_author", focus["id"])
+    finally:
+        lease.release()
+
+    # Hand the arrival from the focus to the work.
+    result = _tell_task(ctx, work["id"], arrival="with-doc2")
+    assert "exactly as captured" in result, result
+
+    # The mail entry carries the manifest as a typed field.
+    entries = drain_owner_entries(world.data, work["id"], set(), include_acknowledged=True)
+    place_entries = [e for e in entries if e.get("provenance") == "place_event"]
+    assert len(place_entries) == 1
+    entry = place_entries[0]
+    assert "attachment_manifest" in entry, "the manifest rides the entry as a typed field"
+    manifest = entry["attachment_manifest"]
+    assert len(manifest) == 1
+    row = manifest[0]
+    assert row["status"] == "staged"
+    assert row["root"] == "artifact_store"
+    assert row["relpath"].startswith("attachments/")
+    assert row["label"] == "doc2.pdf"
+
+    # The file is actually in the recipient's artifact store.
+    recipient_store = task_artifact_dir_path(world.data, work["id"])
+    staged_file = recipient_store / row["relpath"]
+    assert staged_file.is_file(), "the file was copied into the recipient's store"
+    assert staged_file.read_bytes() == b"%PDF-1.4 second doc"
+
+
+def test_a_place_event_photos_reach_the_model_input_as_image_blocks(tmp_path):
+    """#6813: a place_event arrival whose manifest was copied into the recipient's store drains into
+    image blocks — the photo reaches the model input, not just the path named in the text row."""
+    from ouroboros.artifacts import stage_task_attachments
+    from ouroboros.loop_round_limits import _drain_incoming_messages
+    from ouroboros.owner_mailbox import write_task_message
+    from tests.test_live_image_delivery import image_blocks, pixels
+
+    drive, task_id = tmp_path / "drive", "place-photo-work"
+    drive.mkdir()
+    photo = tmp_path / "photo.png"
+    photo.write_bytes(pixels())
+    manifest = stage_task_attachments(drive, task_id, [{"path": str(photo), "label": "photo.png"}])
+    assert write_task_message(drive, json.dumps({"event": "look at the photo"}), task_id,
+                              source_task_id="place-focus", provenance="place_event",
+                              msg_id="place-event:photo",
+                              place_arrival={"source_event_id": "photo", "message": {}},
+                              attachment_manifest=manifest)
+
+    ctx = SimpleNamespace(task_id=task_id, task_attempt=1, task_metadata={}, _loop_mailbox_seen_ids=set())
+    messages = []
+    _drain_incoming_messages(messages, queue_module.Queue(), drive, task_id, queue_module.Queue(),
+                             ctx._loop_mailbox_seen_ids, owner_ctx=ctx)
+    assert len(messages) == 2, "the words row, then the image row"
+    blocks = image_blocks(messages)
+    assert len(blocks) == 1, "the photo reaches the model input as an image block"
+    assert blocks[0]["image_url"]["url"].startswith("data:image/png;base64,")
+
+
+def test_a_place_event_media_record_is_findable_by_view_media(tmp_path):
+    """#6813: the copied manifest of a place event's task message joins the recipient's attachment
+    manifest, so view_media finds the record of a later arrival's voice note, PDF or video."""
+    import struct
+
+    from ouroboros.artifacts import stage_task_attachments, task_artifact_dir_path
+    from ouroboros.owner_mailbox import owner_attachment_manifest, write_task_message
+    from ouroboros.tools import view_media
+
+    drive, task_id = tmp_path / "drive", "place-media-work"
+    drive.mkdir()
+    voice = tmp_path / "voice.wav"
+    voice.write_bytes(b"RIFF" + struct.pack("<I", 36) + b"WAVEfmt " + struct.pack("<I", 16)
+                      + struct.pack("<HHIIHH", 1, 1, 8000, 16000, 2, 16)
+                      + b"data" + struct.pack("<I", 4) + b"\x00\x00\x00\x00")
+    manifest = stage_task_attachments(drive, task_id, [{"path": str(voice), "label": "voice.wav"}])
+    assert write_task_message(drive, json.dumps({"event": "hear the voice"}), task_id,
+                              source_task_id="place-focus", provenance="place_event",
+                              msg_id="place-event:voice",
+                              place_arrival={"source_event_id": "voice", "message": {}},
+                              attachment_manifest=manifest)
+
+    rows = owner_attachment_manifest(drive, task_id, answers=True)
+    assert len(rows) == 1 and rows[0]["relpath"] == manifest[0]["relpath"], \
+        "the later arrival's manifest joins the recipient's attachment manifest"
+
+    ctx = SimpleNamespace(task_id=task_id, drive_root=drive, messages=[])
+    path = task_artifact_dir_path(drive, task_id) / manifest[0]["relpath"]
+    assert path.is_file(), "the file is in the recipient's store"
+    held = view_media._held_rows(ctx, path)
+    assert len(held) == 1 and held[0]["relpath"] == manifest[0]["relpath"], \
+        "view_media finds the record of the later arrival's file"
+
+
+def test_a_place_event_words_row_is_the_arrival_not_the_image_row(tmp_path, monkeypatch):
+    """#6813: when my human's confirmed words and a photo arrive together, the arrival note closes
+    the words row: its index is captured before the image row is appended, never after."""
+    import ouroboros.arrival_notes as arrival_notes
+    from ouroboros.artifacts import stage_task_attachments
+    from ouroboros.loop_round_limits import _drain_incoming_messages
+    from ouroboros.owner_mailbox import write_task_message
+    from tests.test_live_image_delivery import image_blocks, pixels
+
+    drive, task_id = tmp_path / "drive", "place-words-photo"
+    drive.mkdir()
+    photo = tmp_path / "photo.png"
+    photo.write_bytes(pixels())
+    manifest = stage_task_attachments(drive, task_id, [{"path": str(photo), "label": "photo.png"}])
+    assert write_task_message(drive, json.dumps({"event": "look at the photo"}), task_id,
+                              source_task_id="place-focus", provenance="place_event",
+                              msg_id="place-event:wp",
+                              place_arrival={"source_event_id": "wp", "message": {},
+                                             "confirmed_words": "my human's words"},
+                              attachment_manifest=manifest)
+
+    captured = {}
+    real_mark = arrival_notes.mark_arrival
+
+    def spy(ctx, messages, rows):
+        captured["rows"] = list(rows)
+        return real_mark(ctx, messages, rows)
+
+    monkeypatch.setattr(arrival_notes, "mark_arrival", spy)
+    ctx = SimpleNamespace(task_id=task_id, task_attempt=1, task_metadata={}, _loop_mailbox_seen_ids=set())
+    messages = []
+    _drain_incoming_messages(messages, queue_module.Queue(), drive, task_id, queue_module.Queue(),
+                             ctx._loop_mailbox_seen_ids, owner_ctx=ctx)
+    assert captured["rows"], "the confirmed words registered the arrival"
+    closed = messages[captured["rows"][-1]]
+    assert not image_blocks([closed]), "the note closes the words row, not the image row"
+    assert image_blocks(messages), "the photo still reaches the model input"
+
+
+def test_a_failed_copy_names_the_files_without_a_typed_manifest(host, tmp_path, monkeypatch):
+    """#6813: when the copy into the recipient's store fails, the stripped rows name the files in the
+    text JSON alone; the typed mail field stays empty, so the relpath-less rows never reach the typed
+    reader that rejects them."""
+    import threading as _threading
+
+    from ouroboros import artifacts
+    from ouroboros.conversation_lease import PresenceTurnGate
+    from ouroboros.owner_mailbox import drain_owner_entries, owner_attachment_manifest
+    from ouroboros.place_intake import offer_arrival
+    from ouroboros.tools.control_relay import _tell_task
+
+    world = host()
+    work = reading(world, objective="Open")
+    upload = tmp_path / "doc.pdf"
+    upload.write_bytes(b"%PDF-1.4 fake pdf bytes for testing")
+    source_event = event_of(world, "with-doc", text="See the document", facts=("any_message", "mention"))
+    ctx, focus = _focus_ctx(world, source_event, staged=(upload,))
+    assert focus["attachment_manifest"], "the captured event holds its file"
+    monkeypatch.setattr("ouroboros.tool_access.canonical_data_root", lambda _ctx: world.data)
+
+    lease = PresenceTurnGate(state_root=world.data / "state").acquire(
+        focus["metadata"]["presence"]["event"]["conversation_key"])
+    lease.bind_author(focus["id"])
+    lease.intake_agent = SimpleNamespace(_owner_message_admission_lock=_threading.RLock(),
+                                         _accepting_owner_messages=True, _busy=True, _current_task_id=focus["id"])
+    try:
+        second, _ = post(world, 9701, text="The second message.")
+        assert attention(world, second)["reason"] == "current_author"
+        upload2 = tmp_path / "doc2.pdf"
+        upload2.write_bytes(b"%PDF-1.4 second doc")
+        third_event = event_of(world, "with-doc2", text="Second document", facts=("any_message",))
+        admission = admit_presence_turn(drive_root=world.data, authenticated_transport_skill=world.skill,
+                                        provider=world.provider, account_id=world.account,
+                                        conversation_id="C1", thread_id="1.0")
+        third = capture_presence_event(admission, third_event, drive_root=world.data, staged_files=(upload2,))
+        assert offer_arrival(world.data, third, third_event, wake=True) == ("current_author", focus["id"])
+    finally:
+        lease.release()
+
+    # Force the copy to fail: the arrival still hands over, naming the files without a typed manifest.
+    monkeypatch.setattr(artifacts, "materialize_inherited_attachment_manifest",
+                        lambda manifest, drive, recipient: (None, "forced collision"))
+    result = _tell_task(ctx, work["id"], arrival="with-doc2")
+    assert "exactly as captured" in result, result
+
+    entries = drain_owner_entries(world.data, work["id"], set(), include_acknowledged=True)
+    place_entries = [e for e in entries if e.get("provenance") == "place_event"]
+    assert len(place_entries) == 1
+    entry = place_entries[0]
+    assert "attachment_manifest" not in entry, "a failed copy leaves the typed mail field empty"
+    words = json.loads(entry["text"])
+    named = words.get("attachment_manifest")
+    assert named and all("root" not in row and "relpath" not in row for row in named), \
+        "the text JSON still names the files, stripped as before"
+    assert owner_attachment_manifest(world.data, work["id"], answers=True) == [], \
+        "the typed reader never meets the relpath-less rows (no ValueError route)"
