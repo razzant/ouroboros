@@ -450,6 +450,7 @@
             state = 'active';
         }
         notify();
+        if (refitAfter) refit();
         if (recheck) watch();
         return state;
     };
@@ -480,6 +481,31 @@
         }
     };
 
+    /* A history move at a size of the page's own (the stack's one entry consumed, or the person's own Back): the host
+       restores the entry the page lands on's own scale -- 1 where the meta asks for the size's -- while the layout
+       keeps the size's width, so the room's foot falls below the screen; a reload keeps that entry's scale too, and
+       so never repairs it. Every popstate re-fits: it writes the meta at 100 % and the size again in one task (the
+       host lays out a viewport it reads as new; the same words again are no change to it), and no frame between the
+       two writes paints. The host lands the entry's scale some tens of ms after the popstate -- after its handler and
+       the task that follows it -- so the re-fit waits that out, and looks once more in case a slow host lands it late. */
+    let refitAfter = false;
+    const refit = () => {
+        if (state === 'unavailable' || percent === 100) return;
+        if (settling) { refitAfter = true; return; }  // a write of ours is still being laid out: refit once it is
+        refitAfter = false;
+        setTimeout(() => {
+            write(100);
+            write(percent);
+            setTimeout(() => {
+                const shown = Number(window.visualViewport?.scale);
+                if (shown > 0 && Math.abs(shown - base / asked(percent)) > 0.005) {
+                    write(100);
+                    write(percent);
+                }
+            }, 150);
+        }, 60);
+    };
+
     /* A split screen or a resized window keeps its orientation: a resize that moved the screen's own width measures
        again, and one that arrives while a write of ours is being laid out is read once it is. */
     const watch = () => {
@@ -502,6 +528,7 @@
         else apply(chosen);
         window.matchMedia('(orientation: portrait)')?.addEventListener?.('change', () => { remeasure(); });
         window.addEventListener?.('resize', watch);
+        window.addEventListener?.('popstate', () => { refit(); });  // a history move restores an entry's own scale
     }
 
     window.ouroViewportScale = {

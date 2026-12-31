@@ -622,17 +622,41 @@ function bootViewport({ width = 390, stored = null, honoured = true, coarse = tr
         getAttribute: () => content,
         setAttribute: (_key, value) => {
             writes += 1;
+            // The host lays out a viewport it reads as new -- the width and the scale it parses -- and keeps the
+            // scale it laid out on the entry the page stands on; the same words again are no change to it.
+            const fresh = honoured && describe(value) !== describe(content);
             content = value;
             contents.push(value);
+            if (fresh) appliedNext = scaleOf(value);
             if (slowFrames && !layoutAt) layoutAt = frames + slowFrames;
             else if (!lagging) layOut();
         },
     };
     // The screen shows the whole layout width at the page's scale (Chromium, WebKit); an engine that reported only a
-    // pinch's own scale would make the layout width read as the screen's.
+    // pinch's own scale would make the layout width read as the screen's. The page's scale is the host's bookkeeping
+    // (`applied`): a new meta's, until a history move restores the entry the page lands on's own.
+    let applied = 1;
+    let appliedNext = null;  // a write's scale, waiting for the host to lay it out
     const visualViewport = {
         get width() { return pinch === 1 ? layoutWidth : Math.round(layoutWidth / pinch); },  // whole px, as iOS reports
         get scale() { return (reports === 'pinch' ? 1 : width / layoutWidth) * pinch; },
+    };
+    // History: the host keeps a scale on every entry. pushState stands on the page's scale; back restores the entry
+    // it lands on's and says so with a popstate.
+    const entries = [{ state: null, scale: 1 }];
+    let at = 0;
+    const history = {
+        get state() { return entries[at].state; },
+        get length() { return entries.length; },
+        pushState(state) { entries.push({ state, scale: applied }); at = entries.length - 1; },
+        replaceState(state) { entries[at] = { state, scale: applied }; },
+        back() {
+            if (at === 0) return;
+            at -= 1;
+            applied = entries[at].scale;
+            entries[at].scale = applied;
+            listeners.get('popstate')?.();
+        },
     };
     const props = {};
     const listeners = new Map();
@@ -651,6 +675,7 @@ function bootViewport({ width = 390, stored = null, honoured = true, coarse = tr
         get innerWidth() { return layoutWidth; },
         visualViewport,
     };
+    win.history = history;
     win.top = win;
     const context = {
         window: win, document: doc,
@@ -660,7 +685,7 @@ function bootViewport({ width = 390, stored = null, honoured = true, coarse = tr
             if (layoutAt && frames >= layoutAt) { layoutAt = -1; layOut(); }
             fn();
         }, 0),
-        CustomEvent: class {}, console, navigator: { userAgent: agent },
+        CustomEvent: class {}, console, navigator: { userAgent: agent }, setTimeout, clearTimeout,
     };
     vm.runInNewContext(fs.readFileSync(new URL('../theme.js', import.meta.url), 'utf8'), context);
     const resize = (next) => {  // the screen's width changes and the window says so
@@ -671,6 +696,7 @@ function bootViewport({ width = 390, stored = null, honoured = true, coarse = tr
     function layOut() {
         const asked = /width=(\d+)/.exec(content);
         layoutWidth = honoured && asked ? Number(asked[1]) : width;
+        if (appliedNext !== null) { applied = appliedNext; appliedNext = null; entries[at].scale = applied; }
     }
     const lag = (on) => { lagging = on; if (!on) { layOut(); listeners.get('resize')?.(); } };
     const rotate = (next) => {  // a turn: the screen's width changes and the orientation query says so
@@ -681,7 +707,19 @@ function bootViewport({ width = 390, stored = null, honoured = true, coarse = tr
     const magnify = (factor) => { pinch = factor; listeners.get('resize')?.(); };  // a toolbar resize while pinched
     const report = (kind) => { reports = kind; };
     return { scale: win.ouroViewportScale, content: () => content, props, storage, resize, lag, rotate, contents, attrs,
-        magnify, report, writes: () => writes };
+        magnify, report, writes: () => writes, history, pageScale: () => applied, layout: () => layoutWidth };
+}
+
+// What the host reads in a viewport meta: the two numbers it lays out by, never their spelling (a trailing zero or
+// a wider decimal is the same viewport to it).
+function describe(text) {
+    const w = /width=([\d.]+)/.exec(text);
+    const s = /initial-scale=([\d.]+)/.exec(text);
+    return `${w ? Number(w[1]) : 'screen'},${s ? Number(s[1]) : 1}`;
+}
+function scaleOf(text) {
+    const s = /initial-scale=([\d.]+)/.exec(text);
+    return s ? Number(s[1]) : 1;
 }
 
 test('a phone lays the page out at another width and keeps the size the host honours', async () => {
@@ -698,6 +736,42 @@ test('a phone lays the page out at another width and keeps the size the host hon
     assert.equal(phone.props['--interface-scale'], '0.79918');
     await phone.scale.set(60);
     assert.equal(phone.scale.percent, 75, 'no smaller than 75 % under a finger');
+});
+
+test('leaving a layer at a size below 100 % re-fits the page: one entry back takes the scale away, the popstate gives it back', async () => {
+    const phone = bootViewport({ width: 390 });
+    phone.history.pushState({ ouroLayers: 1 });  // Settings opens: the stack's one same-URL entry
+    await phone.scale.set(80);  // the size changes while the layer is open
+    assert.match(phone.content(), /^width=488, initial-scale=0.79918,/);
+    assert.equal(phone.pageScale(), 0.79918, 'the screen shows all 488 px');
+    // ×, the system's Back and Main all leave one entry back: the host restores that entry's own scale, 1, and the
+    // 488 px layout would stand at 1 on a 390 px screen -- the composer below the bottom edge, a reload no repair.
+    phone.history.back();
+    await until(() => phone.pageScale() === 0.79918);  // the host lands the entry's scale after the popstate; the re-fit waits it out
+    assert.equal(phone.pageScale(), 0.79918, 'the popstate re-fits: the scale the meta asks for is the scale the page shows');
+    assert.ok(Math.abs(phone.pageScale() * phone.layout() - 390) < 1, 'the screen shows the whole layout width again');
+    assert.match(phone.content(), /^width=488, initial-scale=0.79918,/);
+});
+
+test('at 100 % a history move writes no meta: there is no size of the page\'s own to keep', () => {
+    const phone = bootViewport({ width: 390 });
+    phone.history.pushState({ ouroLayers: 1 });
+    phone.history.back();
+    assert.equal(phone.pageScale(), 1);
+    assert.equal(phone.writes(), 0, 'nothing to re-fit at the screen\'s own size');
+});
+
+test('a history move between two entries at a size below 100 % keeps the size: the re-fit lands where the page already is', async () => {
+    const phone = bootViewport({ width: 390 });
+    await phone.scale.set(80);
+    phone.history.pushState({ ouroLayers: 1 });
+    phone.history.pushState({ ouroLayers: 1 });  // a part opened over Settings; one press leaves it
+    const before = phone.writes();
+    phone.history.back();
+    await until(() => phone.writes() > before);  // the re-fit lands where the page already is
+    assert.ok(phone.writes() > before, 'the popstate re-fits at a size of the page\'s own');
+    assert.equal(phone.pageScale(), 0.79918);
+    assert.equal(phone.layout(), 488);
 });
 
 test('a split screen keeps its orientation: a new screen width is measured again and the choice comes back', async () => {
