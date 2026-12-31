@@ -651,7 +651,7 @@ class OwnedClaudexorDaemon:
 
         pids = self._startup_pids()
         own = self._proc
-        if IS_WINDOWS and pids and (own is None or own.pid not in pids) and (
+        if IS_WINDOWS and pids and (own is None or pids != {own.pid}) and (
                 state in (_TRANSPORT_UNREACHABLE, _TRANSPORT_TIMED_OUT)
                 or (state == "not_provisioned" and not os.path.lexists(owned_descriptor_path()))):
             self._remember_stop_targets(None)
@@ -1147,22 +1147,27 @@ class OwnedClaudexorDaemon:
         if (endpoint is not None and endpoint == self._panic_endpoint and self._panic_targets) or self._panic_requested:
             return
         from ouroboros.config import DATA_DIR
-        from ouroboros.platform_layer import capture_process_stop_target
+        from ouroboros.platform_layer import IS_WINDOWS, capture_process_stop_target, pid_provably_gone
         from ouroboros.process_custody import _fingerprint_matches, process_stop_snapshot
 
         targets = []
         try:
             if problem := verify_owned_home(require_marker=True):
                 raise OSError(problem)
+            missed = []
             for entry in process_stop_snapshot(pathlib.Path(DATA_DIR), {CUSTODY_PURPOSE}):
                 if not _fingerprint_matches(entry, require_measured=True):
                     continue
-                target = capture_process_stop_target(int(entry["pid"]))
+                try:
+                    target = capture_process_stop_target(int(entry["pid"]))
+                except (OSError, ValueError) as exc:  # an election loser can exit during this snapshot
+                    if not IS_WINDOWS:
+                        raise
+                    missed.append(f"pid {entry['pid']}: {type(exc).__name__}")
+                    continue
                 if _fingerprint_matches(entry, require_measured=True):
                     target["custody"] = entry
                     targets.append(target)
-            from ouroboros.platform_layer import IS_WINDOWS, pid_provably_gone
-
             with self._lock:  # merge concurrent normal captures; Panic itself never takes this lock
                 if IS_WINDOWS:
                     # A lost probe cannot revoke a pinned OS handle. A handle keeps its number reserved.
@@ -1170,11 +1175,13 @@ class OwnedClaudexorDaemon:
                     targets.extend(old for old in self._panic_targets
                                    if old['pid'] not in seen and not pid_provably_gone(old['pid']))
                 self._panic_targets = tuple(targets)
-                self._panic_capture_error = "" if targets else "no measured attached process identity"
+                self._panic_capture_error = '; '.join(missed) or ("" if targets else "no measured attached process identity")
                 if endpoint is not None:
                     self._panic_endpoint = endpoint
             if self._panic_requested:  # publication raced the immediate request
                 self.panic_stop(request_only=True)
+            if missed:
+                log.warning('Could not pin all daemon contenders: %s', '; '.join(missed))
         except Exception as exc:
             self._panic_capture_error = f"attachment capture failed: {type(exc).__name__}"
 

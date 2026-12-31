@@ -639,7 +639,8 @@ def test_exit_of_election_loser_does_not_hide_unready_peer_from_panic(windows_ma
     assert stopped.value.code == 'daemon_start_cancelled'
 
 
-def test_winner_discovered_only_at_expiry_still_has_a_stop_handle(windows_manager, monkeypatch):
+@pytest.mark.parametrize('uncertain_loser', [False, True])
+def test_winner_discovered_only_at_expiry_still_has_a_stop_handle(windows_manager, monkeypatch, uncertain_loser):
     from ouroboros.gateways.claudexor import ClaudexorUnavailable
 
     windows_manager.ensure_running(startup_wait_sec=10)
@@ -649,6 +650,9 @@ def test_winner_discovered_only_at_expiry_still_has_a_stop_handle(windows_manage
     loser = claudexor_daemon.OwnedClaudexorDaemon()
     clock = SimpleNamespace(now=0.0)
     loser._proc = SimpleNamespace(pid=0, poll=lambda: 1 if clock.now else None)
+    if uncertain_loser:
+        # A conservative ledger probe can return the dead launcher's number too.
+        monkeypatch.setattr(loser, '_startup_pids', lambda: {0, peer.pid})
     monkeypatch.setattr(claudexor_daemon, 'time', SimpleNamespace(
         monotonic=lambda: clock.now, sleep=lambda _: setattr(clock, 'now', 2.0)))
     with pytest.raises(ClaudexorUnavailable) as waiting:
@@ -656,4 +660,40 @@ def test_winner_discovered_only_at_expiry_still_has_a_stop_handle(windows_manage
     assert waiting.value.code == 'daemon_starting'
     requests = loser.panic_stop(request_only=True)
     assert any(row['pid'] == peer.pid and row['requested'] for row in requests)
+    assert peer.wait(timeout=5) == 1
+
+
+def test_zero_wait_cannot_reuse_a_probe_and_one_missed_handle_does_not_hide_another(windows_manager, monkeypatch):
+    from ouroboros import platform_layer as platform
+    from ouroboros.gateways.claudexor import ClaudexorUnavailable
+
+    windows_manager.ensure_running(startup_wait_sec=10)
+    peer = windows_manager._proc
+    _lose_ledger()
+    claudexor_daemon.owned_descriptor_path().unlink()
+    manager = claudexor_daemon.OwnedClaudexorDaemon()
+    manager._attach.probe_state = 'not_provisioned'
+    with pytest.raises(ClaudexorUnavailable):
+        manager._wait_for_start(manager._generation, 0)
+    assert not manager._panic_targets
+    snapshot = process_custody.process_stop_snapshot
+    capture = platform.capture_process_stop_target
+
+    def competing(*args):
+        winner, = snapshot(*args)
+        return [{'pid': 0}, winner, {'pid': 0}]
+
+    def pin(pid):
+        if pid == 0:
+            raise ProcessLookupError('contender exited')
+        return capture(pid)
+
+    monkeypatch.setattr(process_custody, 'process_stop_snapshot', competing)
+    match = process_custody._fingerprint_matches
+    monkeypatch.setattr(process_custody, '_fingerprint_matches', lambda row, **kw: not row['pid'] or match(row, **kw))
+    monkeypatch.setattr(platform, 'capture_process_stop_target', pin)
+    assert manager._join_startup('not_provisioned') == {peer.pid}
+    assert 'ProcessLookupError' in manager._panic_capture_error
+    request, = manager.panic_stop(request_only=True)
+    assert request['pid'] == peer.pid and request['requested']
     assert peer.wait(timeout=5) == 1
