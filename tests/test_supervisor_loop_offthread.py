@@ -1143,7 +1143,8 @@ def test_startup_sweeps_only_the_script_fallback_and_the_temp_walk_is_the_childs
     script = tmp_path / "tmp_scripts" / f"script_{'e' * 32}.py"
     orphan = tmp_path / "state" / "deep" / ".state.json.tmp.1.2.abcdef12"
     evidence = tmp_path / "observability" / "blobs" / ".blob.json.gz.tmp.1.abcdef12"  # never walked
-    for path in (script, orphan, evidence):
+    staged = evidence.parent / ".staged" / ".body.tmp.1.2.abcdef12"  # but the small folder beneath it is
+    for path in (script, orphan, evidence, staged):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("x", encoding="utf-8")
         os.utime(path, (aged, aged))
@@ -1154,8 +1155,8 @@ def test_startup_sweeps_only_the_script_fallback_and_the_temp_walk_is_the_childs
     sm._run_periodic_reconcile_sweep([0.0], threading.Event())
     assert orphan.exists(), "the server process walks for no temp"
 
-    assert maintenance.run_job(tmp_path, "temp_sweep")["items"] == 1
-    assert not orphan.exists() and evidence.exists()
+    assert maintenance.run_job(tmp_path, "temp_sweep")["items"] == 2
+    assert not orphan.exists() and not staged.exists() and evidence.exists()
     orphan.write_text("x", encoding="utf-8")
     os.utime(orphan, (aged, aged))
     assert maintenance.run_job(tmp_path, "temp_sweep") is None, "once per release, not per process or pass"

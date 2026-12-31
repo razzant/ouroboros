@@ -121,24 +121,22 @@ def _held_gzip(path: pathlib.Path, size: int) -> bytes | None:
 
 def _publish_blob_file(path: pathlib.Path, raw: bytes) -> bool:
     """Publish private gzip-1 atomically, verifying reuse or a replace race. True when this call stored the bytes."""
+    from ouroboros.platform_file_rename import place_content, staged_beneath
     from ouroboros.task_custody import fence_publication
 
-    held = _held_gzip(path, len(raw)) == raw
+    held = lambda: _held_gzip(path, len(raw)) == raw
+    present, stored = held(), False
     fence_publication()
-    stored = False
-    if not held:
-        tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}.{uuid.uuid4().hex[:8]}")
+    if not present:
         try:
-            with gzip.open(tmp, "wb", compresslevel=1) as fh:
-                fh.write(raw)
-            _chmod_private(tmp)
-            replace_atomic(tmp, path)
-            stored = True
+            with staged_beneath(path) as staged:
+                with gzip.open(staged, "wb", compresslevel=1) as fh:
+                    fh.write(raw)
+                _chmod_private(staged)
+                stored = place_content(staged, path, held)
         except Exception:
-            with suppress(OSError):
-                tmp.unlink()
             # Windows can refuse a replace even though a concurrent writer published the same bytes.
-            if _held_gzip(path, len(raw)) != raw:
+            if not held():
                 raise
     _chmod_private(path)
     return stored

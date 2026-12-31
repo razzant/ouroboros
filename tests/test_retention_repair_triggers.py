@@ -310,7 +310,7 @@ def test_a_childs_call_bodies_reach_the_parent_from_its_call_container_loose_fil
     elif layout == "loose":
         assert not rows, "a child an earlier body wrote is promoted as loose files, as before"
     else:
-        assert rows and any((parent / "observability/blobs").iterdir())
+        assert rows and any((parent / "observability/blobs").glob("*.gz"))
     assert task_custody.settle_child_drive(parent, task, child, live=lambda _: False)["status"] == "removed"
     _parent_reads_every_body(parent, task, payloads)
 

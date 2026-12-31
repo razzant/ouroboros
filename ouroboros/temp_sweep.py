@@ -19,7 +19,8 @@ from typing import Iterator
 # Where the atomic writers place their temp siblings (the data root's own files aside): the
 # temp sweep walks only these, pruning trees with an owner of their own (a child drive goes
 # whole with its drive's GC; checkouts and runtimes are foreign; the custody trash is being
-# deleted, maybe right now). Never ``observability/``, and never the Project shelves an owner
+# deleted, maybe right now). Never ``observability/`` but the small folder its loose bodies are
+# staged in (``platform_file_rename.staged_beneath``), and never the Project shelves an owner
 # Reset set aside (``projects/.before-reset-*``): they are the owner's record now, no writer
 # of ours works there and nothing automatic removes from them.
 ATOMIC_TEMP_DIRS = ("state", "logs", "memory", "projects", "task_results")
@@ -31,7 +32,7 @@ _ATOMIC_TEMP_PRUNED = (("state", "headless_tasks"), ("state", "review_checkouts"
 _NAME_MAX_BYTES = 255
 # What the writers put after the final ``.tmp.``: pid, tid and an 8-hex uuid (``atomic_temp_path``), pid and an 8-hex
 # uuid (``observability``), pid and a 32-hex uuid (``verified_download``, ``betterleaks_runtime``), or a 32-hex uuid
-# alone (``source_retention``, ``chat_annotations``, ``peer_link_store``).
+# alone (``chat_annotations``, ``peer_link_store``).
 _SIGNATURE = re.compile(r"(?:[0-9]+\.){1,2}[0-9a-f]{8}|(?:[0-9]+\.)?[0-9a-f]{32}")
 _SCRIPT_NAME = re.compile(r"script_[0-9a-f]{32}\.(?:py|sh|js|cjs|mjs)")  # tools/shell.py fallback writer
 
@@ -68,6 +69,7 @@ def atomic_temp_path(path: pathlib.Path, *, tag: str = "") -> pathlib.Path:
 def _atomic_temp_candidates(root: pathlib.Path) -> Iterator[pathlib.Path]:
     yield from root.glob(".*.tmp.*")
     yield from root.glob("opened_files/.*.tmp.*")  # beside the copies; what stands inside their folders is a person's
+    yield from root.glob("observability/blobs/.staged/.*.tmp.*")
     pruned = {root.joinpath(*parts) for parts in _ATOMIC_TEMP_PRUNED}
     for rel in ATOMIC_TEMP_DIRS:
         for current, dirs, files in os.walk(root / rel):  # never follows a symlinked directory
