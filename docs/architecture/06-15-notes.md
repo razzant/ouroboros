@@ -12,7 +12,7 @@ Strict batches and addressed summaries need valid, unique ids and chats througho
 
 **Choosing a folder.** Work can name `workspace_root` or choose `workspace="none"`. An undecided Project adopts a named permanent folder. With neither option its first `start_task` creates one with an empty Git repository. No folder gives each task private scratch unless it works on my repository. A `source` sets the folder even after No folder. `manage_project_folder` diagnoses problems, attaches existing folders or records No folder. It creates or moves nothing and keeps usable folders. Clones avoid even deleted Projects’ registered folders.
 
-**By folder.** `project_folders.py` reads JSON for the nearest open room. The terminal offers ties; a first folder note lands in Main on ties or misses. A saved key or explicit room bypasses lookup. Expand service links up to a mapping, then use pinned reads. Unknown identity stops lookup. `project_admission.py` checks ordered exact claims, closed too, at preparation and enqueue.
+**By folder.** Absent a saved key or named room, `project_folders.py` reads JSON for the nearest open room. The terminal offers ties; first notes use Main on ties or misses. Expand service links to a mapping, then pin reads; unknown identity stops lookup. Folder-only starts take the first exact claim (even closed), else the first derived id free or active on that same directory. `project_admission.py` rechecks at enqueue.
 
 **Background trees take turns per folder** across rooms. Roots name blockers in `lane_wait`. Writing helpers wait silently. Read-only helpers and mid-run switches to my checkout are exempt. Nested folders count separately. After reserving a start the host rechecks aliases without locking files.
 
@@ -39,7 +39,7 @@ A saved task that had not begun starts only if its record proves this, and prove
 - `project_dispatch_unconfirmed`: an earlier start cannot be ruled out. Neither a move nor the deadline ends this wait, but a Stop does.
 - If the registry, the bindings or the folder cannot be read, the host checks again on its own. If the Project on the task's record is deleted, gone or not the same one, the task ends as failed, and its result says what differs.
 
-A task can carry an id that no Project had when it was admitted, for example one taken from its folder. A Project registered under that id later neither ends the task nor takes it in: after a restart, a crash of its worker or a released hold the task goes on in its own chat and folder. The two share what is kept under the id, such as the Project's memory, and deleting the Project ends the task too. A helper that the task schedules later, or a work that it starts without naming a Project, is new work and is admitted to the Project.
+A task may carry an unregistered id, e.g. from its folder. Registering a Project under it leaves the task in its own chat and folder even after restart, worker crash or release from a hold. They share memory and other data kept by id. Deleting the Project ends the task too. Later helpers and inheriting starts join it. Follow-ups saved with that id use its admission rules but keep their chat.
 
 Work that a Quit or a crash left in the queue starts only after Resume, except what slept cold (§9). Resume lifts none of these holds, and its answer names the one that stands.
 
