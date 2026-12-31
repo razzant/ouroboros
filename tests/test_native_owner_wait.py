@@ -66,7 +66,7 @@ def test_peer_mail_wakes_but_does_not_answer_an_open_question(tmp_path, monkeypa
 
 def test_answer_racing_a_wait_end_never_reopens_a_settled_card(tmp_path, monkeypatch):
     from ouroboros.owner_quiz import quiz_states, record_asked, record_answered
-    from ouroboros.owner_wait import announce_wait_ended
+    from ouroboros.owner_wait_store import announce_wait_ended
     import supervisor.message_bus as mb
 
     record_asked(tmp_path, "root-1", quiz_id="q1", question="Which path?", options=[],

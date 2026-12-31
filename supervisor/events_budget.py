@@ -30,7 +30,7 @@ from ouroboros.utils import append_jsonl, utc_now_iso
 from ouroboros.task_results import STATUS_SCHEDULED, write_task_result
 from ouroboros.work_stop import (
     SELECTION_KEY, app_stop_child_hold, clear_refusal, continuation_refusal, declare_stop, direct_selection,
-    hold_fact as budget_hold_fact, pause_marker, record_policy, release_refusal, resume_selection,
+    hold_fact as budget_hold_fact, is_saved_work_hold, pause_marker, record_policy, release_refusal, resume_selection,
     same_selection, saved_warm_sleep, selection_record, stop_record, writer_wait,
 )
 
@@ -924,7 +924,7 @@ def project_hold_result(result_root: Any, task_id: str, record: Dict[str, Any], 
 
     try:
         policy = record_policy(record)
-        saved_work = record.get("reason") == HOLD_SAVED_WORK
+        saved_work = is_saved_work_hold(record)
         projector = project if existing_result_only or still is not None or prepared or saved_work else None
         write_task_result(result_root, task_id, STATUS_SCHEDULED, **hold_result_fields(record, policy["ui_code"]),
                           _field_projector=projector, strict_existing_dict=existing_result_only, _publication=publication)

@@ -235,8 +235,13 @@ def test_a_returning_author_reads_what_parked_it(tmp_path, monkeypatch, checkpoi
     _append(tmp_path, _row(KEY, "before"))
     binding = _binding(tmp_path, pc._chat_cursor(tmp_path))
     binding.lease = SimpleNamespace(review_wait=lambda *_: "answered", reacquire=lambda _stop: True)
-    contact = {"presence_contact": {"task_id": binding.task_id, "binding_id": "b", "source_event_id": "e"}}
-    monkeypatch.setattr(owner_quiz, "quiz_states", lambda *_: {"q1": contact})
+
+    def quiz_states(drive_root, task_id, *, strict):
+        assert checkpoint.get("quiz_id") == "q1"
+        assert drive_root == tmp_path and task_id == binding.task_id and strict is True
+        return {"q1": {"presence_contact": {"task_id": task_id, "binding_id": "b", "source_event_id": "e"}}}
+
+    monkeypatch.setattr(owner_quiz, "quiz_states", quiz_states)
     monkeypatch.setattr(pc, "_yield_conversation", lambda *_: True)
     monkeypatch.setattr(pc, "_custody_blockers", lambda *_args, **_kwargs: [])
     ctx = SimpleNamespace(task_id=binding.task_id, task_contract={"capability_ceiling": None}, task_metadata={})

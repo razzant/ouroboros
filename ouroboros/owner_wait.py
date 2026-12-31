@@ -41,7 +41,7 @@ from ouroboros.serving_preferences import restore_work_route_checkpoint, work_ro
 from ouroboros.task_results import _TRULY_TERMINAL_STATUSES, load_task_result
 from ouroboros.utils import utc_now_iso
 from ouroboros.owner_wait_store import (
-    OwnerWaitSuperseded, announce_wait_ended, correct_grant, current_wait,
+    OwnerWaitSuperseded, correct_grant, current_wait,
     confirm_question_return, hard_wait_control, notify_return, settle_pause_questions, set_owner_wait,
     wait_at_attempt, wait_for_store,
 )

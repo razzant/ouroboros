@@ -38,6 +38,46 @@ def prepare(runtime):
     _ask(runtime, "q")
 
 
+@pytest.mark.parametrize("reason, door, received, ended, release", [
+    ("saved_work_hold", "app_stop", True, True, "resume"),
+    ("saved_work_hold", "panic", True, True, "owner"),
+    ("saved_work_hold", "app_stop", False, False, "resume"),
+    ("saved_work_hold", "panic", False, False, "owner"),
+    ("panic_hold", "panic", True, False, "owner"),
+    ("owner_restart_hold", "owner_restart", True, False, "resume"),
+])
+def test_hold_projects_only_a_confirmed_saved_work_return(tmp_path, monkeypatch, reason, door, received, ended, release):
+    from ouroboros import owner_quiz, owner_wait_store
+    from ouroboros.work_stop import stop_record
+    from supervisor.events_budget import project_hold_result
+
+    monkeypatch.setattr(owner_wait_store, "_pending", {})
+    monkeypatch.setattr(owner_quiz, "_DELIVERED", {})
+    write_task_result(tmp_path, "task", "running")
+    owner_quiz.record_asked(tmp_path, "task", quiz_id="q", question="Proceed?", options=[], wait_for_answer=True)
+    wait = {"wait_id": "park", "quiz_id": "q", "task_attempt": 1, "state": "waiting", "reason": "owner"}
+    owner_wait_store.set_owner_wait(tmp_path, "task", wait)
+    grant = owner_wait_store.set_owner_wait(tmp_path, "task", {
+        **wait, "state": "resumed", "resume_grant_id": "token", "resume_reason": "timeout"})
+    if received:
+        owner_wait_store.announce_wait_ended(tmp_path, "task", "q", 1, ended_at=grant["wait_ended_at"],
+                                             receipt=owner_quiz.quiz_grant(wait, "token"))
+    waiting = quiz_states(tmp_path, "task", strict=True)["q"]
+    assert waiting["wait_for_answer"] and "wait_ended_at" not in waiting
+
+    # Read the hold's own write before an answer or the deferred announcement can settle the card.
+    hold = stop_record(reason, held_at="2026-12-01T00:00:00Z", binding={"door": door})
+    assert project_hold_result(tmp_path, "task", hold) is None
+    row = load_task_result(tmp_path, "task")
+    assert row["resource_limit"]["release"] == release
+    card = row["owner_quiz"]["q"]
+    assert card["state"] == "open"
+    if ended:
+        assert "wait_for_answer" not in card and card["wait_ended_at"] == grant["wait_ended_at"]
+    else:
+        assert card == waiting
+
+
 @pytest.mark.parametrize("proof", ["received", "restarted", "provisional", "changed", "paused", "control", "earlier_answer"])
 def test_held_answer_uses_the_frozen_worker_receipt_before_resume(runtime, monkeypatch, proof):
     from ouroboros import owner_mailbox, owner_quiz, owner_wait, owner_wait_store, working_checkpoint

@@ -123,9 +123,14 @@ def reason_policy(reason: str) -> dict:
             **REFUSAL_FACTS.get(reason, {})}
 
 
+def is_saved_work_hold(record: dict) -> bool:
+    """The hold on saved work, regardless of which door controls Resume."""
+    return record.get("reason") == "saved_work_hold"
+
+
 def record_policy(record: dict | None) -> dict:
     record = record or {}
-    if record.get("reason") == "saved_work_hold" and record.get("door") == "panic":
+    if is_saved_work_hold(record) and record.get("door") == "panic":
         return reason_policy("panic_hold")  # a working restore encoded its origin separately
     policy = reason_policy(str(record.get("reason") or ""))
     if policy["cause"] == "panic":
@@ -262,7 +267,7 @@ def app_stop_child_hold(task: dict | None, root_id: str) -> bool:
             and not task.get("_owner_hold")):
         return False
     pause = pause_marker(task)
-    if hold.get("reason") == "saved_work_hold":
+    if is_saved_work_hold(hold):
         return hold.get("door") == "app_stop" and not pause
     return (hold.get("reason") == "saved_sleep_recovery" and hold.get("door") in (None, "app_stop")
             and saved_warm_sleep(pause) and not continuation_refusal(task))
@@ -927,7 +932,7 @@ def declare_stop(task: dict, record: dict, *, verified_rollback: bool = False) -
             return prior or current_stop(task)
     task.pop("_budget_pause_resume", None)
     selection, recovery = task.pop(SELECTION_KEY, None), task.get("_working_recovery")
-    if isinstance(recovery, dict) and (policy["cause"] == "app_stop" or record.get("reason") == "saved_work_hold"):
+    if isinstance(recovery, dict) and (policy["cause"] == "app_stop" or is_saved_work_hold(record)):
         if isinstance(selection, dict) and recovery.get("source_task_id") == task.get("id"):
             task["_working_recovery"] = {**recovery, INTERRUPTED_SELECTION: {
                 **selection, "source_task_id": recovery["source_task_id"], "from_attempt": recovery.get("from_attempt")}}
