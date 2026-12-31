@@ -976,7 +976,7 @@ def _memory_read(ctx: Any, node_id: str = "", room_id: Any = None, after_seq: in
     asked = [name for name, value in {"task_id": task_id, **bounds, "period": period, "untold": untold}.items() if _asks(value)]
     if asked and not rows:  # only rows take these, so a call that names one and no other reading asks for rows
         if rows is None and not (node_id or source_ref or story or owner_words or members or words is not None or after_seq
-                                 or str(room_id) in {"*", "conversations", "late_reviews", "notes", LEGACY_ROOM_ID}):
+                                 or str(room_id) in {"*", "conversations", "drafts", "late_reviews", "notes", LEGACY_ROOM_ID}):
             rows = True
         else:  # an explicit false stands, a place's grant may bind it, and so does another reading: both are said
             notes = [*notes, f"{', '.join(asked)} ignored: only rows=true takes them"]
@@ -1012,7 +1012,7 @@ def _memory_read(ctx: Any, node_id: str = "", room_id: Any = None, after_seq: in
             text = _read_story(root, store, start, limit)
         elif str(room_id) in {"*", "conversations"}:
             text = _read_rooms(root, store, start, limit, room_id=str(room_id))
-        elif str(room_id) in {"late_reviews", "notes"}:
+        elif str(room_id) in {"drafts", "late_reviews", "notes"}:
             from ouroboros.late_review_marks import mark_landing, mark_outcome
             from ouroboros.memory_view import _notes_by_room, room_labeler
             from ouroboros.memory_waiting import listing
@@ -1020,6 +1020,7 @@ def _memory_read(ctx: Any, node_id: str = "", room_id: Any = None, after_seq: in
             with capture(root, tail="none"):  # a mark older than its outcome facts: its review record as it reads now
                 head, body = listing(str(room_id), store.active_marks(None) if room_id == "late_reviews" else (),
                                      _notes_by_room(store) if room_id == "notes" else {},
+                                     drafts=store.waiting_drafts() if room_id == "drafts" else (),
                                      label=room_labeler(root) if room_id == "late_reviews" else None,
                                      outcome=lambda mark: mark_outcome(mark, root),
                                      landing=lambda mark: mark_landing(mark, root))
@@ -1101,7 +1102,7 @@ def chronicle_tools() -> List[ToolEntry]:
         "source": {"type": "string", "description": "identity, world, workpad (this task's project) or workpad:<project id>."},
         "version": {"type": "string", "description": "Revision of the source, not a chronicle record's."},
         "node_id": {"type": "string", "description": "One record, as it acts now: coverage as counts, decisions under it, the stamp one line per task, and its sources."},
-        "room_id": {**room, "description": room["description"].removesuffix(".") + ", not always its view's This room; name the room_id its readers print. '*' lists all open rooms by conversation (label, period, counts, reader); 'conversations' lists the conversations whose words no page holds, with the act that seals each; 'late_reviews' lists unreleased host review marks; 'notes' lists unsealed mind notes. Lists name ids, rooms, dates and exact readers, oldest first."},
+        "room_id": {**room, "description": room["description"].removesuffix(".") + ", not always its view's This room; name the room_id its readers print. '*' lists all open rooms by conversation (label, period, counts, reader); 'conversations' lists the conversations whose words no page holds, with the act that seals each; 'late_reviews' unreleased host review marks; 'notes' unsealed mind notes; 'drafts' undecided helper drafts. Lists name ids, rooms, dates and exact readers, oldest first."},
         "after_seq": {"type": "integer", "minimum": 0, "description": "Room records and marks after it (e.g. the previous page's next_after_seq)."},
         "rows": {"type": "boolean", "description": "true: verbatim room chat in stored order (send order: chat_history); from/to, task_id, period and untold filter it."},
         "from": {"type": "string", "description": "rows: the first row's address as printed; a time goes into period."},
