@@ -56,9 +56,9 @@ Code: `memory_view.py`, `memory_view_rows.py`, `memory_view_telling.py`, `memory
 - conversations with untold words, those no page or telling holds, of mine or of others if I considered them (`memory_read(room_id='conversations')` lists them);
 - drafts of helpers that already act (stand in place of what they retell) and that I have not decided about.
 
-My human's open words are no debt, and neither is an open Project.
+My human's open words are no debt, and neither is an open Project. `memory_read(room_id='untold')` lists the rooms that hold them.
 
-**A finished focus and its replies.** When space is short, the gist may stand for its focus's replies, but never for a message that passes on my human's words. A page or a telling may take a reply through the gist only if the saved records prove that the gist belongs to it. Otherwise its author must have read the reply, unless the author's own task sent it.
+**A finished focus and its replies.** When space is short, the gist may stand for its focus's replies, but not for a message that brings in my human's words from another chat. A page or a telling may take a reply through the gist only if the saved records prove that the gist belongs to it. Otherwise its author must have read the reply, unless the author's own task sent it.
 
 **A turn that broke off.** If a turn of my human in Main ended for a technical reason and was not moved to a Project, my next wake names it once, as a rule with the call to read it. This permits neither a repeat nor a continuation, because another turn may already have answered.
 
@@ -140,13 +140,13 @@ When the view does not fit, memory steps down in this order (`memory_forms.STAGE
 3. Untold words elsewhere become openings and then a number. All replies of a finished focus in this room become its gist, if none is protected.
 4. My story: the records with a lead become their first sentences.
 5. Emergency forms, which may keep no telling: openings, bare addresses, numbers and ranges, for my story, the rows of this room and my other conversations.
-6. My human's words: first those I passed on, then their open words elsewhere, each as a line with its first words and address, then their quotes on my records. Their other open words in this room yield only when the window itself cannot hold them.
+6. My human's words: those I passed on, their open words elsewhere and their quotes on my records. A long message elsewhere steps down to its first words. After that a message is one of a count: one line says how many I have not told and in how many rooms, and `memory_read(room_id='untold')` lists these rooms. A quote goes with the shorter form of its record. Their other open words in this room yield only when the window itself cannot hold them.
 
 The host first tries only the forms that keep a telling of mine or a fact, so my story may shrink while untold words elsewhere stay whole. Only a window that is too small or the target of a chosen Nano reaches steps 5 and 6.
 
-What stepped down then shares the room that is left by equal turns: the fresh end of this conversation, first the reply that my human answers; the results of its works, then my notes; my human's words elsewhere twice, the newest and the shortest; my accounts and newest tellings; my other conversations. No message of theirs that the space left could hold whole sinks to a bare address: where it must yield, its first words stay. A reply too long for its turn takes the room kept for the work, not that of the others. After step 5 what comes back of my story stands beside this conversation and not in the story, so that the beginning of a request stays in the provider's cache.
+What stepped down then shares the room that is left by equal turns, each side from its newest end: this conversation, first the reply that my human answers; the results of its works, then my notes; my human's words elsewhere, which take two turns; my story; my other conversations. Nothing goes before the turns, so a side that only grows takes nothing from the talk, and what one side does not need goes to the others. A reply too long for its turn takes the room kept for the work, not that of the others, and so does a message of mine that brings in my human's words from another chat. My human's quotes come back last, or with a record that stands whole. After step 5 what comes back of my story stands beside this conversation and not in the story, so that the beginning of a request stays in the provider's cache.
 
-In Nano, as the last resort, my human's words may become a number with a reader. These are spared: the words that govern the work, the message that opened it, what came after my last reply here, and what an account I selected, or a telling across conversations that I wrote or accepted, quotes itself. If even these do not fit, the turn ends.
+In Nano, as the last resort, my human's words in this room may become a number with a reader too. These are spared: the words that govern the work, the message that opened it, what came after my last reply here, and what an account I selected, or a telling across conversations that I wrote or accepted, quotes itself. If even these do not fit, the turn ends.
 
 A telling across conversations never sinks below its first sentence with the address. One within a single conversation steps down like a page, and so does a helper's draft until I accept it.
 

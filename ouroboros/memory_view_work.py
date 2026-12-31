@@ -3,7 +3,7 @@
 The sending task, not a relay's recipient, owns its speech. A work's last reply
 stays whole after its intermediate replies have yielded to its recorded gist.
 A reply's recorded attempt changes no telling: it only marks what that telling proves.
-A relay that quotes my human's words belongs to no work: no gist stands for them.
+A relay that alone brings my human's words into its room belongs to no work: no gist stands for them.
 """
 from __future__ import annotations
 
@@ -96,13 +96,14 @@ def gist_address(gist, rooms):
 
 
 def speech_facts(row, author):
-    """A spoken row's author facts; ``owner_quoted`` names a relay that actually holds my human's words."""
+    """A spoken row's author facts; ``owner_quoted`` names a relay that alone brings words of my human's into its room: a
+    quote of a row of this very chat copies a message that stands here itself until I tell it (``memory_coverage.owner_words``)."""
     from ouroboros.answer_facts import OWNER_CARD_INPUT, OWNER_FORWARD, OWNER_PRESS, word_spans
     from ouroboros.dialogue_provenance import agent_note_text, dialogue_speaker, program_source, relay_quotes, render_row_text
 
     def quotes_words(quote):
-        kind = quote.get("input_source")
-        if kind in (OWNER_CARD_INPUT, OWNER_FORWARD, OWNER_PRESS):
+        kind, copied = quote.get("input_source"), str((quote.get("source") or {}).get("address") or "")
+        if kind in (OWNER_CARD_INPUT, OWNER_FORWARD, OWNER_PRESS) or copied.startswith(f"row:{row.get('chat_id')}@"):
             return False
         if any(k in quote for k in ("card_id", "form", "submitted_values", "entered_fields")):
             return kind == "owner_mailbox" and any(word_spans("", quote))

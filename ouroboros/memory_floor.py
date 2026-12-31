@@ -45,7 +45,7 @@ _ORDINARY = ("F1",)  # task lines collapsed: the form a view takes before any cu
 _LIST_FORMS = {'F7a': ('F2', 'F7p', 'F7'), 'F5a': ('F5',), 'F8a': ('F8',)}
 # The forms a floor fact names (``view_facts``): a change to what a step's elements are or how they are listed raises
 # it, so a fact of other forms is read anew (``kept_level``). A fact without one names the forms before it, version 1.
-FORMS_VERSION = 6
+FORMS_VERSION = 7
 PREPARATION_LIMIT = "preparation limit (this route states no window)"  # what frames a start while no window is known
 
 
@@ -596,8 +596,8 @@ def fit_memory_view(snapshot: mv.MemoryViewSnapshot, allowances: Mapping[str, Op
     added = []
     counted_groups = {i for s, i in old if s == "F6a" and i != "unread"}
     # My tellings go at one stroke, my story's openings one by one after them, then all the rest. What has gone comes back by
-    # turns, my human's words here and on my records (``late``) going last of all. ``missing``: what the last stroke began short of.
-    limit, entered, late, missing = target if floor is None else floor_bound, None, [], None
+    # turns. ``missing``: what the last stroke began short of.
+    limit, entered, missing = target if floor is None else floor_bound, None, None
     current = measure(level(taken)) if laid else current
     spared = {"F7a": [], "F8a": []}  # what its own shorter form would not shorten, a row or a note: only its list takes it in
     ranged = any(step == "F7a" for step, _ident in old)  # a range kept from before takes a row in at once, at no cost
@@ -609,10 +609,6 @@ def fit_memory_view(snapshot: mv.MemoryViewSnapshot, allowances: Mapping[str, Op
                 break
             entered, missing = ("rest", current - limit) if stage != "story_openings" else (stage, math.inf)
         if pair in taken or pair in last or (clean and pair not in ordinary) or swallowed(snapshot, step, ident, taken):
-            continue
-        if entered and ident.startswith(("row:", "quote:")) and step == "F7":
-            late.append(pair)
-            forced.update([pair] if held else ())
             continue
         if held and not entered and (floor_bound is None or (current := measure(level(taken))) <= floor_bound):
             continue  # the window's bound is judged on the priced view
@@ -659,7 +655,7 @@ def fit_memory_view(snapshot: mv.MemoryViewSnapshot, allowances: Mapping[str, Op
     if entered and limit > target:  # what my human's own target took stays short where only the window cut below it
         added = [entry for entry in added if entry[0] in forced]
     if target is not None:
-        current = by_turns(snapshot, table, taken, added, limit if entered else target, current, level, measure, view_tokens, late,
+        current = by_turns(snapshot, table, taken, added, limit if entered else target, current, level, measure, view_tokens,
                            None if saving or budget and floor is None else physical, missing, laid)
     # A kept range may be mine: it cannot cover open owner words newly shortened by the window.
     # Sealed project words render separately; a range newly selected by the window may still grow.

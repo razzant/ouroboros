@@ -1533,7 +1533,9 @@ def _room_parts(snapshot: MemoryViewSnapshot, gone: Mapping[str, Tuple[str, ...]
         parts.append(piece(("late_reviews",), lambda: _late_reviews_text(late, snapshot.spec.role, part=part)))
     if ordinary:
         parts.append(piece(("marks",), lambda: _marks_text(ordinary, part=part)))
-    parts += [piece(("beside", told), lambda: beside_text(snapshot, told, _page_lines, part))] if (told := gone.get("F5w")) else []
+    if told := gone.get("F5w"):
+        dropped = tuple(ident for ident in gone.get("F7", ()) if ident.startswith("quote:"))
+        parts.append(piece(("beside", told, dropped), lambda: beside_text(snapshot, told, dropped, _page_lines, part)))
     if room and snapshot.holds("room"):
         parts.append(piece(("room", tuple((step, gone.get(step, ())) for step in _ROOM_STEPS)),
                            lambda: _room_text(room, gone, part=part, pages=pages)))

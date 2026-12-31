@@ -424,12 +424,13 @@ def forms_text(forms, kinds=("sent", "retold", "host", "emergency")):
 def talk_since(room, gone):
     """From which row on every untold row of this conversation stands whole, by the rule that credits a reading
     (``memory_reading.whole_positions``): the minute of the first row after the newest one drawn otherwise, "" when that is
-    the last row of all, None when all of them stand. The message a wake answers is left aside: its frame carries it."""
+    the last row of all, None when all of them stand. The message a wake answers is left aside: its frame carries it. So is
+    a program's late note, which stands by its address in every view: it hides none of the talk around it."""
     from ouroboros.memory_reading import whole_positions
 
     whole, since = set(whole_positions(room, gone)), ""
     for row in reversed(room.get("lane1") or ()):
-        if row.get("answered"):
+        if row.get("answered") or row.get("program_source") == "late_result":
             continue
         if row.get("pos") not in whole:
             return since
@@ -530,11 +531,10 @@ def _remote_counts(snapshot, gone, add):
         data = index[group["key"]]
         state = local_key(group, gone, data)
         count = state[3] == 4
-        by_count = gone.get("F6a", set()) & {"unread", "owner"} if count else set()
-        key = (*state, frozenset(by_count))
+        key = (*state, count and "unread" in gone["F6a"])
         if key not in cache:
-            cache[key] = _group_counts(group, data, sources, state, "unread" in by_count, "owner" in by_count)
-        global_owned += len(data["owners"]) if "owner" in by_count else 0
+            cache[key] = _group_counts(group, data, sources, state, key[-1])
+        global_owned += sum(ident.startswith("bare:") for ident in state[5])
         facts, missing, unread = cache[key]
         for kind, name, lines, n in facts:
             add(kind, name, lines, n)
@@ -549,7 +549,7 @@ def _remote_counts(snapshot, gone, add):
     add("emergency", "my human's messages by count", int(bool(global_owned)), global_owned)
 
 
-def _group_counts(group, data, sources, state, aggregate_unread, aggregate_owned):
+def _group_counts(group, data, sources, state, aggregate_unread):
     """Only numbers for one local form; grouping another conversation cannot change them."""
     from ouroboros.memory_view_conversation_forms import _visible_gists
     from ouroboros.memory_view_events import totals
@@ -600,9 +600,8 @@ def _group_counts(group, data, sources, state, aggregate_unread, aggregate_owned
         for fold in folds(remote) if not count else ():
             add("retold", "read and folded", 1, fold["count"])
         for word in owner:
-            bare = "bare:" + word["id"] in owners
-            if (bare or word["id"] in owners) and not aggregate_owned:
-                add("emergency", "other owner addresses" if bare else "other owner openings", 1, 1)
+            if word["id"] in owners and "bare:" + word["id"] not in owners:
+                add("emergency", "other owner openings", 1, 1)
         if not form:
             for word in rest:
                 raw, bare = word["id"] in words, "bare:" + word["id"] in words

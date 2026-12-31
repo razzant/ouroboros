@@ -117,6 +117,19 @@ def owed_listing(groups):
     return f"Conversations whose words no page holds: {len(owed)}", "\n".join(lines)
 
 
+def untold_listing(groups):
+    """``(head, body)`` of the rooms that hold messages of my human's I have not told, the oldest first: how many, from
+    when to when, and the reader of what is untold there: what a tight view shows of my other rooms as one number."""
+    from ouroboros import memory_view as mv
+    from ouroboros.memory_view_conversation_forms import _kind
+
+    held = sorted(((words, room) for group in groups for room in group["rooms"]
+                   if (words := [word for word in room["words"] if _kind(word) == "owner"])), key=lambda pair: pair[0][0]["pos"])
+    lines = [f"{room['label']}; {len(words)} messages, {mv._minute(words[0]['ts'])} → {mv._minute(words[-1]['ts'])}; "
+             f"memory_read(room_id='{room['room_id']}', rows=true, untold=true)" for words, room in held]
+    return f"My human's messages I have not told: {sum(len(words) for words, _room in held)} in {len(held)} rooms", "\n".join(lines)
+
+
 def listing(kind, marks, notes, label=None, outcome=mark_outcome, landing=None, drafts=()):
     """Exact ids and dates for the existing memory_read's paged list modes; no source prose. Late reviews are grouped
     by the room of their work, the room with the oldest first (``label`` names a room), each with the review it is
