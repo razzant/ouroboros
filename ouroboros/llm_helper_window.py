@@ -886,7 +886,10 @@ def validate_wait_entry_fallback(waiter: Any, role: str, watched_role: str, kwar
         llm_route_options.carry_wait_exclusion(
             waiter, role, from_settings, kwargs, account_intent, ignored_slot,
             round_wake=round_wake, prune_row=row, watched_role=watched_role, reconcile=False)
-        raise ModelWaitInterrupted(ROUTE_MOVED_WAKE, role=role, cause=error)
+        exc = ModelWaitInterrupted(ROUTE_MOVED_WAKE, role=role, cause=error)
+        if not round_wake and row is not None:
+            exc.helper_rebind = row[0]  # a helper's walk stays scoped: the waitable wrapper rebinds the call onto the moved slot
+        raise exc
 
 
 def capture_vision_slot_options(vlm_model: str, *, requested_model: str = "",
