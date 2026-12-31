@@ -468,6 +468,45 @@ def test_a_copy_pass_stopped_among_the_ready_copies_records_what_went_and_keeps_
     assert (row["released"], row["holds"]) == (1, before["holds"]), "what the pass did not reach is still held"
 
 
+# The data folder the whole battery shares, as tests/conftest.py set it before any test ran (#6924): a record one
+# test leaves there reaches the tests of the same worker that do not point ``OUROBOROS_DATA_DIR`` elsewhere.
+_SHARED_DATA_DIR = pathlib.Path(os.environ["OUROBOROS_DATA_DIR"]) if os.environ.get("OUROBOROS_DATA_DIR") else None
+
+
+@pytest.mark.skipif(_SHARED_DATA_DIR is None, reason="a live-data run has no data folder of its own to share")
+def test_a_copy_record_another_test_left_in_the_shared_data_folder_is_no_hold_for_the_ready_copies_pass(
+        tmp_path, ready_copies):
+    """#6924 — ``_prune_worktrees`` calls ``prune_orphans`` without a data dir: it reads copy records from
+    ``OUROBOROS_DATA_DIR``, the folder the whole battery shares unless a test points the variable elsewhere. A record
+    an earlier test left there became one more hold in the first ready-copy test and used up a turn of the second's
+    stop. The ``ready_copies`` fixture points the variable at its own root; this test leaves the record the issue's
+    reproduction leaves — in the folder the battery shares — and proves the pass's own walk never reads it."""
+    from tests.test_storage_free import _init_repo
+
+    root, _ = ready_copies
+    assert pathlib.Path(os.environ["OUROBOROS_DATA_DIR"]) == root, "the fixture points the registry at its own root"
+    records = trees._records_dir(_SHARED_DATA_DIR)
+    standing = {file.name for file in records.glob("*.json")}
+    repo, stray_root = tmp_path / "repo", tmp_path.resolve() / "left-behind"
+    _init_repo(repo)
+    stray = trees.provision_worktree(repo_dir=repo, task_id="left-behind",
+                                     worktree_root=stray_root, data_dir=_SHARED_DATA_DIR)
+    stray_folder = pathlib.Path(stray.path)
+    try:
+        assert "left-behind" in [row.get("task_id") for row in trees.list_worktrees(_SHARED_DATA_DIR)], \
+            "the record stands in the shared registry, where this test's own root never looks for it"
+        reasons: Dict[str, str] = {}
+        report = trees.prune_orphans(live=_probe("none"), reasons=reasons, stop=lambda: False)
+        assert (report["removed"], report["kept"], reasons) == (0, 0, {}), \
+            "the walk reads the test's own registry: the stray record is no hold and takes no turn of its stop"
+        assert stray_folder.is_dir(), "the stray copy itself stays where it stands"
+    finally:
+        for file in records.glob("*.json"):
+            if file.name not in standing:
+                file.unlink(missing_ok=True)
+        trees._force_rmtree(stray_folder)  # best-effort: the record above is what the battery shares
+
+
 # ---- review checkouts --------------------------------------------------------------------------------------------
 
 @witness("ouroboros.review_checking_prune.prune_review_checkouts")
