@@ -1454,7 +1454,7 @@ def _recover_replace_on_boot(tx: Dict[str, Any], supervisor_ready: bool) -> Dict
 
 
 def finalize_managed_update_on_boot(supervisor_ready: bool = True, *, boot_source: Optional[Tuple[pathlib.Path, str]] = None,
-                                    adopted: bool = True) -> Dict[str, Any]:
+                                    check_return_source=None) -> Dict[str, Any]:
     """Finish boot recovery under one update lock, never raising.
 
     Rollback retains custody across re-exec: HEAD may equal the base while imports came from an assisted merge.
@@ -1473,7 +1473,7 @@ def finalize_managed_update_on_boot(supervisor_ready: bool = True, *, boot_sourc
             _hold_assisted_boot({}, "The current Colab source did not match its launch witness", record=False)
             return {"finalized": False, "reason": "colab_boot_source_mismatch"}
         result = with_rollback_disclosure(lambda: _finalize_managed_update_locked(supervisor_ready))
-        restart_returns.confirm_update_returns(_g.DRIVE_ROOT, result if adopted and supervisor_ready else {})
+        restart_returns.confirm_update_returns(_g.DRIVE_ROOT, result if supervisor_ready else {}, check_return_source)
         if result.get("finalized") or result.get("reason") == "no pending update":
             _clear_assisted_hold({})
         if boot_source is not None and supervisor_ready:

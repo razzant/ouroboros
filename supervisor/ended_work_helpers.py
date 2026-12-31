@@ -767,8 +767,13 @@ def recover_split_ending(root: pathlib.Path, task: dict, *, observed=None) -> Op
     if headless.terminal_task_files_ready(root, task, current):
         return current  # already adopted, even if the producer has since been retired
     child = headless._startup_child_drive(root, current, debt)
-    if not current or not same_drive(task["drive_root"], child):
+    if not current or not child or not task.get("drive_root"):
         raise ValueError("unconfirmed execution drive of saved work")
+    same = same_drive(task["drive_root"], child)
+    if same is None:
+        raise OSError("execution drive identity unavailable")
+    if not same:
+        raise ValueError("execution drive differs from the saved return")
     if not task_result_ended(current):
         from ouroboros.history_retention import retire_displaced_split_ending
 
@@ -783,7 +788,7 @@ def recover_split_ending(root: pathlib.Path, task: dict, *, observed=None) -> Op
         if source["status"] in NONTERMINAL_STATUSES or retire_displaced_split_ending(root, child, task, current, source, debt):
             return None
     prepared = headless.prepare_terminal_task_files(
-        root, {**task, "drive_root": str(child)}, startup_result=current, startup_debt=debt)
+        root, {**task, "drive_root": str(child)}, startup_result=current, startup_debt=debt, strict=True)
     if prepared["error"] or not headless.terminal_task_files_ready(root, task, prepared["result"]):
         raise RuntimeError(prepared["error"] or "terminal files still owed")
     return prepared["result"]

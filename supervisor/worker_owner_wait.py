@@ -338,9 +338,9 @@ def hand_off_late_waits(root: Any, preserved: Iterable[str] | None, return_id: s
 
     Every worker has ended and no row is settled yet, so the store holds each helper's last word, acknowledged or
     not. That wait takes the place of an older one or a working step this door named, and the attempt stays. It is
-    handed off once the receipt has taken the names (``waits_of_door`` adds those bound to a quiz). A busy store, a
-    receipt that takes none, an owner Pause or Panic leaves the row neither preserved nor marked, and no older step in
-    its place: a sleep or a Pause is parked for Resume, a question or a review is found in the store. Nothing here
+    handed off once the receipt holds its name (``waits_of_door`` adds those bound to a quiz). A busy store, an
+    unverified name, an owner Pause or Panic leaves a sleep or Pause parked for Resume. A question or review stays
+    in the store, where a return from an earlier working step cannot silently end it. Nothing here
     may fail the settlement that follows, or keep the pool's lock for a busy store or beside a Panic.
     Each wait goes to the queue marked: if this process lives on, no boot looks at it (``settle_update_waits``).
     """
@@ -352,7 +352,7 @@ def hand_off_late_waits(root: Any, preserved: Iterable[str] | None, return_id: s
     from supervisor.restart_returns import await_updates, record_named_returns
     from supervisor.update_quiz_turn import requires_quiz_reader
 
-    named: set[str] = set()
+    waits, named = set(), set()
     with _queue_lock:
         late = {task_id: meta for task_id, meta in _pool().RUNNING.items()
                 if waiting_on_owner(meta, meta.get("attempt", 1)) and not _handed_off(meta, return_id)}
@@ -366,6 +366,23 @@ def hand_off_late_waits(root: Any, preserved: Iterable[str] | None, return_id: s
                     named = waits
     except Exception:
         log.warning("Waits saved while an update stopped work were not named for its return", exc_info=True)
+    if waits and not named and not panic_termination_requested():
+        # A failed extension may have had nothing to add. Only a freshly verified question or review can
+        # use its existing name here. A sleep still needs the explicit handoff beside its live sessions.
+        try:
+            from ouroboros import delegate_restart_records as records
+            from ouroboros.delegate_recovery import _preparing_here
+
+            look = records.RestartLook(root)
+            door = look.decision()
+            if (door.get("transaction_id") == return_id and records.UPDATE_CONFIRMED in door
+                    and _preparing_here(door) and not records.receiver_revoked()):
+                existing = waits & look.names(door, "task_ids") & look.names(door, "return_ids")
+                named = {tid for tid in existing if _handed_off(late[tid], return_id)
+                         and not requires_quiz_reader(late[tid]["task"])
+                         and late[tid]["task"]["_owner_wait_resume"]["reason"] in {"owner", "review"}}
+        except Exception:
+            log.warning("The update's earlier selection could not be verified", exc_info=True)
     kept = kept - late.keys() | named
     with _queue_lock:
         for task_id in late.keys() - named:

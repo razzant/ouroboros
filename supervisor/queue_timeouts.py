@@ -280,7 +280,7 @@ def pending_deadline_expirable(task: Dict[str, Any], *, strict: bool = False, wh
     from ouroboros.work_stop import continuation_refusal, current_stop
 
     if any(task.get(key) for key in (
-        "_owner_hold", "_continuation_prepared", "_cancel_intent_authority_hold",
+        "_prior_terminal_unchecked", "_owner_hold", "_continuation_prepared", "_cancel_intent_authority_hold",
     )) or task.get("_owner_wait_resume") and not isinstance(task["_owner_wait_resume"], dict):
         return False
     pause, hold = task.get("_budget_pause"), budget_hold_fact(task)
@@ -447,7 +447,8 @@ def _queue_pending_deadline(task: Dict[str, Any], *, listed: bool = False) -> No
     rescanned per row; the reaper still re-checks membership before settling."""
     q = _queue()
     with q._queue_lock:
-        if id(task) in _pending_deadline_jobs or not (listed or any(row is task for row in q.PENDING)):
+        if task.get("_prior_terminal_unchecked") or id(task) in _pending_deadline_jobs or not (
+                listed or any(row is task for row in q.PENDING)):
             return
         job = {"kind": "pending_deadline", "task_id": str(task.get("id") or ""), "task": task,
                "marker": task.get("_terminalization_retry"), "drive_root": q.DRIVE_ROOT}
@@ -497,7 +498,7 @@ def _settle_pending_deadline(task: Dict[str, Any], *, event_already_published: b
 
     q, task_id, marker = _queue(), str(task.get("id") or ""), task.get("_terminalization_retry")
     with q._queue_lock:
-        if not task_id or task.get(_LAUNCH_CLAIM) or task_id in q.RUNNING or any(
+        if not task_id or task.get("_prior_terminal_unchecked") or task.get(_LAUNCH_CLAIM) or task_id in q.RUNNING or any(
                 worker.busy_task_id == task_id for worker in workers.WORKERS.values()):
             return False
     if task.get("_is_direct_chat") and _direct_actor_still_registered(task_id):
@@ -552,7 +553,7 @@ def _settle_pending_deadline(task: Dict[str, Any], *, event_already_published: b
             if task.get("_terminalization_retry") is not marker or not any(row is task for row in q.PENDING):
                 return False
             # Custody ran off Q: a live owner may have appeared while it waited.
-            if (task.get(_LAUNCH_CLAIM) or task_id in q.RUNNING
+            if (task.get("_prior_terminal_unchecked") or task.get(_LAUNCH_CLAIM) or task_id in q.RUNNING
                     or any(worker.busy_task_id == task_id for worker in workers.WORKERS.values())
                     or task.get("_is_direct_chat") and _direct_actor_still_registered(task_id)):
                 return False

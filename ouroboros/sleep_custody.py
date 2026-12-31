@@ -448,11 +448,12 @@ def observe_update_return(root: Any, task: dict) -> dict | None:
         return {}
     if (runtime := _runtime(root)) is not None:
         result = load_task_result(root, task_id, strict=True) or {}
-        _, own = _own_starts(root, task, result, int(task.get("_attempt") or 1), returning=True)
+        contract, own = _own_starts(root, task, result, int(task.get("_attempt") or 1), returning=True)
         if not all(own(run) for run in running):
             return None
         if runtime.ensure_runs([[run.run_id, run.invocation_id] for run in running if run.run_id], task_id=task_id):
-            return {"observed_at": time.time(), "sessions": [run.invocation_id for run in running if not _letter(run)],
+            return {"author_contract": contract, "observed_at": time.time(),
+                    "sessions": [run.invocation_id for run in running if not _letter(run)],
                     "runs": [{"run_id": run.run_id, "review_owned": False, "terminal_state": run.terminal_state,
                               "interaction_source": run.interaction_source,
                               "pending_interaction_ids": run.pending_interaction_ids}

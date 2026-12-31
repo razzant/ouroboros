@@ -1581,8 +1581,8 @@ def kill_workers(
             done_status = terminal_status or "failed"
             sleep_hold_reason = retention.saved_sleep_hold_reason(
                 DRIVE_ROOT, owner_restart=hold_never_started or stop_source == "owner_restart")
-            retention.park_saved_running_rows(RUNNING, PENDING, preserve_running, DRIVE_ROOT,
-                                             sleep_hold_reason=sleep_hold_reason, revoked=revoked)
+            parked = retention.park_saved_running_rows(RUNNING, PENDING, preserve_running, DRIVE_ROOT,
+                                                      sleep_hold_reason=sleep_hold_reason, revoked=revoked)
             retained_running_ids = retention.retain_saved_running(RUNNING, preserve_running, DRIVE_ROOT, pending=PENDING,
                 dead_workers=dead_workers) \
                 if retain_saved_work else []
@@ -1678,22 +1678,22 @@ def kill_workers(
                         stop_source=stop_source,
                     )
                     RUNNING.pop(str(task_id), None)
-                    replaced = False
                     for index, row in enumerate(PENDING):
                         if isinstance(row, dict) and str(row.get("id") or "") == str(task_id):
-                            merged = dict(row)
-                            merged.update(retry_task)
-                            PENDING[index] = merged
-                            replaced = True
+                            PENDING[index] = {**row, **retry_task}
                             break
-                    if not replaced:
+                    else:
                         PENDING.append(retry_task)
                     terminalization_retry_ids.append(str(task_id))
             # Every pending row follows the same custody/retention ordering.
             # Only ordinary unretained rows differ between preserve and drain.
             drained = queue.drain_all_pending(persist=False)
+            checking = preserve_running.union(parked) if update_return_id else set()
             for task in drained:
                 tid = str(task.get("id") or "").strip()
+                if tid in checking:  # before Stop or a deadline can take a return awaiting the off-Q drive check
+                    from supervisor.queue_snapshot import _guard_split_return
+                    _guard_split_return(task)
                 retry_outcome = _settle_existing_retry(task)
                 if retry_outcome is not None:
                     if retry_outcome:

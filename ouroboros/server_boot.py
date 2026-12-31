@@ -666,7 +666,7 @@ def finalize_boot_update(server, finalize, *, colab, body_stop, stopping) -> Opt
     """Use only this lifespan's init outcome and store handoff. Colab also requires its entry source witness;
     providerless smoke can qualify Update, never adoption. Missing evidence spends no update attempt."""
     from functools import partial
-    from ouroboros.gateway.update_progress import finalizer_finished, observe_boot
+    from ouroboros.gateway.update_progress import check_return_source, finalizer_finished, observe_boot
 
     if colab:
         source = server._COLAB_BOOT_SOURCE
@@ -684,8 +684,8 @@ def finalize_boot_update(server, finalize, *, colab, body_stop, stopping) -> Opt
                  server._wait_for_supervisor_update_finalize(stopping=lambda: stopping() or BOOT.phase() == "failed"))
         bootstrap_ok = server._bootstrap_ok is True
         adopted = bool(ready and bootstrap_ok)
-    if ready and not adopted:  # the code is in place, this start is not: it confirms no update to a returned sleep
-        finalize = partial(finalize, adopted=False)
+    if ready and adopted:  # only this lifespan's whole start can confirm the update to its returned sleeps
+        finalize = partial(finalize, check_return_source=check_return_source)
     if stopping():
         return None
     if ready is None:

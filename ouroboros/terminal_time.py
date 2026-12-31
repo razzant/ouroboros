@@ -410,6 +410,25 @@ def ending_attempt(task: dict, current: dict, root, *, legacy_finish=False) -> d
     return executor_fields(current, fields)
 
 
+def _split_hold(current: dict, recovered_attempt: int | None) -> bool:
+    """Recovery can have parked the very worker whose ending the pending drive proves, before its start
+    reached the issuing store. Discount only that sleep, keeping every independent control."""
+    from ouroboros.budget_pause import STATE_PAUSED
+    from ouroboros.owner_pause import fence_closed
+    from ouroboros.work_stop import retained_warm_sleep
+
+    pause, wait = current.get("budget_pause") or {}, current.get("owner_wait")
+    limit = current.get("resource_limit") or {}
+    if (recovered_attempt is not None and pause.get("state") == STATE_PAUSED and not pause.get("grant")
+            and type(pause.get("task_attempt")) is int and pause["task_attempt"] == recovered_attempt
+            and retained_warm_sleep(pause, wait) and type(wait.get("task_attempt")) is int
+            and pause.get("source_ref") and wait.get("source_ref") and not fence_closed(current.get("owner_pause"))
+            and (not limit or isinstance(limit, dict) and limit.get("status") == "budget_hold"
+                 and limit.get("reason") == "saved_sleep_recovery")):
+        current = {**current, "budget_pause": None}
+    return held_result(current)
+
+
 def split_attempt_fields(root, child, task, current, replica, *, txn=None, observed_drive=None) -> dict:
     """A pool handoff under file custody can supply a missed assignment at copy-back.
 
@@ -444,7 +463,7 @@ def split_attempt_fields(root, child, task, current, replica, *, txn=None, obser
             or type(replica.get("task_attempt")) is not int or replica["task_attempt"] != attempt
             or not same_attempt_witness(task["_execution_owner"], replica.get("execution_owner"))
             or terminal_time_fact(replica)["source"] != "executor_terminal"
-            or held_result(current) or not same_drive(task.get("drive_root"), child)
+            or _split_hold(current, attempt if recovered else None) or not same_drive(task.get("drive_root"), child)
             or same_drive(child, root) is not False
             or replica.get("drive_root") not in (None, "") and not same_drive(replica["drive_root"], child)):
         return {}

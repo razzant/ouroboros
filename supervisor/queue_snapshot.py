@@ -1114,24 +1114,20 @@ def retry_pausing_envelopes(q):
 
 
 def archive_recovery_owed(q) -> bool:
-    """The archive recovery duty's due condition, from memory alone (no lock, no read): a settling pause, a
-    returned successor whose exact rolling checkpoint the archive could not answer yet, or a refusal the duty decided
-    whose stored result could not answer then (``REFUSAL_UNSAID``)."""
+    """Memory alone: a settling pause, deferred checkpoint or split drive read, or an unwritten refusal."""
     from ouroboros.work_stop import archive_source_state
+    from supervisor.restart_returns import split_check_owed
     from supervisor.restart_retention import REFUSAL_UNSAID
 
-    return any(archive_source_state(task) == "waiting" or task.get(REFUSAL_UNSAID)
+    return any(archive_source_state(task) == "waiting" or task.get(REFUSAL_UNSAID) or split_check_owed(task)
                for task in list(q.PENDING) if isinstance(task, dict))
 
 
 def settle_archive_recovery(q, *, stop_requested) -> None:
-    """One pass of the host's ``archive_recovery`` duty (``server_maintenance.HOST_DUTIES``), off the loop: the
-    rolling working checkpoints PENDING rows still owe. A boot reads an archive that answers at its own load, outside
-    Q; one it deferred, only this duty reads, and no publication or assignment reads either. A refusal an earlier pass
-    decided whose stored result was busy is written again first, only if the same decision still stands; no archive is
-    opened for that write (``_project_refusal``). Then settling pauses (``settle_pause_sources``), then returned
-    successors' exact digests (``freeze_pending_checkpoints``).
-    The generation's ``stop_requested`` ends the pass; the duty's module-level latch keeps one pass at a time."""
+    """Only this single-flight duty retries boot's deferred archive reads off Q, outside publication and assignment.
+    First write any still-current refusal without reopening the archive. Then settle pauses, freeze successors'
+    digests and check returned waits for an ending on their worker's drive. A generation stop ends the pass."""
+    from supervisor.restart_returns import settle_update_waits
     from supervisor.restart_retention import (REFUSAL_UNSAID, _project_refusal, freeze_pending_checkpoints,
                                               settle_pause_sources)
 
@@ -1144,6 +1140,8 @@ def settle_archive_recovery(q, *, stop_requested) -> None:
     settle_pause_sources(q, stop_requested=stop_requested)
     if not stop_requested():
         freeze_pending_checkpoints(q, stop_requested=stop_requested)
+    if not stop_requested():
+        settle_update_waits(q, stop_requested=stop_requested)
 
 
 def _publish_restored() -> Optional[bool]:

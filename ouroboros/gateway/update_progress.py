@@ -442,6 +442,15 @@ def serves(seen: dict) -> bool:
     return bool(seen.get("commit")) and server_source_baseline() == seen["commit"]
 
 
+def check_return_source(seen: dict) -> None:
+    """Under the finalizer's lock, veto a different running source or a conflicting open attempt."""
+    if not serves(seen):
+        raise ValueError(f"this server does not run {seen.get('commit')}")
+    attempt = snapshot({})
+    if not attempt.get("concluded_by") and attempt.get("tx_attempt_id") not in (None, "", seen.get("attempt_id")):
+        raise ValueError(f"the work was stopped for update {attempt['tx_attempt_id']}, not {seen.get('attempt_id')}")
+
+
 def _conclude(seen: dict, result: dict, bootstrap_ok: bool, *, halted) -> None:
     global _current
 

@@ -122,9 +122,9 @@ Code: `supervisor/worker_health.py`, `supervisor/task_reaper.py`.
 
 ### Saved states after a crash or a restart
 
-What a saved state holds is in §6.8 "Saved working state and application stops". If the archive cannot give it now, the next attempt waits in the queue, and the host tries again every 20 seconds. If the state proves lost only then, the task is as a rule held (`saved_work_unverified`) and does not start from its request.
+The archive recovery pass retries unread saves (§6.8) every 20 seconds. A lost save usually holds the task (`saved_work_unverified`). It also retries unread endings of returned waits after worker exit. Neither dispatch nor expiry precedes that check.
 
-**A Restart or an update names the work that is to return** before anything is stopped (§9). An update that cannot save this list stops nothing. A Restart goes on without it: after a Restart that I asked for, the work waits for Resume, while my human's Restart cancels running work that it could not name. A turn of my human that was cut before its first save starts again if the ledger proves that no call had been made and the outbox proves that no answer is registered. A deep self-review and a live call do not go on.
+**Restart and Update name returns** before stopping workers and can add names afterward (§9). Update needs the first list to proceed. Without it my Restart holds work for Resume and my human's cancels unnamed running work. A late question or review keeps its wait under a verified name. A turn of my human cut before its first save starts again if the ledger proves no call and the outbox no registered answer. Deep self-review and live calls end.
 
 **Keep** is my human's protection of a task from cleanup. When it is lifted, copies that nothing can load any more are removed after `OUROBOROS_GC_RETENTION_DAYS`, as a rule counted from the end of the task, so perhaps at once.
 

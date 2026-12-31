@@ -697,6 +697,21 @@ def _opened_row(root, opening):
     return attach_task_contract(apply_consciousness_authority({**row, "_attempt": 1, "metadata": opened}))
 
 
+def _worker_context(root, row, monkeypatch):
+    """The context a worker builds from its own copy of the queue's row."""
+    from ouroboros.agent import Env, OuroborosAgent
+    from supervisor.worker_chat_lane import prepare_conversation_task
+
+    monkeypatch.setattr(OuroborosAgent, "_log_worker_boot_once", lambda self: None)
+    monkeypatch.setattr("ouroboros.agent.build_llm_messages", lambda **_kw: ([], {}))
+    row = copy.deepcopy(row)
+    if row.get("_conversation_prepare"):
+        prepare_conversation_task(SimpleNamespace(), row, root)
+    drive = type(root)(row.get("drive_root") or root)
+    worker = OuroborosAgent(Env(repo_dir=root, drive_root=drive, budget_drive_root=root))
+    return worker._prepare_task_context(row)[0]
+
+
 @pytest.mark.parametrize("opening", ["typed", "forwarded", "answer_with_a_file", "continued_on_its_own_drive",
                                      "own_initiative", "folder_in_metadata", "helper"])
 def test_explicit_resume_returns_a_saved_sleep_to_its_own_sessions_question_once(tmp_path, monkeypatch, opening):
@@ -705,33 +720,19 @@ def test_explicit_resume_returns_a_saved_sleep_to_its_own_sessions_question_once
     seen, and its next sessions keep that authority. A reviewer's question beside it stays with its controller, and
     the engine is asked nothing."""
     from ouroboros import server_maintenance, sleep_custody
-    from ouroboros.agent import Env, OuroborosAgent
     from ouroboros.contracts.task_contract import attach_task_contract
     from ouroboros.delegate_collection import BodyRuntime
     from ouroboros.delegate_custody_current import run
     from ouroboros.gateways import claudexor
     from ouroboros.subagent_work_order import start_binding_fingerprints
     from supervisor.sleep_wake import wake_ready_sleepers
-    from supervisor.worker_chat_lane import prepare_conversation_task
     from tests._run_wait_shared import held_run
 
     queue, state, workers = _install_queue(tmp_path, monkeypatch)
     _pool_events(workers, monkeypatch)
     monkeypatch.setattr(state, "budget_remaining", lambda *_a, **_k: 5.0)
-    monkeypatch.setattr(OuroborosAgent, "_log_worker_boot_once", lambda self: None)
-    monkeypatch.setattr("ouroboros.agent.build_llm_messages", lambda **_kw: ([], {}))
     admitted, direct = _opened_row(tmp_path, opening), opening == "answer_with_a_file"
-
-    def started(row):
-        """The context a worker builds from its own copy of the queue's ``row``."""
-        row = copy.deepcopy(row)
-        if row.get("_conversation_prepare"):
-            prepare_conversation_task(SimpleNamespace(), row, tmp_path)
-        drive = row.get("drive_root") or tmp_path
-        worker = OuroborosAgent(Env(repo_dir=tmp_path, drive_root=type(tmp_path)(drive), budget_drive_root=tmp_path))
-        return worker._prepare_task_context(row)[0]
-
-    author = started(admitted)
+    author = _worker_context(tmp_path, admitted, monkeypatch)
     alone = attach_task_contract(copy.deepcopy(admitted))["task_contract"]
     assert (alone == author.task_contract) is (opening in {"typed", "own_initiative", "folder_in_metadata", "helper"})
     order, authority = start_binding_fingerprints(author, "the order")
@@ -768,7 +769,7 @@ def test_explicit_resume_returns_a_saved_sleep_to_its_own_sessions_question_once
     assert returned["ok"] and body.requested == {"own-session"}, returned
     if opening == "continued_on_its_own_drive":  # what its first start read there is not read anew
         write_task_result(tmp_path, "earlier-work", "completed", result="corrected later: the south trail is shorter")
-    assert start_binding_fingerprints(started(saved), "the order") == (order, authority)
+    assert start_binding_fingerprints(_worker_context(tmp_path, saved, monkeypatch), "the order") == (order, authority)
     ctx.budget_pause_resume = saved["_budget_pause_resume"]
     monkeypatch.setattr(owner_wait, "rebind_restored_route", lambda *_a, **_k: (None, "max"))
     messages = []
@@ -1250,7 +1251,7 @@ class _ManagedUpdate:
     here. ``files`` are its turn's own, which only its worker's contract names. ``adopted``: this is the retry of a
     dead worker and has taken over the session that one started, ``bound`` or not yet answered by the engine."""
 
-    def __init__(self, tmp_path, monkeypatch, *, files=(), adopted=""):
+    def __init__(self, tmp_path, monkeypatch, *, files=(), adopted="", upload=False):
         from ouroboros import sleep_custody, working_checkpoint
         from ouroboros.contracts.task_contract import attach_task_contract
         from ouroboros.delegate_collection import BodyRuntime
@@ -1284,14 +1285,24 @@ class _ManagedUpdate:
         body.ensure_runs = lambda pairs, *, task_id="": BodyRuntime.ensure_runs(body, pairs, task_id=task_id)
         monkeypatch.setattr(sleep_custody, "_runtime", lambda _root: body)
         attempt = 2 if adopted else 1
-        self.ctx, self.limit = _started(self.root, attempt=attempt)
+        self.ctx, self.limit = _started(self.root, attempt=attempt, direct=upload)
         working_checkpoint.save_round(self.limit, "ready")  # the older step a return without the sleep would take
         self.limit.messages.append({"role": "tool", "tool_call_id": "call_b", "content": "done b"})
         self.task = {"id": "saved-warm", "type": "task", "chat_id": 0, "root_task_id": "saved-warm",
                      "_attempt": attempt, "text": "Compare the two trail maps", "metadata": {},
                      "drive_root": str(self.root), "task_constraint": {}, "_project_scope_none": True}
+        if upload:
+            from supervisor.conversation_lane import stamp_conversation_seed
+
+            self.task.update(_opened_row(self.root, "answer_with_a_file"), admitted_dispatch="possible")
+            self.task["metadata"].pop("late_answer")
+            self.task["metadata"]["origin_suppressed"] = True
+            stamp_conversation_seed(self.task, "turn", quiet=False, reply_expected=True, census={})
         self.task.update(attach_task_contract(copy.deepcopy(self.task)))
         self.binding = _own_start(self.root, self.task)
+        if upload:
+            self.author = _worker_context(self.root, self.task, monkeypatch)
+            self.binding["authority_fingerprint"] = delegate_recovery.authority_fingerprint_from_context(self.author)
         if files:  # as its worker saved it when it started
             told = {**self.task["task_contract"], "attachment_manifest": [{"name": name} for name in files]}
             write_task_result(self.root, "saved-warm", STATUS_RUNNING, task_attempt=attempt, task_contract=told)
@@ -1401,18 +1412,21 @@ class _ManagedUpdate:
 
     def finalize(self, **start):
         """The finalizer works beside the ticking loop: one tick finds its marker gone before it said its last word."""
+        from ouroboros.gateway.update_progress import check_return_source
         from supervisor import update_merge
 
         say = restart_returns.confirm_update_returns
 
-        def tick_first(root, result):
+        def tick_first(root, result, check):
             self.workers.assign_tasks()
             assert not (self.sent and self.owes_word), "no such sleep starts, or is given up, on a removed marker"
-            say(root, result)
+            say(root, result, check)
 
         with self.patch.context() as patch:
             patch.setattr(restart_returns, "confirm_update_returns", tick_first)
-            return update_merge.finalize_managed_update_on_boot(**{"supervisor_ready": True, **start})
+            if start.pop("adopted", True):
+                start["check_return_source"] = check_return_source
+            return update_merge.finalize_managed_update_on_boot(**start)
 
     def first_prompt(self, *, unread=None):
         """What the returned process reads before its first model call: its saved words, then what woke it. ``unread``
@@ -1433,6 +1447,29 @@ class _ManagedUpdate:
 @pytest.fixture
 def update(tmp_path, monkeypatch):
     return _ManagedUpdate(tmp_path, monkeypatch)
+
+
+def test_update_returns_a_conversation_with_the_contract_its_worker_prepared(tmp_path, monkeypatch):
+    """The queue admitted a turn before staging its upload. Its returned worker keeps the same start authority."""
+    from ouroboros.task_carrier import LANE_CONVERSATION
+    from supervisor.conversation_lane import resumes_on_lane
+
+    update = _ManagedUpdate(tmp_path, monkeypatch, upload=True)
+    assert not update.task["task_contract"]["attachment_manifest"]
+    assert update.author.task_contract["attachment_manifest"]
+    assert update.stop(after=update.sleep) == []
+    row = update.start_next(phase="pending_boot_smoke", merge_commit=update.head)
+    assert resumes_on_lane(row) and not row["task_contract"]["attachment_manifest"]
+    update.workers.WORKERS[0].lane = LANE_CONVERSATION
+    assert update.finalize()["finalized"]
+    update.workers.assign_tasks()
+    [packet] = update.sent
+    assert packet["_conversation_prepare"] and packet["_owner_wait_resume"]["wait_id"] == update.wait["wait_id"]
+    assert "author_contract" not in packet["_owner_wait_resume"]["observed_runs"]
+    returned = _worker_context(update.root, packet, monkeypatch)
+    assert returned.task_contract == update.author.task_contract
+    assert delegate_recovery.authority_fingerprint_from_context(returned) == update.binding["authority_fingerprint"]
+    assert sum("own-question" in str(m.get("content")) for m in update.first_prompt()) == 1
 
 
 @pytest.mark.parametrize("moment", ["before", "between", "after", "unanswered"])
@@ -1482,6 +1519,8 @@ def test_a_sleep_saved_while_an_update_stops_work_returns_by_itself(tmp_path, mo
 def test_a_sleep_beside_open_sessions_returns_only_after_a_confirmed_update_and_is_otherwise_held_for_resume(update, late):
     """The launcher saw exit 42, but the replacement never touched the checkout and its marker went. The sleep does not
     go on beside its sessions by itself, whenever it was saved; my human's Resume still returns it."""
+    from ouroboros.gateway.update_progress import check_return_source
+
     if not late:
         update.sleep()
     assert update.stop(**{"after": update.sleep} if late else {}) == []
@@ -1493,7 +1532,7 @@ def test_a_sleep_beside_open_sessions_returns_only_after_a_confirmed_update_and_
         for word in ({"finalized": False, "observed": {"outcome": "applied"}}, {"finalized": True},
                      {"finalized": True, "observed": {"outcome": "rolled_back"}},
                      {"finalized": True, "observed": {"outcome": "applied", "commit": update.head}}):
-            restart_returns.confirm_update_returns(update.root, word)
+            restart_returns.confirm_update_returns(update.root, word, check_return_source)
     update.workers.assign_tasks()
     assert not update.sent
     result = update.finalize()
@@ -1596,7 +1635,8 @@ def test_a_returned_sleep_needs_the_word_of_its_update(tmp_path, monkeypatch, do
     for name, word in (("plain", {}), ("owed", {"update_confirmed_at": ""}), ("said", {"update_confirmed_at": "then"})):
         records.write(tmp_path, {"schema": 1, "transaction_id": name, **word})
 
-    monkeypatch.setattr(sleep_custody, "observe_update_return", lambda *_a: {"sessions": ["own"], "runs": []})
+    monkeypatch.setattr(sleep_custody, "observe_update_return",
+                        lambda *_a: {"sessions": ["own"], "runs": [], "author_contract": {}})
 
     def ask(boot, marked, permitted=True, reason="sleep"):
         monkeypatch.setattr(owner_wait, "restore_owner_wait_allowed", lambda *_a, **_k: permitted)
@@ -1797,7 +1837,7 @@ def test_an_update_given_up_in_this_process_returns_its_sleep_and_lends_a_later_
         assert held["reason"] == reason
 
 
-@pytest.mark.parametrize("restart", ["asked for since", "an earlier process left"])
+@pytest.mark.parametrize("restart", ["asked for since", "an earlier process left", "already applied"])
 def test_an_owner_restart_outranks_an_update_given_up_in_this_process(update, restart):
     """The update was given up here, which alone would let the sleep it stopped go on. A Restart my human asked for
     since, or one an earlier process left unapplied and the update's receipt carries, still holds it for Resume."""
@@ -1810,13 +1850,19 @@ def test_an_owner_restart_outranks_an_update_given_up_in_this_process(update, re
         delegate_recovery.prepare_owner_restart(update.root)
     else:
         earlier = delegate_recovery._prepared_owner_restart(legacy=True)
+        if restart == "already applied":
+            earlier["door_applied_at"] = "then"
         records.write(update.root, earlier)
         records.write(update.root, {**delegate_recovery.active_restart_transaction(update.root),
                                     "carried_owner_restart": earlier["transaction_id"]})
     update.workers.assign_tasks()
+    if restart == "already applied":
+        assert [row["id"] for row in update.sent] == ["saved-warm"]
+        return
     [row] = update.workers.PENDING
     assert not update.sent and not restart_returns.awaited_update(row)
-    assert budget_hold_fact(row)["reason"] == "saved_sleep_recovery"
+    assert budget_hold_fact(row)["reason"] == "owner_restart_hold"
+    assert update.queue.resume_budget_paused_task("saved-warm")["error"] == "external_runs_unsettled"
 
 
 @pytest.mark.parametrize("reader", [False, True])
@@ -2064,6 +2110,40 @@ def test_what_has_no_answer_yet_is_asked_again_at_the_next_tick(update, missing)
     update.workers.assign_tasks()
     assert [row["id"] for row in update.sent] == ["saved-warm"]
     restart_returns.settle_update_waits(None)
+
+
+@pytest.mark.parametrize("boot", [False, True])
+@pytest.mark.parametrize("reason", ["owner", "review"])
+@pytest.mark.parametrize("verified", [True, False])
+def test_an_earlier_selection_keeps_a_late_wait_when_the_extension_fails(update, boot, reason, verified):
+    """The update already named this task. A failure to write that name again cannot turn its wait into a round."""
+    update.owes_word = False
+    with update.patch.context() as patch:
+        def late():
+            assert "saved-warm" in delegate_recovery.active_restart_transaction(update.root)["return_ids"]
+            update.ask(**({"review_binding": "independent-review"} if reason == "review" else {}))
+            patch.setattr(restart_returns, "record_named_returns", lambda *_a, **_k: False)
+            if not verified:
+                patch.setattr(owner_wait, "prepare_owner_wait_handoffs", lambda *_a, **_k: set())
+
+        assert update.stop(after=late) == []
+    if boot:
+        update.start_next(phase="pending_boot_smoke", merge_commit=update.head)
+        assert update.finalize()["finalized"]
+    else:
+        assert update.workers.open_repo_writer_admission_after_update_abort()
+        update.serve()
+    update.workers.assign_tasks()
+    assert load_task_result(update.root, "saved-warm")["owner_wait"]["state"] == "waiting"
+    if not verified:
+        [held] = update.workers.PENDING
+        assert not update.sent and budget_hold_fact(held)["reason"] == "saved_work_hold"
+        assert held["_working_recovery"]["wait_id"] == update.wait["wait_id"]
+        return
+    [sent] = update.sent
+    wait = sent["_owner_wait_resume"]
+    assert sent["_attempt"] == 1 and wait["reason"] == reason and wait["wait_id"] == update.wait["wait_id"]
+    assert owner_wait.load_owner_wait(update.ctx, wait)["messages"] == update.limit.messages
 
 
 @pytest.mark.parametrize(("obstacle", "ending"), [

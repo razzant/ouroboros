@@ -812,12 +812,121 @@ def test_an_update_keeps_the_ending_behind_a_wait_it_returns_again(tmp_path, mon
     assert not sent and not workers.PENDING
 
 
+def _retry_splits(queue):
+    from supervisor.queue_snapshot import archive_recovery_owed, settle_archive_recovery
+
+    assert archive_recovery_owed(queue)
+    settle_archive_recovery(queue, stop_requested=lambda: False)
+
+
+def test_only_the_proved_split_attempt_can_end_over_its_own_retained_sleep(tmp_path, monkeypatch):
+    from ouroboros.terminal_time import split_attempt_fields
+    from supervisor.restart_retention import retain_sleep_checkpoint
+    from tests._budget_pause_exact_helpers import _save_warm_sleep
+
+    _, _, task, drive, _, _ = _saved_split_retry(tmp_path, monkeypatch, ended=True)
+    tid = task["id"]
+    _save_warm_sleep(tmp_path, tid, attempt=2)
+    pause = retain_sleep_checkpoint(tmp_path, tid, 2)
+    current = load_task_result(tmp_path, tid, strict=True)
+    ending = load_task_result(drive, tid, strict=True)
+    assert current["task_attempt"] == 1
+    assert split_attempt_fields(tmp_path, drive, None, current, ending)["task_attempt"] == 2
+    for changed in ({"_owner_hold": True}, {"status": "cancel_requested"}, {"resource_limit": {"reason": "panic_hold"}},
+                    {"budget_pause": {**pause, "reason": "owner"}}, {"budget_pause": {**pause, "task_attempt": 3}},
+                    {"owner_wait": {**current["owner_wait"], "wait_id": "another"}}):
+        assert not split_attempt_fields(tmp_path, drive, None, {**current, **changed}, ending)
+    assert not split_attempt_fields(tmp_path, drive, None, current, {**ending, "execution_handoff": "another"})
+
+
+@pytest.mark.parametrize("change", ["generation", "row", "removed"])
+def test_an_old_drive_read_cannot_clear_a_newer_gate(tmp_path, monkeypatch, change):
+    from ouroboros import server_maintenance
+    from supervisor import ended_work_helpers, queue_snapshot
+    from tests._store_shared import unreadable_result
+
+    queue, workers, row, batch, drive, _ = _stopped_again(tmp_path, monkeypatch, ended=False)
+    disk = unreadable_result(monkeypatch, row["id"], root=drive)
+    server_maintenance.check_stopped_update_returns(tmp_path, batch)
+    disk["on"] = False
+    stopped, read, checked = [], ended_work_helpers.recover_split_ending, []
+
+    def during(root, task):
+        assert read(root, task) is None
+        checked.append(queue._queue_lock._is_owned())
+        with queue._queue_lock:
+            if change == "generation":
+                stopped.append(True)
+            elif change == "removed":
+                workers.PENDING.remove(row)
+            else:
+                row["priority"] = 17
+
+    monkeypatch.setattr(ended_work_helpers, "recover_split_ending", during)
+    queue_snapshot.settle_archive_recovery(queue, stop_requested=lambda: bool(stopped))
+    assert checked == [False] and row["_prior_terminal_unchecked"] is True
+    assert workers.PENDING == ([] if change == "removed" else [row])
+
+
+@pytest.mark.parametrize("boot,retry", [(False, False), (True, False), (True, True)])
+@pytest.mark.parametrize("ended", [True, False])
+def test_split_wait_deadline_needs_verified_absence(tmp_path, monkeypatch, boot, retry, ended):
+    """The deadline passes before the first drive check. Even an old reaper marker must keep the prior winner."""
+    import queue as stdqueue
+    from ouroboros import server_maintenance
+    from supervisor import queue_timeouts
+    from supervisor.restart_returns import settle_update_waits
+    from tests._store_shared import unreadable_result
+
+    queue, workers, row, batch, drive, text = _stopped_again(tmp_path, monkeypatch, ended=ended)
+    tid, jobs = row["id"], stdqueue.Queue()
+    monkeypatch.setattr(queue, "_ensure_reaper_started", lambda: None)
+    monkeypatch.setattr(queue, "_reap_queue", jobs)
+    monkeypatch.setattr(queue_timeouts, "_pending_deadline_jobs", {})
+    assert row["_prior_terminal_unchecked"] == "ownership_unconfirmed"
+    if retry:
+        row.update(workers._make_terminalization_retry_task(
+            row, tid, reason="Elapsed before dispatch", status="failed", trigger="deadline"))
+    if boot:
+        _confirmed_exit(tmp_path)
+        row = _restored(monkeypatch, queue, workers)
+    row["deadline_at"] = "2000-01-01T00:00:00Z"
+    disk = unreadable_result(monkeypatch, tid, root=drive)
+
+    def still_held():
+        assert not queue_timeouts.pending_deadline_expirable(row)
+        queue.enforce_task_timeouts()
+        assert jobs.empty() and bool(row.get("_terminalization_retry")) == retry
+        assert load_task_result(tmp_path, tid, strict=True)["status"] == "running"
+
+    still_held()
+    if boot:
+        server_maintenance._run_startup_task_recovery(tmp_path, tmp_path, skip_live_data=False, prior_worker_pids={})
+    else:
+        server_maintenance.check_stopped_update_returns(tmp_path, batch)
+        batch["quiesced"] = True
+        assert workers.open_repo_writer_admission_after_update_abort()
+    assert row["_prior_terminal_unchecked"] is True
+    _retry_splits(queue)
+    still_held()
+    disk["on"] = False
+    _retry_splits(queue)
+    settle_update_waits(queue)  # the drive answered just after this tick's deadline pass
+    queue.enforce_task_timeouts()
+    if not ended or retry:
+        queue_timeouts._reap_pending_deadline(jobs.get_nowait())
+    stored = load_task_result(tmp_path, tid, strict=True)
+    assert stored["reason_code"] == ("task_exception" if ended else "deadline")
+    assert not ended or stored["result"] == text
+    assert jobs.empty() and not workers.RUNNING
+
+
 @pytest.mark.parametrize("case,ended", [
     *((case, ended) for case in ("unread at the stop", "the stop was cut short", "a question", "read at the start")
-      for ended in (True, False)), ("a busy publisher", True)])
+      for ended in (True, False)), ("a busy publisher", True), ("locked read", True), ("drive identity", True)])
 def test_a_start_looks_for_the_ending_an_updates_stop_did_not_see(tmp_path, monkeypatch, case, ended):
     """The stop could not read that worker's drive, or was cut short before it looked. The saved queue cannot say so:
-    the next start looks itself, and while it has no answer so does every tick. An ending it finds is published, and
+    the next start looks itself, and the archive duty retries an unanswered read. An ending it finds is published, and
     nobody starts over it. A helper that was still at work goes on once, in the wait it was in, as the same attempt."""
     from ouroboros import server_maintenance
     from tests._store_shared import unreadable_result
@@ -833,22 +942,42 @@ def test_a_start_looks_for_the_ending_an_updates_stop_did_not_see(tmp_path, monk
     _confirmed_exit(tmp_path)
     row = _restored(monkeypatch, queue, workers)
     sent = worker(None, monkeypatch)
-    disk["on"] = case not in ("read at the start", "a busy publisher")
+    disk["on"] = case not in ("read at the start", "a busy publisher", "locked read", "drive identity")
     with monkeypatch.context() as gap:
-        if case == "a busy publisher":
-            gap.setattr(headless, "prepare_terminal_task_files",
-                        lambda *_a, **_k: {"error": "CustodyBusy: another publisher has it", "result": None})
+        failures = []
+        if case in ("a busy publisher", "locked read"):
+            import errno
+            from ouroboros.task_custody import CustodyBusy, holds_task_custody_lock
+
+            def locked(root, name, **kwargs):
+                if root == drive and name == tid and holds_task_custody_lock(tmp_path, tid):
+                    failures.append(queue._queue_lock._is_owned())
+                    if case == "a busy publisher":
+                        raise CustodyBusy("another publisher has it")
+                    raise OSError(errno.EIO, "second read")
+                return load_task_result(root, name, **kwargs)
+
+            gap.setattr(headless, "load_task_result", locked)
+        elif case == "drive identity":
+            gap.setattr("ouroboros.terminal_time.same_drive", lambda *_a: None)
         report = server_maintenance._run_startup_task_recovery(
             tmp_path, tmp_path, skip_live_data=False, prior_worker_pids={})
         if case == "read at the start":
             assert report["recovered"] == [tid] * ended and not report["errors"], report
         else:
             assert tid in report["unresolved"], report
-            for _ in range(2):
+            _retry_splits(queue)
+            if case in ("a busy publisher", "locked read"):
+                assert failures == [False, False]
+            with monkeypatch.context() as tick:
+                tick.setattr("supervisor.ended_work_helpers.recover_split_ending",
+                             lambda *_a: pytest.fail("drive recovery on assignment"))
                 workers.assign_tasks()
             assert not sent and workers.PENDING == [row] and row["_prior_terminal_unchecked"] is True
             assert budget_hold_fact(row) is None, "it is asked again, not given up to Resume"
     disk["on"] = False
+    if case != "read at the start":
+        _retry_splits(queue)
     for _ in range(2):
         workers.assign_tasks()
     assert [(start["id"], start["_attempt"], start["_owner_wait_resume"]["wait_id"]) for start in sent] == (
@@ -863,7 +992,7 @@ def test_a_start_looks_for_the_ending_an_updates_stop_did_not_see(tmp_path, monk
                                         ("unproven exit", False), ("a later start's ending", False)])
 def test_resume_starts_nobody_over_an_ending_that_was_not_read(tmp_path, monkeypatch, case, ended):
     """A sleep the update came too late to name waits for my human, and so does one whose worker may have ended and
-    this start can never tell. Resume is refused until that is known: the tick that reads the drive, or the next start
+    this start can never tell. Resume is refused until that is known: the duty that reads the drive, or the next start
     with proof of the exit, publishes the ending or leaves the sleep to Resume."""
     from ouroboros import server_maintenance
     from tests._store_shared import unreadable_result
@@ -886,6 +1015,8 @@ def test_resume_starts_nobody_over_an_ending_that_was_not_read(tmp_path, monkeyp
             tmp_path, tmp_path, skip_live_data=False, prior_worker_pids=pids)
 
     assert tid in recover(None if case == "unproven exit" else {})["unresolved"]
+    if case != "unproven exit":
+        _retry_splits(queue)
     for _ in range(2):
         workers.assign_tasks()
     [row] = workers.PENDING
@@ -895,6 +1026,8 @@ def test_resume_starts_nobody_over_an_ending_that_was_not_read(tmp_path, monkeyp
     if case == "unproven exit":
         _restored(monkeypatch, queue, workers)
         assert not (report := recover({}))["errors"], report
+    if case == "unread":
+        _retry_splits(queue)
     workers.assign_tasks()
     if case == "a later start's ending":
         assert workers.PENDING and queue.resume_budget_paused_task(tid)["error"] == "saved_work_unverified"

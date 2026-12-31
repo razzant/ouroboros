@@ -774,6 +774,10 @@ def returned_wait_allowed(root: Any, task: dict, receipt: dict) -> bool:
     if observed.get("sessions") and not (here or marked in UNAPPLIED_HERE or door.get(records.UPDATE_CONFIRMED)):
         return False
     if observed:
+        # A conversation's queue seed predates staging. Dispatch with the contract its starts just proved.
+        contract = observed.pop("author_contract")
+        if observed.get("sessions"):
+            task["task_contract"] = contract
         wait["observed_runs"] = observed
     if (here and (task.get("project_id") or "_project_admission" in task or host_unscoped(task))
             and not task.get("_project_admission_restore_hold")):  # a snapshot row carries None
@@ -783,26 +787,20 @@ def returned_wait_allowed(root: Any, task: dict, receipt: dict) -> bool:
     return True
 
 
-def confirm_update_returns(root: Any, result: dict) -> None:
+def confirm_update_returns(root: Any, result: dict, check_return_source) -> None:
     """The boot finalizer's word: only an applied update that this very server runs lets a sleep it stopped go on beside
     its open sessions. It goes on the same receipt ``_update_door`` finds. An ordinary Restart before this boot finished
     the update leaves it on the update's own. Another running source or an attempt still open under another transaction
     refuses the word, as it refuses the outcome (``update_progress._conclude``); an attempt that could not be saved or
     bound says nothing against it."""
     seen = result.get("observed") or {}
-    if result.get("finalized") is not True or seen.get("outcome") != "applied":
+    if check_return_source is None or result.get("finalized") is not True or seen.get("outcome") != "applied":
         return
     try:
         # Only here: after any other ending the files on disk need not be the version this process runs.
-        from ouroboros.gateway import update_progress
-
-        if not update_progress.serves(seen):
-            raise ValueError(f"this server does not run {seen.get('commit')}")
+        check_return_source(seen)
         from ouroboros.delegate_recovery import _handoff_basis, received_restart_door
 
-        attempt = update_progress.snapshot({})
-        if not attempt.get("concluded_by") and attempt.get("tx_attempt_id") not in (None, "", seen.get("attempt_id")):
-            raise ValueError(f"the work was stopped for update {attempt['tx_attempt_id']}, not {seen.get('attempt_id')}")
         with records.transition:
             look, passed = records.RestartLook(root), set()
             door = received_restart_door(look) or _handoff_basis(look)[0]
@@ -817,38 +815,52 @@ def confirm_update_returns(root: Any, result: dict) -> None:
                     exc_info=True)
 
 
-def _left_ending(q: Any, task: dict) -> bool:
-    """Boot's other question to a returned wait or its saved pause, asked again off Q: its last worker is gone, but the
-    file that tells its ending did not answer then. No ending there frees the row. One found is published, and
-    assignment drops the settled row. One that can be neither identified nor published leaves the row to Stop and the
-    next boot."""
+def split_check_owed(task: dict) -> bool:
+    """Only a confirmed exit with a wait or its saved pause may retry the drive read in this generation."""
+    from supervisor.restart_retention import exact_pause_row
+
+    return (task.get("_prior_terminal_unchecked") is True and str(task.get("id")) in AWAITING_UPDATE
+            and bool(task.get("_owner_wait_resume") or exact_pause_row(task)))
+
+
+def _check_ending(q, root, task, seen, stopped) -> bool:
+    """The archive duty retries the drive read after exit. Return False only for a known mismatch that needs a
+    hold. A saved ending belongs to assignment (or the existing terminal retry), absence to normal admission."""
+    from ouroboros.install_identity import StoreForeign
+    from ouroboros.task_custody import publication_fence
     from supervisor.ended_work_helpers import recover_split_ending
+    from supervisor.queue_publication import mark_dirty_locked
 
     try:
-        ended = recover_split_ending(pathlib.Path(q.DRIVE_ROOT), task) is not None
+        with publication_fence(stopped):
+            ended = recover_split_ending(pathlib.Path(root), seen) is not None
     except Exception as exc:
-        if return_read_gap(exc) or str(exc).startswith(("CustodyBusy:", "StoreBusy:")):
-            raise  # ``headless.prepare_terminal_task_files`` names a busy publisher so
+        if return_read_gap(exc) and not isinstance(exc, StoreForeign):
+            raise
         log.warning("The last worker of %s may have ended; the next start looks again", task["id"], exc_info=True)
         return False
     with q._queue_lock:
-        settled = ended and not isinstance(task.get("_terminalization_retry"), dict)  # as boot releases a retry
-        if not settled and any(row is task for row in q.PENDING):  # a Stop that took this row still needs its gate
+        if stopped() or task != seen or not any(row is task for row in q.PENDING):
+            return True  # a Stop that took this row still needs its gate
+        if not ended or isinstance(task.get("_terminalization_retry"), dict):
             task.pop("_prior_terminal_unchecked", None)
-    return settled
+            mark_dirty_locked("split_return_checked")  # a deadline may already be due
+        if ended or not awaited_update(task) or task.get("_terminalization_retry"):
+            AWAITING_UPDATE.discard(task["id"])
+    return True
 
 
-def settle_update_waits(q: Any) -> None:
-    """Each tick, off Q: once no update is open here, ask boot's question again for the waits an update returned. A
-    conversation's own turn may start beside a merge being resolved, so it is asked then.
+def settle_update_waits(q: Any, *, stop_requested=None) -> None:
+    """The assignment tick checks waits. Only the archive duty (with its generation's stop) checks a split drive
+    that failed to answer, because publishing an ending may copy files. A conversation can return beside a resolver.
 
     The finalizer writes its word on the receipt before it frees the update lock. So a gate seen open and then a lock
     seen free make that word final, and none means the update was not applied: a sleep with a session open is then
     held for Resume. So is any returned wait whose last worker may have ended and cannot be cleared here
-    (``_left_ending``). The tick never waits for the store: what it cannot read now is asked again next time."""
+    (``_check_ending``). A store that cannot answer is asked again on the same pass's next turn."""
     if not AWAITING_UPDATE:
         return
-    from ouroboros.delegate_recovery import owner_restart_in_progress
+    from ouroboros.delegate_recovery import _owner_restriction, _preparing_here, owner_restart_in_progress
     from ouroboros.server_control import panic_termination_requested
     from ouroboros.store import acquisition_budget
     from supervisor import update_merge, workers
@@ -858,39 +870,66 @@ def settle_update_waits(q: Any) -> None:
     from supervisor.restart_retention import _latch_unseen_pause, exact_pause_row
     from supervisor.worker_chat_lane import owner_conversation_gate_open
 
-    if panic_termination_requested() or owner_restart_in_progress(q.DRIVE_ROOT):
+    root = q.DRIVE_ROOT
+
+    def stopped():
+        return panic_termination_requested() or q.DRIVE_ROOT != root or (stop_requested is not None and stop_requested())
+
+    if stopped() or owner_restart_in_progress(root):
         return  # this process starts nothing more: the next one asks under that stop's own door
     beside = bool(workers.repo_writer_admission_closed())
     if beside and not owner_conversation_gate_open() or update_merge._UPDATE_LOCK_HELD:
         return
-    look = records.RestartLook(q.DRIVE_ROOT)
+    look = records.RestartLook(root)
     with q._queue_lock:
-        marked = {str(task.get("id")): task for task in q.PENDING if awaited_update(task)
-                  or task.get("_prior_terminal_unchecked") and str(task.get("id")) in AWAITING_UPDATE
-                  and (task.get("_owner_wait_resume") or exact_pause_row(task))}
+        if stopped():
+            return
+        marked = {str(task.get("id")): task for task in q.PENDING if str(task.get("id")) in AWAITING_UPDATE
+                  and (awaited_update(task) or task.get("_prior_terminal_unchecked")
+                       and (task.get("_owner_wait_resume") or exact_pause_row(task)))}
         if not _RESTORING:  # a restore names its rows before they are all here, a stop before they leave RUNNING
             AWAITING_UPDATE.intersection_update({*marked, *(
                 task_id for task_id, meta in q.RUNNING.items() if awaited_update(meta.get("task") or {}))})
     for task_id, task in marked.items():
         try:
             with q._queue_lock:
-                if beside and not resumes_on_lane(task):
+                if stopped():
+                    return
+                if (task.get("_prior_terminal_unchecked") is True) != (stop_requested is not None):
                     continue
+                if (beside and not resumes_on_lane(task)) or not any(row is task for row in q.PENDING):
+                    continue
+                seen = deepcopy(task)
             with acquisition_budget(0):
-                if task.get("_prior_terminal_unchecked") is True and _left_ending(q, task):
+                if stop_requested is not None and _check_ending(q, root, task, seen, stopped):
                     continue
                 with q._queue_lock:
-                    seen = deepcopy(task)
+                    if stopped() or task != seen or not any(row is task for row in q.PENDING):
+                        continue
                     gated = seen.get("_prior_terminal_unchecked") and not exact_pause_row(seen)
-                    if not (gated or awaited_update(seen)):  # boot decided the rest of this row
+                    if seen.get("_terminalization_retry") or not (gated or awaited_update(seen)):
                         AWAITING_UPDATE.discard(task_id)
                         continue
                 asked = {"look": look, "returns": {"queue_ids": [task_id]}}
-                settled, unseen, *_ = _retain_snapshot_pending([deepcopy(seen)], [], stale=False, door="",
+                door = ""
+                if (seen.get("_owner_wait_resume") or {}).get("reason") == "sleep":
+                    # An abort has no boot_door. Carry the unspent restriction into Resume too, even between
+                    # publishing this process's owner Restart and raising its stop latch.
+                    active = look.decision()
+                    preparing = (_preparing_here(active) and active.get("door") == "owner_restart"
+                                 and not active.get("door_applied_at"))
+                    if preparing or _owner_restriction(look):
+                        door = "owner_restart"
+                if not door and not gated and (deadline := q._task_deadline_ts(seen)) and deadline <= time.time():
+                    from supervisor.queue_timeouts import pending_deadline_expirable
+
+                    if pending_deadline_expirable(seen, strict=True):
+                        continue  # the archive duty may have freed it between this tick's timeout and assignment
+                settled, unseen, *_ = _retain_snapshot_pending([deepcopy(seen)], [], stale=False, door=door,
                                                                strict=True, receipt=asked)
             with q._queue_lock:
                 place = next((n for n, row in enumerate(q.PENDING) if row is task), None)
-                if not settled or awaited_update(settled[0]) or place is None or task != seen:
+                if stopped() or not settled or awaited_update(settled[0]) or place is None or task != seen:
                     continue  # not answered yet, or a Stop or another control has this row now
                 q.PENDING[place] = settled[0]
                 if unseen:
@@ -899,4 +938,4 @@ def settle_update_waits(q: Any) -> None:
                 AWAITING_UPDATE.discard(task_id)
         except Exception as exc:
             log.log(logging.DEBUG if return_read_gap(exc) else logging.WARNING,
-                    "The sleep of %s an update returned is asked about again next tick", task_id, exc_info=True)
+                    "The returned wait of %s needs another check", task_id, exc_info=True)
