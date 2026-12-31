@@ -25,8 +25,8 @@ holds the serving checkout only on an in-place (non-Git) install, as read once o
 Rows share a lane by recorded name, the volume's
 kept spelling, or an observed directory file ID (#5153, including volumes that preserve the caller's spelling).
 The chooser reads file IDs off Q, refreshing previously compared rows and lane holders before using them again;
-an unreadable ID is no alias proof. It reads the delegated writers there too, and each launch reads them again for
-itself after its choice. Readmission binds only a folder the chooser read (``spellings_read``). The
+an unreadable ID is no alias proof. After the claim, the admission lane reads the delegated writers and both
+sides' aliases afresh. Readmission binds only a folder the chooser prepared (``spellings_read``). The
 row's own path stays what its tools bind and its wait names. These comparisons do no I/O under Q and folders
 never nest. Task-owned roots (body candidates on a Git install, acting children's copies,
 folderless scratch) and read-only focuses hold none. It orders background starts; it promises no protection
@@ -177,8 +177,8 @@ def _admitted_room(task: dict) -> str:
 
 def may_want_folder(task: dict) -> bool:
     """``wants_folder``, or a queued root whose room has a folder: a move just made takes that folder's lane only once
-    the chooser looks at the row, which is after it read who writes there."""
-    return wants_folder(task) or bool(_admitted_room(task))
+    the chooser looks at the row. A detached turn may still need its room choice."""
+    return wants_folder(task) or bool(_admitted_room(task)) or needs_turn_project(task)
 
 
 def folder_spellings(folders: Iterable[str]) -> Dict[str, str]:
@@ -277,9 +277,26 @@ def folders_to_refresh(running: Iterable[Any], pending: Iterable[Any]) -> Iterab
     for row in pending:
         if isinstance(row, dict) and not resumes_on_lane(row):
             held = sleepers.get(id(row), (None, "", False))[1]
-            if held or _FILE_IDS in row:
+            if held or _FILE_IDS in row or _SPELLINGS in row:
                 folders = tuple(dict.fromkeys(filter(None, (*wait_folders(row), moved_turn_room(row), held))))
                 yield row, folders
+
+
+def refresh_folders(queue: Any, observed: list, *, waiting: Iterable[dict]) -> None:
+    """Read each address once. Recheck changed spellings too: a link can move while its row waits."""
+    if waiting:
+        known = {id(row) for row, folders in observed if folders}
+        observed.extend((row, wait_folders(row) or (moved_turn_room(row),)) for row in waiting if id(row) not in known)
+    names = dict.fromkeys(name for _, folders in observed for name in folders if name)
+    aliases = names if waiting else dict.fromkeys(
+        name for row, folders in observed for name in folders if (row.get(_SPELLINGS) or {}).get(name, name) != name)
+    spelled = folder_spellings(aliases) if aliases else {}
+    file_ids = folder_file_ids(names)
+    with queue._queue_lock:
+        for row, folders in observed:
+            keep_file_ids(row, folders, file_ids)
+            if not row.get("_launch_claim") and any(name in spelled for name in folders):
+                keep_spellings(row, {name: spelled[name] for name in folders if name in spelled})
 
 
 def writer_rows(runs: dict, starts: Iterable[dict]) -> list:
@@ -316,15 +333,16 @@ def read_writers(queue: Any, *, keep: bool = False) -> Dict[str, Dict[str, Any]]
             with acquisition_budget(0):
                 stamp, runs, starts = open_direct_work(pathlib.Path(drive or pool), last["stamp"])
             rows = last["rows"] if runs is None else writer_rows(runs, starts)
-            if rows and runs is not None:
+            if rows and queue._queue_lock._is_owned():
+                # An inline launch can reuse the chooser's observation only for the same writers.
+                if runs is not None and rows != [without_folder_observations(row) for row in last["rows"]]:
+                    raise RuntimeError("Delegated writers changed since the off-lock folder check")
+                rows = last["rows"]
+            elif rows:
+                # The stamp covers custody, never a symlink target. Leave the chooser's copy alone.
+                if runs is None:
+                    rows = [dict(row) for row in rows]
                 spell_folders(rows)
-            elif rows and not queue._queue_lock._is_owned():
-                # Don't mutate the chooser's rows from a launch. A synchronous inline launch
-                # already holds Q and uses the IDs just read by its chooser.
-                rows = [dict(row) for row in rows]
-                ids = folder_file_ids(row["workspace_root"] for row in rows)
-                for row in rows:
-                    keep_file_ids(row, (row["workspace_root"],), ids)
             readings[drive] = {"stamp": stamp, "rows": rows, "error": None}
         except StoreForeign:
             continue
@@ -416,20 +434,33 @@ def _pooled(item: Any) -> bool:
     return not isinstance(item, dict) or item.get("lane") != LANE_CONVERSATION
 
 
-def moved_turn_room(task: Any) -> str:
-    """The room folder a detached turn will use. If the first bind failed, its worker
-    retries with the opening choice. A bound choice, even No folder, takes priority."""
-    from ouroboros.project_admission import admitted_folder
+def _detached_project(task: dict) -> str:
     from ouroboros.workspace_admission import room_lens_applies
-    from supervisor.conversation_lane import PREPARE_KEY
 
-    task = _as_task(task)
-    if not _is_lane_occupant(task):
+    if not _is_lane_occupant(task) or not task.get("_is_direct_chat"):
         return ""
     metadata = task.get("metadata") if isinstance(task.get("metadata"), dict) else {}
     if not (task.get("detached_at") or metadata.get("detached_at")) or not room_lens_applies(task):
         return ""
-    pid = _task_project_id(task)
+    return _task_project_id(task)
+
+
+def needs_turn_project(task: dict) -> bool:
+    """A detached turn whose worker could still fall back to the room's current folder."""
+    from ouroboros.project_admission import admitted_folder
+
+    pid = _detached_project(task)
+    return bool(pid) and admitted_folder(task.get("_project_admission"), pid) is None
+
+
+def moved_turn_room(task: Any) -> str:
+    """A detached turn's room folder. A bound choice, even No folder, precedes the opening choice."""
+    from ouroboros.project_admission import admitted_folder
+    from supervisor.conversation_lane import PREPARE_KEY
+
+    task = _as_task(task)
+    if not (pid := _detached_project(task)):
+        return ""
     folder = admitted_folder(task.get("_project_admission"), pid)
     if folder is None and isinstance(seed := task.get(PREPARE_KEY), dict):
         folder = admitted_folder(seed.get("project"), pid)
@@ -674,9 +705,11 @@ __all__ = [
     "lane_wait",
     "mark_task_project",
     "may_want_folder",
+    "needs_turn_project",
     "note_serving_body",
     "read_spellings",
     "read_writers",
+    "refresh_folders",
     "recorded_folder",
     "same_folder",
     "serving_body",

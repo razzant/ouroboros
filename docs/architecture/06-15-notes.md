@@ -14,9 +14,9 @@ Strict batches and addressed summaries need valid, unique ids and chats througho
 
 **By folder.** `project_folders.py` reads JSON for the nearest open room. The terminal offers ties; a first folder note lands in Main on ties or misses. A saved key or explicit room bypasses lookup. Expand service links up to a mapping, then use pinned reads. Unknown identity stops lookup. `project_admission.py` checks ordered exact claims, closed too, at preparation and enqueue.
 
-**Background trees take turns in one real folder** across rooms. Roots show blockers in `lane_wait`. Writing helpers may wait silently. Read-only helpers and mid-run switches to my checkout are exempt. Nested folders count separately. This orders starts without locking files or tracking dependencies.
+**Background trees take turns per folder** across rooms. Roots name blockers in `lane_wait`. Writing helpers wait silently. Read-only helpers and mid-run switches to my checkout are exempt. Nested folders count separately. After reserving a start the host rechecks aliases without locking files.
 
-- Chat holds no folder. In the background it holds its room folder while active. Queued launches wait for other such turns and direct delegated writers. Warm returns on the same worker skip this check.
+- Chat holds no folder. A background turn keeps its room choice, even No folder, or waits to read it. It holds the folder while active and waits for other such turns and direct delegated writers. Warm returns skip this check.
 - In-place helpers hold their folder past the root's end. Direct delegated writers (§6.3), even unanswered starts, hold theirs through Pause and Stop until proven done. Unreadable local custody delays all folder starts. An unreadable separate drive delays only work paid from it.
 
 **Sleep and Pause.** Warm roots keep worker and folder. Cold sleep and pauses ending the process release both (§6.8). Through cold sleep a Project root's engine run or a writing helper can keep the folder. Running or queued helpers count even on restart hold. A parked helper counts only if it can wake itself.

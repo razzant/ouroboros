@@ -532,8 +532,8 @@ def returned_owner_turn(env, tid="lane-return"):
     return admitted
 
 
-@pytest.mark.parametrize("already_claimed", [False, True], ids=["same_pass", "previous_pass"])
-def test_detached_turn_blocks_second_writer_in_shared_folder_before_drive_start(env, monkeypatch, already_claimed):
+@pytest.mark.parametrize("window", ["same_pass", "previous_pass", "after_marks"])
+def test_detached_turn_blocks_second_writer_in_shared_folder_before_drive_start(env, monkeypatch, window):
     from ouroboros import obligations
     from supervisor.conversation_lane import resumes_on_lane
     from tests.worker_pool_support import fixed_pool
@@ -553,10 +553,15 @@ def test_detached_turn_blocks_second_writer_in_shared_folder_before_drive_start(
         return real(root, row)
 
     monkeypatch.setattr(obligations, "drive_started", drive_started)
-    release = occupy_lane(env.gen)
+    if window == "after_marks":
+        reached, release = hold_after(monkeypatch, worker_assignment, "_commit_launch", first["id"])
+    else:
+        release = occupy_lane(env.gen)
     try:
-        if already_claimed:
+        if window != "same_pass":
             workers.assign_tasks()
+            if window == "after_marks":
+                assert reached.wait(_WAIT_SEC) and not delivered_ids(delivered)
             assert first.get("_launch_claim") and not second.get("_launch_claim")
         workers.WORKERS[1] = idle
         workers.assign_tasks()
@@ -614,13 +619,16 @@ def test_a_launch_reads_the_delegated_writers_again_once_it_has_its_claim(env, m
 
 
 @pytest.mark.parametrize("initial", [None, (1, 1)], ids=["unreadable", "replaced"])
-def test_launch_checks_writer_alias_after_claim_even_with_unchanged_custody(env, monkeypatch, initial):
+@pytest.mark.parametrize("changed", ["writer", "candidate"])
+def test_launch_checks_writer_alias_after_claim_even_with_unchanged_custody(env, monkeypatch, initial, changed):
     from tests._budget_pause_exact_helpers import IN_PLACE, _delegated
 
     worker, delivered = install_worker(env, monkeypatch)
     row, alias = accepted_root(env), env.source.parent / "alias"
     row.update(workspace_root=str(env.source), workspace_mode="external")
-    ids = {alias: initial, env.source: (1, 2)}
+    changing = alias if changed == "writer" else env.source
+    ids = {alias: (1, 2), env.source: (1, 2)}
+    ids[changing] = initial
 
     def read_id(path):
         assert not queue._queue_lock._is_owned()
@@ -632,7 +640,7 @@ def test_launch_checks_writer_alias_after_claim_even_with_unchanged_custody(env,
     try:
         workers.assign_tasks()
         assert row.get("_launch_claim")
-        ids[alias] = ids[env.source]
+        ids[changing] = (1, 2)
     finally:
         release.set()
     assert env.gen.wait_idle(_WAIT_SEC)
@@ -642,6 +650,43 @@ def test_launch_checks_writer_alias_after_claim_even_with_unchanged_custody(env,
     workers.assign_tasks()
     assert env.gen.wait_idle(_WAIT_SEC)
     assert delivered_ids(delivered) == [row["id"]]
+
+
+def test_a_retargeted_writer_link_releases_only_its_old_folder(env, monkeypatch):
+    """Even without directory IDs, a link's new target wins over the chooser's cached spelling."""
+    from pathlib import Path
+
+    from tests._budget_pause_exact_helpers import IN_PLACE, _delegated
+
+    worker, delivered = install_worker(env, monkeypatch)
+    link, old = env.source.parent / "link", env.source.parent / "old"
+    target, resolve = old, Path.resolve
+
+    def resolve_link(path, *args, **kwargs):
+        if path == link:
+            assert not queue._queue_lock._is_owned()
+            return target
+        return resolve(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "resolve", resolve_link)
+    monkeypatch.setattr("ouroboros.workspace_admission.directory_file_id", lambda path: None)
+    end = _delegated(env.data, "author", link, IN_PLACE)
+    current = accepted_root(env)
+    current.update(workspace_root=str(env.source), workspace_mode="external")
+    release = occupy_lane(env.gen)
+    try:
+        workers.assign_tasks()
+        assert current.get("_launch_claim")
+        target = env.source
+    finally:
+        release.set()
+    assert env.gen.wait_idle(_WAIT_SEC) and not delivered_ids(delivered) and worker.busy_task_id is None
+    previous = accepted_root(env, "previous")
+    previous.update(workspace_root=str(old), workspace_mode="external")
+    workers.assign_tasks()
+    assert env.gen.wait_idle(_WAIT_SEC) and delivered_ids(delivered) == ["previous"]
+    assert env.pending_ids() == [current["id"]]
+    assert end()
 
 
 @pytest.mark.parametrize("meanwhile", ["a writer", "the room's folder"])

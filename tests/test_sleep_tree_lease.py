@@ -369,8 +369,7 @@ def test_a_payers_custody_is_read_wherever_a_row_names_it_and_its_damage_holds_o
 
 
 def test_a_full_pool_goes_on_naming_the_writer_a_work_waits_for_and_reads_its_custody_once(tmp_path, monkeypatch):
-    """#6932: with no worker free nothing is chosen, yet the queue says whom a work waits for, with that tree's Project.
-    Custody that stands as read costs no parsing or spelling lookup. File IDs can change independently."""
+    """A full pool still names each waiter's blocker. Alias changes need no custody reparse."""
     from ouroboros import delegate_custody_current, project_lease
     from supervisor import dispatch_choice
 
@@ -379,8 +378,8 @@ def test_a_full_pool_goes_on_naming_the_writer_a_work_waits_for_and_reads_its_cu
     shared, desk = _folder(tmp_path), tmp_path / "desk"
     desk.mkdir()
     _run(workers, {**_task(tmp_path, "author", project="writers"), "workspace_root": str(desk)})
-    alias = str(tmp_path / "alias")
-    ids = {shared: (1, 2), alias: (1, 2)}
+    alias, third = str(tmp_path / "alias"), str(tmp_path / "third")
+    ids = {shared: (1, 2), alias: (1, 2), third: (1, 2)}
 
     def read_id(path):
         assert not queue._queue_lock._is_owned()
@@ -388,14 +387,17 @@ def test_a_full_pool_goes_on_naming_the_writer_a_work_waits_for_and_reads_its_cu
 
     monkeypatch.setattr("ouroboros.workspace_admission.directory_file_id", read_id)
     prove_its_end = _delegated(tmp_path, "author", alias, IN_PLACE)
-    workers.PENDING.append(_task(tmp_path, "foreign", status="scheduled"))
+    workers.PENDING.extend([
+        _task(tmp_path, "foreign", status="scheduled"),
+        {**_task(tmp_path, "later", status="scheduled"), "workspace_root": third},
+    ])
     _idle_worker(workers, [])
     workers.WORKERS[0].busy_task_id = "author"
     calls = []
 
     def counted(owner, name):
         real = getattr(owner, name)
-        monkeypatch.setattr(owner, name, lambda rows: calls.append(name) or real(rows))
+        monkeypatch.setattr(owner, name, lambda *args: calls.append(name) or real(*args))
 
     def waits():
         workers.assign_tasks()
@@ -403,17 +405,20 @@ def test_a_full_pool_goes_on_naming_the_writer_a_work_waits_for_and_reads_its_cu
             return dispatch_choice.lane_waits()
 
     counted(delegate_custody_current, "_decode_all")
-    counted(project_lease, "spell_folders")
-    said = {"foreign": {"lane": "folder", "task_id": "author", "project_id": "writers", "folder": shared}}
+    counted(project_lease, "writer_rows")
+    blocker = {"lane": "folder", "task_id": "author", "project_id": "writers"}
+    said = {"foreign": {**blocker, "folder": shared}, "later": {**blocker, "folder": third}}
     assert [waits() for _tick in range(4)] == [said] * 4
     ids[alias] = (1, 3)
     assert not waits()
     ids[shared] = (1, 3)
-    assert waits() == said
-    assert calls == ["_decode_all", "spell_folders"]
+    assert waits() == {"foreign": said["foreign"]}
+    ids[shared], ids[third] = ids[third], ids[shared]
+    assert waits() == {"later": said["later"]}
+    assert calls == ["_decode_all", "writer_rows"]
     assert prove_its_end()
     calls.clear()
-    assert waits() == {} and calls == ["_decode_all"]
+    assert waits() == {} and calls == ["_decode_all", "writer_rows"]
 
 
 def test_only_a_run_or_start_that_may_write_the_folder_itself_holds_it(tmp_path, monkeypatch):

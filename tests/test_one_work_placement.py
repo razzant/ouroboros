@@ -823,9 +823,8 @@ def test_a_lane_wait_names_only_work_holding_the_folder_now_never_a_row_a_walk_p
 @pytest.mark.parametrize("insensitive", [True, False], ids=["case-insensitive", "case-sensitive"])
 def test_the_chooser_reads_a_folders_spelling_off_q_and_keeps_one_folder_one_lane(tmp_path, monkeypatch, insensitive):
     """#5153 at the chooser: running work holds a folder a queued root records in another spelling. The chooser reads
-    the row's spelling once, off Q (``dispatch_choice._screen``, ``project_lease.read_spellings``), and keeps it on
-    the row under Q. Where the volume reads both spellings as one folder the row then waits, at the decisive gate
-    first and by memory alone after, and its wait names the holder and the row's own string; where the volume keeps
+    the row's spelling off Q and keeps it under Q. An alias is checked again even on a volume without file IDs.
+    Where both spellings name one folder the wait names the holder and the row's own string; where the volume keeps
     two folders the row is chosen. The volume is simulated (``workspace_admission.kept_path``), alike everywhere."""
     from ouroboros import project_lease, workspace_admission
     from supervisor import dispatch_choice, evolution_lifecycle, state
@@ -853,11 +852,13 @@ def test_the_chooser_reads_a_folders_spelling_off_q_and_keeps_one_folder_one_lan
     if not insensitive:
         assert walks == [["one"]] * 2 and reads == [False, False] and "_folder_spellings" not in work
         return
-    assert walks == [[], []] and reads == [False], "read once, off Q; the next walk waits by memory alone"
+    assert walks == [[], []] and reads == [False, False], "one alias check per pass, off Q"
     assert work["workspace_root"] == variant and work["_folder_spellings"] == {variant: str(held)}
     with queue._queue_lock:
         assert dispatch_choice.lane_waits() == {"one": {"lane": "folder", "task_id": "other",
                                                         "project_id": "elsewhere", "folder": variant}}
+    monkeypatch.setattr(workspace_admission, "kept_path", lambda path: path)
+    assert dispatch_choice.choose(queue, 100.0) == [work] and "_folder_spellings" not in work
 
 
 def test_live_lane_compares_file_ids_without_kept_spelling_and_rechecks_reused_ids(tmp_path, monkeypatch):

@@ -735,7 +735,10 @@ def _launch_attempt(queue, candidate, worker, token: str, *, lane: bool, generat
     import copy
     from types import SimpleNamespace
     from ouroboros.owner_pause import launch_admission
-    from ouroboros.project_lease import candidate_is_leasable, lane_holders, read_writers, wants_folder
+    from ouroboros.project_lease import (
+        candidate_is_leasable, folder_file_ids, keep_file_ids, keep_spellings, lane_holders,
+        read_spellings, read_writers, wants_folder,
+    )
     from ouroboros.project_placement import execution_placement, placement_blocked, readmit_placement
     from supervisor.followup_policy import scheduled_start
     from supervisor.queue import bindings_before_q
@@ -754,11 +757,18 @@ def _launch_attempt(queue, candidate, worker, token: str, *, lane: bool, generat
                 return False
         moved = "_placement_folder" in candidate  # as its claim judged it
         foldered = moved or wants_folder(candidate)
+        # The chooser may have missed an alias on either side. The inline path still owns
+        # Q from the decision and uses its off-lock observations.
+        spelled = read_spellings(candidate) if lane and foldered else None
+        file_ids = folder_file_ids(spelled) if spelled is not None else {}
         writers = read_writers(queue) if foldered else {}
         with bindings_before_q(queue.DRIVE_ROOT, fresh=lane) if moved else nullcontext(), queue._queue_lock:
             if (placement_blocked(queue.DRIVE_ROOT, candidate)
                     or lane and not _launch_claim_held(queue, candidate, worker, token)):
                 return False
+            if spelled is not None:
+                keep_spellings(candidate, spelled)
+                keep_file_ids(candidate, spelled, file_ids)
             beside, pending = _started_projection(beside=candidate), _pool().PENDING
             free = (readmit_placement(queue.DRIVE_ROOT, candidate, running=beside, pending=pending, writers=writers)
                     if moved else
@@ -1031,7 +1041,7 @@ def _candidate_ineligible(queue, candidate, remaining, running, *, selected=(), 
     pays (``stat``; the store gates are ``dispatch_choice``'s, read outside Q); also the launch's revalidation under Q
     (``own_claim``: the revalidating launch's own token, the one claim that does not exclude the row). Side-effect free
     except that a moved room's binding refreshes the row's room and folder and a foreign root is named once, off Q."""
-    from ouroboros.project_lease import candidate_is_leasable, lane_holders
+    from ouroboros.project_lease import candidate_is_leasable, lane_holders, needs_turn_project
     from ouroboros.project_placement import placement_blocked, refresh_pending_placement
     from ouroboros.config import get_max_active_subagents_per_root
     from supervisor.conversation_lane import resumes_on_lane
@@ -1084,7 +1094,8 @@ def _candidate_ineligible(queue, candidate, remaining, running, *, selected=(), 
         if (limit is not None and acting_children(root_task_id, running) >= limit
                 and not _pool()._assignment_depth_reservation_admits(candidate, running)):
             return True
-    if stat and not refresh_pending_placement(_pool().DRIVE_ROOT, candidate, lane=True):  # a moved room's binding first
+    if stat and (not refresh_pending_placement(_pool().DRIVE_ROOT, candidate, lane=True)
+                 or needs_turn_project(candidate)):  # no detached worker may pick a new folder after the lane check
         return True
     if not resumes_on_lane(candidate):  # my human's returned turn takes no folder lane (its lane's carrier takes it)
         holders = holders if holders is not None else lane_holders(running, _pool().PENDING)

@@ -566,38 +566,36 @@ def _collect(queue: Any, remaining: float, invalid_ids: set, limit: int,
 
 
 def _observe_lanes(queue: Any, remaining: float, invalid_ids: set, *, place: bool = True) -> None:
-    """Off Q, before the chooser considers folders and only while a pooled row could start: re-observe live folder IDs
-    and, when such a row may want a folder, who may still write one through a delegated run (``read_writers``).
-    Without a ``place``, refresh the first waiting folder's aliases for display without walking the rest."""
+    """Observe live holders off Q. Without capacity, no screen follows: include every waiting folder for display."""
     from ouroboros.project_lease import (
-        folder_file_ids, folders_to_refresh, keep_file_ids, may_want_folder, moved_turn_room, read_writers, wait_folders,
+        folders_to_refresh, may_want_folder, needs_turn_project, read_writers, refresh_folders,
     )
-    from supervisor.conversation_lane import resumes_on_lane
+    from supervisor.conversation_lane import prepare_detached_projects, resumes_on_lane
     from supervisor.schedule_occurrence import contention
 
     wa = _assignment()
     with queue._queue_lock:
         pending = _pool().PENDING
         started = wa._started_projection()
-        observed = list(folders_to_refresh(started, pending)) if place else []
-        ancestry, children = {}, _Children(started)
-        ready = (row for row in pending
-                 if (observed or may_want_folder(row)) and not resumes_on_lane(row)
-                 and not wa._candidate_ineligible(queue, row, remaining, children.of(row), holders={}, stat=False,
-                                                  ancestry=ancestry, unresolved_invalid_id_set=invalid_ids))
-        first = next(ready, None)  # None: no pooled row here could start
-        wanted = first is not None and (may_want_folder(first) or any(map(may_want_folder, ready)))
-        if wanted and not place:
-            observed.append((first, wait_folders(first) or (moved_turn_room(first),)))
-    if first is None:
-        return
-    for reading in read_writers(queue, keep=True).values() if wanted else ():
+        ready, ancestry, children = [], {}, _Children(started)
+        for row in pending:
+            # With capacity the walk itself screens the rest. Only missing room choices need preparation here.
+            if not (needs_turn_project(row) if place and ready else may_want_folder(row)):
+                continue
+            if not resumes_on_lane(row) and not wa._candidate_ineligible(
+                    queue, row, remaining, children.of(row), holders={}, stat=False,
+                    ancestry=ancestry, unresolved_invalid_id_set=invalid_ids):
+                ready.append(row)
+        if not ready:
+            return
+        missing = [(row, dict(row)) for row in ready if needs_turn_project(row)]
+        observed = list(folders_to_refresh(started, pending))
+    if missing:
+        prepare_detached_projects(queue, missing)
+    for reading in read_writers(queue, keep=True).values():
         if reading["error"] is not None and not contention(reading["error"]):
             _warn_once("Delegated writers unreadable (%s); work that wants a folder waits", reading["error"])
-    file_ids = folder_file_ids(name for _, folders in observed for name in folders)
-    with queue._queue_lock:
-        for row, folders in observed:
-            keep_file_ids(row, folders, file_ids)  # lane readers select by the row's current folder, never an old name
+    refresh_folders(queue, observed, waiting=() if place else ready)
 
 
 def _folder_answers(row: Dict[str, Any]) -> bool:
