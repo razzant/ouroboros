@@ -9,8 +9,9 @@ ended). Three rules keep that honest for every model:
   answer) replaces the answer the facts returned, that answer is shown as an interim message first, unless the new
   answer is it or contains it whole, and the task's result keeps it apart from the final's bytes for its readers
   outside the room (``DISPLACED_ANSWER_KEY``);
-* a silent selection stays silent: prose after the facts inherits it, except that it may be sent when its human
-  awaits a reply (a run with no place binding), and an explicit ``finish_task`` without ``silent`` speaks;
+* prose after a silent selection inherits silence unless the human is owed a reply and the run has no place
+  binding. A new ``finish_task`` without ``silent`` follows normal delivery rules. A records-only place keeps the
+  answer without posting it;
 * work after the facts (evidence changed) leaves the next prose a fresh answer bound to the new evidence; a selection
   by ``answer_sha256`` names the old answer with its old evidence, so changed evidence returns once and a repeated
   selection then delivers until new work.
@@ -30,9 +31,8 @@ log = logging.getLogger(__name__)
 
 FACTS_NOTED_CONTROL = "delivery_facts_noted"
 FACTS_NOTED_LINE = "Your next answer needs no separate selection: write the whole answer."
-# After a silent selection: the next prose inherits that silence (owed replies aside); told first (review 8).
-FACTS_NOTED_QUIET = (" You chose silence, so it stays unspoken, except that prose may be sent if your human awaits a "
-                     "reply; finish_task without silent speaks.")
+FACTS_NOTED_QUIET = (" You chose silence: prose stays quiet unless you owe your human a reply and this run has no "
+                     "place binding; finish_task without silent follows normal delivery rules.")
 # Trace key of the answers later finals displaced, in order and without repeats: the result keeps each apart from the
 # final's bytes, for consumers outside the room (``task_finalization.build_completion_observations``,
 # ``displaced_answer_note``).
@@ -51,14 +51,45 @@ def _loop():
 
 
 def note_delivery_facts(tools: Any, limit_ctx: Any, llm_trace: Dict[str, Any], *, line: str = FACTS_NOTED_LINE) -> None:
-    """Leave the next answer fresh after one-shot facts; inside an existing control episode arm control as before.
-    ``line`` tells the mind so; a facts row that already says what the next answer becomes (the record note) needs
-    none."""
+    """Leave the next answer fresh outside a control episode. Even beside the record note, name the
+    fields read at acceptance by ``accepted_completion`` and ``retain_comparison``. A finish rationale
+    belongs to a review decision. A stop's rationale is already on the trace before the record note."""
+    from ouroboros.task_finalization import schedule_report_ctx
+
     candidate = getattr(tools._ctx, "_delivery_candidate", None)
     if candidate is None or candidate.control_episode_seen:
         return _loop()._arm_delivery_control(tools, limit_ctx, llm_trace)
+    selected = getattr(tools._ctx, "_completion_selected", None) or {}
+    # An older schedule's report stays quiet even on a prose turn with no selection.
+    ordinary = selected.get("source", "finish_task") == "finish_task" and not schedule_report_ctx(tools._ctx)
+    carried = []
+    if ordinary and selected.get("action") in ("finish", "stop"):
+        if selected.get("wake_summary"):
+            carried.append("summary")
+        if _accepts_told(tools._ctx, selected):
+            carried.append("told")
+        if selected.get("about_work_task_id"):
+            carried.append("about_work")
+        if selected.get("fold_read") is True:
+            carried.append("fold_read")
+        comparison = selected.get("swarm_comparison")
+        if isinstance(comparison, str) and comparison.strip():
+            carried.append("swarm_comparison")
+    if carried:
+        line = ("[SYSTEM NOTICE]\n"
+                "On an ordinary turn, give the whole answer in plain text or in a new finish_task. "
+                f"Plain text drops {', '.join(carried)}. "
+                "To keep these fields, use finish_task and update the values you control to match your new answer.")
+        if selected["action"] == "stop":
+            line += (" Plain text keeps your previous stop and its reason. In finish_task, use action=finish "
+                     "if the work is complete. Otherwise use action=stop with a rationale explaining what "
+                     "remains unfinished and why you are stopping.")
     if line:
-        _loop()._append_or_merge_user_message(limit_ctx.messages, line + (FACTS_NOTED_QUIET if candidate.quiet else ""))
+        if candidate.quiet and ordinary:
+            line += FACTS_NOTED_QUIET
+            if carried:
+                line += " For another silent finish, set silent=true."
+        _loop()._append_or_merge_user_message(limit_ctx.messages, line)
     candidate.finalization_control, tools._ctx._delivery_control_required = FACTS_NOTED_CONTROL, False
     tools._ctx._completion_pair_appended = tools._ctx._completion_pair_private = True  # no hold notice follows
     _loop()._publish_delivery_candidate(tools, candidate, llm_trace)
@@ -230,19 +261,25 @@ def settled(ctx: Any, names: Any) -> List[str]:
     return sorted({code for address, code in codes.items() if said & {address, code}})
 
 
+def _accepts_told(tool_ctx: Any, selected: dict) -> bool:
+    from ouroboros.loop_completion_schema import fixed_arguments
+
+    return bool(selected.get("told")) and not fixed_arguments(
+        tool_ctx, str(selected.get("source") or "finish_task"), {"action", "summary", "told"})
+
+
 def accepted_completion(tool_ctx: Any, usage: Dict[str, Any]) -> None:
     """What an accepted selection, ordinary or forced, leaves on the run's usage: its gist, with the attempt that
     staged or forced that sentence (``wake_summary_own``, proven own only beside the terminal's owner:
     ``task_finalization``; none for a bound one), the work it answers, its fold and the sends that already spoke."""
-    from ouroboros.loop_completion_schema import fixed_arguments, written_by
+    from ouroboros.loop_completion_schema import written_by
 
     selected = getattr(tool_ctx, "_completion_selected", None) or {}
     for key, value in selected.items():
         if (key in {"wake_summary", "about_work_task_id"} and value) or (key == "fold_read" and value is True):
             usage[key] = value
     usage.pop(SETTLED, None)
-    if selected.get("told") and not fixed_arguments(
-            tool_ctx, str(selected.get("source") or "finish_task"), {"action", "summary", "told"}):
+    if _accepts_told(tool_ctx, selected):
         usage[SETTLED] = selected["told"]  # the mind's own names, never the ceiling's
     if selected.get("wake_summary"):
         usage.pop("wake_summary_own", None)
