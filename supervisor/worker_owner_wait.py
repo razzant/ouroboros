@@ -18,8 +18,8 @@ never published under Q: the tick publishes the row. A crash between the store
 commit and that publication restores from the store (kill-after-each-step:
 ``tests/test_queue_publication_revision.py``).
 
-``grant_warm_returns`` persists on the admission lane under its claim. If the stack
-changed before the put, the claim ends only once the store has ``waiting`` back.
+``grant_warm_returns`` persists on the admission lane under its claim, rolling
+back if the stack changed before put; a busy store leaves that to the tick's retry.
 Contention retries the same row under Stop/deadline/ceiling; pre-ACK sleep and the
 native-restart interval fold once. Resume keeps the attempt and never replays it.
 """
@@ -35,7 +35,7 @@ from typing import Any, Callable, Iterable
 
 from ouroboros.owner_wait_store import (
     OwnerWaitSuperseded, after_grant, announce_wait_ended, correct_wake_reason, current_wait,
-    defer_wait_write, retry_wait_writes, set_owner_wait,
+    defer_wait_write, retry_wait_writes, rollback_owed, set_owner_wait,
 )
 from ouroboros.store import acquisition_budget, StoreBusy
 from supervisor.queue import _queue_lock
@@ -295,13 +295,14 @@ def park_owed() -> bool:
     """Whether the store has yet to hold a helper's last word on its wait. Its park is being written, or a busy store
     sent it back to the tick's retry; or a Resume wrote its grant and has neither handed it over nor taken it back.
     Memory only. A park that was refused, or has no clock to be saved by, keeps no update waiting, nor does a Resume
-    still queued on the paused lane: it will write nothing.
+    queued on the paused lane, for the first time or again: it will write nothing.
 
     An update ends no worker before this answers False. A writer of a wait that outlives its claim or its RUNNING
-    row has to be counted here as well: its token stays in ``_RESUMES_BEGUN`` until that write is over."""
+    row has to be counted here as well. A Resume's try is in ``_RESUMES_BEGUN`` until it is over; by then the rollback
+    it could not write is kept in the store's own memory (``rollback_owed``), so no moment lies between the two."""
     pool = _pool()
     with _queue_lock:
-        return bool(_RESUMES_BEGUN) or any(
+        return bool(_RESUMES_BEGUN) or rollback_owed() or any(
             pending and not (pending.get("refused") or pending.get("clock_error"))
             and (worker := pool.WORKERS.get(meta.get("worker_id"))) is not None
             and _park_request_held(pool, task_id, meta, worker, meta.get("attempt"), pending)
@@ -440,7 +441,7 @@ def _owner_pause_wake_still_authorized(task_id: str, meta: dict) -> bool:
 
 # Memory only, on the RUNNING meta: a warm Resume whose durable grant runs on the admission lane.
 _RESUME_CLAIM = "_resume_claim"
-_RESUMES_BEGUN: set[str] = set()  # the claims whose grant may already be in the store (``park_owed``)
+_RESUMES_BEGUN: set[str] = set()  # the claims whose try is under way: its grant may be in the store (``park_owed``)
 
 
 def _grant_resume(task_id: str, meta: dict, worker: Any) -> bool:
@@ -449,9 +450,9 @@ def _grant_resume(task_id: str, meta: dict, worker: Any) -> bool:
     Under Q only memory decides (the attempt, the worker) and the claim is taken; the lane reads
     the durable authorities, writes the wait ``resumed`` (a CAS on its id), re-takes Q, revalidates
     memory only, marks the queue and hands the worker its grant (``_resume_attempt``). A refusal or
-    failure after the write puts ``waiting`` back outside Q and restores the clock facts. True only on
+    failure after the write rewrites ``waiting`` outside Q and restores the clock facts. True only on
     the historical inline path (no generation) once granted; on the lane this returns False and the
-    claim keeps the next tick from granting twice until the grant lands or is taken back.
+    claim keeps the next tick from granting twice until the grant lands or lapses.
     """
     from supervisor import workspace_preparation
 
@@ -487,6 +488,8 @@ def _resume_job(task_id: str, meta: dict, worker: Any, token: str, generation: A
         if not workspace_preparation.store_contention(exc):
             raise
         if not generation.launches_closed():
+            with _queue_lock:
+                _RESUMES_BEGUN.discard(token)  # this try is over; the claim waits in the lane for the next
             queued = generation.submit(functools.partial(_resume_job, task_id, meta, worker, token, generation),
                                        workspace_preparation.ADMISSION_LANE)
     except Exception:
@@ -513,10 +516,10 @@ def _resume_attempt(task_id: str, meta: dict, worker: Any, token: str, generatio
 
     On the lane a closed generation refuses before the durable write; a grant written while it was
     open finishes its put on the same worker, whatever the pool holds (the one return rule). Where the
-    put is refused, the lane waits out a busy store until ``waiting`` is back: a stack still parked
-    under a wait the store calls ``resumed`` would lose it to an older step at the next stop. The
-    second hold is memory only: the queue is marked (the store's ``resumed`` row is the grant's
-    restore authority), never published here.
+    put is refused, ``waiting`` goes back in one try, and a busy store leaves it to the tick's retry
+    (``after_grant``). An update waits for it (``park_owed``): a stack still parked under a wait the
+    store calls ``resumed`` would lose it to an older step. The second hold is memory only: the queue
+    is marked (the store's ``resumed`` row is the grant's restore authority), never published here.
     """
     from supervisor import queue
     from supervisor.events_worker_reports import note_progress

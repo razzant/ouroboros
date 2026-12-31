@@ -16,7 +16,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from ouroboros import store
+from ouroboros import owner_wait_store, store
 from ouroboros.task_results import load_task_result
 from supervisor import queue, worker_owner_wait, workers
 from supervisor import workspace_preparation as prep
@@ -156,46 +156,119 @@ def test_worker_gone_between_the_durable_grant_and_the_put_rolls_the_wait_back(p
     assert pool.meta.get("owner_wait_resume_requested")  # the request stands for custody to settle
 
 
-@pytest.mark.parametrize("failure", ["a busy store", "a broken disk"])
-def test_an_update_ends_nobody_before_a_refused_resume_has_its_park_back(pool, generation, monkeypatch, failure):
-    """The put is refused after the durable grant, and ``waiting`` cannot go back at once. A stop now would find no
-    saved wait and take an older step, so the update waits until the store has the park again. A write that fails for
-    good ends that wait too."""
+@pytest.mark.parametrize("ending", ["a busy store", "a broken disk", "too long", "Panic"])
+def test_an_update_ends_nobody_before_a_refused_resume_has_its_park_back(pool, generation, monkeypatch, ending):
+    """The put is refused after the durable grant, and ``waiting`` cannot go back at once: the lane leaves the rollback
+    to the loop's tick. A stop now would find no saved wait and take an older step, so the update waits while the
+    rollback is kept and while the tick, which took it out, is writing it, even once the row is gone. It waits for no
+    other write kept there. A rollback that fails for good ends the wait too; the bound or Panic refuses the update
+    without waiting for the writer."""
+    from ouroboros import server_control
+
     request_resume(pool)
     original = worker_owner_wait.set_owner_wait
-    refused, free = threading.Event(), threading.Event()
+    taken, proceed, tries, beside = threading.Event(), threading.Event(), [], []
+
+    def failure():
+        return OSError("no such device") if ending == "a broken disk" else store.StoreBusy(
+            "another writer", reason="contention")
 
     def write(root, task_id, wait, **kwargs):
-        if wait.get("state") == "resumed":
+        if kwargs["expected_state"] == "waiting":
             result = original(root, task_id, wait, **kwargs)
             with queue._queue_lock:
                 pool.original.reaping = True  # the stack's worker died meanwhile
             return result
-        refused.set()
-        if failure == "a broken disk":
-            assert free.wait(_WAIT_SEC)
-            raise OSError("no such device")
-        if not free.is_set():
-            raise store.StoreBusy("another writer", reason="contention")
+        tries.append(threading.current_thread().name)
+        if len(tries) == 1:
+            raise failure()
+        taken.set()
+        assert proceed.wait(_WAIT_SEC)
+        if ending == "a broken disk":
+            raise failure()
         return original(root, task_id, wait, **kwargs)
+
+    def other_write():  # behind the rollback in the same pass, and a busy store keeps it after that pass
+        beside.append(worker_owner_wait.park_owed())
+        raise store.StoreBusy("another writer", reason="contention")
 
     monkeypatch.setattr(worker_owner_wait, "set_owner_wait", write)
     maintain_capacity()
-    assert refused.wait(_WAIT_SEC)
-    assert load_task_result(pool.root, "owner")["owner_wait"]["state"] == "resumed"
-    asked = []
+    assert generation.wait_idle(_WAIT_SEC)
+    [rollback] = owner_wait_store._pending
+    assert rollback[0] == "rollback" and tries == [prep.ADMISSION_LANE]
+    assert not worker_owner_wait._RESUMES_BEGUN and "_resume_claim" not in pool.meta
+    workers.RUNNING.clear()  # nothing but the kept write knows of it now
+    other = ("card", pool.root, "another-task", "quiz", "grant")
+    owner_wait_store.defer_wait_write(other, other_write)
+
+    def state():
+        return load_task_result(pool.root, "owner")["owner_wait"]["state"]
+
+    asked, polls, clock = [], [], [0.0]
+    tick = _REAL_THREAD(target=worker_owner_wait.retry_pending_owner_waits, args=(workers,), daemon=True)
 
     def stop():
-        asked.append(worker_owner_wait.park_owed())
-        return None if asked[-1] else []
+        asked.append((worker_owner_wait.park_owed(), state()))
+        return None if asked[-1][0] else []
 
-    monkeypatch.setattr(worker_owner_wait, "time", SimpleNamespace(
-        monotonic=lambda: 0.0, sleep=lambda seconds: (free.set(), time.sleep(seconds))))
-    assert worker_owner_wait.after_park_writes(stop) == [] and asked == [True, False]
+    def poll(_seconds):
+        assert not queue._queue_lock._is_owned()
+        polls.append(set(owner_wait_store._pending))
+        if len(polls) == 1:
+            tick.start()
+            assert taken.wait(_WAIT_SEC)  # the tick holds the rollback, and its write is not over
+        elif ending == "too long":
+            clock[0] += 3600
+        elif ending == "Panic":
+            monkeypatch.setattr(server_control, "_restart_stop_requested", True)
+        else:
+            proceed.set()
+            tick.join(_WAIT_SEC)
+
+    monkeypatch.setattr(worker_owner_wait, "time", SimpleNamespace(monotonic=lambda: clock[0], sleep=poll))
+    settled = "resumed" if ending == "a broken disk" else "waiting"
+    try:
+        answer = worker_owner_wait.after_park_writes(stop)
+        assert polls == [{rollback, other}, set()]  # kept, then in the tick's hands alone
+        if ending in ("too long", "Panic"):
+            assert answer == ["owner_wait_handoff: a helper's wait was still being saved"]
+            assert asked == [(True, "resumed")] and tick.is_alive() and worker_owner_wait.park_owed()
+        else:
+            assert answer == [] and asked == [(True, "resumed"), (False, settled)]
+    finally:
+        proceed.set()
+        if tick.ident is not None:
+            tick.join(_WAIT_SEC)
+    assert not tick.is_alive() and len(tries) == 2 and state() == settled
+    assert beside == [False] and set(owner_wait_store._pending) == {other} and not worker_owner_wait.park_owed()
+    assert pool.original.in_q.empty()
+
+
+def test_a_resume_sent_back_to_a_paused_lane_keeps_no_update_waiting(pool, generation, monkeypatch):
+    """A busy store ends the try with nothing written. Its job waits in the lane for the next one, which a stop's pause
+    refuses: queued again it owes no more than it did when it was first queued."""
+    request_resume(pool)
+    submit, queued, writing = generation.submit, [], []
+
+    def observed_submit(job, lane):
+        queued.append(worker_owner_wait.park_owed())
+        if len(queued) == 2:
+            generation.pause()  # the stop comes while the job waits its turn
+        return submit(job, lane)
+
+    def busy(*_args, **_kwargs):
+        writing.append(worker_owner_wait.park_owed())
+        raise store.StoreBusy("another writer", reason="contention")
+
+    monkeypatch.setattr(generation, "submit", observed_submit)
+    monkeypatch.setattr(worker_owner_wait, "set_owner_wait", busy)
+    maintain_capacity()
     assert generation.wait_idle(_WAIT_SEC)
-    assert pool.original.in_q.empty() and "_resume_claim" not in pool.meta
-    assert load_task_result(pool.root, "owner")["owner_wait"]["state"] == (
-        "waiting" if failure == "a busy store" else "resumed")
+    assert queued == [False, False] and writing == [True]
+    assert not worker_owner_wait.park_owed() and "_resume_claim" not in pool.meta
+    assert pool.original.in_q.empty() and pool.meta.get("owner_wait_resume_requested")
+    assert load_task_result(pool.root, "owner")["owner_wait"]["state"] == "waiting"
 
 
 def test_refused_authority_writes_nothing(pool, generation, monkeypatch):

@@ -368,6 +368,7 @@ def pause_publication(ctx):
 # Small, addressed writes held by the server, independent of worker/process custody.
 # The caller owns an idempotent CAS. Never retain a task, stack, message or source here.
 _pending: dict[tuple, tuple[Callable, bool]] = {}
+_retrying: set[tuple] = set()  # taken out of ``_pending`` by a retry that has not finished them
 _lock = threading.Lock()
 
 
@@ -400,12 +401,26 @@ def sleep_measurements_pending():
         return any(key[0] == "sleep" for key in _pending)
 
 
+def rollback_owed():
+    """Whether a refused grant still stands in the store: its rollback is kept for a retry, or a retry is writing it.
+    Memory only. The other writes kept here take back no grant, so an update does not wait for them."""
+    with _lock:
+        return any(key[0] == "rollback" for key in (*_pending, *_retrying))
+
+
 def retry_wait_writes(*, measurements=False):
     """Keep the tree receipt's file lock off assignment and the worker-event loop."""
     with _lock:
         batch = [(key, _pending.pop(key)) for key in tuple(_pending) if (key[0] == "sleep") == measurements]
-    for key, (write, failed_before) in batch:
-        after_grant(key, write, failed_before=failed_before)
+        _retrying.update(key for key, _ in batch)
+    try:
+        for key, (write, failed_before) in batch:
+            after_grant(key, write, failed_before=failed_before)
+            with _lock:
+                _retrying.discard(key)  # written, retired or back in ``_pending``
+    finally:
+        with _lock:
+            _retrying.difference_update(key for key, _ in batch)
 
 
 def notify_return(ctx, ended, *, task_id=None):

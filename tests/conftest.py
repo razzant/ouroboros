@@ -1046,6 +1046,7 @@ def _isolate_restart_generation(monkeypatch, request):
         installation_stop,
         launcher_bootstrap,
         launcher_server_reaper,
+        owner_wait_store,
         peer_ssh,
         project_lease,
         server_control,
@@ -1088,6 +1089,8 @@ def _isolate_restart_generation(monkeypatch, request):
     monkeypatch.setattr(restart_returns, "AWAITING_UPDATE", set())  # the waits this boot's restore or stop marked
     monkeypatch.setattr(restart_returns, "UNAPPLIED_HERE", set())  # and the receipts it found under an open merge
     monkeypatch.setattr(worker_owner_wait, "_RESUMES_BEGUN", set())  # the Resumes that are writing their grant
+    monkeypatch.setattr(owner_wait_store, "_pending", {})  # and the writes a busy store left: an update's stop reads both
+    monkeypatch.setattr(owner_wait_store, "_retrying", set())
     # Even an unrelated fence makes the dispatcher index the queue for child ancestry.
     monkeypatch.setattr(task_lifecycle, "CANCELLED_ROOT_FENCES", {})
     monkeypatch.setattr(task_lifecycle, "_ACTIVE_CASCADE_FENCES", {})
