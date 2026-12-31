@@ -693,14 +693,19 @@ def test_current_retry_selects_an_app_stop_child_of_its_logical_root(host, monke
     from supervisor.restart_retention import park_saved_pause, recover_saved_running
     from supervisor.restart_returns import hold_stopped_queue
     from tests._budget_pause_exact_helpers import _save_warm_sleep
+    from tests._restart_saved_work_helpers import _start_record, prepare_split_drive
     from tests.test_model_sleep import _ctx
 
-    _ordinary_retry(host, monkeypatch, clock, reaper)
+    retry = _ordinary_retry(host, monkeypatch, clock, reaper)
+    drive = prepare_split_drive(host.root, retry) if stop_at == "lifetime_before_put" else host.root
     # The retry advances time.time(), but queue.alive otherwise uses the real datetime clock.
     monkeypatch.setattr(queue_publication, "utc_now_iso", lambda: datetime.fromtimestamp(clock[0], timezone.utc).isoformat())
     [dispatch] = _assign(host, monkeypatch)
     requester = dispatch["id"]
     assert requester != "held" and not eb.live_root_resume_grant(queue, "held", host.root)
+    if drive != host.root:
+        _start_record(drive, dispatch)
+        assert load_task_result(drive, requester, strict=True)["status"] == "running"
     if explicit:
         from ouroboros.owner_pause import FENCE_RELEASED, install_fence, set_fence_state
 
@@ -930,7 +935,6 @@ def test_current_retry_selects_an_app_stop_child_of_its_logical_root(host, monke
             stop_retry()
         if stop_at.startswith("lifetime_before_put"):
             from ouroboros import owner_mailbox
-            from tests.test_resume_handover import _start_record
 
             marked, original_mark = [], worker_assignment._mark_launch_row
             original_carry = worker_assignment.settle_execution_carry
@@ -962,17 +966,12 @@ def test_current_retry_selects_an_app_stop_child_of_its_logical_root(host, monke
             assert_stop_checked("admission lane", True)  # this was a clock refusal, not a lost Stop proof
             assert not sent and not queue.RUNNING.get(chosen["id"])
             assert eb.budget_hold_fact(chosen)["door"] == "app_stop" and eb.SELECTION_KEY not in chosen
-            assert attempts == [(host.root, requester)]
+            assert attempts == [(drive, requester)]
             notice_key = "_app_stop_resume_notice"
             assert chosen[notice_key]["recipient"] == requester
+            episode = chosen[notice_key]["episode"]
             if stop_at.endswith("ended"):
                 write_task_result(host.root, requester, "completed", result="Done without waiting")
-                drive = host.root
-            else:
-                drive = host.root / "state" / "headless_tasks" / requester / "data"
-                physical = queue.RUNNING[requester]["task"]
-                physical.update(drive_root=str(drive), budget_drive_root=str(host.root))
-                _start_record(drive, physical)
             worker_assignment._tick_parked_work(queue)
             worker_assignment._tick_parked_work(queue)
             [deliver] = jobs  # one admission-lane mail job; never another launch
@@ -986,7 +985,8 @@ def test_current_retry_selects_an_app_stop_child_of_its_logical_root(host, monke
                 assert not rows and attempts == [(host.root, requester)]
             else:
                 [notice] = rows
-                assert attempts == [(host.root, requester), (drive, requester)]
+                assert attempts == [(drive, requester)] * 2
+                assert notice["msg_id"] == episode
                 assert notice["source_task_id"] == chosen["id"] and notice["work_attention"]["error"] == "lifetime_exhausted"
                 assert not any(row.get("work_attention") for row in owner_mailbox.drain_owner_entries(host.root, requester))
             assert not any(row.get("work_attention") for row in owner_mailbox.drain_owner_entries(host.root, "held"))
@@ -1040,9 +1040,20 @@ def test_late_resume_refusal_creates_mailbox_only_for_live_selector(tmp_path, mo
     monkeypatch.setenv("OUROBOROS_DATA_DIR", str(tmp_path))
     selector = "selector"
     drive = tmp_path / "state" / "headless_tasks" / selector / "data"
+    notice = {"recipient": selector, "episode": "a" * 64}
+    # The first mailbox was unavailable before a split dispatch. Re-resolve the same
+    # notice after dispatch; never move an already assigned attempt to a new drive.
+    q = SimpleNamespace(DRIVE_ROOT=tmp_path, _queue_lock=threading.RLock(),
+                        PENDING=[{"id": selector}], RUNNING={})
+    write_task_result(tmp_path, selector, "scheduled")
+    with monkeypatch.context() as unavailable:
+        attempted = []
+        unavailable.setattr(owner_mailbox, "write_task_message",
+                            lambda home, text, tid, **kw: attempted.append((home, tid, kw["msg_id"])))
+        assert not _append_app_stop_resume_notice(q, {"id": "helper"}, notice)
+        assert attempted == [(tmp_path, selector, notice["episode"])]
     drive.mkdir(parents=True)
-    q = SimpleNamespace(DRIVE_ROOT=tmp_path, _queue_lock=threading.RLock(), PENDING=[],
-                        RUNNING={selector: {"task": {"id": selector, "child_drive_root": str(drive)}}})
+    q.RUNNING[selector] = {"task": {**q.PENDING.pop(), "child_drive_root": str(drive)}}
     write_task_result(tmp_path, selector, "running", child_drive_root=str(drive))
     if retire_before_write:
         real_write = owner_mailbox.write_task_message
@@ -1058,7 +1069,6 @@ def test_late_resume_refusal_creates_mailbox_only_for_live_selector(tmp_path, mo
         write_task_result(drive, selector, "running")
         assert not owner_mailbox._mailbox_path(drive, selector).parent.exists()
 
-    notice = {"recipient": selector, "episode": "a" * 64}
     assert _append_app_stop_resume_notice(q, {"id": "helper"}, notice)
     if retire_before_write:
         assert not drive.exists(), "refusing mail must not recreate the retired drive"
@@ -1082,7 +1092,7 @@ def _two_slots(host, monkeypatch):  # noqa: F811
 def _running_child(host, monkeypatch, *, saved):  # noqa: F811
     """The root runs on slot 0 and its subagent on slot 1, both through real admission and assignment;
     ``saved``: the child saved one round of its own before it hung."""
-    from tests.test_resume_handover import _start_record
+    from tests._restart_saved_work_helpers import _start_record
 
     fresh = _fresh_plan(monkeypatch)
     _admit(host, None)

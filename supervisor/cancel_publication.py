@@ -582,17 +582,8 @@ def _deliver_on_miss(
     q: Any, task_id: str, row: Dict[str, Any], status: str,
     *, unreconciled_runs: Optional[List[str]] = None,
 ) -> bool:
-    """Owner 5=A on the miss lane — the routing logic lives in the shared
-    delivery seam (``deliver_miss_lane_outcome``); this adapter only supplies
-    the queue-owned drive facts. Fail-soft.
-
-    ``unreconciled_runs`` (GR5-3) threads the delegated-custody audit result
-    into the miss-lane message, so the owner disclosure matches the kill path.
-
-    Returns the seam's durable-accounting verdict (GR4-1): ``False`` means the
-    owed registration failed and the caller must leave the cancel intent OPEN
-    (claim released) instead of settling over an unowed answer. A truthy
-    return from a monkeypatched/legacy delivery counts as accounted."""
+    """Supply the drive and custody audit to the shared delivery seam.
+    False leaves the Stop open because registration failed."""
     row = row if isinstance(row, dict) else {}
     try:
         from supervisor.terminal_delivery import deliver_miss_lane_outcome
@@ -1150,11 +1141,9 @@ def _single_split_stop(row):
 
 
 def _retry_split_stop(q, pool, task_id, intent):
-    """Boot and the releasing caller can both see the handoff. Only one can claim that generation."""
-    from ouroboros.cancel_intents import INTENT_REQUESTED, SPLIT_EXIT_WAIT
-
+    """Only one driver can take the handoff. claim_intent checks its mark and any live owner under lock."""
     with q._queue_lock:
-        if q.INITIALIZED or pool is not q.prior_pool():
+        if q.INITIALIZED or pool is None or pool is not q.prior_pool():
             return CANCEL_FAILED
         holding = pool.providerless_hold
     request_id, generation = intent.get("request_id"), intent.get("generation")
@@ -1164,15 +1153,15 @@ def _retry_split_stop(q, pool, task_id, intent):
 
     def still_owed(row):
         return (row.get("task_id") == task_id and row.get("request_id") == request_id
-                and row.get("state") == INTENT_REQUESTED and row.get("generation") == generation
-                and type(row.get(SPLIT_EXIT_WAIT)) is int and row[SPLIT_EXIT_WAIT] == generation
+                and type(row.get("generation")) is int and row["generation"] == generation
                 and _single_split_stop(row)
-                and not q.INITIALIZED and q.prior_pool() is pool and pool.ended.is_set() and holding())
+                and not q.INITIALIZED and q.prior_pool() is pool and pool.ended.is_set()
+                and pool.providerless_hold is holding and holding())
 
     try:
         if not holding() or q.prior_worker_exit(q.DRIVE_ROOT) is not pool.ended:
             return CANCEL_FAILED
-        return q.cancel_task_custody(task_id, only_if=still_owed)
+        return q.cancel_task_custody(task_id, split_retry=still_owed)
     except Exception:
         log.warning("Could not retry early Stop for %s", task_id, exc_info=True)
         return CANCEL_FAILED
@@ -1352,6 +1341,33 @@ def failed_cancel_is_resolved(q, task_id):
         return False
 
 
+def _deliver_settled_stop(q, task_id, status, unreconciled, *, deliver):
+    """Refresh even for a quiet Stop. Only the current row can owe the answer and its custody notice."""
+    from ouroboros.task_results import load_task_result
+
+    confirmed: List[str] = []
+    try:
+        from ouroboros.delegate_terminal import refresh_terminal_reconciliation
+
+        root = pathlib.Path(q.DRIVE_ROOT)
+        # The refresh reads this task's own custody after the result and cost it compares with; a snapshot taken
+        # here would be older and could overwrite a disclosure a sweep published in between.
+        refresh_terminal_reconciliation(root, task_id, trigger="kill_path_clear", confirmed=confirmed,
+                                        addressed_snapshot=True)
+    except Exception:
+        log.debug("Custody-disclosure refresh failed for %s", task_id, exc_info=True)
+    if not deliver:
+        return True
+    # The caller releases its claim on a read failure. An empty row would retire an unseen answer.
+    current = load_task_result(q.DRIVE_ROOT, task_id, strict=True)
+    if not current or current.get("status") != status:
+        raise MissCopybackPending("settled result changed before delivery")
+    # A concurrent sweep may change the disclosure between refresh and delivery. Use the row that owns the
+    # answer after a confirmed audit; a failed audit cannot withdraw the earlier warning.
+    owed = list(current.get("delegated_runs_unreconciled") or []) if confirmed else list(unreconciled)
+    return _deliver_on_miss(q, task_id, current, status, unreconciled_runs=owed)
+
+
 def _finalize_cancel_intent_on_miss(
     q: Any, task_id: str, *, intent: Optional[Dict[str, Any]] = None, deliver: bool = True,
 ) -> str:
@@ -1459,23 +1475,7 @@ def _finalize_cancel_intent_on_miss(
         unreconciled = list(audit.get("unreconciled") or [])
         if settled:
             _recover_stranded_reaping_slot(q, task_id, active)
-            # D1b (R4): this branch performs no terminal write of its own, so
-            # the same guarded stale-only refresh the fast already-settled
-            # cancel lane runs clears a stale stored disclosure here — never
-            # minting a row and never rewriting a current one.
-            try:
-                from ouroboros.delegate_terminal import refresh_terminal_reconciliation
-
-                refresh_terminal_reconciliation(
-                    pathlib.Path(q.DRIVE_ROOT), task_id, trigger="kill_path_clear",
-                )
-            except Exception:
-                log.debug("Miss-lane custody-disclosure refresh failed for %s",
-                          task_id, exc_info=True)
-            owed_ok = not deliver or _deliver_on_miss(
-                q, task_id, existing, settled,
-                unreconciled_runs=unreconciled,
-            )
+            owed_ok = _deliver_settled_stop(q, task_id, settled, unreconciled, deliver=deliver)
             _settle_or_reopen_intent(q, task_id, owed_ok=owed_ok, intent=intent,
                                      outcome=SETTLED_ALREADY, detail=settled)
             return CANCEL_ALREADY_SETTLED

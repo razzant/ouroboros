@@ -587,6 +587,95 @@ def test_miss_lane_already_settled_clears_stale_disclosure(tmp_path, monkeypatch
     assert result_signature(tmp_path, "t-miss-clean") == row_before
 
 
+def test_settled_stop_notice_speaks_the_custody_audit_it_just_ran(tmp_path, monkeypatch):
+    """A later successful audit supersedes the earlier list. A failed refresh cannot clear a warning."""
+    from unittest.mock import Mock
+    from ouroboros.task_results import STATUS_CANCELLED
+    from supervisor import cancel_publication as cp
+    from supervisor.terminal_delivery import RUN_STATE_UNKNOWN_PREFIX
+
+    env = _kill_env(tmp_path, monkeypatch)
+    unknown = [f"{RUN_STATE_UNKNOWN_PREFIX}:audit_failed"]
+    # A stale stored name and the caller's same name; no run exists: the refresh writes its clean audit.
+    write_task_result(env.drive, "t-notice-stale", STATUS_CANCELLED, chat_id=5,
+                     delegated_runs_unreconciled=["run-stale"])
+    delivery = Mock(return_value=True)
+    monkeypatch.setattr(cp, "_deliver_on_miss", delivery)
+    assert cp._deliver_settled_stop(
+        env.q, "t-notice-stale", STATUS_CANCELLED, ["run-stale"], deliver=True) is True
+    assert delivery.call_args.kwargs["unreconciled_runs"] == []
+    stale = load_task_result(env.drive, "t-notice-stale")["delegate_terminal_reconciliation"]
+    assert stale["audit_status"] == "ok" and stale["unreconciled"] == []
+
+    # A clean row and the caller's failed audit: the refresh's whole clean audit matched the row (it wrote
+    # nothing), which is the positive evidence that retires the stale warning.
+    write_task_result(env.drive, "t-notice-clean", STATUS_CANCELLED, chat_id=5)
+    assert cp._deliver_settled_stop(env.q, "t-notice-clean", STATUS_CANCELLED, unknown, deliver=True) is True
+    assert delivery.call_args.kwargs["unreconciled_runs"] == []
+    assert "delegate_terminal_reconciliation" not in load_task_result(env.drive, "t-notice-clean")
+
+    # Even True can mean only the execution evidence changed. A previous clean envelope is insufficient.
+    for changed in (False, True):
+        monkeypatch.setattr(delegate_terminal, "refresh_terminal_reconciliation", Mock(return_value=changed))
+        for earlier in (["run-stale"], unknown):
+            delivery.reset_mock()
+            assert cp._deliver_settled_stop(env.q, "t-notice-stale", STATUS_CANCELLED, earlier, deliver=True)
+            assert delivery.call_args.kwargs["unreconciled_runs"] == earlier
+
+
+def test_settled_stop_notice_follows_the_strict_row_when_a_sweep_moves_it(tmp_path, monkeypatch):
+    """A confirmed refresh proves the row's debt at its own moment; a sweep that clears the alarm before the strict
+    read must not be undone by the list that refresh proved, and the earlier alarm must not come back with it."""
+    from unittest.mock import Mock
+    from ouroboros.task_results import STATUS_CANCELLED
+    from supervisor import cancel_publication as cp
+
+    env = _kill_env(tmp_path, monkeypatch)
+    tid, run_id = "t-sweep-window", "run-window"
+    _emit_started(env.drive, run_id, tid)  # still open: our refresh's audit owes it
+    write_task_result(env.drive, tid, STATUS_CANCELLED, chat_id=5, delegated_runs_unreconciled=[run_id])
+    delivery = Mock(return_value=True)
+    monkeypatch.setattr(cp, "_deliver_on_miss", delivery)
+    real_refresh = delegate_terminal.refresh_terminal_reconciliation
+
+    def refresh_then_a_background_sweep(*args, **kwargs):
+        refreshed = real_refresh(*args, **kwargs)
+        _emit_settled(env.drive, run_id, tid)  # the run ends behind our back
+        real_refresh(env.drive, tid)  # a sweep pass heals the row before the strict read
+        return refreshed
+
+    monkeypatch.setattr(delegate_terminal, "refresh_terminal_reconciliation", refresh_then_a_background_sweep)
+    assert cp._deliver_settled_stop(env.q, tid, STATUS_CANCELLED, [run_id], deliver=True) is True
+    assert delivery.call_args.kwargs["unreconciled_runs"] == []
+    assert load_task_result(env.drive, tid)["delegated_runs_unreconciled"] == []
+
+
+def test_settled_stop_notice_keeps_a_live_start_the_callers_list_did_not_name(tmp_path, monkeypatch):
+    """The other direction, on the real store: a start that never answered is still owed after the caller's
+    clean list; the refresh's audit names it, and the receipt it owes carries the warning."""
+    from ouroboros.task_results import STATUS_CANCELLED
+    from supervisor import cancel_publication as cp
+    from supervisor import terminal_delivery as td
+    from supervisor import workers
+    from tests._cancel_intents_shared import _CaptureQueue
+
+    env = _kill_env(tmp_path, monkeypatch)
+    assert custody.record_start_requested(
+        env.drive, run_id="", task_id="t-notice-live", invocation_id="inv-9",
+        idempotency_key="inv-9", max_seconds=30, request={"prompt": "brief"},
+        project_id="project-9", project_owned=False, route="codex",
+    )
+    write_task_result(env.drive, "t-notice-live", STATUS_CANCELLED, chat_id=5, result="stopped")
+    queue = _CaptureQueue()
+    monkeypatch.setattr(workers, "get_event_q", lambda create=True: queue)
+
+    assert cp._deliver_settled_stop(env.q, "t-notice-live", STATUS_CANCELLED, [], deliver=True) is True
+    live = load_task_result(env.drive, "t-notice-live")
+    assert live["delegated_runs_unreconciled"] == ["invocation:inv-9"]
+    [owed] = [row for row in td.pending_deliveries(env.drive) if row.get("task_id") == "t-notice-live"]
+    assert "invocation:inv-9" in owed["text"]
+
+
 def test_reaper_self_finalized_branch_clears_stale_disclosure(tmp_path, monkeypatch):
     """R4: a reap that finds the worker's OWN terminal result (self-finalized)
     keeps that write untouched but clears a stale stored disclosure through
@@ -877,3 +966,145 @@ def test_cursor_refresh_defers_a_task_whose_owner_is_still_live(tmp_path):
     assert delegate_terminal.refresh_recently_settled_terminals(
         tmp_path, live_task_ids=lambda: set()) == 1
     assert load_task_result(tmp_path, "t-still-billing")["actual_substrate"] == "harness_used"
+
+
+@pytest.mark.parametrize("window", ["before_the_recorders_read", "after_the_recorders_read"],
+                         ids=["read", "transaction"])
+def test_a_competitors_confirmation_retires_the_stale_stop_notice(tmp_path, monkeypatch, window):
+    """Our first read still owes the run; a competitor publishes the same clean confirmation before the recorder
+    reads, or after the recorder's first read and before its transaction. That False is a confirmed match, so the
+    Stop notice must not keep the stale alarm, and this refresh still acknowledges and rests nothing it did not
+    write itself."""
+    tid, run_id = "t-race", "run-race"
+    _emit_started(tmp_path, run_id, tid)
+    _emit_settled(tmp_path, run_id, tid)  # the run ended: the audit is clean
+    write_task_result(tmp_path, tid, STATUS_FAILED, delegated_runs_unreconciled=[run_id])
+    real_snapshot, published = delegate_terminal.custody_audit_snapshot, {}
+
+    def publish(root, snapshot):
+        if published.get("fired"):
+            return
+        published["fired"] = True
+        audit = delegate_terminal.terminal_custody_disclosure(root, tid, snapshot=snapshot)
+        published["written"] = delegate_terminal.record_terminal_reconciliation(root, tid, audit, addressed=True)
+        published["row"] = result_signature(root, tid)
+
+    if window == "before_the_recorders_read":
+        def competitor(root, **kwargs):
+            snapshot = real_snapshot(root, **kwargs)
+            publish(root, snapshot)
+            return snapshot
+
+        monkeypatch.setattr(delegate_terminal, "custody_audit_snapshot", competitor)
+    else:
+        import ouroboros.task_results as task_results_mod
+
+        real_write = task_results_mod.write_task_result
+
+        def before_our_transaction(*args, **kwargs):
+            publish(tmp_path, real_snapshot(tmp_path))  # the recorder has read; its transaction has not begun
+            return real_write(*args, **kwargs)
+
+        monkeypatch.setattr(task_results_mod, "write_task_result", before_our_transaction)
+
+    confirmed, unchanged = [], []
+    assert delegate_terminal.refresh_terminal_reconciliation(
+        tmp_path, tid, unchanged=unchanged, confirmed=confirmed) is False
+    assert published["written"] is True
+    assert confirmed == [tid]
+    assert unchanged == []
+    assert result_signature(tmp_path, tid) == published["row"]
+    assert _receipts(tmp_path) == [tid]
+
+
+def test_a_refused_recorder_write_keeps_the_stale_notice(tmp_path, monkeypatch):
+    """The other False: a write that never landed confirms nothing, so the caller keeps its alarm."""
+    import ouroboros.task_results as task_results_mod
+
+    tid, run_id = "t-refused", "run-refused"
+    _emit_started(tmp_path, run_id, tid)
+    _emit_settled(tmp_path, run_id, tid)
+    write_task_result(tmp_path, tid, STATUS_FAILED, delegated_runs_unreconciled=[run_id])
+
+    def _timeout(*_args, **_kwargs):
+        raise TimeoutError("lock held elsewhere")
+
+    monkeypatch.setattr(task_results_mod, "patch_document", _timeout)
+    confirmed, unchanged = [], []
+    assert delegate_terminal.refresh_terminal_reconciliation(
+        tmp_path, tid, unchanged=unchanged, confirmed=confirmed) is False
+    assert confirmed == []
+    assert unchanged == []
+    assert load_task_result(tmp_path, tid)["delegated_runs_unreconciled"] == [run_id]
+    assert _receipts(tmp_path) == [tid]
+
+
+def test_settled_stop_reads_its_snapshot_after_the_result_a_sweep_healed(tmp_path, monkeypatch):
+    """The Stop path's audit must rest on custody read after the result it compares with. A sweep that heals the row
+    in between must not be undone by an older view, and the first notice must not freeze the warning it cleared."""
+    from unittest.mock import Mock
+
+    import ouroboros.task_results as task_results_mod
+    from ouroboros.task_results import STATUS_CANCELLED
+    from supervisor import cancel_publication as cp
+
+    env = _kill_env(tmp_path, monkeypatch)
+    tid, run_id = "t-sweep-between", "run-between"
+    _emit_started(env.drive, run_id, tid)  # still open when the Stop path looks
+    write_task_result(env.drive, tid, STATUS_CANCELLED, chat_id=5, delegated_runs_unreconciled=[run_id])
+    delivery = Mock(return_value=True)
+    monkeypatch.setattr(cp, "_deliver_on_miss", delivery)
+
+    real_load, swept = task_results_mod.load_task_result, {}
+
+    def load_after_a_background_sweep(*args, **kwargs):
+        row = real_load(*args, **kwargs)
+        task = args[1] if len(args) > 1 else kwargs.get("task_id")
+        if not swept and str(task or "") == tid:  # the refresh's own first read of this row
+            swept["fired"] = True
+            _emit_settled(env.drive, run_id, tid)  # the run ends behind our back
+            swept["written"] = delegate_terminal.refresh_terminal_reconciliation(env.drive, tid)
+        return row
+
+    monkeypatch.setattr(task_results_mod, "load_task_result", load_after_a_background_sweep)
+    assert cp._deliver_settled_stop(env.q, tid, STATUS_CANCELLED, [run_id], deliver=True) is True
+    assert swept == {"fired": True, "written": True}
+    assert delivery.call_args.kwargs["unreconciled_runs"] == []
+    assert load_task_result(env.drive, tid)["delegated_runs_unreconciled"] == []
+
+
+def test_settled_stop_leaves_a_disclosure_a_concurrent_writer_moved(tmp_path, monkeypatch):
+    """Inside the write transaction the row may hold a disclosure another writer published since this audit's basis.
+    The Stop path leaves it there, and an audit that confirmed nothing does not retire the caller's own warning."""
+    from unittest.mock import Mock
+
+    import ouroboros.task_results as task_results_mod
+    from ouroboros.task_results import STATUS_CANCELLED
+    from supervisor import cancel_publication as cp
+
+    env = _kill_env(tmp_path, monkeypatch)
+    tid, run_id = "t-concurrent", "run-concurrent"
+    _emit_started(env.drive, run_id, tid)  # open: our audit still owes it
+    write_task_result(env.drive, tid, STATUS_CANCELLED, chat_id=5, delegated_runs_unreconciled=[run_id])
+    delivery = Mock(return_value=True)
+    monkeypatch.setattr(cp, "_deliver_on_miss", delivery)
+
+    real_write, published = task_results_mod.write_task_result, {}
+
+    def before_our_transaction(*args, **kwargs):
+        if not published:  # a concurrent sweep publishes another disclosure after our basis, before our write
+            published["row"] = real_write(
+                env.drive, tid, STATUS_CANCELLED,
+                delegated_runs_unreconciled=["patch:run-other"],
+                delegate_terminal_reconciliation={
+                    "task_id": tid, "trigger": "sweep_refresh", "outcomes": [],
+                    "unreconciled": ["patch:run-other"], "audit_status": "ok", "open_run_ids": [],
+                    "pending_invocation_ids": [], "undisposed_patch_run_ids": ["run-other"],
+                    "deferred_project_retirements": [], "terminal_runs": []})
+        return real_write(*args, **kwargs)
+
+    monkeypatch.setattr(task_results_mod, "write_task_result", before_our_transaction)
+    assert cp._deliver_settled_stop(env.q, tid, STATUS_CANCELLED, [run_id], deliver=True) is True
+    assert published["row"]["delegated_runs_unreconciled"] == ["patch:run-other"]
+    assert load_task_result(env.drive, tid)["delegated_runs_unreconciled"] == ["patch:run-other"]
+    assert delivery.call_args.kwargs["unreconciled_runs"] == [run_id]

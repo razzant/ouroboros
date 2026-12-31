@@ -765,20 +765,21 @@ def owed_row(event: Dict[str, Any]) -> Dict[str, Any]:
     return row
 
 
-def stop_as_owed(root: Any, event: Dict[str, Any]) -> Dict[str, Any]:
+def stop_as_owed(root: Any, event: Dict[str, Any]) -> Dict[str, Any] | None:
     """A Stop receipt built again under its id is sent as first owed: that row's time, room, words, notice and
     Wrap up row. Its replay then repeats the send it follows and finds that send's chat row, never stores a second one.
-    With nothing owed, or an unreadable registry, the event stays as built: a live send never waits on this read."""
+    With nothing owed return the build. None means unknown: keep saved details, but never delay a live send."""
     if event.get("system_type") != "cancel_receipt":
         return event
     from ouroboros.owner_stop_receipt import EVENT_FIELD
 
     try:
         registry = _read_registry(root)
+        did = event.get("delivery_id")
+        owed = (_mapping_rows(registry, "pending", strict=True).get(did)
+                or _mapping_rows(registry, "exhausted", strict=True).get(did))
     except (OSError, ValueError):
-        return event
-    did = event.get("delivery_id")
-    owed = _mapping_rows(registry, "pending").get(did) or _mapping_rows(registry, "exhausted").get(did)
+        return None
     if not isinstance(owed, dict):
         return event
     sent = ("ts", "chat_id", "text", "progress_meta", EVENT_FIELD)  # what the sender reads of a Stop's own build

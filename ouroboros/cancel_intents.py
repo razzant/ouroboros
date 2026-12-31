@@ -61,8 +61,7 @@ class CancelIntentProjectionCorrupt(RuntimeError):
 
 
 _SCHEMA_VERSION = 1
-# A claim older than this is presumed abandoned (custody crashed mid-teardown)
-# and the watchdog may re-feed the intent into custody.
+# Age matters only if the claiming process's liveness is unknown.
 CLAIM_STALE_SEC = 180.0
 
 INTENT_REQUESTED = "requested"
@@ -305,6 +304,7 @@ def request_cancel(
     stop_action_id: str = "",
     parked_close: Optional[Dict[str, Any]] = None,
     latch_cascade_request: str = "",
+    split_wait: Optional[Callable[[dict, dict], Any]] = None,
 ) -> Dict[str, Any]:
     """Record cancel custody, keeping action identity separate from request_id.
 
@@ -317,24 +317,38 @@ def request_cancel(
     task_has_live_ownership; workers read the snapshot. This owner reads no queue.
     Custody can stop that spending without replacing the stored completion; only
     non-settled results project cancel_state. Cascade scope persists on replay.
+    A failed handoff read refuses an early Stop before publication: an unmarked request could miss recovery.
     """
     tid = _valid_task_id(task_id)
     if not isinstance(stop_action_id, str) or len(stop_action_id) > 200:
         raise ValueError("stop_action_id must be a string of at most 200 characters")
-    # The whole stated cause is the durable record (``cancel_origin.reason``
-    # carries it on); a surface that shows less labels its preview as one.
+    # Keep the full cause in cancel_origin.reason. A shorter display must label its preview.
     reason_text = " ".join(str(reason or "").split())
     policy_text = str(requested_stop_policy or "").strip()
     minted: Dict[str, Any] = {}
     scope_text = str(scope or "").strip()
     resolved = {"task_id": tid, "status": ""}
-    # Whether THIS mutation recorded a new hardening — a duplicate immediate
-    # request over an already-hardened intent must not re-emit the forensic row.
+    # Emit the hardening record only on the transition, never on a second immediate request.
     newly_hardened = {"value": False}
     observed = copy.deepcopy(observation) if isinstance(observation, dict) else None
     from supervisor.followup_policy import new_stop_fields
 
-    def _mint(intents, target_id, stop_fields, *, cascade_origin=None):
+    def _arm(row, result):
+        # Arm only before the first claim: even a quiet release counts as a decision.
+        if (not split_wait or row.get("state") != INTENT_REQUESTED or SPLIT_EXIT_WAIT in row
+                or type(row.get("generation")) is not int or row["generation"] != 0):
+            return False
+        try:
+            pool = split_wait(row, result)
+        except (OSError, ValueError, RuntimeError, TypeError) as exc:
+            raise CancelIntentLineageIndeterminate("Stop placement could not be read") from exc
+        if pool is None:
+            return False
+        row[SPLIT_EXIT_WAIT] = row["generation"] = 1
+        minted["split_wait_pool"] = pool  # only the caller's receipt, never the durable row
+        return True
+
+    def _mint(intents, target_id, stop_fields, *, cascade_origin=None, result=None):
         row = {
             "request_id": f"ci_{uuid.uuid4().hex[:12]}",
             "task_id": target_id,
@@ -352,6 +366,8 @@ def request_cancel(
         }
         if policy_text == STOP_POLICY_FINALIZE:
             row["stop_policy"] = STOP_POLICY_FINALIZE
+        if result:
+            _arm(row, result)
         intents[target_id] = row
         minted.update(row, already_requested=False)
         return _encode_intents(intents)
@@ -400,49 +416,29 @@ def request_cancel(
             if requested_existing:  # the same offer joins its open Close; anything else is another request (no write)
                 return minted.update(requested_existing, already_requested=True, close_conflict=not conditional_park_close(
                     requested_existing) or requested_existing["parked_close"].get("token") != parked_close.get("token"))
-        elif not (
-            isinstance(requested_existing, dict)
-            and requested_existing.get("request_id")
-        ):
+        elif not (requested_existing or {}).get("request_id"):
             retry_root_id = _validated_retry_root_cancel_key(drive_root, tid)
-            retry_root_existing = (
-                intents.get(retry_root_id) if retry_root_id else None
-            )
-            if retry_root_existing is not None and not isinstance(
-                retry_root_existing, dict,
-            ):
-                raise ValueError(
-                    f"cancel-intent row for {retry_root_id} is malformed "
-                    "(not an object)"
-                )
-            if (
-                isinstance(retry_root_existing, dict)
-                and retry_root_existing.get("request_id")
-                and str(retry_root_existing.get("scope") or "")
-                == SCOPE_CASCADE
-            ):
+            retry_root_existing = intents.get(retry_root_id) if retry_root_id else None
+            if retry_root_existing is not None and not isinstance(retry_root_existing, dict):
+                raise ValueError(f"cancel-intent row for {retry_root_id} is malformed (not an object)")
+            if (retry_root_existing and retry_root_existing.get("request_id")
+                    and str(retry_root_existing.get("scope") or "") == SCOPE_CASCADE):
                 target_id = retry_root_id
                 requested_existing = retry_root_existing
         # A parked Close names one physical record and is never redirected.
-        redirect = parked_close is None and not (isinstance(requested_existing, dict)
-                                                  and requested_existing.get("request_id"))
+        redirect = parked_close is None and not (requested_existing or {}).get("request_id")
         if redirect and scope_text == SCOPE_CASCADE:
             leaf_id = _validated_single_cancel_target(drive_root, tid)
             leaf_existing = intents.get(leaf_id) if leaf_id != tid else None
             if leaf_existing is not None and not isinstance(leaf_existing, dict):
-                raise ValueError(
-                    f"cancel-intent row for {leaf_id} is malformed (not an object)"
-                )
-            if isinstance(leaf_existing, dict) and leaf_existing.get("request_id"):
+                raise ValueError(f"cancel-intent row for {leaf_id} is malformed (not an object)")
+            if leaf_existing and leaf_existing.get("request_id"):
                 if leaf_existing.get("state") == INTENT_CLAIMED:
                     raise CancelIntentLineageIndeterminate(
                         f"cannot re-key a claimed retry intent from {leaf_id} to {tid}"
                     )
-                requested_existing = {
-                    **leaf_existing,
-                    "task_id": tid,
-                    "scope": SCOPE_CASCADE,
-                }
+                requested_existing = {**leaf_existing, "task_id": tid, "scope": SCOPE_CASCADE}
+                requested_existing.pop(SPLIT_EXIT_WAIT, None)  # a single split-exit wait never governs the widened cascade
                 intents.pop(leaf_id, None)
                 intents[tid] = requested_existing
                 rekeyed = True
@@ -486,6 +482,9 @@ def request_cancel(
             minted.update(existing or {"task_id": target_id, "status": target_status,
                                        "already_settled": bool(resolved["status"]), **stop_fields})
             minted.update(already_requested=True, stop_action_replayed=True)
+            if existing and _arm(existing, target_result):
+                minted.update(existing)
+                return _encode_intents(intents)
             return None
         has_request = bool((existing or {}).get("request_id"))
         if resolved["status"] and not allow_settled_target and not has_request:
@@ -522,6 +521,8 @@ def request_cancel(
                 # cascade would let a watchdog replay settle the root and leave
                 # its descendants running.
                 updated_row["scope"] = scope_text
+                updated_row.pop(SPLIT_EXIT_WAIT, None)  # claim_intent defers to any row still carrying the single wait
+                minted.pop(SPLIT_EXIT_WAIT, None)  # the caller's receipt keeps no stale wait either
                 changed = True
             if (
                 policy_text == STOP_POLICY_IMMEDIATE
@@ -535,12 +536,12 @@ def request_cancel(
                 updated_row["hardened_at"] = utc_now_iso()
                 newly_hardened["value"] = True
                 changed = True
-            if changed:
+            if _arm(updated_row, target_result) or changed:
                 intents[target_id] = updated_row
                 minted.update(updated_row)
                 return _encode_intents(intents)
             return None
-        return _mint(intents, target_id, stop_fields)
+        return _mint(intents, target_id, stop_fields, result=target_result)
 
     try:
         with ExitStack() as authority:  # a legacy latch keeps its own result stable until publication
@@ -823,7 +824,9 @@ def has_active_intent(drive_root: Any, task_id: str, *, strict: bool = False) ->
 
 
 def claim_intent(drive_root: Any, task_id: str, *, owner: str,
-                 only_if: Optional[Callable[[Dict[str, Any]], bool]] = None) -> Optional[Dict[str, Any]]:
+                 only_if: Optional[Callable[[Dict[str, Any]], bool]] = None,
+                 split_retry: Optional[Callable[[Dict[str, Any]], bool]] = None,
+                 defer_split: bool = False) -> Optional[Dict[str, Any]]:
     """Mark the intent claimed by one custody attempt; bumps the generation.
 
     EXCLUSIVE while the holder is alive: a LIVE claim is never stolen, because a
@@ -839,6 +842,10 @@ def claim_intent(drive_root: Any, task_id: str, *, owner: str,
     Returns None when no active intent exists, or when ``only_if`` rejects the
     current row in this same write: an exact parked Close takes no claim of an
     ordinary Stop that replaced it (``_close_replaced`` keeps its request id).
+    Before queue init, ``defer_split`` yields to a wait that appeared since
+    the scope read. The first press and boot retry use ``split_retry`` to
+    take and carry the exact wait through a crash. A quiet pass or an
+    initialized queue takes ordinary custody and clears the wait.
     """
     try:
         tid = _valid_task_id(task_id)
@@ -849,29 +856,32 @@ def claim_intent(drive_root: Any, task_id: str, *, owner: str,
 
     def _mutate(current: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         intents = _load_intents(current, strict=True)
-        malformed = [
-            str(intent_id)
-            for intent_id, intent_row in intents.items()
-            if not isinstance(intent_row, dict)
-        ]
+        malformed = [str(key) for key, item in intents.items() if not isinstance(item, dict)]
         if malformed:
-            raise ValueError(
-                f"malformed intent row(s): {', '.join(malformed[:5])}"
-            )
+            raise ValueError(f"malformed intent row(s): {', '.join(malformed[:5])}")
         row = intents.get(tid)
         if not isinstance(row, dict) or only_if is not None and not only_if(dict(row)):
             return None
-        if row.get("state") == INTENT_CLAIMED and not claim_is_abandoned(row):
+        if (defer_split and SPLIT_EXIT_WAIT in row
+                or row.get("state") == INTENT_CLAIMED and not claim_is_abandoned(row)):
             refused.update(row)
             return None
+        if split_retry is not None and (
+                row.get("state") not in (INTENT_REQUESTED, INTENT_CLAIMED)
+                or type(row.get(SPLIT_EXIT_WAIT)) is not int or row[SPLIT_EXIT_WAIT] != row.get("generation")
+                or not split_retry(dict(row))):
+            return None
         row = dict(row)
-        row.pop(SPLIT_EXIT_WAIT, None)  # only this new claimant can hand the request back to boot
         row["state"] = INTENT_CLAIMED
         row["claim_owner"] = str(owner or "")
         row["claim_pid"] = int(os.getpid())
         row["claim_session"] = current_custody_session_id()
         row["claimed_at"] = utc_now_iso()
         row["generation"] = int(row.get("generation") or 0) + 1
+        if split_retry is not None:
+            row[SPLIT_EXIT_WAIT] = row["generation"]
+        else:
+            row.pop(SPLIT_EXIT_WAIT, None)
         intents[tid] = row
         claimed.update(row)
         return _encode_intents(intents)
@@ -886,14 +896,7 @@ def claim_intent(drive_root: Any, task_id: str, *, owner: str,
             _intents_path(drive_root), _mutate, strict_existing_dict=True,
         )
     except ValueError as exc:
-        _forensic(drive_root, {
-            "event": "projection_corrupt_refused", "task_id": tid,
-            "op": "claim_intent", "error": str(exc)[:200],
-        })
-        log.error(
-            "cancel-intent projection is corrupt; refusing claim for %s", tid,
-        )
-        raise CancelIntentProjectionCorrupt(str(exc)) from exc
+        raise _refuse_corrupt(drive_root, tid, "claim_intent", exc) from exc
     if claimed:
         _record_press(drive_root, "claimed", tid, claimed,
                       claim_owner=claimed.get("claim_owner"), generation=claimed.get("generation"))
@@ -940,7 +943,7 @@ def release_claim(
     must never revert the claim of the custody attempt that took over from it.
     Returns ``True`` only when this exact claim was durably reopened; ``False``
     means the row was absent, already changed, or did not match the fence.
-    Only ``SPLIT_EXIT_WAIT`` hands the released generation to a providerless boot.
+    A split discovered after admission can still start a wait here. Release keeps an inherited wait.
     Other waits and the observed press are for diagnostics alone.
 
     A corrupt projection raises ``CancelIntentProjectionCorrupt``; the caller

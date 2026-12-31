@@ -683,9 +683,14 @@ def test_deadline_crossing_after_recovery_claim_never_puts_the_worker_queue(tmp_
     from ouroboros.task_results import load_task_result
     from supervisor import queue as q, workers as W, state, worker_assignment, queue_timeouts
     from supervisor.worker_health import recover_confirmed_dead_worker
+    from tests._restart_saved_work_helpers import prepare_split_drive, restore_ready_queue
+    from tests.worker_pool_support import fixed_pool
 
     clock = _fake_clock(monkeypatch)
+    fixed_pool(monkeypatch)
+    persist = q.persist_queue_snapshot
     job, _ = _reserved_job(tmp_path, monkeypatch, exitcode=1, attempt=1)
+    monkeypatch.setattr(q, "persist_queue_snapshot", persist)
     pending = []
     monkeypatch.setattr(W, "PENDING", pending)
     monkeypatch.setattr(q, "PENDING", pending)
@@ -696,7 +701,7 @@ def test_deadline_crossing_after_recovery_claim_never_puts_the_worker_queue(tmp_
     recover_confirmed_dead_worker(job)
     [task] = q.PENDING
     if fork_mirror:
-        task["drive_root"] = str(tmp_path / "child-drive")
+        prepare_split_drive(tmp_path, task)
     monkeypatch.setattr(q, "reconstruct_task_cost", lambda *_a, **_k: {
         "cost_accounting_status": "unavailable", "cost_final": False})
     task["deadline_at"] = datetime.datetime.fromtimestamp(clock[0] + 30, datetime.timezone.utc).isoformat()
@@ -708,19 +713,19 @@ def test_deadline_crossing_after_recovery_claim_never_puts_the_worker_queue(tmp_
 
     monkeypatch.setattr(worker_assignment, "_mirror_assigned_running_status", mirror_then_expire)
     monkeypatch.setattr(queue_timeouts, "_pending_deadline_jobs", {})
-    assert not _assign_one(W, state, monkeypatch)
+    assert not _assign_real(W, state, monkeypatch)
     assert q.PENDING == [task] and not q.RUNNING
     assert W.WORKERS[7].busy_task_id is None
     claim = load_task_result(tmp_path, task_id)
     assert claim["admitted_dispatch"] == "possible" and claim["admitted_dispatch_attempt"] == 2
+    if fork_mirror:
+        assert (claim["status"], claim["task_attempt"]) == ("running", 2)
     # The caller owns a positive no-put fact; possible remains monotonic.
     assert task.get("_terminalization_retry", {}).get("trigger") == "deadline"
     if change != "none":
-        from supervisor import queue_snapshot
-
-        assert queue_snapshot.persist_queue_snapshot(reason="test_process_retry")
+        assert q.persist_queue_snapshot(reason="test_process_retry")
         q.PENDING.clear()
-        assert queue_snapshot.restore_pending_from_snapshot() == 1
+        assert restore_ready_queue(q) == 1
         [task] = q.PENDING
         # Lose process-local reservations; retry through the existing consumer.
         monkeypatch.setattr(queue_timeouts, "_pending_deadline_jobs", {})

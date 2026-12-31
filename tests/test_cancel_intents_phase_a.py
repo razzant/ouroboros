@@ -75,6 +75,34 @@ def test_cascade_rekeys_an_existing_single_retry_intent_to_the_logical_root(tmp_
     assert ci.active_intent(tmp_path, "rekey-new") is None
     assert ci.active_intent(tmp_path, "rekey-old")["request_id"] == single["request_id"]
 
+
+@pytest.mark.parametrize("retry", [False, True], ids=["in-place", "rekey"])
+def test_cascade_widening_drops_the_single_split_wait(tmp_path, retry):
+    """The owner widens a Stop after its first claim failed. The cascade must be claimable before init."""
+    root_id = "split-widen"
+    leaf_id = "physical-retry" if retry else root_id
+    if retry:
+        _write_root_retry_pair(tmp_path, root_id, leaf_id, new_status=STATUS_RUNNING)
+    else:
+        write_task_result(tmp_path, root_id, STATUS_RUNNING)
+    single = ci.request_cancel(tmp_path, root_id, reason="stop retry", split_wait=lambda *_: object())
+    assert single[ci.SPLIT_EXIT_WAIT] == 1
+    first = ci.claim_intent(tmp_path, leaf_id, owner="stop", split_retry=lambda row: row["request_id"] == single["request_id"])
+    assert first[ci.SPLIT_EXIT_WAIT] == first["generation"] == 2
+    if retry:
+        with pytest.raises(ci.CancelIntentLineageIndeterminate):
+            ci.request_cancel(tmp_path, root_id, reason="still claimed", scope=ci.SCOPE_CASCADE)
+    assert ci.release_claim(tmp_path, leaf_id, expected_generation=2, request_id=single["request_id"])
+    assert ci.active_intent(tmp_path, leaf_id)[ci.SPLIT_EXIT_WAIT] == 2
+    cascade = ci.request_cancel(tmp_path, root_id, reason="stop the whole tree", scope=ci.SCOPE_CASCADE)
+    assert cascade["request_id"] == single["request_id"] and cascade["scope"] == ci.SCOPE_CASCADE
+    assert ci.SPLIT_EXIT_WAIT not in cascade and ci.SPLIT_EXIT_WAIT not in ci.active_intent(tmp_path, root_id)
+    if retry:
+        assert ci.active_intent(tmp_path, leaf_id) is None
+    claimed = ci.claim_intent(tmp_path, root_id, owner="cascade", defer_split=True)
+    assert claimed["state"] == ci.INTENT_CLAIMED and claimed["generation"] == 3
+
+
 def test_stop_now_on_retry_leaf_hardens_the_logical_root_cascade_intent(tmp_path):
     """A physical retry is an alias of an existing logical cascade owner.
 

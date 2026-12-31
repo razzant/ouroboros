@@ -98,9 +98,9 @@ Code: `agent_task_pipeline.py`, `headless.py` (files), `task_status.py` (repair)
 
 **What is saved before `cancelled`:** the last text of the task and the changes in its folder. Its delegated runs are told to end first, because a folder read while somebody writes in it would give half an edit. As a rule a failure to save does not hold the Stop up.
 
-**What `cancelled` says, and what it does not.** `delegated_runs_unreconciled` lists runs that did not stop or could not be checked, so they may still cost money. `workspace_capture_gap: not_saved_at_stop` says that edits are not in the result; they may still be in the folder. As a rule my human gets one closing message, which a crash can repeat. The cost comes from the ledger or stays unknown. `cancel_origin` proves the way a Stop came and not which person sent it, even where it says `owner`.
+**After Stop.** `delegated_runs_unreconciled` includes pending decisions (§6.3 Terminal products). Only a confirmed audit replaces it for delivery. `workspace_capture_gap: not_saved_at_stop` means edits may survive only in the folder. A crash can repeat the closing message. An unreadable room with no fallback keeps the receipt owed. Cost comes from the ledger or stays unknown. `cancel_origin` gives the route, not the person, even for `owner`.
 
-**When a Stop hangs,** read the `cancel_intent` rows of `logs/supervisor.jsonl`: `waiting_for` names what the Stop still waits for. The host tries open requests again every 20 seconds. While a Stop is open, new messages to the task are refused and it never starts; while the file of requests cannot be read, no task is assigned.
+**When a Stop hangs,** read the `cancel_intent` rows of `logs/supervisor.jsonl`: `waiting_for` names what the Stop still waits for. The running supervisor retries open requests every 20 seconds. While a Stop is open, the task refuses new messages and never starts; an unreadable file of requests stops all assignment.
 
 Code: `cancel_intents.py`, `supervisor/task_lifecycle.py`, `supervisor/inline_carrier.py` (turns inside the server), `cancel_stop_observation.py` (a call under way), `supervisor/ended_work_helpers.py` (what is saved), `terminal_projection.py`.
 

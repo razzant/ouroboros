@@ -15,9 +15,10 @@ from ouroboros.artifacts import read_actor_source_bytes
 from ouroboros.task_results import load_task_result
 from supervisor import queue, workers
 from supervisor.events_budget import budget_hold_fact
+from tests._restart_saved_work_helpers import _stop_and_boot
 from tests._silence_reaper_support import historical_successor
+from tests._worker_recovery_helpers import _crash
 from tests.test_project_hold_recovery import worker
-from tests.test_restart_saved_work import _ack, _crash, _stop_and_boot
 from tests.test_swarm_host_admission import host  # noqa: F401
 from tests.test_working_recovery_admission import _running
 from tests._store_shared import read_result, seed_result
@@ -113,8 +114,7 @@ def test_real_stop_restores_a_dispatched_receiver_without_its_first_checkpoint(
     if restart:
         assert prepare_restart_returns(host.root, workers.RUNNING, workers.PENDING,
                                        transaction_id="relay-return") == {"held"}
-        _ack(host.root, "relay-return")
-    assert _stop_and_boot(queue, workers) == 1
+    assert _stop_and_boot(queue, workers, ready=True, restart_id="relay-return" if restart else None) == 1
     [restored] = host.pending
     assert restored["_attempt"] == 3
     assert restored["_working_recovery"]["source_ref"] == original["source_ref"]
