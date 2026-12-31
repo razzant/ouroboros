@@ -337,11 +337,23 @@ def test_rejected_spare_answer_is_not_salvage(main_call, monkeypatch, clock, lim
         row['problem']['context'] = {}
     row['message']['tool_calls'] = [{'id': 'fragment', 'type': 'function', 'function': {
         'name': 'finish_task', 'arguments': json.dumps({'action': 'finish', 'answer': 'rejected spare answer'})}}]
+    snapshots = []
+
+    def after_cut():
+        # A limit cut spends the round. Inspect salvage before the next answer could hide it.
+        snapshots.append(latest_llm_response_text(main_call[0].drive_root, 'task-one'))
+        return _says('continued')
+
     run = _scripted_round(main_call, monkeypatch, [SIBLING], {
-        A: [_overload(), _LOST], B: [_step(clock, 400), (row, state), _BAD]},
+        A: [_overload(), _LOST], B: [_step(clock, 400), (row, state), after_cut if limited else _BAD]},
         on_wait=lambda _: pytest.fail('must not redial the primary'))
     assert run.models[:4] == [A, B, A, B]
-    assert 'rejected spare answer' not in latest_llm_response_text(main_call[0].drive_root, 'task-one')
+    if limited:
+        assert run.text == 'continued' and len(snapshots) == 1
+        assert 'NOT STARTED' in str(run.uploads[-1][0]['messages'])
+    else:
+        snapshots.append(latest_llm_response_text(main_call[0].drive_root, 'task-one'))
+    assert 'rejected spare answer' not in snapshots[0]
     assert 'rejected spare answer' not in run.text
 
 
