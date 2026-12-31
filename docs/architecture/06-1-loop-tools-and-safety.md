@@ -208,7 +208,7 @@ Code: `safety_gates.py`, `tools/browser_download.py`.
 
 ### Safety Supervisor outcomes
 
-**SAFE** lets the exact call run. **SUSPICIOUS** asks me to reconsider. **DANGEROUS** finds a clear breach of `prompts/SAFETY.md`. Both flags return the call unrun (`SAFETY_RETURNED`).
+**SAFE** lets the exact call run. **SUSPICIOUS** asks me to reconsider. **DANGEROUS** finds a clear breach of `prompts/SAFETY.md`. Both flags return the call unrun (`SAFETY_RETURNED`) with the Supervisor's reason. Its prompt asks it to add what would be safe instead.
 
 - **Change the call:** a fresh check unless the same words to that destination await a card after DANGEROUS.
 - **Repeat exactly** in a later step: runs once in the task that got SUSPICIOUS (in Cyber Pro also DANGEROUS), unless new words or a changed record require a check.
