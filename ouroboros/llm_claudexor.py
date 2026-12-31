@@ -22,7 +22,7 @@ from ouroboros._usage_response import ModelResponse, preserve_round_finish
 from ouroboros.anthropic_native_custody import scrub_native_custody
 from ouroboros.claudexor_daemon import ensure_owned_gateway, owned_engine_version, read_owned_gateway
 from ouroboros.claudexor_model_source import (
-    LOST_REPLY_WORDS, REPLY_LOST, SOURCE_ID, begun_reply, build_again, cache_choices, explain_unoffered,
+    LOST_REPLY_WORDS, REPLY_LOST, SOURCE_ID, begun_reply, build_again, cache_choices, explain_unanswered, explain_unoffered,
     keep_within_reach, refuse_replaced_engine, refuse_unkept_choice, remember_boundary, remember_layout,
     replayable_continuation, reply_end, resend_lost_reply, system_placement, unavailable_words, with_cache_options)
 from ouroboros.claudexor_model_recovery import (
@@ -1037,7 +1037,7 @@ class _ModelInvocation:
                             raise self.error(result.get("problem"), detail, unknown=True)
                         raise self.error(result.get("problem"), detail, result=result)
                     if result.get("outcome") == "unknown" or dispatch_state == "unknown":
-                        error = self.error(result.get("problem"), detail, unknown=True)
+                        error = explain_unanswered(self.error(result.get("problem"), detail, unknown=True), self.payload.get("source"), detail, result)
                         error._model_response = ModelResponse({}, self.invocation_id, {"outcome": "unknown"})
                         raise error
                     if dispatch_state != "response_received" or result.get("outcome") not in {"completed", "incomplete", "failed"}:
@@ -1241,7 +1241,7 @@ class _ModelInvocation:
             error.stream_rejected = error.stream_incomplete = True
             error.physical_attempt_capture = self.capture
             error.usage = usage
-            raise self.bind_credit_error(error)
+            raise self.bind_credit_error(explain_unanswered(error, self.payload.get("source"), self.detail, result))
         if result.get("outcome") == "incomplete":
             problem = result.get("problem")
             context = problem.get("context") if isinstance(problem, dict) else None

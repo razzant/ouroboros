@@ -267,9 +267,8 @@ def attempts_per_model() -> int:
         return 1
 
 
-def fallback_attempt_announcer(emit_progress: Callable[..., None], text: str, *, task_id: str, round_idx: int, model: str):
+def fallback_attempt_announcer(emit_progress: Callable[..., None], text: str, *, task_id: str, round_idx: int, model: str, untold: str = ""):
     """One-shot warning-tone progress announcer fired once pre-send context-fit admits a fallback route."""
-    announced = [False]
     incident = {
         "task_incident": "model_lane_attempt",
         "toast_once": f"{task_id}:model_lane_attempt:{round_idx}:{model}",
@@ -277,10 +276,11 @@ def fallback_attempt_announcer(emit_progress: Callable[..., None], text: str, *,
     }
 
     def announce() -> None:
-        if not announced[0]:
-            announced[0] = True
+        if not announce.told:
+            announce.told, announce.untold = True, ""
             emit_progress(text, incident=incident)
 
+    announce.told, announce.untold = False, untold  # the specific reason in ``text``: until shown here, the walk's next row tells it
     return announce
 
 

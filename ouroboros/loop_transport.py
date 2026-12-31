@@ -55,7 +55,7 @@ from ouroboros.llm_claudexor import (
 )
 from ouroboros.llm_stream import STREAM_403_WORDS, ProviderStreamError
 from ouroboros.primary_route_observation import recorded_stream_403
-from ouroboros import loop_routes, model_wait  # its round's route rules: ``refusal_intro``
+from ouroboros import claudexor_model_source, loop_routes, model_wait  # its round's route rules: ``refusal_intro``
 from ouroboros.llm_probe import upstream_transport_reachable
 from ouroboros.model_concurrency import capacity_refusal
 from ouroboros.physical_attempt_context import LinkedRowsWithheld
@@ -1354,9 +1354,9 @@ def provider_failure_hint(accumulated_usage: Dict[str, Any], *, failure: dict | 
     return f" No readable provider message is available; the host classified the failure as {words}. {_DIAGNOSTIC_POINTER}"
 
 
-def _failure_is_own(accumulated_usage: Dict[str, Any], model: str, fresh: bool) -> bool:
-    """Whether the last failure row is ``model``'s own call's (``fresh``: that call replaced the row it found)."""
-    return fresh and (accumulated_usage.get("_last_llm_failure") or {}).get("model") == model
+def own_failure(accumulated_usage: Dict[str, Any], model: str, fresh: bool) -> Dict[str, Any]:
+    """The last failure row where it is ``model``'s own call's (``fresh``: that call replaced the row it found), else {}."""
+    return row if fresh and (row := accumulated_usage.get("_last_llm_failure") or {}).get("model") == model else {}
 
 
 def fallback_reason_text(accumulated_usage: Dict[str, Any], model: str, use_local: bool = False, *,
@@ -1367,28 +1367,28 @@ def fallback_reason_text(accumulated_usage: Dict[str, Any], model: str, use_loca
     an earlier route's sentence: only this call's own failure row makes them this route's (``entry``: the kind the walk
     entered on is the acting route's own even without a row, its sentence still not). ``fresh=False``: the call left
     the row it found (a gate that sent nothing), which stays the earlier attempt's under the same model name too."""
-    own = _failure_is_own(accumulated_usage, model, fresh)
-    failure = accumulated_usage["_last_llm_failure"] if own else {}
-    kind = failure.get("failure_code") or (accumulated_usage.get("_last_llm_error_kind") if own or entry else "")
+    failure = own_failure(accumulated_usage, model, fresh)
+    kind = failure.get("failure_code") or (accumulated_usage.get("_last_llm_error_kind") if failure or entry else "")
     route = f" on {local_lane_label(model, use_local)}" if named else ""
     if failure.get("engine_accepted"):  # the engine's own words name its settings, not where the owner acts
         return f" after the request{route} did not start generation. {failure['presend_guidance']}"
     if reported_failure_cause(failure):
         return f"{route}." + provider_failure_hint(accumulated_usage, failure=failure)
+    unanswered = claudexor_model_source.unanswered_words(failure)  # the reason Claude Code gave stands in place of the class
     after = {"auth_error": "; sign-in is still needed there",
-             "provider_outcome_unknown": "; the earlier attempt’s outcome and any unreported cost stay unknown"}.get(kind, "")
-    cause = (f" after {_failure_words(kind)}{route}{after}" if kind and (own or entry)
+             "provider_outcome_unknown": "; the earlier attempt’s outcome and any unreported cost stay unknown"}.get(
+                 kind, "; generation had already begun there, and any unreported cost stays unknown" if unanswered else "")
+    cause = (f"{unanswered or f' after {_failure_words(kind)}'}{route}{after}" if kind
              else f" after no usable answer{route}" if named else "; no cause of its own is known here")
-    return f"{cause}.{_provider_quote(provider_stamp(accumulated_usage, failure)) if own else ''}"
+    return f"{cause}.{_provider_quote(provider_stamp(accumulated_usage, failure))}"
 
 
 def fallback_last_attempt_words(accumulated_usage: Dict[str, Any], model: str, *, fresh: bool = True) -> str:
     """The walk's end row after its last attempt's route: that attempt's own result alone. An outcome the host does not
     know stays that attempt's own, true whether its operation is still readable (fenced) or not: no ending and no
     earlier attempt (``fallback_reason_text`` keeps ``the earlier attempt`` for the next attempt's row)."""
-    failure = accumulated_usage.get("_last_llm_failure") or {}
-    if _failure_is_own(accumulated_usage, model, fresh) and failure.get("failure_code") == "provider_outcome_unknown":
-        return (", has no known outcome; its outcome and any unreported cost stay unknown."
+    if (failure := own_failure(accumulated_usage, model, fresh)).get("failure_code") == "provider_outcome_unknown":
+        return (f", has no known outcome{claudexor_model_source.unanswered_words(failure)}; its outcome and any unreported cost stay unknown."
                 + _provider_quote(provider_stamp(accumulated_usage, failure)))
     return f", ended without a usable reply{fallback_reason_text(accumulated_usage, model, named=False, fresh=fresh)}"
 

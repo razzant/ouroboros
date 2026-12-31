@@ -24,7 +24,7 @@ from ouroboros.context_budget import (  # one rung order; dispatch stays in this
 from ouroboros.context_view_facts import FALLBACK_PRESEND_SIZE_KEY, FRESH_FACTS_KEY, SIZE_REFUSAL_KEY, remember_size_refusal
 from ouroboros.extension_late_result import return_account, return_processing_options, take_letter_send
 from ouroboros.llm import LLMClient
-from ouroboros.model_slots import local_lane_label, send_processing_options, task_model_role
+from ouroboros.model_slots import send_processing_options, task_model_role
 from ouroboros.loop_routes import fallback_candidates as _route_candidates, skipped_denial, working_messages_on_model_switch
 from ouroboros.held_note_relay import revalidate_restored
 from ouroboros.loop_llm_call import CODEX_CONTENT_POLICY_DENIED, HOST_DISPATCH_WITHHELD, REBOUND_SEND_KEY, REFUSED_CANDIDATE_KEY, TIMEOUT_REPEAT_KEY, RESTORED_UNKNOWN_ROUND_KEY, round_sent_before
@@ -100,15 +100,14 @@ def _run_cross_model_fallback_chain(
     charged generation). A readable accepted operation or spent deadline stops the walk. After a Codex denial
     only other routes may try and any unknown ends the round. Otherwise an unanswered outage or unknown keeps its wait."""
     from ouroboros.failure_classification import RecoveryRoutes, attempts_per_model, fallback_attempt_announcer
-    from ouroboros.loop_transport import (append_unknown_recovery_input, fallback_last_attempt_words, fallback_reason_text,
-                                          fallback_trial_evidence)
+    from ouroboros.loop_transport import append_unknown_recovery_input, fallback_trial_evidence
     from ouroboros.lead_fact import adopt_fallback, fallback_trial_choice, named_route_binding, prepare_primary_trial, prepared_attempt, refused_call_binding, walk_choice
     from ouroboros.compatible_profiles import end_fallback_trial; from ouroboros.model_wait import current_model_wait
     from ouroboros.route_health import API_KEY_WAIT_REASONS
     from ouroboros.transport_custody import mixed_call, received_terminal_failure, restorable_provider_failure, round_provider_outcome_unknown
     from ouroboros.loop_llm_call import RETRY_ATTEMPTS_SPENT_KEY, RETRY_WALL_EXHAUSTED_KEY
-    from ouroboros.primary_route_observation import (_prepared_binding, failure_facts, fallback_adoption_text, fallback_route_words,
-        own_call_record, route_facts_text, settle_unsent_walk, turn_reason)
+    from ouroboros.primary_route_observation import (FallbackNotices, _prepared_binding, failure_facts, fallback_adoption_text,
+        fallback_route_words, own_call_record, route_facts_text, settle_unsent_walk, turn_reason)
 
     def _disclose_unknown(target: List[Dict[str, Any]], lead: str) -> None:
         # A NEW generation after an eligible unknown outcome names the unknown attempt it follows; each caller says what it sends.
@@ -219,8 +218,9 @@ def _run_cross_model_fallback_chain(
 
     rows = _route_candidates(tools._ctx, active_model, active_use_local, str(getattr(context_fit_plan, "model_role", "") or ""), waiter)
     recovery = RecoveryRoutes(accumulated_usage, round_idx, passive_move=passive_move, llm=llm)
+    notices = FallbackNotices(emit_progress, accumulated_usage, active_model, active_use_local)
     tried, skipped, recovering_output = [], [], output_recovery.ready_for_fallback(accumulated_usage)  # skips: this walk's
-    previous_model, previous_use_local, kept = active_model, active_use_local, turn_reason(accumulated_usage)
+    previous_model, previous_use_local, untold, kept = active_model, active_use_local, "", turn_reason(accumulated_usage)
     msg, adopted, fresh, restore_cause, skip, mixed = None, False, True, False, None, False
     for index, (fallback_model, fallback_role, fallback_use_local, is_primary) in enumerate(rows):
         binding = named_route_binding(fallback_model, fallback_use_local, fallback_role, overrides=waiter.overrides if waiter else None, tool_ctx=slot)
@@ -230,11 +230,12 @@ def _run_cross_model_fallback_chain(
             break
         asked = fallback_route_words(tools._ctx, fallback_model, fallback_use_local, fallback_role, waiter, pin_note=True)
         if held := walk_route_hold(binding := _prepared_binding(slot, fallback_model, fallback_use_local, fallback_role, waiter), recovery):  # as it is sent
-            recovery.report_skip(binding, *held, lambda why: emit_progress(f"⚡ Fallback: the request to {asked} was not sent: {why}."))
+            recovery.report_skip(binding, *held, lambda why: notices.held(asked, why))
             continue
         reason = str(accumulated_usage.get("_last_llm_error_kind") or "")
-        previous = (f" after the request to {skipped[-1]['route']} {skip.get('ended') or 'was not sent.'}" if skip else
-                    fallback_reason_text(accumulated_usage, previous_model, previous_use_local, entry=not tried, fresh=fresh))
+        previous, carry = notices.predecessor(previous_model, previous_use_local, entry=not tried, fresh=fresh,
+                                              skip=skipped[-1] if skip else None, untold=untold)
+        notices.starting_trial()  # report any hold before preparing the next request: even preparation may stop
         _disclose_unknown(messages, "The previous attempt ended without a usable answer; the host is trying a configured alternative.")
         rest = rows[index + 1:]
         from ouroboros.loop_routes import _route_follows as _real_rf
@@ -246,7 +247,7 @@ def _run_cross_model_fallback_chain(
             restore_acting_view(); continue
         announce = fallback_attempt_announcer(
             emit_progress, f"⚡ Fallback: trying {asked}{' (primary)' if is_primary else ''}{previous}",
-            task_id=task_id, round_idx=round_idx, model=fallback_model)
+            task_id=task_id, round_idx=round_idx, model=fallback_model, untold=carry)
         setattr(candidate_call, "_on_presend_admit", announce)
         if (candidate_call.context_fit_plan is None
                 or getattr(sys.modules.get("ouroboros.loop"), "_call_round_model", _call_round_model) is not _call_round_model):
@@ -282,7 +283,7 @@ def _run_cross_model_fallback_chain(
                 deciding = round_cause()
         else:
             announce()  # one-shot fallback when a stub transport answered without calling physical_fit_predicate
-        previous_model, previous_use_local = candidate_call.active_model, candidate_call.active_use_local
+        previous_model, previous_use_local, untold = candidate_call.active_model, candidate_call.active_use_local, announce.untold
         refusal, slot._deferred_resource_refusal = getattr(slot, "_deferred_resource_refusal", None), None
         if msg is None and not recovering_output and refusal:
             quota_held.append((refusal, candidate_call, refused_call_binding(refusal, candidate_call, fallback_role, waiter)))
@@ -300,16 +301,8 @@ def _run_cross_model_fallback_chain(
         if _walk_fenced(tools._ctx, accumulated_usage) or (not recovering_output and str(
                 accumulated_usage.get("_last_llm_error_kind") or "") == "llm_output_exhausted"):
             break  # an exhausted candidate replied unusably: its outcome is the round's, no further route is dialed
-    if tried and not adopted:  # before any wait or re-aim
-        route_name = local_lane_label(previous_model, previous_use_local)
-        if skip:
-            why = " because it did not fit that context window" if skip.get("size") else ""
-            emit_progress(f"⚡ Fallback: the request to {route_name} {skip.get('ended') or f'was not sent{why}.'}")
-        else:
-            emit_progress(f"⚡ Fallback: the last attempt, on {route_name}"
-                          f"{fallback_last_attempt_words(accumulated_usage, previous_model, fresh=fresh)}")
-    elif not tried and (unasked := unasked_refusal_row(accumulated_usage, active_model, active_use_local)):
-        emit_progress(unasked)  # every configured route was passed over: the refusal's own row, no attempt claimed
+    if not adopted:  # before any wait or re-aim
+        notices.finish(previous_model, previous_use_local, tried=tried, fresh=fresh, skip=skip, untold=untold)
     settle_unsent_walk(accumulated_usage, kept, (skip or ({"words": ""} if mixed else None)) if msg is None and not adopted else None)
     fenced = msg is None and _walk_fenced(tools._ctx, accumulated_usage)
     if msg is None and tried and not fenced and str(accumulated_usage.get("_last_llm_error_kind") or "") != "llm_output_exhausted":

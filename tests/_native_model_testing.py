@@ -124,6 +124,28 @@ def _ends_unoffered(monkeypatch, gateway):
         "problem": {"code": "model_source_unavailable", "message": UNOFFERED, "retryable": False}})
 
 
+def _lost(begun=False, api_error="connection_failed", error_code="ECONNRESET"):
+    """Both receipts of a request Claude Code got no answer to (Claudexor #931): the operation's own and its body, with
+    nothing known of a reply or with generation ``begun``. An empty reason is a field it did not give."""
+    state, outcome, generation = ("response_received", "incomplete", "started") if begun else ("unknown",) * 3
+    given = {key: said for key, said in (("apiError", api_error), ("errorCode", error_code)) if said}
+    body = _answered(message=None, outcome=outcome, route={**ANSWERED, "model": ANSWERED["model"] if begun else None}, problem={
+        "code": "transport_unknown", "message": "Claude Code reported a connection failure.", "retryable": False,
+        "context": {"terminalReason": "api_error", **given,
+                    "failure": {"cause": "transport_unknown", "scope": "unknown", "generation": generation}}})
+    if not begun:
+        body["usage"]["output_tokens"] = 0
+    return {"state": "interrupted", "dispatch": {"state": state, "route": dict(body["route"])},
+            "response": {"state": "ready", "ref": REF}, "problem": deepcopy(body["problem"])}, body
+
+
+def _ends(gateway, *ends):
+    """The engine's operations in turn: an answer, or a lost request's two receipts (``_lost``)."""
+    gateway.receipts = {at: end[0] for at, end in enumerate(ends) if isinstance(end, tuple)}
+    gateway.results = [end[1] if isinstance(end, tuple) else end for end in ends]
+    gateway.dispatch = ["response_received"] * len(ends)
+
+
 def run_simulated_model_loop(ctx, tools, events, plan):
     ctx.context_fit_plan = tools._ctx.context_fit_plan = plan
     return loop.run_llm_loop(ctx.messages, tools, ctx.llm, ctx.drive_logs, lambda *_a, **_kw: None, queue.Queue(),
@@ -134,6 +156,7 @@ class Gateway:
     def __init__(self, results=None, dispatch=None):
         self.results = results or [result()]
         self.dispatch = dispatch or ["response_received"] * len(self.results)
+        self.receipts = {}  # by operation: its own receipt, where it says more than its result
         self.uploads = []
         self.uploaded_bytes = []
         self.accepted_operations = {}
@@ -182,6 +205,8 @@ class Gateway:
         return self.detail(int(operation_id.removeprefix("op-")))
 
     def detail(self, index):
+        if index in self.receipts:
+            return {"id": f"op-{index}", **deepcopy(self.receipts[index])}
         value = self.results[index]
         succeeded = value["outcome"] == "completed" and value["message"] is not None
         return {"id": f"op-{index}", "state": "running" if self.pending else "succeeded" if succeeded else "failed",

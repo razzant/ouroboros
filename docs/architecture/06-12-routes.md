@@ -71,13 +71,17 @@ Code: `_usage_response.py`, `loop_output_exhaustion.py`.
 
 What may follow depends on what is known about the failed call.
 
-- **Never sent.** It cost nothing and may be sent again if the caller allows it. A Claudexor on another computer may nevertheless have received the input.
-- **Refused.** The provider answered, so as a rule only a receipt tells the price. If it refused only a price tier that was a preference, before any work, the request may go once more as Standard, and the answer says `Retried on Standard`.
-- **Outcome unknown** (`provider_outcome_unknown`). The request was sent and no final answer came. The provider may still finish it and charge for it; silence after a Stop, a Panic or a crash proves nothing. The host never sends this same request again.
+- **Never sent.** It cost nothing and may be sent again if the caller allows it. A remote Claudexor may still have received the input.
+- **Refused.** The provider answered, so usually only a receipt tells the price. If it refused only a preferred tier before work began, the request may go once more as Standard. The answer says `Retried on Standard`.
+- **Outcome unknown** (`provider_outcome_unknown`). The request went out without a final answer. The provider may still finish and charge for it. Silence after Stop, Panic or a crash proves nothing. The host never repeats that request.
 
-After an unknown outcome a new request may follow once the old call has ended and cannot be joined again. It names the old attempt and says that its outcome and any unreported cost stay unknown. It goes to a configured route, or to the same provider once a check that asks for no text sees it answer again. A program on my human's computer must prove that it holds the model; one that cannot, such as a gateway, gets no new request this way. No new request follows where part of an Ollama reply had arrived, where my human had approved paid credit for a Claudexor request, or where the reports about a refused tier contradict each other. Then the focus ends and says that the outcome is unknown.
+After a lost answer the focus ends without a new request if part of an Ollama reply arrived, if my human approved paid credits for that Claudexor request, or if reports of a tier refusal conflict. It reports the unknown outcome.
 
-Tool results that have arrived are kept, and only an accepted reply starts more tools. A helper that supervises a delegated run and loses its own answer waits for that run while it lives and buys no new reply. Work paused by an older version with such a round gets one new send, and only by my human's explicit Resume.
+Otherwise, once the call ends and cannot be rejoined, a new request may follow. It names the old attempt and states that its outcome and any unreported cost stay unknown. It goes to a configured route or, after a probe that generates no text gets a reply, to the same provider. A program on my human's computer must prove it holds the model. One that cannot, such as a gateway, gets no new request this way.
+
+A fallback notice can name Claude Code's cause when both Claudexor receipts agree. Retries and charges stay unchanged.
+
+Tool results that arrived are kept, and only an accepted reply starts more tools. A helper that supervises a delegated run and loses its own answer waits while that run lives and buys no new reply. Work an older version paused in such a round gets one new send, only by my human's explicit Resume.
 
 Code: `usage_accounting.py`, `transport_custody.py`, `loop_transport.py`, `delegate_hold.py`.
 
