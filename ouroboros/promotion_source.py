@@ -6,15 +6,30 @@ from __future__ import annotations
 import pathlib
 from typing import Any, Tuple
 
-from ouroboros.project_admission import ProjectAdmissionError
+from ouroboros.project_admission import ProjectAdmissionError, answers_to_name
+
+
+def _source_project_name(source: str, is_git: bool) -> str:
+    """The display name the source itself gives the id it chooses: a Git URL's repo name,
+    else the source folder's own name."""
+    from ouroboros.project_sources import derive_repo_dir_name
+
+    return (derive_repo_dir_name(source) if is_git else pathlib.Path(source.rstrip("/")).name) or "project"
 
 
 def _source_project_id(source: str, is_git: bool) -> str:
     from ouroboros.project_facts import project_id_from_display_name
-    from ouroboros.project_sources import derive_repo_dir_name
 
-    base = derive_repo_dir_name(source) if is_git else pathlib.Path(source.rstrip("/")).name
-    return project_id_from_display_name(base or "project")
+    return project_id_from_display_name(_source_project_name(source, is_git))
+
+
+def _source_not_this_project(pid: str, existing: dict, folder: str = "") -> str:
+    """Why an id only the source chose is not this start's: the Project standing under it neither goes by
+    the source's name nor, where ``folder`` is given, holds the source's folder (#6792)."""
+    named = str(existing.get("name") or "").strip() or pid
+    held = f" and does not hold {folder!r}" if folder else ""
+    return (f"project_source_fence: {pid!r} is the id this source's name chose, but Project {pid!r} is "
+            f"named {named!r}{held}; start again with project_name, or with that Project's project_id")
 
 
 def resolve_promote_source(
@@ -41,6 +56,9 @@ def resolve_promote_source(
     ``by_name``: ``project_id`` was chosen from ``project_name``, so a room of another name is refused.
     ``create_only`` (the start chose a note for the room it creates): a row that stands already is another act's,
     refused before any clone or attachment and never written; one that appears later fails the registration below.
+    An id only the source chose (no ``project_id``, no ``by_name``) takes an existing Project while that
+    Project still goes by the source's name, or holds the source's folder; a renamed Project without the
+    folder is another act's, and the start is refused asking for a name or an id instead (#6792).
     """
     from ouroboros.config import DATA_DIR, REPO_DIR
     from ouroboros.project_sources import clone_project_repo, valid_git_url, validate_attach_path
@@ -53,7 +71,9 @@ def resolve_promote_source(
     if not src:
         return "", "", "", pid, False
     is_git = valid_git_url(src)
-    pid = pid or _source_project_id(src, is_git)
+    source_chosen = not pid  # the id is the source's own choice, not one a name or a person chose
+    if source_chosen:
+        pid = _source_project_id(src, is_git)
     chosen_from = project_name if by_name else ""
     try:
         basis = project_admission_view(drive_root, pid, allow_unregistered=True, chosen_from=chosen_from)
@@ -66,6 +86,18 @@ def resolve_promote_source(
     if existing is not None and lifecycle != "active":
         return "", "", (f"project_routing_fence: {pid!r} is {lifecycle}; to start in a new project, "
                         "start again with project_name and without project_id"), pid, False
+    # An id only the source chose takes an existing Project while that Project still goes by the
+    # source's name; where the name no longer does, the source's folder decides it below, once the
+    # folder is resolved, and otherwise the start asks for a name or an id (#6792). The admission
+    # basis carries routing fields only, so the name the registry holds is read for this check.
+    source_unanswered, source_row = False, existing
+    if source_chosen and existing is not None:
+        from ouroboros.projects_registry import get_reserved_project
+
+        source_row = get_reserved_project(drive_root, pid, strict=True) or existing
+        source_unanswered = not answers_to_name(source_row, _source_project_name(src, is_git))
+    if source_unanswered and is_git:  # a clone has no folder of its own to match before it runs
+        return "", "", _source_not_this_project(pid, source_row), pid, False
     if create_only and existing is not None:
         return "", "", f"conflict: another act registered project {pid!r}; nothing was cloned or attached", pid, False
     settings = None  # a new row's one settings read comes before its clone, which a refusal would leave behind
@@ -105,7 +137,10 @@ def resolve_promote_source(
         folder, provenance, clone_url = str(resolved), "attached", ""
         note = f"attached {resolved}"
     prior_wd = str((existing or {}).get("working_dir") or "").strip()
-    if prior_wd and prior_wd != folder:
+    if source_unanswered:
+        if prior_wd != folder:  # the Project neither goes by the source's name nor holds its folder
+            return "", "", _source_not_this_project(pid, source_row, folder), pid, False
+    elif prior_wd and prior_wd != folder:
         return "", "", (
             f"conflict: project {pid!r} already has folder {prior_wd}; use another project id "
             "or omit source"

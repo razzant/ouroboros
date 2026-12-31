@@ -2020,6 +2020,88 @@ def test_promote_source_registers_derived_project_and_mirrors_conflict(tmp_path,
         assert "with project_name and without project_id" in err5
 
 
+def test_a_source_only_start_does_not_take_a_renamed_project(tmp_path, monkeypatch):
+    """#6792: the id a source alone chose takes the Project under it while that Project still goes by
+    the source's name, or holds the source's folder. A renamed Project without the folder is another
+    act's: the start is refused asking for a name or an id, and the room, the folder and the recorded
+    No folder stay. A start that names the id stays as it is."""
+    from types import SimpleNamespace
+
+    import ouroboros.config as config
+    from ouroboros import projects_registry as registry
+    from ouroboros.promotion_source import resolve_promote_source
+
+    data = tmp_path / "data"
+    data.mkdir()
+    monkeypatch.setattr(config, "DATA_DIR", data)
+    ctx = SimpleNamespace(repo_dir=str(tmp_path / "repo"))
+
+    # The reported shape: a Project made as "Shed", renamed to "Orchard", its No folder recorded.
+    shed = tmp_path / "shed"
+    shed.mkdir()
+    registry.create_project(data, "shed", name="Shed")
+    registry.update_project(data, "shed", name="Orchard")
+    registry.update_project(data, "shed", no_folder={"at": "2026-12-30T00:00:00Z", "by": "owner"})
+
+    ws, _, err, pid, created = resolve_promote_source(ctx, str(shed), "")
+    assert (ws, pid, created) == ("", "shed", False)
+    assert str(err).startswith("project_source_fence:") and "Orchard" in str(err)
+    assert "project_name" in str(err) and "project_id" in str(err)
+    row = registry.get_project(data, "shed")
+    assert row["name"] == "Orchard" and row.get("no_folder") and not row.get("working_dir")
+
+    # A repeated start of the same source still finds its Project while the name answers.
+    garden = tmp_path / "garden"
+    garden.mkdir()
+    registry.create_project(data, "garden", name="Garden")
+    ws2, _, err2, pid2, created2 = resolve_promote_source(ctx, str(garden), "")
+    assert (err2, pid2, created2) == ("", "garden", False) and ws2 == str(garden.resolve())
+    assert registry.get_project(data, "garden")["name"] == "Garden"
+
+    # A renamed Project that holds the source's folder is that folder's own Project: the start takes it.
+    meadow = tmp_path / "meadow"
+    meadow.mkdir()
+    registry.create_project(data, "meadow", name="Meadow", working_dir=str(meadow.resolve()))
+    registry.update_project(data, "meadow", name="Pasture")
+    ws3, _, err3, pid3, created3 = resolve_promote_source(ctx, str(meadow), "")
+    assert (err3, pid3, created3) == ("", "meadow", False) and ws3 == str(meadow.resolve())
+    assert registry.get_project(data, "meadow")["name"] == "Pasture"
+
+    # A start that names the id still selects that room, folder and No folder included.
+    ws4, _, err4, pid4, created4 = resolve_promote_source(ctx, str(shed), "shed")
+    assert (err4, pid4, created4) == ("", "shed", False) and ws4 == str(shed.resolve())
+    named = registry.get_project(data, "shed")
+    assert named["name"] == "Orchard" and named["working_dir"] == ws4 and "no_folder" not in named
+
+
+def test_a_git_source_never_clones_into_a_renamed_project(tmp_path, monkeypatch):
+    """#6792: a Git source's id is the clone's own choice; a renamed Project under it is refused
+    before any clone runs, and the row stays."""
+    from types import SimpleNamespace
+
+    import ouroboros.config as config
+    import ouroboros.project_sources as sources
+    from ouroboros import projects_registry as registry
+    from ouroboros.promotion_source import resolve_promote_source
+
+    def _never_clone(*a, **k):  # pragma: no cover - the fence must prevent this
+        raise AssertionError("clone_project_repo must not run on the source fence")
+
+    data = tmp_path / "data"
+    data.mkdir()
+    monkeypatch.setattr(config, "DATA_DIR", data)
+    monkeypatch.setattr(sources, "clone_project_repo", _never_clone)
+    ctx = SimpleNamespace(repo_dir=str(tmp_path / "repo"))
+
+    registry.create_project(data, "myrepo", name="MyRepo")
+    registry.update_project(data, "myrepo", name="Harvest")
+
+    ws, _, err, pid, created = resolve_promote_source(ctx, "https://example.com/myrepo.git", "")
+    assert (ws, pid, created) == ("", "myrepo", False)
+    assert str(err).startswith("project_source_fence:") and "Harvest" in str(err)
+    assert registry.get_project(data, "myrepo")["name"] == "Harvest"
+
+
 def test_promote_with_a_source_keeps_the_display_name_the_model_gave(tmp_path, monkeypatch):
     """A sourced promotion registers the row in its off-loop half, BEFORE the named create.
 
