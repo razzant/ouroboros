@@ -336,9 +336,11 @@ def role_order_retry(target: Dict[str, Any], sent: Any, candidate: Dict[str, Any
 
     retry = rebind_registered_source(sent, alternate)
     retry = alternate(candidate) if retry is None else retry
-    target["wire_layout"] = {**(target.get("wire_layout") or {}), ALTERNATING_TURNS_KEY: facts[-1],
-                             **({"notice": {**notices[-1], **{key: paged[key] for key in ("stable_blocks",) if key in paged}}}
-                                if notices else {})}
+    retry_layout = {**(target.get("wire_layout") or {}), ALTERNATING_TURNS_KEY: facts[-1],
+                    **({"notice": {**notices[-1], **{key: paged[key] for key in ("stable_blocks",) if key in paged}}}
+                       if notices else {})}
+    retry_layout.pop("picture_spans", None)  # the retry rebuilds the rows (one_notice_rows + alternating_turns + clock stamp), so the build-time picture ranges no longer describe them; dropping falls back to the joined-string proof (#6598)
+    target["wire_layout"] = retry_layout
     return retry
 
 

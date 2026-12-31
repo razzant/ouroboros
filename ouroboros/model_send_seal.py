@@ -127,8 +127,9 @@ EXPOSURE_ATOMS_BASIS = "source_atoms_v2_pre_redaction"
 _LEGACY_EXPOSURE_ATOMS_BASIS = "source_atoms_v1_pre_redaction"
 
 
-def _exposure_atoms_manifest(candidate: Dict[str, Any]) -> Dict[str, Any]:
-    """Hash/count identities of the prepared wire rows; empty when the candidate has none."""
+def _exposure_atoms_manifest(candidate: Dict[str, Any], *, picture_spans=None) -> Dict[str, Any]:
+    """Hash/count identities of the prepared wire rows; empty when the candidate has none. ``picture_spans``: where
+    the sender's join put a picture row's parts, each counted by its own range (``llm_local``, #6598)."""
     from ouroboros.context_compaction import UNENCODABLE_SOURCE_ATOM, _source_atoms, physical_message_rows
 
     messages = physical_message_rows(candidate)
@@ -136,7 +137,7 @@ def _exposure_atoms_manifest(candidate: Dict[str, Any]) -> Dict[str, Any]:
         return {}
 
     try:
-        atoms = _source_atoms([m for m in messages if isinstance(m, dict)])
+        atoms = _source_atoms([m for m in messages if isinstance(m, dict)], picture_spans=picture_spans)
     except Exception:  # exposure evidence is additive: never fail the send record over it
         log.debug("exposure atoms unavailable for the prepared candidate", exc_info=True)
         return {}
@@ -146,11 +147,12 @@ def _exposure_atoms_manifest(candidate: Dict[str, Any]) -> Dict[str, Any]:
     return {"exposure_atoms": atoms, "exposure_atoms_basis": EXPOSURE_ATOMS_BASIS}
 
 
-def counted_wire_exposure(candidate, *, responses_spans=None):
+def counted_wire_exposure(candidate, *, responses_spans=None, picture_spans=None):
     """The seal's facts of one counted wire: its atoms and, in its own form, its ordered exchanges."""
     from ouroboros.context_source_view import _ORDERED_TOOL_KEY, exchange_form, ordered_wire_exchanges
 
-    facts = {"exposure_atoms_basis": EXPOSURE_ATOMS_BASIS, **_exposure_atoms_manifest(candidate)}
+    facts = {"exposure_atoms_basis": EXPOSURE_ATOMS_BASIS,
+             **_exposure_atoms_manifest(candidate, picture_spans=picture_spans)}
     if facts.get("exposure_atoms"):
         facts[_ORDERED_TOOL_KEY] = {"form": exchange_form(candidate),
                                     "counts": ordered_wire_exchanges(candidate, responses_spans=responses_spans)}
@@ -446,11 +448,12 @@ def persist_physical_candidate(
 
     facts = dict(candidate_facts)
     exposure = facts.pop("exposure_facts", None)
+    picture_spans = facts.get("picture_spans")  # where the local join put a picture row's parts; the atoms prove each by its range
     if exposure is None:
-        exposure = counted_wire_exposure(candidate)
+        exposure = counted_wire_exposure(candidate, picture_spans=picture_spans)
     elif "exposure_anthropic_blocks" in exposure:
         # Child handoff still consumes prepared content atoms, not native fold evidence.
-        exposure = {**_exposure_atoms_manifest(candidate), **exposure}
+        exposure = {**_exposure_atoms_manifest(candidate, picture_spans=picture_spans), **exposure}
     witness = facts.pop("file_witness", None)  # only what ``_file_trace`` proves of it reaches the manifest
     bible = facts.pop("bible_witness", None)
     assembly_witnesses = facts.pop('assembly_witnesses', ())

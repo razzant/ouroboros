@@ -97,7 +97,7 @@ def test_exposure_recognizes_a_sent_unit_whose_stored_projection_was_redacted(tm
     secret = "api_key = sk-live-ABCDEF1234567890abcdef1234567890XYZ"
     canonical = source("dump", f"config dump\n{secret}\n" + "exact evidence " * 300)
     if not manifest_has_atoms:
-        monkeypatch.setattr(model_send_seal, "_exposure_atoms_manifest", lambda _candidate: {})
+        monkeypatch.setattr(model_send_seal, "_exposure_atoms_manifest", lambda _candidate, **_kwargs: {})
     persisted = persist_physical_candidate(tmp_path, task_id="exposure", attempt_id="attempt-secret",
         candidate={"messages": canonical}, candidate_facts={})
     manifest = read_call_manifest_ref(tmp_path, persisted["manifest_ref"], task_id="exposure")
