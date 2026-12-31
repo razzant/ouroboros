@@ -178,6 +178,33 @@ def deadline_marker(task: dict) -> Optional[dict]:
     return marker if isinstance(marker, dict) and marker.get("trigger") == REASON_DEADLINE else None
 
 
+def retry_assignment(task: dict) -> int | None:
+    """The previous worker's assignment retained on a pooled same-id retry, even before its first save."""
+    from ouroboros.terminal_time import execution_owner_attempt
+
+    owner = task.get("_execution_owner")
+    previous = execution_owner_attempt(task.get("id"), owner)
+    if (previous and owner.get("kind") == "pooled" and task.get("admitted_dispatch") == "possible"
+            and task.get("_attempt") == previous + 1):
+        return previous
+    return None
+
+
+def retry_deadline(task: dict) -> bool:
+    """The reaper owns a queued retry's expiry, whether or not launch preparation began.
+
+    An ordinary shutdown hold would invalidate the continuation it must check.
+    Leave existing stops and pauses in place. This marker never permits a start.
+    """
+    marker = deadline_marker(task)
+    if not marker or marker.get("status") != "failed" or task.get("_budget_pause") or task.get("_seed_return"):
+        return False
+    selected = _pending_continuation(task)
+    if selected:
+        return selected == "_working_recovery" and bool(task[selected])
+    return retry_assignment(task) is not None
+
+
 def _retain_unsubmitted_deadline(task: dict, before: dict, *, unmirrored: bool = False) -> bool:
     """Under Q, from the launch owner before put or its witness after claim release.
 

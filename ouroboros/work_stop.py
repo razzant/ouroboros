@@ -140,6 +140,21 @@ def record_policy(record: dict | None) -> dict:
     return policy
 
 
+def verified_release(hold: dict) -> str:
+    """Read a saved release without changing the bytes its dispatch certificate covers.
+
+    7.10 recorded release by reason alone. Only the Panic door of saved work
+    can therefore carry an older, weaker spelling.
+    """
+    reason = hold.get("reason")
+    policy = record_policy({"reason": reason, "door": hold.get("door")})
+    release = hold.get("release", policy["release"])
+    legacy = is_saved_work_hold(hold) and policy["cause"] == "panic" and release == "resume"
+    if policy["cause"] == "refusal" or release != policy["release"] and not legacy:
+        raise ValueError("invalid queue release rule")
+    return policy["release"]
+
+
 def _refusal_code(reason: str, basis: str | None = None) -> str:
     reason = reason.removeprefix("restore_refused:")
     if reason == "dispatch_outcome_unknown":

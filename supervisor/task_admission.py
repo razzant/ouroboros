@@ -1409,10 +1409,9 @@ def enqueue_subagent_with_scheduled_result(
         **result_fields, "task_contract": admitted_task_contract, "depth_provenance": admitted_depth_provenance,
         "delegation_admission": {"status": "accepted", "direct_child_count": count, "transition_id": transition_id},
     }
-    if isinstance(task.get("_project_admission"), dict):  # the frozen basis the put admits on, as the queue keeps it
-        receipt_fields["_project_admission"] = {
-            **{key: value for key, value in task["_project_admission"].items() if key != "workspace_claims"},
-            "frozen": True}
+    if isinstance(task.get("_project_admission"), dict):
+        from ouroboros.project_admission import frozen_admission
+        receipt_fields["_project_admission"] = frozen_admission(task["_project_admission"])
     receipt_error: list = []
 
     def write_receipt() -> None:

@@ -222,6 +222,20 @@ def _parking_lock():
                             member.pop(key, None)
 
 
+def root_budget_latch(root_task_id, pause, existing, *, resumed):
+    """Only a selection of the standing latch starts a new generation on another park."""
+    previous_id = existing.get("fence_id")
+    standing_id = None if resumed else previous_id
+    fence_id = str(pause.get("fence_id") or standing_id or uuid.uuid4().hex)
+    row = {"status": "paused", "scope": "root", "root_task_id": root_task_id,
+           "fence_id": fence_id, "auto_resume": False,
+           "paused_at": str(pause.get("paused_at") or existing.get("paused_at") or utc_now_iso())}
+    inherits_owner = existing.get("cause") == "owner_pause" and (not resumed or fence_id == previous_id)
+    if pause.get("reason") == "owner" or pause.get("cause") == "owner_pause" or inherits_owner:
+        row["cause"] = "owner_pause"
+    return row
+
+
 def _set_root_budget_pause_locked(root_task_id: str, pause: Dict[str, Any], *,
                                   prior_root: Optional[Dict[str, Any]] = None, revoked=None) -> Dict[str, Any]:
     """Install the sole root-budget latch under Q. Restore supplies the root before parking
@@ -236,23 +250,9 @@ def _set_root_budget_pause_locked(root_task_id: str, pause: Dict[str, Any], *,
                  list(queue_mod.PENDING) + [m.get("task", {}) for m in queue_mod.RUNNING.values()])
     resumed = any(str(t.get("id") or "") == root_task_id and budget_fence_selected(t, existing)
                   for t in root_rows)
-    previous_id = existing.get("fence_id")
-    standing_id = None if resumed else previous_id
-    fence_id = str(pause.get("fence_id") or standing_id or uuid.uuid4().hex)
-    row = {
-        "status": "paused",
-        "scope": "root",
-        "root_task_id": root_task_id,
-        "fence_id": fence_id,
-        "auto_resume": False,
-        "paused_at": str(pause.get("paused_at") or existing.get("paused_at") or utc_now_iso()),
-    }
-    # A member parking under the owner's latch keeps the cause the owner selected.
-    inherits_owner = existing.get("cause") == "owner_pause" and (not resumed or fence_id == previous_id)
-    if pause.get("reason") == "owner" or pause.get("cause") == "owner_pause" or inherits_owner:
-        row["cause"] = "owner_pause"
+    row = root_budget_latch(root_task_id, pause, existing, resumed=resumed)
     queue_mod.BUDGET_ROOT_FENCES[root_task_id] = row
-    if previous_id != fence_id:
+    if existing.get("fence_id") != row["fence_id"]:
         from supervisor.budget_resume import revoke_exact_budget_resume
 
         for member in queue_mod.PENDING:

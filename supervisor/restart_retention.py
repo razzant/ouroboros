@@ -1491,7 +1491,7 @@ def recover_saved_running(rows: Iterable[Dict[str, Any]], drive_root: Any, *,
     """Return saved attempts (including direct turns) by fresh selection, otherwise hold for Resume. A later stop
     can change the door alone. Stop, terminal, owed final or absent source keep the interrupted path, except D5.
     Retry reads off Q. A selected boot failure keeps the queue and receipt, others wait until ``patience_until``.
-    A live Update abort uses its own hold."""
+    Live Update abort has its own hold. Returned seeds wait for Resume."""
     from ouroboros.budget_pause import budget_pause_row
     from ouroboros.delegate_restart_records import UPDATE_CONFIRMED
     from ouroboros.model_detach import detached_fields
@@ -1533,7 +1533,8 @@ def recover_saved_running(rows: Iterable[Dict[str, Any]], drive_root: Any, *,
             source_cause = "restart" if selected else cause
             seed = task.pop(SEED_RETURN, None)  # the stop's own decision (``retain_saved_running``)
             if not _recovery_source(root, task, attempt, source_cause, read=read):
-                if not (auto and isinstance(seed, dict) and read(seed_returnable, root, task, attempt, strict=selected)):
+                if not ((auto or row.get("queue_return_door")) and isinstance(seed, dict)
+                        and read(seed_returnable, root, task, attempt, strict=selected)):
                     basis = registered_answer(root, task_id).get("basis")  # the host holds its answer, or cannot tell
                     refused[task_id] = f"answer_{basis}" if basis else "no_usable_recovery_source"
                     continue

@@ -2,7 +2,7 @@
 
 How my work waits, ends and is stopped (`cancel_task`). A saved Stop proves neither the work's end nor its cost.
 
-The words are explained in §10 "Words used here". **Warm** means that a waiting task keeps its process, **cold** that it gives it up. I choose this for a sleep; a Pause is as a rule warm only if reviewers of the task were at work when it began.
+A **warm** wait keeps the process, a **cold** one releases it. I choose how to sleep. A Pause usually stays warm only if it starts during a review (§10 "Words used here").
 
 | State | Where the task is | What moves it on |
 |---|---|---|
@@ -14,15 +14,19 @@ The words are explained in §10 "Words used here". **Warm** means that a waiting
 
 ### The saved queue
 
-The queue lives in the server's memory, and after a change one thread as a rule writes it to `state/queue_snapshot.json`. A missing or unreadable file does not tell a reader that the queue is empty. Code reads it through `queue_observation.py`, because plain JSON shows only an address in place of a long text that rows share.
+One thread normally saves the queue to `state/queue_snapshot.json`. Read via `queue_observation.py` to expand shared text. Missing or unreadable files never prove emptiness.
 
-**What may spend.** `state/queue_dispatch.json` tells every sender of a model call which trees a limit has stopped (§6.2 "Monetary authority and projections"). A change that only stops more is written before the queue, one that allows more after it, so nobody spends on a permission whose queue was never saved. While this file is missing beside a saved queue or cannot be read, no task sends a model call.
+**What may spend.** `state/queue_dispatch.json` names trees a limit stopped (§6.2). Restrictions may precede the snapshot. Grants must follow it. An unreadable file or one missing beside a snapshot blocks task model calls.
 
-**What a start restores.** Queued and paused work comes back, however old the Pause is. A Stop or a finished result outranks everything restored. As a rule a root that was cut off unsaved is cancelled, and so are its helpers, which would otherwise work for nobody. This spares only a helper that was itself paused at a saved point. A parent whose work was saved keeps its helpers, with one gap: if any running helper was cut off unsaved, those that had not started can be cancelled too. A damaged file is copied aside and named in a warning in Main.
+**Version switch** (inactive): `queue_transfer` freezes writes and isolates snapshot, dispatch and `queue.alive`. Possible repeats or overlaps, even rearmed timers, block isolation. Checked readers need both lanes free of Update waits and returned holds, plus matching pauses if revocation loses stops.
 
-If a task that shall come back cannot be read, it may still exist, so as a rule the start stops with "The saved task queue is whole, so do not replace it": the server shows its pages, assigns nothing, and only a Restart tries again.
+Once the intent is spent, `queue_return.before_restore` checks and joins both queues once. Shared ids need identical pending assignments, sources and attempts. Conflicts block publication. Stops and endings win. New Panic receipts cover hidden work; equal ones cannot prove continuity. Keep the strongest hold, room, launch evidence and publication debts. Old tokenless promotions stay held. Receipts never grant a start.
 
-Code: `supervisor/queue_publication.py`, `supervisor/queue_snapshot.py`, `queue_observation.py` (reading), `supervisor/restart_returns.py`, `supervisor/workspace_preparation.py` (helpers whose start was cut off).
+**Ordinary restore.** Queued and paused work survives at any age unless stopped or finished. The host usually cancels an unsaved interrupted root and its helpers except those paused at saved points. A saved parent keeps its helpers unless losing a running helper also cancels unstarted ones.
+
+Main warns of damage and names the copy kept. An unreadable task due back may still exist. The server usually shows pages but assigns nothing until Restart retries ("The saved task queue is whole, so do not replace it").
+
+Code in `supervisor/` includes `queue_publication.py`, `queue_snapshot.py`, `restart_returns.py` and `workspace_preparation.py` (interrupted helper starts).
 
 ### Waiting, holds and Resume
 
@@ -126,6 +130,6 @@ Every 20 seconds, archive recovery retries unread saves (§6.8) and, after confi
 
 **Restart and Update name returns** before stopping workers and can add names afterward (§9). Update needs the first list to proceed. Without it my Restart holds work for Resume and my human's cancels unnamed running work. A late question or review keeps its wait under a verified name. A turn of my human cut before its first save starts again if the ledger proves no call and the outbox no registered answer. Deep self-review and live calls end.
 
-**Keep** is my human's protection of a task from cleanup. When it is lifted, copies that nothing can load any more are removed after `OUROBOROS_GC_RETENTION_DAYS`, as a rule counted from the end of the task, so perhaps at once.
+**Keep** protects a task from cleanup. Once my human lifts it, copies that can no longer be loaded are removed after `OUROBOROS_GC_RETENTION_DAYS`, possibly at once since age usually counts from task end.
 
 Code: `working_checkpoint.py`, `supervisor/restart_retention.py`, `supervisor/worker_health.py`.

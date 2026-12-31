@@ -890,40 +890,46 @@ def load_recovery(ctx: Any, handoff: Optional[Dict[str, Any]] = None, *, whole: 
     return {**state, "_working_handoff": selected}
 
 
-def recovery_source_for_task(root: Any, task: Dict[str, Any]) -> Dict[str, Any]:
-    """Verify the frozen source and its exact successor, without consuming either.
+def recovery_predecessor(task: dict) -> tuple[str, int] | None:
+    """Identify the immediate predecessor from the locator alone, without opening its source.
 
-    The queue owns dispatch permission; this reader binds one proposed attempt
-    to its immediate predecessor and exact saved cognition (which can precede
-    that receiver when it died before saving). A new-id idle retry must carry
-    the retry owner's explicit predecessor relation as well.
+    A receiver that died before saving can relay an older source. A new-id
+    idle retry must carry the retry owner's explicit predecessor relation.
     """
-    from types import SimpleNamespace
-
     handoff = task.get("_working_recovery")
     if not isinstance(handoff, dict) or not isinstance(handoff.get("source_ref"), dict):
-        return {}
+        return None
     task_id, source_id = str(task.get("id") or ""), str(handoff.get("source_task_id") or "")
     attempt, previous = task.get("_attempt"), handoff.get("from_attempt")
     if (not task_id or not source_id or type(attempt) is not int or type(previous) is not int
             or previous < 1):
-        return {}
-    predecessor = source_id
+        return None
+    predecessor, preceding = source_id, previous
     if any(key in handoff for key in ("target_task_id", "target_attempt", "continued_from_task_id", "continued_from_attempt")):
         preceding = handoff.get("continued_from_attempt")
         predecessor = handoff.get("continued_from_task_id")
         if (handoff.get("target_task_id") != task_id or type(handoff.get("target_attempt")) is not int
                 or handoff["target_attempt"] != attempt or type(preceding) is not int
-                or preceding < previous or attempt != preceding + 1 or not isinstance(predecessor, str)
+                or preceding < previous or not isinstance(predecessor, str)
                 or not predecessor):
-            return {}
-    elif attempt != previous + 1:
-        return {}
+            return None
+    if attempt != preceding + 1:
+        return None
     if predecessor != task_id and not (task.get("original_task_id") == predecessor
                                        and task.get("timeout_retry_from") == predecessor):
+        return None
+    return predecessor, preceding
+
+
+def recovery_source_for_task(root: Any, task: Dict[str, Any]) -> Dict[str, Any]:
+    """Verify the frozen source and its exact successor. The queue owns dispatch permission."""
+    from types import SimpleNamespace
+
+    if recovery_predecessor(task) is None:
         return {}
-    return load_recovery(SimpleNamespace(task_id=task_id, drive_root=root,
-                                         budget_drive_root=task.get("budget_drive_root") or root), handoff, whole=False)
+    return load_recovery(SimpleNamespace(task_id=str(task["id"]), drive_root=root,
+                                         budget_drive_root=task.get("budget_drive_root") or root),
+                         task["_working_recovery"], whole=False)
 
 
 def consume_recovery(ctx: Any, handoff: Dict[str, Any]) -> None:
