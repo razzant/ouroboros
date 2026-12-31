@@ -1080,6 +1080,95 @@ def test_an_inline_terminal_replay_leaves_the_feeds_unsent_frame_to_the_feed(tmp
     assert _drain(bus, delivery) is False and _shown(live) == [(0, 2)]
 
 
+def test_a_refused_journal_and_a_stream_handover_do_not_show_the_run_words_twice(tmp_path, monkeypatch):
+    """The engine's refusal for good is recorded before the last words of the stream are handed over: from that moment
+    the window view may publish the same run from its detail while the speech thread is still publishing what the
+    stream brought (#6098). One publisher of a run's live words is active at a time: the window waits for the
+    handover, and the words are shown once."""
+    from ouroboros.gateways.claudexor_run_events import RunEvent
+
+    bus = _server_bus(monkeypatch)
+    delivery, live, _outbound = _delivery(tmp_path, monkeypatch)
+    real_put = bus.put
+    entered, released = threading.Event(), threading.Event()
+    puts = []
+
+    def put(event):
+        puts.append(event)
+        if len(puts) == 1:  # the speech thread's first put: it is mid-handover until released
+            entered.set()
+            assert released.wait(timeout=10)
+        real_put(event)
+
+    monkeypatch.setattr(bus, "put", put)
+    read = RunEventsRead(events=[RunEvent(v["seq"], v["type"], json.dumps(v), v) for v in _steps(1, 2)],
+                         through_seq=2,
+                         problem={"code": "run_expired_by_retention", "retryable": False, "required_actions": []})
+
+    def speak():
+        delegate_progress.emit_stream(_body(tmp_path), "run-1", read, after_seq=0)
+
+    speech = threading.Thread(target=speak)
+    speech.start()
+    assert entered.wait(timeout=10), "the speech thread never reached its first put"
+
+    def window():
+        delegate_progress.emit(_body(tmp_path), "run-1",
+                               delegate_progress._Advance(seq=2, events=[], events_omitted=0),
+                               detail={"lastSeq": 2, "timeline": []},
+                               entry=SimpleNamespace(task_id="child", run_id="run-1"), after_seq=0)
+
+    view = threading.Thread(target=window)
+    view.start()
+    try:
+        view.join(timeout=0.25)
+        assert view.is_alive(), "the window view published the run while the speech thread was handing it over"
+    finally:
+        released.set()
+    speech.join(timeout=10)
+    view.join(timeout=10)
+    assert not speech.is_alive() and not view.is_alive()
+    assert _drain(bus, delivery) is False and _shown(live) == [(0, 2)]
+
+
+def test_a_failed_publish_then_a_terminal_replay_offers_the_run_words_once(tmp_path, monkeypatch):
+    """A publish the bus refused keeps the words for the feed's next beat; if the run ends meanwhile and its terminal
+    replay shows the same range, the feed must not offer them once more (#6098): the replay commits this process's
+    cursor once its frames were answered, and the feed's next beat hands over only what that cursor has not shown."""
+    from ouroboros import delegate_feed
+    from ouroboros.gateways.claudexor_run_events import RunEvent
+
+    bus = _server_bus(monkeypatch)
+    delivery, live, _outbound = _delivery(tmp_path, monkeypatch)
+    real_put, refused = bus.put, []
+
+    def put(event):
+        if not refused:
+            refused.append(event)
+            raise BrokenPipeError("the bus went away")
+        real_put(event)
+
+    monkeypatch.setattr(bus, "put", put)
+    feed = delegate_feed.Feed(tmp_path)
+    entry = SimpleNamespace(task_id="child", run_id="run-1")
+    target = {"chat_id": 1, "meta": subagent_message_meta(_CHILD, task_id="child", event="progress"),
+              "attempt": 0, "direct": False}
+    tail = delegate_feed._Tail(entry, target)
+    tail.shown = 0  # as the feed's opening sets it: nothing handed over yet
+    tail.read = RunEventsRead(events=[RunEvent(v["seq"], v["type"], json.dumps(v), v) for v in _steps(1, 2)],
+                              through_seq=2)
+    assert feed._publish(tail) is False and len(tail.read.events) == 2
+    pending = delegate_activity._memo("child", "run-1").pending
+    assert pending is not None and pending["through_seq"] == 2 and bus.qsize() == 0
+
+    monkeypatch.setattr(bus, "put", real_put)  # the run ends: its terminal replay answers the bus again
+    delegate_progress.emit_retained(_worker(tmp_path, bus, monkeypatch), "run-1")
+    assert delegate_activity._memo("child", "run-1").pending is pending, "the replay leaves the feed's record to the feed"
+
+    assert feed._publish(tail) is True and not tail.read.events and tail.shown == 2
+    assert _drain(bus, delivery) is False and _shown(live) == [(0, 2)], "the words are shown once, by the replay"
+
+
 def test_a_replay_around_carried_seqs_joins_no_speech_and_recalls_no_words_across_them(tmp_path, monkeypatch):
     """A terminal replay shows only the spans no frame carried, and assumes nothing about the seqs between them that
     this process did not show: a complete text after fragments it did not see claims no difference from the part of

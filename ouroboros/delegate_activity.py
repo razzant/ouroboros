@@ -20,7 +20,9 @@ bounded timeline windows: text kind, delta, severity and actor stay typed for ev
 * **Commit after emission.** The per-run cursor moves only when the caller reports the
   frame emitted. A process that lost it resumes at the last retained range, re-reading
   that range once; a reader's seq identity keeps it shown once. A terminal replay shows
-  only the retained seqs no accepted frame carried (``retained_observations``).
+  only the retained seqs no accepted frame carried (``retained_observations``), and a
+  frame the replay answered moves the cursor too, so the feed does not offer it again.
+  One publisher of a run's live words is active at a time (``handing_over``).
 * **Honest gaps.** Unreadable or missing events inside a served range stay explicit gaps.
   The body follows the journal through its terminal tail (``delegate_feed.Feed``); a broken stream
   keeps its cursor for the next. An engine without the stream keeps the window view. The engine's
@@ -51,6 +53,7 @@ model's recent-progress context and older clients.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import logging
@@ -116,6 +119,9 @@ class _RunMemo:
     refused: Optional[Dict[str, Any]] = None  # the engine's refusal of the stream for good: never read again
     # Per set of source names: verified holes and unresolved legacy framing, neither asked for again.
     unserved: Optional[Tuple[Tuple[str, ...], List[Tuple[int, int]], List[Tuple[int, int]]]] = None
+    # One publisher of this run's live words at a time (``handing_over``): the speech thread, the window view
+    # and a terminal replay hold it while they hand frames over, so none shows what another is showing.
+    handoff: threading.Lock = field(default_factory=threading.Lock)
 
 
 _MEMO: "OrderedDict[Tuple[str, str], _RunMemo]" = OrderedDict()
@@ -141,6 +147,16 @@ def _memo(task_id: str, run_id: str) -> _RunMemo:
         while len(_MEMO) > _MEMO_LIMIT:
             _MEMO.popitem(last=False)
         return memo
+
+
+@contextlib.contextmanager
+def handing_over(ctx: Any, run_id: str):
+    """One publisher of this run's live words at a time (#6098). The body's speech thread, the window view of a
+    detail read and a terminal replay hold it while they hand over frames: a frame the other has committed is no
+    longer pending, and one it is still handing over is no one else's to replay, so the same words are not shown
+    twice or beside each other."""
+    with _memo(str(getattr(ctx, "task_id", "") or ""), run_id).handoff:
+        yield
 
 
 def _text(value: Any, limit: int) -> str:
@@ -759,8 +775,9 @@ def _within(spans: List[Tuple[int, int]], first: int, last: int) -> List[Tuple[i
 
 def retained_observations(ctx: Any, run_id: str, uncarried: Any = None):
     """Replay locally, without waiting for the engine. ``uncarried`` names uncovered seqs; None uses the local cursor.
-    With coverage, a pending retained frame stays the feed's. Cache proved holes separately from ambiguous legacy
-    ranges; retry read and verification failures."""
+    With coverage, a pending retained frame stays the feed's, and a frame the replay answered moves this process's
+    cursor with it, so the feed does not offer the same words again. Cache proved holes separately from ambiguous
+    legacy ranges; retry read and verification failures."""
     from supervisor.event_observation import merge_spans, minus_spans
 
     task_id = str(getattr(ctx, "task_id", "") or "")
@@ -779,7 +796,7 @@ def retained_observations(ctx: Any, run_id: str, uncarried: Any = None):
         if memo.pending is record:
             return  # the caller did not commit; never advance past that undelivered frame
     if missing is not None:
-        learned = yield from _undelivered(ctx, task_id, run_id, sources, missing, unserved)
+        learned = yield from _undelivered(ctx, task_id, run_id, sources, missing, unserved, memo)
         if learned is not None:
             holes, unknown = learned
             memo.unserved = (names, merge_spans([*unserved, *holes]), merge_spans([*ambiguous, *unknown]))
@@ -798,10 +815,12 @@ def retained_observations(ctx: Any, run_id: str, uncarried: Any = None):
 
 
 def _undelivered(ctx: Any, task_id: str, run_id: str, sources: List[Tuple[int, int, Dict[str, Any]]],
-                 missing: List[Tuple[int, int]], unserved: List[Tuple[int, int]]):
+                 missing: List[Tuple[int, int]], unserved: List[Tuple[int, int]],
+                 shown: Optional[_RunMemo] = None):
     """Replay uncovered seqs under their original refs, with a separate draft/recap view. Cached holes shape slices
     at either edge and inside, never cross carried events or trigger a read alone. Only fully inspected, absent
-    seqs become new holes; ambiguous framing is not evidence that the journal skipped a seq."""
+    seqs become new holes; ambiguous framing is not evidence that the journal skipped a seq. ``shown`` is the
+    caller's process memo: a frame the replay answered moves its cursor too (#6098), never the feed's own record."""
     from supervisor.event_observation import activity_spans, merge_spans, minus_spans
 
     memo, carried, present, ambiguous, unread = _RunMemo(), [], [], [], []
@@ -833,7 +852,7 @@ def _undelivered(ctx: Any, task_id: str, run_id: str, sources: List[Tuple[int, i
             for record, commit in _frames(task_id, run_id, lo - 1, hi, selected,
                                           {"kind": "run_events", "read_through": hi, "events": len(selected),
                                            "ref": ref}, [], memo, hi):
-                yield record, commit
+                yield record, _emitted(shown, record, commit)
                 if memo.pending is record:
                     return None  # the caller did not commit; never advance past that undelivered frame
                 carried.extend(activity_spans(record))
@@ -843,6 +862,20 @@ def _undelivered(ctx: Any, task_id: str, run_id: str, sources: List[Tuple[int, i
     unresolved = minus_spans(missing, [*present, *unread])
     holes = minus_spans(unresolved, ambiguous)
     return holes, minus_spans(unresolved, holes)
+
+
+def _emitted(shown: Optional[_RunMemo], record: Dict[str, Any], commit: Callable[[], None]) -> Callable[[], None]:
+    """The caller's commit plus the process cursor it moves once the frame was emitted (#6098): a replay shows
+    words another publisher left, and this process's cursor must say so, or the feed offers them again. It moves
+    only after emission and never touches the feed's own record."""
+    if shown is None:
+        return commit
+
+    def emitted() -> None:
+        commit()
+        shown.shown_through = max(int(shown.shown_through or 0), int(record["through_seq"]))
+
+    return emitted
 
 
 def window_observations(ctx: Any, run_id: str, advance: Any, *, after_seq: int):
