@@ -123,13 +123,14 @@ def untold_listing(groups):
     from ouroboros import memory_view as mv
     from ouroboros.memory_view_conversation_forms import _kind
     from ouroboros.memory_view_rows import printed
+    from ouroboros.memory_view_work import stored_row_extents
 
     held = sorted(((words, room) for group in groups for room in group["rooms"]
                    if (words := [*{word["id"]: word for word in room["words"] if _kind(word) == "owner"}.values()])),
                   key=lambda pair: pair[0][0]["pos"])
     lines = ["{}; {} messages, {} → {}; memory_read(room_id='{}', rows=true, untold=true, from='{}', to='{}')".format(
         room["label"], len(words), mv._minute(words[0]["ts"]), mv._minute(words[-1]["ts"]), room["room_id"],
-        *printed(words, words[0]["address"], words[-1]["address"])) for words, room in held]
+        *printed(words, *(address for _ts, address in stored_row_extents(words)))) for words, room in held]
     return f"My human's messages I have not told: {sum(len(words) for words, _room in held)} in {len(held)} rooms", "\n".join(lines)
 
 

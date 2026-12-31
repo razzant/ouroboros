@@ -38,6 +38,11 @@ def _owner_line(word, gone):
     return (opening, "opening") if opening else (word["line"], "whole")
 
 
+def room_heading(room):
+    """The line that names a room once for its own rows below it, with the route they leave to it."""
+    return f"#### {room_name(room)}" + (f" via [{room['via']}]" if room.get("via") else "")
+
+
 def _by_room(rooms, gone, emit, named=True):
     """``rooms``' own rows (``[(room, words)]``) one line each, whole or in the form ``gone`` names (``_owner_line``). The rooms
     stand by their newest such row, the freshest last. ``named``: each under a line that names it once for them all; a room
@@ -46,8 +51,7 @@ def _by_room(rooms, gone, emit, named=True):
     lines, rooms = [], [(room, [word for word in words if "count:" + word["id"] not in gone]) for room, words in rooms]
     for room, words in sorted((pair for pair in rooms if pair[1]), key=lambda pair: max(word["pos"] for word in pair[1])):
         if named or room.get("via"):
-            lines += emit([f"#### {room_name(room)}" + (f" via [{room['via']}]" if room.get("via") else "")], "conversation_room",
-                          [{"room_id": room["room_id"]}], "facts", room["room_id"])
+            lines += emit([room_heading(room)], "conversation_room", [{"room_id": room["room_id"]}], "facts", room["room_id"])
         for word in words:
             line, form = _owner_line(word, gone)
             lines += emit([line], "conversation_row", [word], form, room["room_id"])
