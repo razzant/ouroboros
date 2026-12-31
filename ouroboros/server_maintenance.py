@@ -1474,11 +1474,14 @@ def _run_startup_task_recovery(
     drive_root: pathlib.Path, repo_dir: pathlib.Path, *, skip_live_data: bool,
     prior_worker_pids: dict[int, dict] | None = None,
     providerless_hold: Optional[Callable[[], bool]] = None,
+    defer_terminal_files: bool = False,
 ) -> dict:
     """The supervisor after custody, or the providerless lifespan alone, recovers files
     before orphan repair and pruning. A live or unknown prior owner, undecided snapshot
     or failed restore defers destructive work and owed peer replies. Never wait for a
-    worker or launch a model here."""
+    worker or launch a model here. ``defer_terminal_files`` names a task whose workspace
+    capture the caller's loop must not pay for (#6350): the task is reported unresolved
+    and listed under ``report["deferred"]`` for an off-loop duty to finish."""
     report = {"recovered": [], "unresolved": [], "protected": [], "errors": []}
     if skip_live_data:
         return report
@@ -1549,7 +1552,8 @@ def _run_startup_task_recovery(
             return report  # Settings took over while the saved queue was being checked.
         # File recovery itself may need to recognize a started split occurrence.
         prior_exit.set()
-    report = {**_recover_terminal_task_files(drive_root, protected), "prior_workers_ended": True}
+    report = {**_recover_terminal_task_files(drive_root, protected, defer_terminal_files=defer_terminal_files),
+              "prior_workers_ended": True}
     if prior_exit is not None and providerless_hold is not None and providerless_hold():
         from supervisor.cancel_publication import resume_split_stops
 

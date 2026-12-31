@@ -129,7 +129,7 @@ def retired_first_capture(root, task_id, row, debt):
                 and not any(item.get("kind") in _CAPTURE_KINDS for item in row.get("artifacts") or [])))
 
 
-def recover_terminal_task_files(drive_root, protected):
+def recover_terminal_task_files(drive_root, protected, *, defer_terminal_files=False):
     """Recover terminal files of addressed ``pending_drives``. A settled member whose last pass found only
     facts a restart cannot change -- no own drive left, or a child whose result never settled -- rests
     (``obligations.DutyRest``) on its row and its drives' store identities, reported as it was found.
@@ -154,6 +154,8 @@ def recover_terminal_task_files(drive_root, protected):
 
     root = Path(drive_root)
     report = {"recovered": [], "unresolved": [], "protected": sorted(protected), "errors": []}
+    if defer_terminal_files:
+        report["deferred"] = []  # #6350: only a deferring pass names what the off-loop duty owes
     try:
         with store.open_store(root, write=False) as txn:
             debts = dict(txn.set_rows("pending_drives"))
@@ -232,14 +234,24 @@ def recover_terminal_task_files(drive_root, protected):
                         report["unresolved"].append(task_id)
                     continue
                 task = {**source, **current, "id": task_id, "drive_root": str(child_root)}
-                acted = True
-                prepared = prepare_terminal_task_files(root, task, startup_result=current, startup_debt=debt)
-                settled = prepared.get("result")
-                if prepared["error"] or not terminal_task_files_ready(root, task, settled):
+                if defer_terminal_files:
+                    # #6350: the capture never stands on the caller's loop. The task is named
+                    # unresolved -- the prune and the orphan reconcile already spare it -- and
+                    # ``complete_deferred_terminal_files`` finishes it off the loop.
                     report["unresolved"].append(task_id)
+                    report["deferred"].append({"task_id": task_id, "drive_root": str(child_root),
+                                               "child_source": True})
+                    acted = True
+                    break
                 else:
-                    report["recovered"].append(task_id)
-                    break  # this pass already paid the current receipt, not a sibling drive's
+                    acted = True
+                    prepared = prepare_terminal_task_files(root, task, startup_result=current, startup_debt=debt)
+                    settled = prepared.get("result")
+                    if prepared["error"] or not terminal_task_files_ready(root, task, settled):
+                        report["unresolved"].append(task_id)
+                    else:
+                        report["recovered"].append(task_id)
+                        break  # this pass already paid the current receipt, not a sibling drive's
             task = {**current, "id": task_id, **({"drive_root": str(selected)} if selected is not None else {})}
             if current and terminal_task_files_ready(root, task, current):
                 if not acted and not o.drive_finished(root, task, current, recheck=True, expected_debt=debt):
@@ -250,15 +262,24 @@ def recover_terminal_task_files(drive_root, protected):
                            and physical_path(restored_store_spellings(root), copied) == selected)
                 if (not waits and task_requires_workspace_capture(current) and (
                         retired or selected is None or selected == canonical_drive)):
-                    # No split producer, or an adoption that can disclose a historical gap
-                    # without that producer. An interrupted first save is still owed.
-                    prepared = prepare_terminal_task_files(root, task, startup_result=current, startup_debt=debt)
-                    if prepared["error"] or not terminal_task_files_ready(root, task, prepared.get("result")):
+                    if defer_terminal_files:
+                        # #6350: the workspace capture leaves the caller's loop like the child
+                        # drive's above; the off-loop duty finishes it and the task stays
+                        # unresolved until then, which the prune already spares.
                         report["unresolved"].append(task_id)
-                        if prepared.get("reason_code") == "retired_capture_source_unproven":
-                            rest.wait(task_id, "retired_capture_source_unproven", report={"unresolved": True})
+                        report["deferred"].append({"task_id": task_id,
+                                                   "drive_root": str(selected) if selected is not None else "",
+                                                   "child_source": False})
                     else:
-                        report["recovered"].append(task_id)
+                        # No split producer, or an adoption that can disclose a historical gap
+                        # without that producer. An interrupted first save is still owed.
+                        prepared = prepare_terminal_task_files(root, task, startup_result=current, startup_debt=debt)
+                        if prepared["error"] or not terminal_task_files_ready(root, task, prepared.get("result")):
+                            report["unresolved"].append(task_id)
+                            if prepared.get("reason_code") == "retired_capture_source_unproven":
+                                rest.wait(task_id, "retired_capture_source_unproven", report={"unresolved": True})
+                        else:
+                            report["recovered"].append(task_id)
                 else:
                     rest.wait(task_id, *(waits or {"child_drive_absent"}),
                               report={"unresolved": len(report["unresolved"]) > unresolved})
@@ -270,6 +291,48 @@ def recover_terminal_task_files(drive_root, protected):
             report["errors"].append(f"{task_id}: {type(exc).__name__}: {exc}")
     rest.commit()
     return report
+
+
+def complete_deferred_terminal_files(drive_root, deferred, *, log):
+    """Finish the captures a start deferred off its loop (#6350). One entry per task the
+    startup recovery named unresolved for a workspace capture it would not run inline: the
+    duty re-reads the current row, its debt and the execution drive recovery examined, then
+    runs the same locked preparation the loop would have run. A state that moved on since
+    the deferral -- files ready, a row adopted, a debt changed -- is the answer, not a
+    failure: the entry is logged and left to the mechanisms that own it. Nothing here waits
+    on the supervisor loop, and no entry can end a task: the preparation preserves the
+    CURRENT lifecycle like every other publication."""
+    from ouroboros import store
+    from ouroboros.headless import prepare_terminal_task_files, terminal_task_files_ready
+    from ouroboros.task_results import load_task_result
+
+    root = Path(drive_root)
+    for entry in deferred or ():
+        task_id = str((entry or {}).get("task_id") or "")
+        try:
+            if not task_id:
+                continue
+            current = load_task_result(root, task_id, strict=True) or {}
+            drive = str(entry.get("drive_root") or "")
+            task = {**current, "id": task_id}
+            if drive:
+                task["drive_root"] = drive
+                if entry.get("child_source"):
+                    source = load_task_result(Path(drive), task_id, strict=True) or {}
+                    task = {**source, **current, "id": task_id, "drive_root": drive}
+            if current and terminal_task_files_ready(root, task, current):
+                continue  # finished meanwhile: nothing is owed
+            with store.open_store(root, write=False) as txn:
+                debt = txn.get_row("pending_drives", task_id)
+            prepared = prepare_terminal_task_files(root, task, startup_result=current, startup_debt=debt)
+            if prepared["error"] or not terminal_task_files_ready(root, task, prepared.get("result")):
+                log.warning("Deferred startup files for %s remain owed: %s", task_id,
+                            prepared["error"] or "not ready")
+            else:
+                log.info("Deferred startup files recovered off the loop for %s", task_id)
+        except Exception as exc:
+            log.warning("Deferred startup files for %s were not completed: %s: %s",
+                        task_id, type(exc).__name__, exc)
 
 
 def recheck_recovery_gaps(drive_root, report, *, log):

@@ -622,6 +622,24 @@ def _open_dialogue(settings: dict, *, stop_requested=None, drive_root=None):
         return bridge
 
 
+def _start_deferred_terminal_file_recovery(deferred) -> None:
+    """#6350: a start never pays an ended task's workspace capture on the supervisor loop.
+
+    Startup recovery named each owed capture unresolved -- the prune and the orphan
+    reconcile spare it -- and lists it here. One daemon duty runs the same locked
+    preparation off the loop thread, so the loop takes its first work (and answers)
+    without the capture's hundreds of busy-disk seconds."""
+    from ouroboros.startup_task_files import complete_deferred_terminal_files
+
+    def run():
+        try:
+            complete_deferred_terminal_files(DATA_DIR, deferred, log=log)
+        except Exception:
+            log.warning("Deferred startup terminal file recovery failed", exc_info=True)
+
+    threading.Thread(target=run, name="startup-terminal-files", daemon=True).start()
+
+
 def _run_supervisor(settings: dict, *, body_stop: threading.Event | None = None) -> None:
     """Initialize and run the supervisor loop. Called in a background thread."""
     global _supervisor_error, _supervisor_thread, _consciousness, _bootstrap_ok
@@ -712,7 +730,10 @@ def _run_supervisor(settings: dict, *, body_stop: threading.Event | None = None)
         run_startup_phase(_loop_liveness, "startup:custody", _startup_custody_sweep)
         recovered_files = run_startup_phase(_loop_liveness, "startup:task_recovery", lambda: _run_startup_task_recovery(
             DATA_DIR, REPO_DIR, skip_live_data=_pytest_default_real_data_dir, prior_worker_pids=prior_worker_pids,
+            defer_terminal_files=True,  # #6350: the capture never stands between the loop and its first answer
         ))
+        if recovered_files.get("deferred"):
+            _start_deferred_terminal_file_recovery(recovered_files["deferred"])
         _resume_interrupted_project_deletions()
         run_startup_phase(_loop_liveness, "startup:prune", lambda: _startup_prune_sweeps(saved_queue_gap=saved_queue.set_aside,
             preserve_task_sources=bool(recovered_files.get("script_blockers", recovered_files["unresolved"])
