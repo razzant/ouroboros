@@ -140,12 +140,43 @@ def _scan_room_owner(
     return None, False
 
 
+def _inbound_candidates(conn, floor_seq, project_chats):
+    """One pass over the owner range for the deep read. Discard old rooms in SQLite and check
+    for actual inbound traffic before crossing into Python. An unknown last_seq cannot exclude a room.
+    Rank the ordinary rooms once. Their best coordinates can only drop out as the floor rises."""
+    from ouroboros.chat_chain import main_addresses
+    from ouroboros.contracts.chat_id_policy import WEB_UI_CHAT_ID
+    from ouroboros.dialogue_store import OWNER_ROOMS
+
+    rooms = ("FROM rooms r WHERE r.chat_id BETWEEN ? AND ? AND r.chat_id<>? "
+             "AND (r.last_seq IS NULL OR r.last_seq>?)")
+    params = (*OWNER_ROOMS, WEB_UI_CHAT_ID, floor_seq)
+    candidates, collisions = f"SELECT r.chat_id {rooms}", ()
+    if project_chats:
+        active = json.loads(conn.execute(
+            f"SELECT json_group_array(r.chat_id) {rooms} AND EXISTS ("
+            "SELECT 1 FROM dialogue INDEXED BY dialogue_inbound WHERE stream='chat' AND chat_id=r.chat_id "
+            "AND direction='in' AND seq>?)", (*params, floor_seq),
+        ).fetchone()[0])
+        ordinary, collisions = main_addresses(active, project_chats, active)
+        candidates, params = "SELECT value AS chat_id FROM json_each(?)", (json.dumps(list(ordinary)),)
+    winners = conn.execute(
+        f"WITH candidates AS ({candidates}) SELECT c.chat_id, ("
+        "SELECT seq FROM dialogue INDEXED BY dialogue_inbound "
+        "WHERE stream='chat' AND chat_id=c.chat_id AND direction='in' AND kind IS NULL "
+        "AND seq>? ORDER BY seq DESC LIMIT 1) AS s FROM candidates c ORDER BY s DESC LIMIT ?",
+        (*params, floor_seq, _INBOUND_MAX_PAGES + 1),
+    ).fetchall()
+    # NULL sorts last. Discard it after the limit so SQLite seeks each room's winner only once.
+    return [row for row in winners if row[1] is not None], [("telegram_inbound_chat", chat) for chat in collisions]
+
+
 def _last_human_in_main(
     root: pathlib.Path, project_chats: FrozenSet[int], resolver: Any,
 ) -> Tuple[str, str, Optional[int], Optional[int]]:
     """``(iso_ts_or_marker, channel, seq, main_rev)`` across canonical Main in ONE read transaction.
 
-    Uses an O(1) primary-key tail fast-path whenever at most 64 chat rows landed after the latest
+    Uses an O(1) primary-key tail fast-path for up to eight pages of 64 chat rows after the latest
     ``chat_id=1`` owner message, falling back to bounded indexed room/Telegram probes otherwise.
     """
     from ouroboros import dialogue_store as ds
@@ -153,10 +184,6 @@ def _last_human_in_main(
     from ouroboros.dialogue_store import OWNER_ROOMS
 
     try:
-        excluded_set = set(project_chats | {WEB_UI_CHAT_ID})
-        project_owner_chats = sorted(
-            c for c in project_chats if c != WEB_UI_CHAT_ID and OWNER_ROOMS[0] <= c <= OWNER_ROOMS[1]
-        )
         with ds.transaction(root, write=False) as conn:
             newest, resolved = _scan_room_owner(conn, root, WEB_UI_CHAT_ID, project_chats, resolver)
             unresolved = not resolved
@@ -201,27 +228,13 @@ def _last_human_in_main(
                 tail_before = last_seq_in_page
 
             if not tail_resolved:
-                # Deep fallback when >512 rows landed above chat 1's last owner row with no verified owner hit:
-                # probe active non-Project/non-Place owner rooms and page up to 512 rows per candidate room.
-                for step in range(_INBOUND_MAX_PAGES + 1):
-                    excluded_json = json.dumps(sorted(excluded_set))
-                    row_win = conn.execute(
-                        "SELECT chat_id, s FROM (SELECT r.chat_id AS chat_id, ("
-                        "  SELECT seq FROM dialogue INDEXED BY dialogue_inbound "
-                        "  WHERE stream='chat' AND chat_id=r.chat_id AND direction='in' AND kind IS NULL "
-                        "    AND seq>? ORDER BY seq DESC LIMIT 1"
-                        ") AS s FROM rooms r "
-                        "WHERE r.chat_id BETWEEN ? AND ? AND r.chat_id NOT IN (SELECT +value FROM json_each(?)) "
-                        "  AND (r.last_seq IS NULL OR r.last_seq>?)) "
-                        "WHERE s IS NOT NULL ORDER BY s DESC LIMIT 1",
-                        (floor_seq, OWNER_ROOMS[0], OWNER_ROOMS[1], excluded_json, floor_seq),
-                    ).fetchone()
-                    if row_win is None:
+                winners, bridges = _inbound_candidates(conn, floor_seq, project_chats)
+                for step, (win_chat, cand_seq) in enumerate(winners):
+                    if cand_seq <= floor_seq:
                         break
                     if step == _INBOUND_MAX_PAGES:
                         unresolved = True
                         break
-                    win_chat, cand_seq = int(row_win[0]), int(row_win[1])
                     rec = conn.execute(f"{ds._SELECT} WHERE stream='chat' AND seq=?", (cand_seq,)).fetchone()
                     if rec is not None and (hit := _match_owner_record(root, rec, project_chats, resolver)):
                         newest = hit
@@ -235,21 +248,14 @@ def _last_human_in_main(
                     if room_hit is not None and room_hit[0] > floor_seq:
                         newest = room_hit
                         floor_seq = room_hit[0]
-                    excluded_set.add(win_chat)
 
-                # Colliding Project chat IDs: probe ONLY telegram inbound index strictly above ``floor_seq``.
-                if project_owner_chats:
-                    tg_idx = "dialogue_telegram_inbound" if ds.has_telegram_inbound_index(conn) else "dialogue_inbound"
-                    proj_json = json.dumps(project_owner_chats)
+                # Probe only possible collisions above the new floor, even before the selective index exists.
+                if bridges:
                     before_tg: Optional[int] = None
                     found_dm = False
                     for _ in range(_INBOUND_MAX_PAGES):
-                        seqs = json.loads(conn.execute(
-                            f"SELECT json_group_array(seq) FROM (SELECT seq FROM dialogue INDEXED BY {tg_idx} "
-                            f"WHERE stream='chat' AND chat_id IN (SELECT +value FROM json_each(?)) "
-                            f"AND {ds._TELEGRAM_INBOUND} AND seq>? AND seq<? ORDER BY seq DESC LIMIT ?)",
-                            (proj_json, floor_seq, ds._bound(before_tg), _INBOUND_PAGE_SIZE),
-                        ).fetchone()[0])
+                        seqs = ds._probe_seqs(conn, "chat", bridges, lower=floor_seq + 1, before=before_tg,
+                                              newest_first=True, limit=_INBOUND_PAGE_SIZE)
                         if not seqs:
                             break
                         marks = ",".join("?" for _ in seqs)
@@ -264,7 +270,7 @@ def _last_human_in_main(
                                 break
                         if found_dm or len(seqs) < _INBOUND_PAGE_SIZE:
                             break
-                        next_before = int(seqs[-1])
+                        next_before = min(seqs)
                         if before_tg is not None and next_before >= before_tg:
                             unresolved = True
                             break

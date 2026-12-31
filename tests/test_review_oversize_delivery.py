@@ -134,7 +134,7 @@ def test_session_dispatch_uses_route_limit_and_rejoins_its_sourced_request(tmp_p
 
     repo = _staged_repo(tmp_path / "repo")
     (repo / ".git" / "info" / "exclude").write_text(".review-drive/\n", encoding="utf-8")
-    monkeypatch.setattr(FakeGateway, "ask_input_limits", lambda _self: {"fake-review": LIMIT}, raising=False)
+    monkeypatch.setattr(FakeGateway, "ask_input_limits", lambda _self, *, capabilities=None: {"fake-review": LIMIT}, raising=False)
     original_poll = execution._poll_session_terminal
     monkeypatch.setattr(execution, "_poll_session_terminal", lambda *_a: (_ for _ in ()).throw(OSError("restart")))
     state = {}

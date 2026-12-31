@@ -256,10 +256,10 @@ def preparation_failure(limitation: Any) -> str:
     return code if code in PREPARATION_FAILURES else ""
 
 
-def _route_row(gateway: Any, route_id: str) -> Dict[str, Any]:
-    """The route's live catalog row; ``{}`` when it is missing or the catalog cannot be read."""
+def _route_row(gateway: Any, route_id: str, capabilities: Any = None) -> Dict[str, Any]:
+    """The route's row in this admission, empty when unavailable."""
     try:
-        rows = gateway.agent_capabilities().get("harnesses")
+        rows = (gateway.agent_capabilities() if capabilities is None else capabilities).get("harnesses")
     except Exception:
         return {}
     if not isinstance(rows, list):
@@ -541,7 +541,7 @@ def release_finished_scratch(data_root: Any, live: Any, *, stop: Any = None) -> 
 
 def session_service_directories(gateway: Any, route_id: str, *, access: str, mode: str, data_root: Any,
                                 drive_root: Any, task_id: str, key: str, execution_root: Any,
-                                holder: Any = None, private: bool = False) -> ServiceDirectories:
+                                holder: Any = None, private: bool = False, capabilities: Any = None) -> ServiceDirectories:
     """The directories one writable session may write besides its copy, made and named once (#1775).
 
     An Agent start gets a short physical scratch under ``session_scratch_parent()`` (macOS and
@@ -568,7 +568,7 @@ def session_service_directories(gateway: Any, route_id: str, *, access: str, mod
     if mode != "agent" or access not in ("workspace_write", "full"):
         return ServiceDirectories()
     granted = access == "workspace_write"
-    row = _route_row(gateway, route_id) if granted else {}
+    row = _route_row(gateway, route_id, capabilities) if granted else {}
     if row.get("writeMechanism") == "tool_policy":  # relevance read from confinement, never support
         return ServiceDirectories()
     if granted and not route_grants_auxiliary_roots(row):

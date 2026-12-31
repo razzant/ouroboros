@@ -96,7 +96,7 @@ class RoomView:
 
 
 class Session:
-    state_owed, bindings_revision = False, ""
+    state_owed = False
     state_read, state_applied = 0, 0
     _RESTART_STATUSES = (502, 503, 504)
 
@@ -116,6 +116,7 @@ class Session:
         self.net_task: asyncio.Task | None = None
         self.sync_task: asyncio.Task | None = None
         self.state_task: asyncio.Task | None = None
+        self.bindings_revision = ""  # Last confirmed map revision from a core that ignored view=compact.
         self.modal: asyncio.Task | None = None
         self.older_read: asyncio.Task | None = None
         self.writes: set[asyncio.Task] = set()
@@ -800,9 +801,9 @@ class Session:
         try:
             if not current():
                 raise wire.WireError("The server connection is not confirmed.")
-            path = "/api/state"
+            path = "/api/state?view=compact"
             if self.bindings_revision:
-                path += "?" + urlencode({"bindings_since": self.bindings_revision})
+                path += "&" + urlencode({"bindings_since": self.bindings_revision})
             state = await self.gateway.call("GET", path)
             if not current() or not isinstance(state.get("works"), list):
                 raise wire.WireError("The state could not be confirmed on this connection.")
@@ -818,7 +819,7 @@ class Session:
             else:
                 self.state_applied, self.state = read, state
                 if state:
-                    token = state.get("task_bindings_revision")
+                    token = state.get("task_bindings_revision") if state.get("view") != "compact" else None
                     self.bindings_revision = token if isinstance(token, str) else ""
                 self.term.refresh()
         if report and error:

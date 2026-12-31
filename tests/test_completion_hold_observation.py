@@ -1235,7 +1235,8 @@ def _owner_rows(monkeypatch, tree, merged=None, gaps=()):
     import ouroboros.owner_words as owner_words
 
     monkeypatch.setattr(owner_words, "_tree_words", lambda ctx, *, read=False, also=(): (list(tree), None, {}))
-    monkeypatch.setattr(owner_words, "work_words", lambda ctx: (list(tree if merged is None else merged), "", list(gaps)))
+    monkeypatch.setattr(owner_words, "work_words", lambda ctx, *, brief=False, room=None: (
+        list(tree if merged is None else merged), "", list(gaps)))
 
 
 def test_the_notice_re_reads_the_ask_for_every_focus_and_degrades_independently(tmp_path, monkeypatch):
@@ -1334,7 +1335,11 @@ def test_the_notice_re_reads_the_ask_for_every_focus_and_degrades_independently(
 
     # 8) Store failure reading owner words keeps the in-memory assignment intact.
     tools._ctx._owner_directives = [{"source": "initial_text", "content": "Keep this assignment"}]
-    monkeypatch.setattr(owner_words, "work_words", lambda ctx: (_ for _ in ()).throw(OSError("store")))
+
+    def unavailable(ctx, *, brief=False, room=None):
+        raise OSError("store")
+
+    monkeypatch.setattr(owner_words, "work_words", unavailable)
     degraded = _pre_delivery_facts(tools, tmp_path, "task-h", trace, [])[0]
     assert "Keep this assignment" in degraded and "My human's words could not be re-read here (OSError)" in degraded
 

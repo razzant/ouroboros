@@ -35,8 +35,8 @@ from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional
 from ouroboros.contracts.schema_versions import read_schema_version, with_schema_version
 from ouroboros.review_dispatch import fit_withheld, panel_submission_facts
 from ouroboros.review_execution_projection import (
-    api_reply_model, api_review_dispatch_evidence, distinct_model_facts, ledger_execution_fields,
-    ledger_seat_model, normalize_model_name, plan_unparseable_ledger_row,
+    api_reply_model, api_review_dispatch_evidence, distinct_model_facts, ledger_execution_fields, ledger_seat_model,
+    normalize_model_name, plan_session_processing, plan_unparseable_ledger_row, session_processing_fields,
 )
 from ouroboros.review_session_usage import (
     incomplete_review_cash, pending_run_reference, retained_run_fields, review_cost_facts,
@@ -1031,6 +1031,7 @@ def build_rows(facts: Dict[str, Any]) -> List[Dict[str, Any]]:
     raws = [r for r in (facts.get("triad_raw") or []) if isinstance(r, dict) and not fit_withheld(r)]
     plans = list(structured.get("rows") or []) or [
         {"slot_id": r.get("slot_id") or "", "model": r.get("model_id") or "", "route": r.get("route") or "api_chat",
+         **session_processing_fields(r.get("route"), r.get("review_plan"), r.get("usage")),
          "parts": list(r.get("parts") or (PART_CHANGE,)), "retrieves": PART_COUPLING in (r.get("parts") or ()),
          "additional": bool(r.get("additional") or (r.get("review_plan") or {}).get("additional"))}
         for r in raws]
@@ -1526,24 +1527,24 @@ def rows_from_plan(plan: dict, routes: list, triad_raw: list) -> list:
     """The ledger's seat rows of one wave straight from the dispatch plan: the
     aligned row vectors (``models``, ``slot_ids``, ``routes``, ``parts``,
     ``brief_shas``, …) joined with the parsed actor records (``build_rows``)."""
-    models = list(plan.get("models") or [])
     routes = list(routes or plan.get("routes") or [])
 
-    def _vec(key, default=""):
-        rows = list(plan.get(key) or [])
-        return rows + [default] * (len(models) - len(rows))
+    def _at(key, index, default=""):
+        values = plan.get(key) or ()
+        return values[index] if index < len(values) else default
 
     rows = []
-    for i, model in enumerate(models):
+    for i, model in enumerate(plan.get("models") or ()):
         route = routes[i] if i < len(routes) else "api_chat"
         rows.append({
-            "slot_id": str(_vec("slot_ids")[i] or ""), "model": str(model or ""),
-            "route": str(getattr(route, "value", route) or ""), "effort": str(_vec("efforts")[i] or ""),
-            "session_profile": str(_vec("session_profiles")[i] or ""),
-            "session_target": str(_vec("session_targets")[i] or ""),
-            "retrieves": bool(_vec("retrieves", False)[i]), "subagent_id": str(_vec("subagent_ids")[i] or ""),
-            "parts": list(_vec("parts", ())[i] or (PART_CHANGE,)), "brief_sha": str(_vec("brief_shas")[i] or ""),
-            "additional": bool(_vec("additional", False)[i]),
+            "slot_id": str(_at("slot_ids", i) or ""), "model": str(model or ""),
+            "route": str(getattr(route, "value", route) or ""), "effort": str(_at("efforts", i) or ""),
+            **plan_session_processing(plan, i, route),
+            "session_profile": str(_at("session_profiles", i) or ""),
+            "session_target": str(_at("session_targets", i) or ""),
+            "retrieves": bool(_at("retrieves", i, False)), "subagent_id": str(_at("subagent_ids", i) or ""),
+            "parts": list(_at("parts", i, ()) or (PART_CHANGE,)), "brief_sha": str(_at("brief_shas", i) or ""),
+            "additional": bool(_at("additional", i, False)),
         })
     return build_rows({"structured": {"rows": rows}, "triad_raw": list(triad_raw)})
 

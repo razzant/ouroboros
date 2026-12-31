@@ -864,8 +864,8 @@ def test_the_census_row_of_a_nested_helper_follows_its_nearest_confirmed_project
     nested held helper from that root's row (the ended bound middle is no census row of its own). Main
     offers the helper's Resume under the middle's NEARER Project, and reading the census resumes nothing.
     While the census cannot read the bindings that room is the census's alone: nothing is offered under it."""
-    from ouroboros import projects_registry
     from ouroboros.projects_registry import bind_task_to_project
+    from tests._state_publication import fail_actor_selection
 
     outer = project_task(gateway.root)
     nearer = create_project(gateway.root, "nearer-room", name="Nearer room")
@@ -878,19 +878,14 @@ def test_the_census_row_of_a_nested_helper_follows_its_nearest_confirmed_project
               "_budget_pause_hold": {"reason": "owner_restart_hold", "selected": False, "dispatchable": False}}
     gateway.running["root"] = {"task": root, "attempt": 3, "started_at": 1.0}
     gateway.pending.append(helper)
-    if not readable:  # the census's own strict read of the durable bindings fails; the rest of the registry reads
-        census_read = projects_registry.all_task_project_bindings
-
-        def unreadable(*args, strict=False, **kwargs):
-            if strict:
-                raise ValueError("Project bindings are unavailable")
-            return census_read(*args, **kwargs)
-        monkeypatch.setattr(projects_registry, "all_task_project_bindings", unreadable)
+    if not readable:
+        fail_actor_selection(monkeypatch, "helper")
     payload = read_state(gateway)
     census = {row["activity_id"]: row for row in payload["active_chat_activities"]}
     assert set(census) == {"root"}, "the helper is no census row of its own"
     assert (census["root"]["chat_id"], census["root"]["project_id"]) == (outer["chat_id"], outer["id"])
     if not readable:
+        assert payload["task_bindings"]["middle"]["chat_id"] == nearer["chat_id"]
         assert payload["active_chat_activities_complete"] is False and payload["main_attention_complete"] is False
         assert payload["main_attention"] == [], "the census's room for the helper is no proof: no Resume under it"
         assert payload["main_attention_gaps"] == [{"reason": "task_bindings_unavailable"}]
@@ -1346,10 +1341,11 @@ def test_a_waiting_row_whose_facts_were_not_read_says_so_and_is_read_again(gatew
     assert poll() == damaged
 
 
-def test_wait_and_action_share_the_current_room_but_quote_the_original_publication(gateway, monkeypatch):  # noqa: F811
+@pytest.mark.parametrize("stale", ["unchanged", "removed", "reassigned"])
+def test_wait_and_action_share_the_current_room_but_quote_the_original_publication(gateway, monkeypatch, stale):  # noqa: F811
     from ouroboros import project_admission, utils
     from ouroboros.owner_wait import set_owner_wait
-    from ouroboros.projects_registry import RoomResolver
+    from ouroboros.projects_registry import RoomResolver, _registry_path
 
     monkeypatch.setattr(utils, "_RACY_NS", 0)
     root = gateway.root
@@ -1362,6 +1358,14 @@ def test_wait_and_action_share_the_current_room_but_quote_the_original_publicati
                             "_budget_pause_hold": {"reason": "owner_restart_hold", "selected": False,
                                                    "dispatchable": False}})
     gateway.running["root"] = {"task": {"id": "root", "root_task_id": "root", "chat_id": 1}}
+    if stale != "unchanged":
+        registry = _registry_path(root)
+        document = json.loads(registry.read_text(encoding="utf-8"))
+        if stale == "removed":
+            document["projects"] = [row for row in document["projects"] if row["id"] != old["id"]]
+        else:
+            next(row for row in document["projects"] if row["id"] == old["id"])["chat_id"] = 777
+        registry.write_text(json.dumps(document), encoding="utf-8")
     failures = []
 
     def unavailable(*args, **kwargs):
@@ -1390,8 +1394,33 @@ def test_wait_and_action_share_the_current_room_but_quote_the_original_publicati
     assert key == same and fresh != retry and _poll(gateway)[1:] == (key, fresh)
     [action] = body["main_attention"]
     [question] = body["current_questions"]
+    assert action["can_resume"] is True and action["chat_id"] == nearer["chat_id"]
     assert action["project_id"] == action["required_question"]["project_id"] == question["project_id"] == nearer["id"]
     assert action["required_question"]["row_address"] == question["row_address"] == address
+
+
+def test_a_reassigned_chat_cannot_place_a_nested_action_without_a_move(tmp_path, monkeypatch):
+    from ouroboros.projects_registry import _registry_path
+
+    old = create_project(tmp_path, "outer")
+    other = create_project(tmp_path, "other")
+    for tid, parent in (("root", ""), ("child", "root")):
+        write_task_result(tmp_path, tid, "running", chat_id=old["chat_id"], root_task_id="root",
+                          parent_task_id=parent, delegation_role="subagent" if parent else "root")
+    path = _registry_path(tmp_path)
+    registry = json.loads(path.read_text(encoding="utf-8"))
+    registry["projects"] = [{**row, "chat_id": old["chat_id"]} for row in registry["projects"] if row["id"] == other["id"]]
+    path.write_text(json.dumps(registry), encoding="utf-8")
+    child = _parked("child", chat_id=old["chat_id"], project_id=old["id"], parent_task_id="root", root_task_id="root")
+    verdicts = {}
+    snapshot = main_decisions_snapshot(tmp_path, [child], {}, verdicts=verdicts)
+    assert not snapshot["main_attention"] and snapshot["main_attention_complete"]
+    assert verdicts == {"child": {"state": "elsewhere"}}
+    rooms_unreadable(monkeypatch)
+    blind = main_decisions_snapshot(tmp_path, [child], {}, verdicts=verdicts)
+    assert not blind["main_attention"] and blind["main_attention_gaps"] == [
+        {"reason": "action_room_unknown", "task_id": "child"}]
+    assert verdicts == {"child": {"state": "unconfirmed"}}
 
 
 def test_private_main_wait_keeps_its_own_address_and_no_project_pointer(gateway, monkeypatch):  # noqa: F811

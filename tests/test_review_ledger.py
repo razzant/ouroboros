@@ -551,6 +551,46 @@ def test_w1_the_gate_plan_vectors_keep_an_added_seat_out_of_the_decision():
     assert record["verdict"]["aggregate"] == "PASS" and record["rows"][2]["additional"] is True
 
 
+def test_gate_and_ledger_project_the_same_session_choice_without_the_payer():
+    from dataclasses import replace
+
+    from ouroboros.review_records import ReviewActorRecord
+    from ouroboros.review_wave import observe_review_execution
+    from ouroboros.reviewer_slot_config import commit_triad_delivery, compose_review_panel, composed_review_pool
+    from ouroboros.tools.parallel_review import _describe_review_wave
+    from tests.review_pool_rosters import pool_roster, pool_seat
+
+    document = {"OUROBOROS_PROCESSING_PREFERENCE": "economy", "OUROBOROS_SUBAGENTS": pool_roster(
+        pool_seat("packet", "openrouter::openai/test", processing_preference="standard"),
+        pool_seat("implicit", "codex=m", kind="agent_session"),
+        pool_seat("bare", "codex=m", kind="agent_session", processing_preference="fast"))}
+    panel = compose_review_panel(surface="change", snapshot=document)
+    with composed_review_pool(panel.seats):
+        plan = commit_triad_delivery()
+    assert plan["processing_preferences"] == ["standard", "economy", ""]
+    gate = rl.rows_from_plan(plan, plan["routes"], [])
+    wave = _describe_review_wave({"row_plan": plan}, started_ts="t", retry_key="",
+                                 wave_refusal="", exited=False, early="")
+    assert [r["requested"]["processing_preference"] for r in gate] == ["", "", "fast"]
+    assert [r.get("processing_preference") for r in wave["rows"]] == [None, "", "fast"]
+    assert "row_processing" not in json.dumps(wave)
+    [reserved] = rl.build_rows({"triad_raw": [{"slot_id": "bare", "route": "agent_session",
+                                              "review_plan": {"processing_preference": "fast"}}]})
+    assert reserved["requested"]["processing_preference"] == "fast"
+
+    # The drain can have just a live slot and a send witness, before the usage receipt arrives.
+    slots = [seat.slot for seat in panel.seats]
+    legacy = replace(slots[1], slot_id="legacy", row_processing=None)
+    call = SimpleNamespace()
+    for slot in [*slots, legacy]:
+        actor = ReviewActorRecord(slot.slot_id, slot.model, "ok", operation_id=f"op-{slot.slot_id}",
+                                  usage={"physical_dispatch_observed": True})
+        observe_review_execution(call, "multi_model_review", slot, actor, "wave")
+    rows = call._last_review_slot_executions
+    assert {sid: data["requested"]["processing_preference"] for sid, data in rows.items()} == {
+        "packet": "standard", "implicit": "", "bare": "fast", "legacy": "economy"}
+
+
 def test_row_verdict_and_question_verdict_follow_the_answers():
     rows = rl.build_rows(_facts(_panel()))
     assert [rl.row_verdict(row) for row in rows] == ["PASS", "PASS", "PASS"]

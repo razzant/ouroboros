@@ -13,7 +13,7 @@ import json
 import sqlite3
 import threading
 from contextlib import nullcontext
-from typing import Any, Callable, Dict, Iterable, Iterator, List, NamedTuple, Optional, Tuple
+from typing import Any, Callable, Collection, Dict, Iterable, Iterator, List, NamedTuple, Optional, Tuple
 
 from ouroboros import store, store_task_cards
 from ouroboros.store import Txn, open_store
@@ -666,6 +666,7 @@ def documents_by_ids(root: Any, task_ids: Iterable[str]) -> Dict[str, Dict[str, 
 
 _NOTE_KEYS = ("task_id", "status", "working_notes")
 _QUESTION_KEYS = ("task_id", "status", "owner_quiz", "owner_wait")
+_EPISODE_KEYS = ("task_id", "status", "continued_by", "continuation_admission")
 
 
 def working_note_documents(root: Any, task_ids: Iterable[str]) -> Dict[str, Dict[str, Any]]:
@@ -711,13 +712,63 @@ def question_documents(root: Any, task_ids: Optional[Iterable[str]] = None) -> D
     return _field_documents(pages, _QUESTION_KEYS, required=ids if task_ids is None else ())
 
 
+def episode_documents(root: Any, task_ids: Iterable[str]) -> Dict[str, Dict[str, Any]]:
+    """Identity, status and Continue links, captured briefly and decoded after the snapshot closes."""
+    ids = sorted({str(task_id) for task_id in task_ids})
+    if not ids:
+        return {}
+    with open_store(root, write=False) as txn:
+        pages = _field_pages(txn, ids, _EPISODE_KEYS)
+    return _field_documents(pages, _EPISODE_KEYS)
+
+
+class UnindexedEpisode(NamedTuple):
+    view: Optional[str]
+    raw: Optional[str]
+
+    def document(self) -> Dict[str, Any]:
+        return _field_document(_EPISODE_KEYS, *self)
+
+
+def episode_stamps(root: Any, ids: Collection[str], *, txn: Optional[Txn] = None) -> Dict[str, tuple]:
+    """Without an index row, compare the captured episode fields themselves at close."""
+    found: Dict[str, tuple] = signatures(root, ids, txn=txn)
+    if len(found) < len(ids):
+        with open_store(root, write=False) if txn is None else nullcontext(txn) as reader:
+            sql = _field_select(_EPISODE_KEYS, include_unindexed=True)
+            rows = reader.conn.execute(sql, (json.dumps(sorted(set(ids) - found.keys())),)).fetchall()
+        found.update((tid, UnindexedEpisode(view, raw)) for tid, view, raw in rows)
+    return found
+
+
+def occupied_in(txn: Txn) -> bytes:
+    from ouroboros.store_import import OCCUPIED
+
+    record = txn.conn.execute(
+        "SELECT CAST(value AS BLOB) FROM meta WHERE key=?", (OCCUPIED,)).fetchone()
+    return b"{}" if record is None else record[0]
+
+
+def decode_occupied(raw: bytes) -> Optional[dict]:
+    try:
+        occupied = json.loads(raw.decode("utf-8"))
+    except (ValueError, RecursionError):
+        return None
+    return occupied if isinstance(occupied, dict) else None
+
+
 def _field_pages(txn: Txn, ids: List[str], keys: Tuple[str, ...], *, include_unindexed: bool = False) -> List[Captured]:
+    select = _field_select(keys, include_unindexed=include_unindexed)
+    return [rows for _page, rows in _pages(txn, ids, select, ("task_id", "view", "raw"))]
+
+
+def _field_select(keys: Tuple[str, ...], *, include_unindexed: bool) -> str:
     """Capture named body fields together for decoding after the snapshot closes.
 
     Multi-path extraction preserves JSON types. TEXT outside strict JSON (including the
     NaN/Infinity ``machine_json`` writes) travels whole. Even a string that passes json_valid
-    can contain invalid UTF-8. Carry question fields in hex to isolate damage to one row,
-    keeping the compact text encoding of working-note pointers.
+    can contain invalid UTF-8. Carry question and episode fields in hex to isolate damage to one
+    row, keeping the compact text encoding of working-note pointers.
     """
     paths = ", ".join(f"'$.{key}'" for key in keys)
     extract = f"json_extract(b.body, {paths})"
@@ -726,6 +777,10 @@ def _field_pages(txn: Txn, ids: List[str], keys: Tuple[str, ...], *, include_uni
         # A quiz can precede the first status. Neither field, when written, may be JSON null.
         view = f"""CASE WHEN typeof(b.body) = 'text' AND json_type(b.body, '$.owner_quiz') IS NOT 'null'
                       AND json_type(b.body, '$.status') IS NOT 'null' THEN hex({extract}) END"""
+    elif keys == _EPISODE_KEYS:
+        # Multi-path extraction returns null for both an absent link and an explicit JSON null.
+        present = ", ".join(f"json_type(b.body, '$.{key}') IS NOT NULL" for key in keys)
+        view = f"hex(json_array({extract}, {present}))"
     if include_unindexed:
         # Seek both halves by the requested id. The body's own id still has to pass admission.
         identity, source = "ids.value", """FROM json_each(?) AS ids
@@ -735,11 +790,10 @@ def _field_pages(txn: Txn, ids: List[str], keys: Tuple[str, ...], *, include_uni
     else:
         identity, source = "t.task_id", """FROM tasks AS t LEFT JOIN task_bodies AS b ON b.task_id = t.task_id
             WHERE t.task_id IN (SELECT value FROM json_each(?))"""
-    select = f"""SELECT {identity} AS task_id, CASE WHEN json_valid(b.body) THEN
+    return f"""SELECT {identity} AS task_id, CASE WHEN json_valid(b.body) THEN
         CASE WHEN json_type(b.body) = 'object' THEN {view} END END AS view,
         CASE WHEN typeof(b.body) = 'text' AND NOT json_valid(b.body) THEN hex(b.body) END AS raw
         {source}"""
-    return [rows for _page, rows in _pages(txn, ids, select, ("task_id", "view", "raw"))]
 
 
 def _field_documents(pages: List[Captured], keys: Tuple[str, ...], *,
@@ -754,13 +808,19 @@ def _field_documents(pages: List[Captured], keys: Tuple[str, ...], *,
 def _field_document(keys: Tuple[str, ...], view: Optional[str], raw: Optional[str]) -> Dict[str, Any]:
     try:
         if view is not None:
-            if keys == _QUESTION_KEYS:
+            if keys in (_QUESTION_KEYS, _EPISODE_KEYS):
                 view = bytes.fromhex(view).decode("utf-8")
-            fields = dict(zip(keys, json.loads(view)))
+            values = json.loads(view)
+            if keys == _EPISODE_KEYS:
+                values, *present = values
+                return {key: value for key, value, seen in zip(keys, values, present) if seen}
+            fields = dict(zip(keys, values))
         else:
             document = json.loads(bytes.fromhex(raw).decode("utf-8")) if raw is not None else None
             if not isinstance(document, dict):
                 return {}
+            if keys == _EPISODE_KEYS:
+                return {key: document[key] for key in keys if key in document}
             if keys == _QUESTION_KEYS and any(document.get(k, False) is None for k in ("status", "owner_quiz")):
                 return {}
             fields = {key: document.get(key) for key in keys}

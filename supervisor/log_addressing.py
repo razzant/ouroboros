@@ -325,6 +325,11 @@ class TurnEventQueue:
         # when its block becomes a task card and never for a greeting.
         self._on_first_work = on_first_work
         self._on_frame = on_frame
+        self._handed_final: Optional[str] = None
+
+    @property
+    def handed_final(self) -> Optional[str]:
+        return self._handed_final
 
     @property
     def task_id(self) -> str:
@@ -425,6 +430,13 @@ class TurnEventQueue:
                     log.debug("first-work callback failed for %s", self._task_id, exc_info=True)
         return item
 
+    def _note_final(self, item: Any) -> None:
+        if (isinstance(item, dict) and item.get("type") == "send_message"
+                and not item.get("is_progress") and item.get("task_attempt") in (None, self._attempt)):
+            did = str(item.get("delivery_id") or "")
+            if self._task_id and did.startswith(f"final:{self._task_id}:") and did.count(":") == 2:
+                self._handed_final = did
+
     def put(self, item: Any, *args: Any, **kwargs: Any) -> Any:
         item = self.stamp(item)
         offer = retained_activity_put.get()
@@ -434,17 +446,22 @@ class TurnEventQueue:
                 offer.result = False  # an uncertain manager reply is not an acceptance receipt
                 offer.result = put_retained(item)
                 return None
+        self._note_final(item)
         return self._inner.put(item, *args, **kwargs)
 
     def put_nowait(self, item: Any) -> Any:
-        return self._inner.put_nowait(self.stamp(item))
+        item = self.stamp(item)
+        self._note_final(item)
+        return self._inner.put_nowait(item)
 
     def delivery_outstanding(self, delivery_id: str) -> Optional[bool]:
         from supervisor.event_observation import delivery_outstanding
         return delivery_outstanding(self._inner, delivery_id)
 
     def put_unless_outstanding(self, item: Any) -> bool:
-        return self._inner.put_unless_outstanding(self.stamp(item))
+        item = self.stamp(item)
+        self._note_final(item)
+        return self._inner.put_unless_outstanding(item)
 
     def delivered_activity(self, task_id: str, run_id: str) -> Optional[list]:
         from supervisor.event_observation import delivered_activity

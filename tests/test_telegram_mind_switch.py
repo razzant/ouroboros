@@ -59,7 +59,7 @@ def panel(tmp_path, monkeypatch):
             return None
 
         async def get(self, url, *, params=None):
-            if url == "http://127.0.0.1:8765/api/state":
+            if url == "http://127.0.0.1:8765/api/state?view=compact":
                 assert not params
                 control.reads.append("status")
                 if "status" in control.unavailable:

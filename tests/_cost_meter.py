@@ -68,6 +68,7 @@ import contextvars
 import functools
 import io
 import json
+import math
 import os
 import pathlib
 import re
@@ -88,9 +89,20 @@ BOUNDARY: contextvars.ContextVar = contextvars.ContextVar("cost_boundary", defau
 # N of each prepared statement's own instruction count, a phase the statement carries across its executions, the
 # boundaries that run it and Python's statement cache: identical work counted in chunks of 100 read up to 100 apart per
 # statement, and a statement that runs fewer than 100 read 0 (#2691). ``VM_STEP`` stays the unit the allowances are
-# written in, one chunk of that former period (tests/test_cost_contract.py ``vm_allowance``,
+# written in, one chunk of that former period (``vm_allowance``,
 # tests/test_store_capture_readers.py): counting exactly changes none of them.
 VM_STEP = 100
+K_SMALL = 1
+COUNT_JITTER = 2  # two concurrent reads can both miss a cold cache
+# Only the decoded characters carry the width of the live epoch (a float of varying length).
+GAP_JITTER = {"json_chars": 64}
+
+
+def vm_allowance(large: int, small: int = K_SMALL) -> int:
+    """Allow logarithmic index depth and the former progress granularity of two statements."""
+    return 128 * math.ceil(math.log2(large / small)) + COUNT_JITTER * VM_STEP
+
+
 # Unrelated-history locations of a data root (POSIX separators, relative to the root).
 CATEGORIES = (("archive/", "archive"), ("state/headless_tasks/", "headless"),
               ("task_drives/", "task_drives"), ("task_results/", "task_results"),

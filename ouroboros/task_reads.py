@@ -36,6 +36,45 @@ _STAMP_GRAIN_SEC = 2.0
 _UNREADABLE_ANSWER = ("canonical answer unreadable", "replica answer unreadable")
 
 
+def replica_handoff(canonical_root: Any, child_drive: Any, canonical: dict, replica: dict, *,
+                    reads: Any = None, txn: Any = None, observed_drive: Optional[dict] = None) -> Optional[str]:
+    """Only copy-back can advance the attempt. Until then neither a proved later end nor
+    an unreadable handoff (None) allows the older row to be declared lost."""
+    from ouroboros.post_task_checkpoint import replica_attempt_matches
+    from ouroboros.terminal_time import split_attempt_fields, split_handoff_displaced, superseded_attempt, task_result_ended
+
+    stamp = replica.get("execution_handoff")
+    if not isinstance(stamp, str) or not stamp or task_result_ended(canonical) or not task_result_ended(replica):
+        return "overlay"
+    own = replica_attempt_matches(canonical, replica)
+    attempt = replica.get("task_attempt")
+    if not own and (type(attempt) is not int or attempt == canonical.get("task_attempt")
+                    or superseded_attempt(canonical, attempt)):
+        return "overlay"  # ordinary foreign-attempt projection (metadata and mail only)
+    tid = canonical.get("task_id") or canonical.get("id")
+    current = canonical if canonical.get("task_id") or not tid else {**canonical, "task_id": tid}
+    root = pathlib.Path(canonical_root)
+    cache = getattr(reads, "_handoffs", None)
+    key = (str(root), str(child_drive), str(tid), stamp)
+    if cache is not None and key in cache:
+        return cache[key]
+    try:
+        if own:
+            displaced = split_handoff_displaced(root, child_drive, None, current, replica, txn=txn,
+                                                observed_drive=observed_drive)
+            verdict = "displaced" if displaced else "overlay"
+        else:
+            claim = split_attempt_fields(root, child_drive, None, current, replica, txn=txn,
+                                         observed_drive=observed_drive)
+            verdict = "copy_back" if claim and replica_attempt_matches({**current, **claim}, replica) else "displaced"
+    except Exception:
+        log.debug("Pending drive fact unavailable for %s", tid or replica.get("task_id"), exc_info=True)
+        verdict = None
+    if cache is not None:
+        cache[key] = verdict
+    return verdict
+
+
 def _store_stamp(root: pathlib.Path) -> Optional[tuple]:
     """The store's identity, or None when it is absent or too fresh to stand for its content.
     A rollback-journal commit moves the change counter in the file's header; a WAL commit adds a
@@ -86,6 +125,8 @@ class TaskReads:
         self._view_seqs: Dict[Tuple[str, str], Optional[int]] = {}  # (root, task id) -> the revision its view was read at
         self._ending_words: Dict[Tuple[str, str], Optional[str]] = {}  # one dropped field, read back by address
         self._manifests: Dict[Tuple[str, str], Optional[list]] = {}  # capture-selection facts, by address
+        self._handoffs: Dict[Tuple[str, str, str, str], Optional[str]] = {}  # split handoff verdicts, by address
+        self.orphan_drives: Dict[Tuple[pathlib.Path, str], Tuple[Optional[dict], bool]] = {}  # receipt, wait for copy
         self._answer_sources: Dict[str, Tuple[str, str]] = {}  # task id -> the replica view that lent its answer
         self._replica_roots: Dict[str, str] = {}  # task id -> last successful load's key, absent for our own root
         self._successors: Dict[str, str] = {}  # canonical task id -> the successor its projection overlays
@@ -214,12 +255,11 @@ class TaskReads:
         if key not in self._documents:
             self._fetch(root, [task_id])
         text = self._documents.get(key)
-        if text is not None:
-            if root == self.root:
-                self._replica_roots.pop(task_id, None)
-            else:
-                self.replica_results.add(task_id)
-                self._replica_roots[task_id] = key[0]
+        if text is None or root == self.root:
+            self._replica_roots.pop(task_id, None)
+        else:
+            self.replica_results.add(task_id)
+            self._replica_roots[task_id] = key[0]
         return _normalize_swarm_efficiency(json.loads(text)) if text is not None else None
 
     def absent(self, task_id: str) -> bool:
@@ -236,6 +276,79 @@ class TaskReads:
         from ouroboros import task_status
 
         return task_status.load_effective_task_result(self.root, task_id, materialize_artifacts=False, reads=self)
+
+    def orphan_waits_for_copy(self, root: pathlib.Path, tid: str, canonical: dict, snapshot: dict) -> bool:
+        """An empty split drive proves no loss while the prior pool can still write.
+        The effective read already checked visible replicas. A missed start can
+        leave only the pool receipt, kept even when absent for the write check."""
+        from ouroboros.queue_observation import prior_workers_ended
+        from ouroboros.store import open_store, published_transactions
+        from ouroboros.task_custody import child_drive_candidates
+        from ouroboros.terminal_time import same_drive
+
+        pending = prior_workers_ended(root, snapshot) is False
+        if visible := child_drive_candidates(canonical):
+            if not pending:
+                return False
+            if any(same_drive(child, root) is not True for child in visible):
+                return True
+            # Only a local address survived. The missed assignment could still have moved.
+        key = (root, tid)
+        cached = self.orphan_drives.get(key)
+        if cached is not None and (cached[1] or not pending):
+            return cached[1]
+        # A page may keep the receipt across a new start, never the old pool's exit proof.
+        debt = cached[0] if cached else None
+        try:
+            with published_transactions():
+                if cached is None:
+                    self.store_reads += 1
+                    with open_store(root, write=False) as txn:
+                        debt = txn.get_row("pending_drives", tid)
+                if pending and debt:
+                    from ouroboros.headless import _startup_child_drive
+
+                    drive = _startup_child_drive(root, {}, debt)
+                    waiting = drive is not None and same_drive(drive, root) is not True
+                else:
+                    waiting = self._pending_ending(root, tid, canonical, debt)
+        except Exception:
+            self.failed = True
+            log.debug("Could not check the execution drive of %s before orphan repair", tid, exc_info=True)
+            waiting = True
+        self.orphan_drives[key] = (debt, waiting)
+        return waiting
+
+    def _pending_ending(self, root, tid, canonical, debt) -> bool:
+        from ouroboros.confined_files import physical_path
+        from ouroboros.post_task_checkpoint import replica_attempt_matches
+        from ouroboros.startup_task_files import child_drive_absent
+        from ouroboros.task_custody import child_layout_owner
+        from ouroboros.task_results import task_result_ended, validate_task_id
+        from ouroboros.workspace_capture_result import read_replica, restored_store_spellings
+
+        if (not debt or debt.get("task_id") != tid or not isinstance(debt.get("handoff"), str) or not debt["handoff"]
+                or not debt.get("execution_drive_root") or debt.get("discovery_only") or debt.get("capture_only")):
+            return False
+        spellings = restored_store_spellings(root)
+        child = physical_path(spellings, debt["execution_drive_root"])
+        if (not child.is_relative_to(spellings[0])
+                or child_layout_owner(child.relative_to(spellings[0]).parts) != validate_task_id(tid)
+                or child_drive_absent(root, child, tid)):
+            return False
+        replica, _ = read_replica(root, tid, canonical, child, self.load, rows=self.manifest_rows)
+        if any(self._manifests.get((str(path), tid), ()) is None for path in (root, child)):
+            return True
+        if not task_result_ended(replica) or replica.get("task_id") != tid:
+            return False
+        # The handoff comparison may stat aliases. Never let an unchecked path select another store.
+        owner = debt.get("execution_owner") or {}
+        if (owner.get("data_root") and physical_path(spellings, owner["data_root"]) != spellings[0]
+                or replica.get("drive_root") and physical_path(spellings, replica["drive_root"]) != child):
+            return False
+        verdict = replica_handoff(root, child, canonical, replica, reads=self, observed_drive=debt)
+        return (verdict is None or verdict == "copy_back"
+                or verdict == "overlay" and replica_attempt_matches(canonical, replica))
 
     # -- the ending a display view may lend --------------------------------------------------
     def replica_overlay(self, canonical: Dict[str, Any], replica: Dict[str, Any],
@@ -384,7 +497,8 @@ class TaskReads:
         filesystem address evidence outside those revisions. History's document-failure flag is unchanged."""
         from ouroboros.workspace_capture_result import _has_manifest
 
-        if self.failed or None in self._manifests.values() or None in self._ending_words.values():
+        if (self.failed or None in self._manifests.values() or None in self._ending_words.values()
+                or None in self._handoffs.values()):
             return False
         canonical = str(self.root)
         return not any(root != canonical and _has_manifest(rows) and any(

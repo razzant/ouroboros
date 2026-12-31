@@ -3103,13 +3103,13 @@ def test_a_binder_failing_after_its_commit_is_no_proof_of_an_unbound_start(swarm
         def committed(*args, **kwargs):
             bound = commit(*args, **kwargs)
             broken.setattr(registry, "_save", failing(OSError("disk full")))
-            display = store_bindings.display
+            display = store_bindings.display_read
 
             def counted_map(*args, **kwargs):
                 whole_map_reads.append(True)
                 return display(*args, **kwargs)
 
-            broken.setattr(store_bindings, "display", counted_map)
+            broken.setattr(store_bindings, "display_read", counted_map)
             for reader in () if readable else ("task_row", "_read", "_current"):
                 broken.setattr(store_bindings, reader, failing(StoreBusy("reading the bindings", reason="contention")))
             return bound

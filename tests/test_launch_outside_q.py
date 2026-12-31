@@ -532,8 +532,8 @@ def returned_owner_turn(env, tid="lane-return"):
     return admitted
 
 
-@pytest.mark.parametrize("already_claimed", [False, True], ids=["same_pass", "previous_pass"])
-def test_detached_turn_blocks_second_writer_in_shared_folder_before_drive_start(env, monkeypatch, already_claimed):
+@pytest.mark.parametrize("window", ["same_pass", "previous_pass", "after_marks"])
+def test_detached_turn_blocks_second_writer_in_shared_folder_before_drive_start(env, monkeypatch, window):
     from ouroboros import obligations
     from supervisor.conversation_lane import resumes_on_lane
     from tests.worker_pool_support import fixed_pool
@@ -553,10 +553,15 @@ def test_detached_turn_blocks_second_writer_in_shared_folder_before_drive_start(
         return real(root, row)
 
     monkeypatch.setattr(obligations, "drive_started", drive_started)
-    release = occupy_lane(env.gen)
+    if window == "after_marks":
+        reached, release = hold_after(monkeypatch, worker_assignment, "_commit_launch", first["id"])
+    else:
+        release = occupy_lane(env.gen)
     try:
-        if already_claimed:
+        if window != "same_pass":
             workers.assign_tasks()
+            if window == "after_marks":
+                assert reached.wait(_WAIT_SEC) and not delivered_ids(delivered)
             assert first.get("_launch_claim") and not second.get("_launch_claim")
         workers.WORKERS[1] = idle
         workers.assign_tasks()
@@ -567,6 +572,176 @@ def test_detached_turn_blocks_second_writer_in_shared_folder_before_drive_start(
     assert entered == ["first-writer"]
     assert [row["id"] for row in delivered if "id" in row] == entered
     assert env.pending_ids() == ["second-writer"] and second.get("admitted_dispatch") != "possible"
+
+
+@pytest.mark.parametrize("meanwhile", ["a writer", "unreadable custody", "a busy store"])
+def test_a_launch_reads_the_delegated_writers_again_once_it_has_its_claim(env, monkeypatch, meanwhile):
+    """An author records its engine run before it leaves RUNNING, so a choice may have read custody too early (#6932).
+    The claimed launch reads it again. A writer recorded since keeps it out until that run's proven end; custody it
+    cannot read, broken or only busy, until a later pass. Nothing is marked or put, and the lane is free at once."""
+    from ouroboros import delegate_custody as custody
+    from ouroboros import delegate_custody_current
+
+    worker, delivered = install_worker(env, monkeypatch)
+    row = accepted_root(env)
+    row.update(workspace_root=str(env.source), workspace_mode="external")
+    release = occupy_lane(env.gen)
+    workers.assign_tasks()  # custody names no writer yet
+    assert row.get("_launch_claim") and worker.busy_task_id == row["id"]
+    late = {"run_id": "late", "task_id": "author"}
+    if meanwhile == "a writer":
+        assert custody.record_started(env.data, custody.RunCustody(
+            **late, root_task_id="author", route_id="fake", invocation_id="late-start", execution_root=str(env.source),
+            target_root=str(env.source), resource_ref={"workspace_kind": "git", "strategy": "in_place"}))
+    else:
+        real, failures = delegate_custody_current.open_direct_work, [
+            store.StoreBusy("held", reason="contention") if meanwhile == "a busy store" else OSError("unreadable")]
+
+        def read(root, seen=None):
+            if failures:
+                raise failures.pop()
+            return real(root, seen)
+
+        monkeypatch.setattr(delegate_custody_current, "open_direct_work", read)
+    release.set()
+    assert env.gen.wait_idle(_WAIT_SEC)
+    assert delivered_ids(delivered) == [] and worker.busy_task_id is None and env.pending_ids() == [row["id"]]
+    assert env.row(row["id"]).get("admitted_dispatch") != "possible" and worker_assignment._unsent(row) is None
+    if meanwhile == "a writer":
+        release = occupy_lane(env.gen)  # a claim made now would stay visible
+        workers.assign_tasks()
+        assert "_launch_claim" not in row and worker.busy_task_id is None
+        release.set()
+        assert custody.emit(env.data, custody.SETTLED, {**late, "state": "succeeded"})
+    workers.assign_tasks()
+    assert env.gen.wait_idle(_WAIT_SEC)
+    assert delivered_ids(delivered) == [row["id"]]
+
+
+@pytest.mark.parametrize("initial", [None, (1, 1)], ids=["unreadable", "replaced"])
+@pytest.mark.parametrize("changed", ["writer", "candidate"])
+def test_launch_checks_writer_alias_after_claim_even_with_unchanged_custody(env, monkeypatch, initial, changed):
+    from tests._budget_pause_exact_helpers import IN_PLACE, _delegated
+
+    worker, delivered = install_worker(env, monkeypatch)
+    row, alias = accepted_root(env), env.source.parent / "alias"
+    row.update(workspace_root=str(env.source), workspace_mode="external")
+    changing = alias if changed == "writer" else env.source
+    ids = {alias: (1, 2), env.source: (1, 2)}
+    ids[changing] = initial
+
+    def read_id(path):
+        assert not queue._queue_lock._is_owned()
+        return ids.get(path)
+
+    monkeypatch.setattr("ouroboros.workspace_admission.directory_file_id", read_id)
+    end = _delegated(env.data, "author", alias, IN_PLACE)
+    release = occupy_lane(env.gen)
+    try:
+        workers.assign_tasks()
+        assert row.get("_launch_claim")
+        ids[changing] = (1, 2)
+    finally:
+        release.set()
+    assert env.gen.wait_idle(_WAIT_SEC)
+    assert not delivered_ids(delivered) and worker.busy_task_id is None
+    assert env.row(row["id"]).get("admitted_dispatch") != "possible"
+    assert end()
+    workers.assign_tasks()
+    assert env.gen.wait_idle(_WAIT_SEC)
+    assert delivered_ids(delivered) == [row["id"]]
+
+
+def test_a_retargeted_writer_link_releases_only_its_old_folder(env, monkeypatch):
+    """Even without directory IDs, a link's new target wins over the chooser's cached spelling."""
+    from pathlib import Path
+
+    from tests._budget_pause_exact_helpers import IN_PLACE, _delegated
+
+    worker, delivered = install_worker(env, monkeypatch)
+    link, old = env.source.parent / "link", env.source.parent / "old"
+    target, resolve = old, Path.resolve
+
+    def resolve_link(path, *args, **kwargs):
+        if path == link:
+            assert not queue._queue_lock._is_owned()
+            return target
+        return resolve(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "resolve", resolve_link)
+    monkeypatch.setattr("ouroboros.workspace_admission.directory_file_id", lambda path: None)
+    end = _delegated(env.data, "author", link, IN_PLACE)
+    current = accepted_root(env)
+    current.update(workspace_root=str(env.source), workspace_mode="external")
+    release = occupy_lane(env.gen)
+    try:
+        workers.assign_tasks()
+        assert current.get("_launch_claim")
+        target = env.source
+    finally:
+        release.set()
+    assert env.gen.wait_idle(_WAIT_SEC) and not delivered_ids(delivered) and worker.busy_task_id is None
+    previous = accepted_root(env, "previous")
+    previous.update(workspace_root=str(old), workspace_mode="external")
+    workers.assign_tasks()
+    assert env.gen.wait_idle(_WAIT_SEC) and delivered_ids(delivered) == ["previous"]
+    assert env.pending_ids() == [current["id"]]
+    assert end()
+
+
+@pytest.mark.parametrize("meanwhile", ["a writer", "the room's folder"])
+def test_a_moved_row_gets_its_new_folder_only_from_a_launch_that_read_it_free(env, monkeypatch, meanwhile):
+    """#6932: a row moved to a Project claims its new folder; only its launch binds it, after reading who writes there
+    since the choice. A run started there meanwhile, or a room given another folder, leaves the row as it was, its move
+    pending, unmarked and unsent; a later pass starts it in the folder its room has then. No store opens under Q."""
+    from ouroboros import delegate_custody as custody
+    from ouroboros import project_admission
+    from ouroboros.project_placement import move_task_to_project, placement_basis
+    from ouroboros.projects_registry import create_project, update_project
+
+    worker, delivered = install_worker(env, monkeypatch)
+    monkeypatch.setattr("supervisor.message_bus.get_bridge", lambda: SimpleNamespace(broadcast=lambda _frame: None))
+    row, folder, late = accepted_root(env), env.source, {"run_id": "late", "task_id": "author"}
+    create_project(env.data, "room", working_dir=str(folder))
+    move_task_to_project(env.data, row["id"], "room", origin={"absent": "mid_task_no_origin"},
+                         basis=placement_basis(env.data, row["id"], "room"),
+                         running=queue.RUNNING, pending=queue.PENDING)
+    under_q = store_opens_under_q(monkeypatch)
+    reads, original = [], project_admission._strict_admission_snapshot
+
+    def snapshot(*args, **kwargs):
+        if queue._queue_lock._is_owned():
+            reads.append(row.get("_launch_claim") is not None)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(project_admission, "_strict_admission_snapshot", snapshot)
+
+    def unmoved():
+        return not row.get("workspace_root") and not row.get("placement_applied_at")
+
+    release = occupy_lane(env.gen)
+    workers.assign_tasks()
+    assert row.get("_launch_claim") and row["_placement_folder"] == str(folder) and unmoved()
+    if meanwhile == "a writer":
+        assert custody.record_started(env.data, custody.RunCustody(
+            **late, root_task_id="author", route_id="fake", invocation_id="late-start", execution_root=str(folder),
+            target_root=str(folder), resource_ref={"workspace_kind": "git", "strategy": "in_place"}))
+    else:
+        folder = env.data.parent / "other-folder"
+        folder.mkdir()
+        update_project(env.data, "room", working_dir=str(folder))
+    release.set()
+    assert env.gen.wait_idle(_WAIT_SEC)
+    assert delivered_ids(delivered) == [] and worker.busy_task_id is None and env.pending_ids() == [row["id"]]
+    assert unmoved() and worker_assignment._unsent(row) is None
+    assert reads == [False, True], "one chooser read and one launch check, no registry read to reserve"
+    assert env.row(row["id"]).get("admitted_dispatch") != "possible"
+    if meanwhile == "a writer":
+        assert custody.emit(env.data, custody.SETTLED, {**late, "state": "succeeded"})
+    workers.assign_tasks()
+    assert env.gen.wait_idle(_WAIT_SEC)
+    assert [(task["id"], task["workspace_root"]) for task in delivered if "id" in task] == [(row["id"], str(folder))]
+    assert all(isinstance(entry, str) for entry in under_q), [entry for entry in under_q if not isinstance(entry, str)]
 
 
 @pytest.mark.parametrize("control", ["none", "stop", "pause"])

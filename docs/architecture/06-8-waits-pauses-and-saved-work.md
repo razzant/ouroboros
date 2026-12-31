@@ -140,9 +140,9 @@ Code: `owner_continue.py` (which endings qualify), `supervisor/continuation_admi
 
 ### Saved working state and application stops
 
-**One saved state for each attempt.** While a task runs, its loop saves the transcript and my context before the next request, around each batch of tools and before review or delivery. A crash leaves the old state or the new one whole; a power failure is not covered. If the save before a batch fails, none of its tools starts and the task is held (`working_checkpoint_unwritable`). Mail is confirmed only after the state that holds it is saved, so a crash loses none but may deliver one again.
+**One saved state per attempt.** The loop saves the transcript and my context before each request, around each tool batch and before review or delivery. A crash leaves the old or new state intact. Power loss is not covered. A failed save before a batch holds the task and starts no tools (`working_checkpoint_unwritable`). Mail is confirmed only after its state is saved, so a crash loses none but may deliver one again.
 
-**Which state counts.** Return uses the wait state first, then an exact pause, then working state. Failed verification holds the task without falling back. Two cases restart from the original request, possibly after earlier effects: a crash left neither usable state nor an earlier copy, or the worker cannot open the working state.
+**Which state counts.** A verified split ending wins. Stop and orphan repair trust absence only after prior workers exit. An early single Stop records that wait. Boot rechecks exit and failed reads. Without a provider, each boot retries these Stops once exit and saved queue checks pass. Return takes a wait, exact pause, then working state. Failed verification holds without fallback. A crash with no usable save or a worker unable to open it may restart the request and repeat effects.
 
 **What a recovery can repeat.** A round saved before its answer arrived asks the model again, so it may be paid twice. The host runs no tool call again, even one without a result. A complete answer goes to review and delivery, as a rule without a new draft; if it was already owed or sent, the work is not continued. A task past its deadline or time limit gets no second attempt. What a Restart brings back, and how long copies stay, is in §5.1 "Saved states after a crash or a restart".
 

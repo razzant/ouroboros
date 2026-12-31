@@ -28,15 +28,15 @@ Code: `supervisor/queue_publication.py`, `supervisor/queue_snapshot.py`, `queue_
 
 **Waiting in place.** Warm sleepers and tasks awaiting my human, a linked Ouroboros or a review keep their process, page, services and sessions to avoid repeating work. A saved wait frees a worker slot. Returning can briefly exceed the cap.
 
-**What ends a wait.** A message or explicit model switch usually ends a wait for my human. Until they answer on the card, the question stays open and I can do only what needs no answer. For sleep see §6.8.
+**What ends a wait.** A message or explicit model switch usually ends a wait for my human. Until they answer the card it stays open and only independent work goes on. For sleep see §6.8.
 
 **Bulk model and tier writes** check the root's recorded attempt and both choices without waiting for Q. They skip unconfirmed starts, holds, waits, seals and ending attempts. Passive tier binds and restores reach sleepers and verified returns before dispatch, including direct retries. Bulk mail ends no wait (`owner_model.py`, CLIENT_CONTRACT §5).
 
-**A pause** goes from `pausing` to `paused` once saved in the queue and, for my human's Pause, once the task's own runs end. Reviewers may still be working.
+**A pause** moves from `pausing` to `paused` after the queue save. My human's Pause also waits for the task's own runs to end. Reviews can go on.
 
-**Resume answers one Pause.** A later Pause wins. A Stop, restart or update in progress, exhausted time or funds, unreadable saved work or unsettled delegated runs can block Resume. A failed save restores the pause.
+**Resume answers one Pause.** A later Pause wins. Stop, restart, update, limits, unreadable state or unsettled runs can block Resume. A failed save restores the pause. Refused before using Resume, a root keeps its pause and unsent answer. Only a helper can end on that refusal. Its saved notice enters the outbox on acceptance under the matching grant and handoff, even after a crash.
 
-**A restart or a crash during a wait.** A planned restart closes the browser and services. A wait for an answer or review usually continues under the same id. My sleep continues automatically after an update or a restart I requested. After my human's manual Restart, sleep needs Resume. So does a saved wait after a server crash. A worker crash after waiting in place rules out retry because it could repeat actions. Unless a saved Pause restores the task, it fails and my human can choose Continue. Sleep and Pause stop the running clock. Waiting for an answer or review leaves it running.
+**A restart or a crash during a wait.** A planned restart closes the browser and services. An answer or review wait usually keeps its id. Sleep resumes after an update or a restart I requested. Sleep after my human's Restart and a saved wait after a server crash need Resume. A worker crash after waiting in place rules out retry to avoid repeated actions. Without a saved Pause the task fails and my human can choose Continue. The clock counts answer and review waits and excludes sleep and Pause.
 
 Code: `owner_wait.py`, `supervisor/park_confirmation.py`, `pause_notices.py`.
 
@@ -68,13 +68,17 @@ Code: `supervisor/progress_writer.py` and `dialogue_retry.py` (steps), `supervis
 
 ### From the final answer to Done
 
-**The answer goes first.** The final answer of a root is registered in the outbox and sent before the cost, the evidence for reviews and the result are stored, because my human should not wait for bookkeeping. A helper, a turn that an outside request waits for and a few other cases wait for the stored result. If my human's Pause came before an answer that I chose with `finish_task`, nothing is sent; after Resume new words give me another round, and without them the same answer is delivered.
+**The answer goes first.** A root registers its answer in the outbox and sends it before storing costs, review evidence and the result so my human need not wait. Helpers and some turns, including those an outside request awaits, store first. A Pause holds my `finish_task` answer. After Resume I get another round if new words arrived. Otherwise that answer goes out.
 
-**The files come next.** Unless the work was cancelled, the card stays open and the worker stays taken until a helper's result is taken over from its own folder and owed changes in a workspace are saved. If that saving failed, the card reads Done with warnings, and nobody can apply the changes. Then `task_done` frees the worker, and Done is shown; a parent's answer waits until the endings of its finished helpers are seen.
+**The files come next.** Unless cancelled, work keeps its card open and worker busy while the host copies back results and saves workspace changes. A failed save bars applying them and adds a warning to Done. Then `task_done` frees the worker and the card shows Done. A parent's answer waits for reports from its finished helpers.
 
-**If a worker dies after its answer was registered** and before the result is stored, the task ends as failed with that answer and does not run again. An outbox that cannot be read counts as registered, because a second run could answer twice. An answer that was never registered and is lost is not sent again, and the card says that delivery is unconfirmed.
+**If the worker dies between registration and storage**, the task fails with that answer and never runs again. An unreadable outbox counts as registered to prevent two answers. A lost, unregistered answer stays unsent and the card calls delivery unconfirmed.
 
-On an exception the first write records the ending and its Project duty (§6.15). Only that attempt can complete the same failure report, without replacing a Stop or reopening synthesis. Orphan repair also records the duty with the ending. Publication waits for the files; a missing start can leave the time unknown.
+**Which attempt ends the work.** After a lost start the assigned executor can finish over an open attempt until redispatch. Time may stay unknown. Copy-back also checks handoff and drive.
+
+Caught root errors, orphan repair and deployment holds owe Project records (§6.15). Other skips and worker-boundary errors add none. Only the original handler adds detail. Publication waits for files.
+
+A cost update sets no phase. Recovery marks a stranded `refresh` as `degraded` once files and Project debt match, since unpaid steps could repeat.
 
 Code: `agent_task_pipeline.py`, `headless.py` (files), `task_status.py` (repair), `supervisor/events_task_done.py`.
 
@@ -86,7 +90,7 @@ Code: `agent_task_pipeline.py`, `headless.py` (files), `task_status.py` (repair)
 
 **How running work is ended.** One handler claims the request, kills the worker and waits until its exit is confirmed; a worker that survives leaves the request open. A running turn in an outside chat is not killed but ends itself at its next check. A turn inside the server has no process to kill. Stop now tries to end the command it runs, and ends the turn itself at its next step, without another model call.
 
-**Which ending stays.** An ending that the work reached by itself stays, with its answer. The Stop still puts the related follow-ups of the work on hold until my human or I restore them.
+**Which ending stays.** A natural ending and its answer stay. Stop now closes pending synthesis even after copy-back. Related follow-ups wait for my human or me to restore them.
 
 **What is saved before `cancelled`:** the last text of the task and the changes in its folder. Its delegated runs are told to end first, because a folder read while somebody writes in it would give half an edit. As a rule a failure to save does not hold the Stop up.
 

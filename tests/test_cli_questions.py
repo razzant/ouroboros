@@ -439,7 +439,7 @@ def test_older_displayed_question_cannot_retarget_a_draft_after_it_closes(initia
                 assert path == "/api/decisions"
                 posts.append(body)
                 return {"ok": True, "state": "answered", "answered_index": body["option_index"]}
-            if path == "/api/state":
+            if path == "/api/state?view=compact":
                 if first:
                     first = False
                     started.set()
@@ -528,7 +528,7 @@ def test_detach_during_checked_answer_reports_unsent_only_before_handoff(monkeyp
             def getresponse(self):
                 self.block("response")
                 value = ({"ok": True, "state": "answered", "answered_index": 0} if self.write
-                         else fixture.state if self.path == "/api/state" else fixture.tasks["held"])
+                         else fixture.state if self.path == "/api/state?view=compact" else fixture.tasks["held"])
                 return SimpleNamespace(status=200, read=lambda: json.dumps(value).encode())
 
             def close(self):
@@ -555,7 +555,7 @@ def test_detach_during_checked_answer_reports_unsent_only_before_handoff(monkeyp
             assert session.answer_target()
             session.submit("/answer 1", session.answer_target(), session.term.restore_slot())
             await asyncio.wait_for(entered.wait(), 2)
-            assert gets == ["/api/state", "/api/tasks/held?quiz_id=q"]
+            assert gets == ["/api/state?view=compact", "/api/tasks/held?quiz_id=q"]
             assert session.special("/exit")
             assert await asyncio.wait_for(running, 2) == 0 and not worker_closed.is_set()
             assert len(session.view.answers) == (blocked_at == "response")

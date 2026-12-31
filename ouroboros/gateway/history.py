@@ -192,7 +192,7 @@ def _project_history_context(
         raise StoreError("Project registry unavailable")
     index.direct_only = not classified and thread_id not in index.by_chat
     rooms = RoomResolver(data_dir, strict=strict, indexed=True, reserved=index)
-    project_chat_ids = index.by_chat.keys()
+    project_chat_ids = index.chat_ids
     destinations = {}
     selected = index.select(rooms.bindings, thread_id, destinations=destinations)
     source_refs: list[dict] = []

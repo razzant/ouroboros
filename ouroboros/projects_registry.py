@@ -24,7 +24,7 @@ from ouroboros.project_facts import (
 from ouroboros.project_closure import apply_closed, closed_identity, select_projects
 from ouroboros.project_sources import apply_folder, require_durable_folder
 from ouroboros.room_membership import HistoryReservations, history_address, history_reservations
-from ouroboros.store import StoreBusy, StoreError, StoreMigrating, acquisition_budget, open_store
+from ouroboros.store import StoreBusy, StoreError, StoreMigrating, acquisition_budget, open_store, published_transactions
 from ouroboros.store_binding_rows import (
     InvalidBinding, binding_address, binding_chat as _binding_chat, binding_in, capture_lineage,
     checked_binding as _checked, lineage_facts, lineage_in,
@@ -418,13 +418,22 @@ def _reply_registry_identity(root: Any) -> Optional[tuple]:
         return None  # A stat failure disqualifies a loan, not the strict source read.
 
 
+def registry_reusable(stamp: Optional[tuple]) -> bool:
+    """Without a primary, history can invalidate first use while the stamp stays equal."""
+    return stamp is not None and stamp[0] is not None
+
+
+def registry_profile(stamp: tuple) -> Optional[tuple]:
+    """The profile of a known stamp, stable across writes to other rooms."""
+    return stamp[1]
+
+
 class RoomResolver:
-    """Walk nearest binding, parents, root, then admitted registered chat; 0 keeps the caller's address.
-    History shares one map for candidates and membership; only whole-history grouping can borrow
-    missing tasks' stamps. Indexed reads use the row's own links. Only displays share positive
-    answers until a move, never failed reads or provisional lineage. Effects need fresh bindings
-    and readable lineage. Strict publication checks the reserved Project by id; ``prove_absence``
-    requires a readable registry even for unbound Main. ``for_tasks`` prepares a strict subset."""
+    """Walk nearest binding, parents, root, then admitted chat. Zero keeps the caller's address.
+    History uses one map for candidates and membership. Only whole-history grouping borrows missing tasks'
+    stamps; indexed reads use row links. Displays share proven homes until a move; effects require fresh
+    bindings and readable lineage. Strict publication checks Project id; ``prove_absence`` requires a readable
+    registry even for unbound Main. ``for_tasks`` prepares a strict subset."""
 
     __slots__ = ("root", "_bindings", "_answers", "_local", "_projects", "strict", "current", "reserved", "index",
                  "prove_absence", "_reply_homes", "_pending_answers", "_stamps", "_borrow", "complete", "_selected",
@@ -448,18 +457,18 @@ class RoomResolver:
             None if self.reserved is None else frozenset(row["chat_id"] for row in self.reserved.values()) - {0})
 
     @classmethod
-    def for_tasks(cls, root, task_ids, *, reserved=None, read_reserved=None):
-        """Strict snapshot for named tasks (include parent and root hints) and their ancestors.
-        Prepare before Q. Walks do no I/O and reject unprepared keys. Read reservations only
-        after the store closes, optionally through the caller's reader for the whole registry.
-        Those no walk here needs stay unread: ``home_reservations`` is None, never proof of a free chat."""
+    def for_tasks(cls, root, task_ids, *, reserved=None, read_reserved=None, history_chats=None):
+        """Before Q, snapshot tasks, hints and ancestors. Walks reject unprepared keys and do no I/O.
+        After SQLite, read reservations as needed or borrow verified ones (history also supplies chats).
+        Unread ``home_reservations`` is None, never proof of a free chat."""
         store_bindings.require_independent_read()
         wanted = {str(tid or "").strip() for tid in task_ids} - {""}
         facts, rows = {}, {}
         if wanted:
-            with open_store(root, write=False) as txn:
+            legacy = store_bindings.legacy_present(root)
+            with published_transactions(), open_store(root, write=False) as txn:
                 facts = lineage_in(txn, wanted)
-                selected = store_bindings.slim_rows_in(txn, {tid.strip() for tid in facts} - {""})
+                selected = store_bindings.display_rows_in(txn, {tid.strip() for tid in facts} - {""}, legacy=legacy)
             rows = selected.slim(isolate_errors=True)
         needed = True
         if reserved is None and read_reserved is not None:
@@ -468,7 +477,7 @@ class RoomResolver:
             needed = any(binding_address(row)[1] for row in rows.values()) or any(
                 (row.get("chat_id") or 0) > 0 for tid, row in facts.items() if tid.strip() not in rows)
             reserved = {p["id"]: p for p in reserved_rooms(root)} if needed else {}
-        rooms = cls.from_selection(root, lineage=facts, bindings=rows, reserved=reserved)
+        rooms = cls.from_selection(root, lineage=facts, bindings=rows, reserved=reserved, history_chats=history_chats)
         if not needed:
             rooms.reserved = rooms._reply_homes = None
         return rooms
@@ -511,16 +520,13 @@ class RoomResolver:
         deletion can change homes even without a binding change. Never lend a resolver or failure."""
         if visibility is not None:
             key = ("source_reply_reservations", str(root))
-            held = visibility.get(key)
-            if held is None and (stamp := _reply_registry_identity(root)) is not None:
-                held = stamp, HistoryReservations(reserved_rooms(root))
-            if held is not None:
-                stamp, index = held
+            stamp, index = visibility.get(key) or (_reply_registry_identity(root), None)
+            if stamp is not None:
                 rooms = cls(root, strict=True, indexed=True, reserved=index)
                 reply = read(rooms, rooms._projects)
                 if stamp == _reply_registry_identity(root):
-                    if stamp[0] is not None:  # First-use absence also depends on other stores' history.
-                        visibility[key] = held
+                    if index is None and registry_reusable(stamp):
+                        visibility[key] = stamp, rooms.index
                     return reply
                 visibility.pop(key, None)
         rooms = cls(root, strict=True, indexed=True)
@@ -1502,15 +1508,14 @@ def _direct_activity(project, room):
                 or room.get("revision") or room.get("activity_at") or room.get("last_seq") is not None)
 
 
-def _summary_rows(drive_root, projects, facts, cognition, *, bound=None, addressed=False, activity_complete=None, main_route=None):
+def _summary_rows(drive_root, projects, facts, cognition, *, addressed=False, activity_complete=None, main_route=None):
     """Only quiet rows on the selected page need binding and progress probes."""
     from ouroboros import room_messages
     from ouroboros.route_choice import following_route
 
     quiet = [p for p in projects if not _direct_activity(p, facts.get(p["chat_id"]) or {})]
-    if bound is None:
-        bound, complete = store_bindings.display_activity(drive_root, {p["id"] for p in quiet}) if quiet else (frozenset(), True)
-        activity_complete = activity_complete if complete else False
+    bound, complete = store_bindings.display_activity(drive_root, {p["id"] for p in quiet}) if quiet else (frozenset(), True)
+    activity_complete = activity_complete if complete else False
     # Untimed progress and a read marker both leave a room row. Recheck missing rooms
     # only when proving coverage here: an import may have committed since the first read.
     unchecked = {p["chat_id"] for p in quiet if p["id"] not in bound
@@ -1542,10 +1547,7 @@ def _summary_rows(drive_root, projects, facts, cognition, *, bound=None, address
 
 
 __all__ = [
-    "PROJECT_ACTIVE",
-    "PROJECT_DELETING",
-    "PROJECT_NAME_MAX",
-    "PROJECT_TOMBSTONED",
+    "PROJECT_ACTIVE", "PROJECT_DELETING", "PROJECT_NAME_MAX", "PROJECT_TOMBSTONED",
     "all_task_bindings",
     "begin_project_deletion",
     "bind_task_to_project",
@@ -1556,11 +1558,8 @@ __all__ = [
     "delete_project",
     "ensure_project_workspace",
     "fail_project_deletion",
-    "get_project",
-    "get_reserved_project",
-    "list_projects",
-    "list_reserved_projects",
-    "list_sidebar_projects",
+    "get_project", "get_reserved_project",
+    "list_projects", "list_reserved_projects", "list_sidebar_projects",
     "origin_claim_lock",
     "origin_key",
     "project_binding_for_task",
@@ -1569,8 +1568,7 @@ __all__ = [
     "project_chat_for_task_tree",
     "RoomResolver",
     "project_task_bindings",
-    "task_presentation_snapshot",
-    "task_presentation_name",
+    "task_presentation_snapshot", "task_presentation_name",
     "reserved_project_chat_ids",
     "projects_summary",
     "reconcile_projects",

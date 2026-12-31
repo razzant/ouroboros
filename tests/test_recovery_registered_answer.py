@@ -183,6 +183,199 @@ def test_dead_worker_recovery_keeps_a_first_direct_launchs_answer_on_its_own_att
     assert current_answer_delivery(qenv.drive, {**stored, "task_id": tid}) == {"state": state}
 
 
+@pytest.fixture
+def retry_turn(qenv, monkeypatch):
+    """Direct 0 → crash retry 2. Only the worker packet gets the new handoff token."""
+    from ouroboros import agent, agent_task_pipeline as pipeline
+    from supervisor import conversation_lane, events, queue_publication
+    from tests._post_task_synthesis import _stubbed_stages
+    from tests._task_done_host import task_done_host
+    from tests.test_retry_ending import _retry
+
+    root, stages, pushed = qenv.drive, [], []
+    monkeypatch.setattr("ouroboros.config.DATA_DIR", root)
+    monkeypatch.setattr(qenv.workers, "DRIVE_ROOT", root)
+    monkeypatch.setattr(qenv.workers, "RUNNING", qenv.q.RUNNING)
+    monkeypatch.setattr(queue_publication, "mark_dirty_locked", lambda *_: None)
+    monkeypatch.setattr(events, "_checkpoint_coop_roots_on_root_done", lambda *_: None)
+    monkeypatch.setattr(pipeline, "in_worker_process", lambda: True)
+    _stubbed_stages(monkeypatch, stages)
+    env, _, first, prior = _retry(root, direct_start=0)
+    tid = first["id"]
+    slot = SimpleNamespace(wid=3, in_q=_CaptureQueue(), proc=SimpleNamespace(pid=0, is_alive=lambda: False))
+    qenv.workers.WORKERS[3] = slot
+    with qenv.q._queue_lock:
+        meta = conversation_lane.readmit_after_crash({**first, "_attempt": 2, "_worker_crashes": 1}, {})
+        meta.pop("_unpublished")
+        assert conversation_lane.hand_to_carrier(meta, slot)
+    packet, = slot.in_q.events
+    assert "_phase_generation" not in meta["task"] and packet["_phase_generation"] == meta["phase_generation"]
+
+    def refuse_start(*args, **kwargs):
+        raise OSError("start unavailable")
+
+    with monkeypatch.context() as fault:
+        fault.setattr(agent, "write_task_result", refuse_start)
+        agent._persist_early_origin_stub(root, packet)
+        actor = SimpleNamespace(env=env, _task_started_ts=1700000100)
+        assert not agent.OuroborosAgent._persist_running_record(actor, packet)
+    assert load_task_result(root, tid, strict=True) == prior
+    assert (prior["status"], prior["task_attempt"], prior["execution_owner"]["task_attempt"]) == ("interrupted", 0, 0)
+    job = dict(worker=slot, worker_id=3, task_id=tid, task=dict(meta["task"]), meta=meta, attempt=2,
+               drive_root=str(root), exitcode=1)
+    host, frames = local_answer_host(root, monkeypatch)
+    ctx = task_done_host(root, [], pushed)
+    ctx.RUNNING, ctx.WORKERS, ctx.EVENT_Q = qenv.q.RUNNING, qenv.workers.WORKERS, host.EVENT_Q
+
+    def consume(done, status):
+        assert slot.busy_task_id == tid and ctx.RUNNING[tid] is meta
+        events._handle_task_done({**done, "worker_id": slot.wid}, ctx)
+        assert slot.busy_task_id is None and tid not in ctx.RUNNING and not qenv.q.PENDING
+        assert [e["status"] for e in pushed if e["type"] == "task_done"] == [status]
+
+    return SimpleNamespace(env=env, task=packet, tid=tid, root=root, job=job, stages=stages, host=host,
+                           frames=frames, consume=consume)
+
+
+@pytest.mark.parametrize("fault", ["rollback", "lost_ack", "winner", "hold"])
+def test_registered_retry_repeats_only_a_rolled_back_store(retry_turn, monkeypatch, fault):
+    from ouroboros import agent_task_pipeline as pipeline, store
+    from supervisor import events_chat_delivery
+    from tests.test_retry_ending import _emit
+
+    turn, writes = retry_turn, []
+
+    def write(root, tid, status, **fields):
+        assert td.terminal_answer_receipts(root, tid)["state"] == "owed"
+        writes.append(fields["ts"])
+        if len(writes) == 1:
+            if fault == "lost_ack":
+                write_task_result(root, tid, status, **fields)
+                raise store.StoreBusy("ack lost", reason="contention")
+            decide = fields["_last_word"]
+
+            def rollback(txn, current, document):
+                assert decide(txn, current, document) is not None
+                raise store.StoreBusy("roll back after the decision", reason="contention")
+
+            fields["_last_word"] = rollback
+        elif fault == "winner":
+            write_task_result(root, tid, "failed", result="Other ending", reason_code="worker_crash",
+                              task_attempt=2, execution_owner=turn.task["_execution_owner"])
+        elif fault == "hold":
+            write_task_result(root, tid, "interrupted", _owner_hold={"reason": "owner"})
+        return write_task_result(root, tid, status, **fields)
+
+    monkeypatch.setattr(pipeline, "write_task_result", write)
+    text, live, buffered = _emit(turn.env, turn.task)
+    assert len(writes) == (1 if fault == "lost_ack" else 2) and len(set(writes)) == 1
+    assert turn.stages == (["facts", "memory_fallback_draft", "promotion"] if fault == "rollback" else [])
+    done, = [e for e in buffered if e["type"] == "task_done"]
+    status = {"winner": "failed", "hold": "interrupted"}.get(fault, "completed")
+    row = load_task_result(turn.root, turn.tid, strict=True)
+    assert row["status"] == done["status"] == status
+    if fault == "hold":
+        assert row["_owner_hold"] and row["task_attempt"] == 0
+    else:
+        assert row["task_attempt"] == 2 and row["result"] == ("Other ending" if fault == "winner" else text)
+    sent, = [e for e in live if e["type"] == "send_message"]
+    copy, = [e for e in buffered if e["type"] == "send_message"]
+    assert sent["delivery_id"] == copy["delivery_id"] and sent["task_attempt"] == copy["task_attempt"] == 2
+    for event in (sent, copy):
+        events_chat_delivery._handle_send_message(event, turn.host)
+    assert [f["content"] for f in turn.frames
+            if f.get("delivery_id") == sent["delivery_id"] and f["type"] == "chat"] == [text]
+    turn.consume(done, status)
+
+
+@pytest.mark.parametrize("when", ["before", "after", "unconfirmed", "deadline"])
+def test_dead_retry_adopts_the_dispatched_attempt_and_its_receipt(retry_turn, qenv, monkeypatch, when):
+    from ouroboros import agent_task_pipeline as pipeline, store
+    from ouroboros.project_dialogue import completion_status_label
+    from ouroboros.terminal_projection import current_answer_delivery
+    from ouroboros.terminal_time import terminal_time_fact
+    from ouroboros.working_checkpoint import RegisteredAnswerPending
+    from supervisor import events_chat_delivery, task_reaper, worker_chat_lane, worker_health
+
+    t = retry_turn
+    if when == "unconfirmed":
+        writes, live, buffered = [], _CaptureQueue(), []
+
+        def unknown(*args, **kwargs):
+            writes.append(True)
+            error = store.StoreBusy("unconfirmed", reason="contention")
+            error.rollback_confirmed = False
+            raise error
+
+        monkeypatch.setattr(pipeline, "write_task_result", unknown)
+        with pytest.raises(RegisteredAnswerPending) as pending:
+            pipeline.emit_task_results(t.env, None, None, buffered, t.task, "The answer", {"terminal_origin": "model_final"},
+                                       {"tool_calls": []}, 0.0, t.root / "logs", event_queue=live)
+        assert worker_chat_lane.conversation_exception_terminal(
+            SimpleNamespace(env=t.env), t.task, pending.value, live, t.root) is None
+        assert writes == [True] and not t.stages and all(e["type"] != "task_done" for e in buffered)
+        assert load_task_result(t.root, t.tid, strict=True)["status"] == "interrupted"
+        event, = [e for e in live.events if e["type"] == "send_message"]
+    else:
+        event = _register(t.root, t.tid, "owed", attempt=2)
+    if when == "before":
+        events_chat_delivery._handle_send_message(event, t.host)
+    if when == "deadline":
+        monkeypatch.setattr(task_reaper, "_kill_and_confirm_worker_dead", lambda *_: True)
+        monkeypatch.setattr(task_reaper, "_respawn_after_reap", lambda *a, **kw: None)
+        monkeypatch.setattr(qenv.workers, "_reconcile_confirmed_dead_review_owner", lambda *_: None)
+        monkeypatch.setattr(worker_health, "_retire_dead_model_consumers", lambda *_: None)
+        monkeypatch.setattr("ouroboros.tools.services.archive_task_service_logs", lambda *_: None)
+        monkeypatch.setattr("supervisor.cancel_publication._audit_delegated_runs_on_kill", lambda *a, **kw: {})
+        task_reaper.reap_timed_out_task(dict(t.job, proc=t.job["worker"].proc, task_type="task",
+                                             terminal_reason="deadline", deadline_reached=True))
+    else:
+        worker_health._recover_crashed_task_without_terminal(t.job, qenv.q)
+    done = t.host.EVENT_Q.get_nowait()
+    assert done["type"] == "task_done"
+    if when != "before":
+        events_chat_delivery._handle_send_message(event, t.host)
+    t.consume(done, "failed")
+    row = load_task_result(t.root, t.tid, strict=True)
+    assert (row["result"], row["reason_code"], row["task_attempt"]) == (event["text"], "finalization_incomplete", 2)
+    assert row["execution_owner"] == t.job["task"]["_execution_owner"] and not row.get("started_at")
+    assert terminal_time_fact(row)["source"] == "unknown" and row["finalization_recovery"]["delivery_bound"]
+    assert current_answer_delivery(t.root, row) == {"state": "delivered"} and completion_status_label(row, {}) == "Done"
+    sent = [f["content"] for f in t.frames if f["type"] == "chat" and f.get("delivery_id") == event["delivery_id"]]
+    assert sent == [event["text"]]
+
+
+@pytest.mark.parametrize("race", ["no_handoff", "wrong_drive", "redispatch", "failed"])
+def test_adoption_needs_the_handoff_and_rechecks_the_winner_in_the_write(retry_turn, monkeypatch, race):
+    from ouroboros import task_results
+    from ouroboros.working_checkpoint import RegisteredAnswerPending, adopt_registered_answer
+
+    t = retry_turn
+    _register(t.root, t.tid, "owed", attempt=2)
+    task = dict(t.task)
+    if race == "no_handoff":
+        task.pop("_phase_generation")
+    if race == "wrong_drive":
+        task["_execution_owner"] = {**task["_execution_owner"], "data_root": str(t.root / "other")}
+    at_write = []
+
+    def write(root, tid, status, **fields):
+        if race == "redispatch":
+            write_task_result(root, tid, "interrupted", admitted_dispatch_attempt=3)
+        if race == "failed":
+            write_task_result(root, tid, "failed", result="The winner", reason_code="other")
+        at_write.append(load_task_result(root, tid, strict=True))
+        return write_task_result(root, tid, status, **fields)
+
+    monkeypatch.setattr(task_results, "write_task_result", write)
+    if race == "failed":
+        assert adopt_registered_answer(t.root, task, t.tid, attempt=2, cause="worker_crash") == at_write[0]
+    else:
+        with pytest.raises(RegisteredAnswerPending):
+            adopt_registered_answer(t.root, task, t.tid, attempt=2, cause="worker_crash")
+    assert [load_task_result(t.root, t.tid, strict=True)] == at_write
+
+
 @pytest.mark.parametrize("refused", ["write", "read", "every read"])
 def test_a_refused_finalization_write_keeps_the_job_for_the_next_health_tick(qenv, monkeypatch, refused):
     """A registered answer with a store that refuses the write, or a registry that does not open just then: no retry, no

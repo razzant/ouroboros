@@ -12,14 +12,10 @@ from ouroboros import consciousness_wake as wake
 from ouroboros.owner_continue import OWNER_STOP_SOURCES
 from ouroboros.terminal_time import task_attempt_witness
 from tests._bindings import save_bindings
+from tests._consciousness_wake_shared import T0, _iso, _write
 from tests._store_shared import read_result, seed_result
 
-T0 = 1_800_000_000.0
 PROJECTS = [{"id": "p1", "name": "Audit", "lifecycle": "active"}]
-
-
-def _iso(ts):
-    return wake._iso(ts)
 
 
 def _root(root, task_id, *, ts, status="failed", project="p1", ended=None, **fields):
@@ -363,7 +359,44 @@ def test_a_root_bound_to_the_project_later_retires_its_earlier_failure(tmp_path)
     assert _listed(tmp_path) == ["fell"]
 
 
-@pytest.mark.parametrize("damage", ["malformed", "unreadable", "null_row", "bad_project_id"])
+def test_a_move_between_the_binding_and_root_reads_never_pairs_the_two_versions(tmp_path, monkeypatch):
+    from ouroboros import store_bindings
+
+    _registry(tmp_path, {"id": "old", "chat_id": 2, "name": "Before"},
+              {"id": "new", "chat_id": 777, "name": "After"})
+    _write(tmp_path, "work", status="failed", project_id="old", ts=_iso(T0 - 10),
+           updated_at=_iso(T0 - 10), reason_code="provider_unavailable")
+    first = _observe(tmp_path)
+    read = store_bindings.projection
+    before = read(tmp_path)
+
+    def moving(root):
+        rows = read(root)
+        if rows is before:
+            save_bindings(root, {"bindings": {"work": {"project_id": "new", "project_chat_id": 777}}})
+            _write(root, "work", description="Changed after move")
+        return rows
+
+    monkeypatch.setattr(store_bindings, "projection", moving)
+    second = _observe(tmp_path, first.boundary)
+    [line] = second.standing[0].lines
+    assert "Changed after move" in line and "in project After," in line
+    assert not second.events and not second.gaps
+
+
+@pytest.mark.parametrize("chat", [False, 0, "2", None, 1, 2 ** 63])
+def test_known_open_project_survives_an_unusable_room_number(tmp_path, chat):
+    _registry(tmp_path, {"id": "desk", "chat_id": chat, "name": "Desk review"})
+    _write(tmp_path, "work", status="failed", project_id="desk", ts=_iso(T0 - 10),
+           updated_at=_iso(T0 - 10), reason_code="provider_unavailable")
+    wakeup = wake.observe_wake(tmp_path, since=T0 - 100, now=T0, boundary=None, safety_mask=str)
+    assert wakeup.counts() == {"task_terminal": 1, "fallen_work": 1}
+    assert any("incomplete" in gap for gap in wakeup.gaps)
+    assert str(wakeup.safety_rows).count("room unknown") == 2
+    assert "desk" not in str(wakeup.safety_rows).lower()
+
+
+@pytest.mark.parametrize("damage", ["malformed", "unreadable", "null_row", "bad_project_id", "wrong_task"])
 def test_an_unreadable_binding_store_is_the_sections_gap_never_the_copy_a_root_started_with(tmp_path, damage):
     """The binding names a converted root's project, so the store is read strictly: bindings it cannot answer now (an
     older body's torn file the boot import refused, or any import recorded failed), or a row the strict per-task
@@ -384,7 +417,8 @@ def test_an_unreadable_binding_store_is_the_sections_gap_never_the_copy_a_root_s
         f"- task converted {told} Audit", f"- task earlier {told} Other"]
     assert not [gap for gap in placed.gaps if gap.startswith("fallen_work")]
     legacy = store_bindings.legacy_path(tmp_path)
-    rows = {"null_row": None, "bad_project_id": {"task_id": "converted", "project_id": "Not a project"}}
+    rows = {"null_row": None, "bad_project_id": {"task_id": "converted", "project_id": "Not a project"},
+            "wrong_task": {"task_id": "earlier", "project_id": "p1", "project_chat_id": 777}}
     if damage == "malformed":  # an older body's torn file met by the boot import: refused, and recorded failed
         legacy.write_text("{ not json", encoding="utf-8")
         assert store_bindings.import_legacy(tmp_path)["state"] == "failed" and legacy.exists()
@@ -392,10 +426,14 @@ def test_an_unreadable_binding_store_is_the_sections_gap_never_the_copy_a_root_s
         break_bindings(tmp_path)
     else:
         save_bindings(tmp_path, {"bindings": {"converted": rows[damage]}})
-    unread = _observe(tmp_path)
+    unread = wake.observe_wake(tmp_path, boundary=None, since=T0 - 3600, now=T0, safety_mask=str)
     [gap] = [gap for gap in unread.gaps if gap.startswith("fallen_work unreadable: ")]
     assert unread.standing == () and gap == "fallen_work unreadable: " + (
         "InvalidBinding" if damage in rows else "StoreMigrating"), gap
+    assert not any(kind == "fallen_work" for kind, _ in unread.safety_rows)
+    if damage == "wrong_task":
+        assert any("project binding of converted unreadable (InvalidBinding)" in item for item in unread.gaps)
+        assert unread.safety_rows[0][1]["origin"]["project"] == "room unknown"
     if damage == "malformed":
         legacy.unlink()
     heal_bindings(tmp_path)
@@ -403,6 +441,87 @@ def test_an_unreadable_binding_store_is_the_sections_gap_never_the_copy_a_root_s
     absent = _observe(tmp_path)
     assert [line.partition(", ended")[0] for line in absent.standing[0].lines] == [f"- task converted {told} Other"]
     assert not [gap for gap in absent.gaps if gap.startswith("fallen_work")]
+
+
+def test_imported_numeric_task_keeps_its_document_and_stands_by_its_string_key(tmp_path):
+    from ouroboros import store
+    from ouroboros.store_import import ensure_current_store
+    from ouroboros.task_results import task_results_dir
+
+    body = {"_schema_version": 1, "task_id": 12345, "status": "failed", "_is_direct_chat": True, "chat_id": 1,
+            "reason_code": "provider_unavailable", "ts": _iso(T0 - 60), "updated_at": _iso(T0 - 30)}
+    (task_results_dir(tmp_path) / "12345.json").write_text(json.dumps(body), encoding="utf-8")
+    report = ensure_current_store(tmp_path, with_children=False)
+    assert (report["results"], report["quarantined"], report["refused"]) == (1, 0, 0)
+    project = {**PROJECTS[0], "chat_id": 777}
+    _registry(tmp_path, project)
+    move = {"project_id": "p1", "project_chat_id": 777, "placement_admission": {"project_id": "p1"}}
+    save_bindings(tmp_path, {"bindings": {"12345": move}})
+    seen = wake.observe_wake(tmp_path, boundary=None, since=T0 - 3600, now=T0, safety_mask=str)
+    assert seen.counts() == {"interrupted_project_turn": 1, "fallen_work": 1}
+    assert "line above" in seen.standing[0].lines[0]
+    kind, safe = seen.safety_rows[-1]
+    assert kind == "fallen_work" and "in project room 777," in safe["text"]
+    assert "get_task_result(task_id='12345')" in safe["text"]
+    [work] = standing.fallen_works(tmp_path, now=T0, projects=[project])
+    assert work.task_id == "12345" and "get_task_result(task_id='12345')" in work.line
+    assert read_result(tmp_path, "12345")["task_id"] == 12345
+
+    with store.open_store(tmp_path, write=True) as txn:
+        other = json.dumps({**body, "task_id": 12346})
+        txn.conn.execute("UPDATE task_bodies SET body=? WHERE task_id='12345'", (other,))
+    next_wake = wake.observe_wake(tmp_path, boundary=seen.boundary, since=T0 - 3600, now=T0, safety_mask=str)
+    assert not next_wake.standing and next_wake.safety_rows == []
+    assert "fallen_work unreadable: document of task 12345" in next_wake.gaps
+
+
+@pytest.mark.parametrize("damage", [
+    "missing", "wrong_task", "wrong_status", "torn", "handoff", "qualification", "render"])
+def test_a_broken_winner_keeps_healthy_reminders_in_both_views(tmp_path, damage):
+    from ouroboros import store
+
+    _registry(tmp_path, {"id": "p1", "name": "Damaged", "chat_id": 777},
+              {"id": "p2", "name": "Healthy", "chat_id": 888})
+    _root(tmp_path, "older", ts=T0 - 90)
+    winner = _root(tmp_path, "winner", ts=T0 - 60)
+    _root(tmp_path, "neighbour", ts=T0 - 30, project="p2")
+    first = _observe(tmp_path)
+    assert first.counts()["fallen_work"] == 2
+    # Preserve the accepted task signatures. Only the standing probes need these documents again.
+    with store.open_store(tmp_path, write=True) as txn:
+        if damage == "missing":
+            txn.conn.execute("DELETE FROM task_bodies WHERE task_id='winner'")
+        elif damage == "handoff":
+            txn.conn.execute("INSERT INTO task_handoffs (task_id, op_id, kind, facts) "
+                             "VALUES ('winner', 'op-1', 'launch_handoffs', '{')")
+        else:
+            body = {"wrong_task": txn.body_text("neighbour"), "torn": "{",
+                    "qualification": json.dumps({**winner, "cancel_origin": {"source": []}}),
+                    "render": json.dumps({**winner, "metadata": ["invalid"]}),
+                    "wrong_status": json.dumps({"task_id": "winner", "status": "completed"})}[damage]
+            txn.conn.execute("UPDATE task_bodies SET body=? WHERE task_id='winner'", (body,))
+    with pytest.raises(store.StoreError, match="winner"):
+        _listed(tmp_path)
+    seen = wake.observe_wake(tmp_path, boundary=first.boundary, since=T0 - 3600, now=T0, safety_mask=str)
+    assert not seen.events and seen.boundary == first.boundary
+    assert seen.counts() == {"fallen_work": 1}
+    [gap] = [gap for gap in seen.gaps if gap.startswith("fallen_work")]
+    assert gap == "fallen_work unreadable: document of task winner"
+    [line] = seen.standing[0].lines
+    assert "task neighbour " in line and "in project Healthy," in line
+    [(kind, safe)] = seen.safety_rows
+    assert kind == "fallen_work" and "task neighbour " in safe["text"] and "in project room 888," in safe["text"]
+    assert all("older" not in text and "winner" not in text for text in (line, safe["text"]))
+
+    if damage in ("qualification", "render"):
+        first_read = wake.observe_wake(tmp_path, boundary=None, since=T0 - 3600, now=T0, safety_mask=str)
+        assert first_read.counts() == {"task_terminal": 2, "fallen_work": 1}
+        assert first_read.standing == seen.standing and first_read.safety_rows[-1] == seen.safety_rows[0]
+        assert any("terminal of winner unreadable" in gap for gap in first_read.gaps)
+        with store.open_store(tmp_path, write=True) as txn:
+            txn.conn.execute("UPDATE task_bodies SET body=? WHERE task_id='winner'", (json.dumps(winner),))
+        repaired = _observe(tmp_path, first_read.boundary)
+        assert repaired.counts() == {"task_terminal": 1, "fallen_work": 2} and "winner" in repaired.events[0][2]
 
 
 def test_the_roots_bound_to_an_open_project_are_read_by_primary_key(tmp_path, monkeypatch):
@@ -481,12 +600,12 @@ def test_no_open_project_reads_nothing_and_no_section_is_printed(tmp_path, monke
 
 
 def test_an_unreadable_source_is_a_named_gap_never_a_missing_wake(tmp_path, monkeypatch):
-    from ouroboros import projects_registry, task_store
+    from ouroboros import project_admission, task_store
     from ouroboros.store import StoreBusy
 
     _registry(tmp_path, *PROJECTS)
     _root(tmp_path, "fell", ts=T0 - 1800, ended=T0 - 600)
-    monkeypatch.setattr(projects_registry, "list_reserved_projects", lambda _root: (_ for _ in ()).throw(OSError("x")))
+    monkeypatch.setattr(project_admission, "read_document", lambda source: (_ for _ in ()).throw(OSError("x")))
     observation = _observe(tmp_path)
     assert observation.standing == ()
     assert {"fallen_work unreadable: LookupError", "project names unreadable: OSError"} <= set(observation.gaps)
@@ -515,6 +634,7 @@ def test_a_registry_lost_beside_its_commit_witness_is_the_sections_gap_never_no_
     _registry(tmp_path, {"id": "Not a project", "name": "Unreadable"})
     unreadable = _observe(tmp_path)
     assert unreadable.standing == () and "fallen_work unreadable: ValueError" in unreadable.gaps
+    assert not any(gap.startswith("fallen_work incomplete") for gap in unreadable.gaps)
     _registry(tmp_path)
     empty = _observe(tmp_path)
     witness.unlink()
@@ -524,17 +644,28 @@ def test_a_registry_lost_beside_its_commit_witness_is_the_sections_gap_never_no_
         assert observation.standing == () and not [gap for gap in observation.gaps if gap.startswith("fallen_work")]
 
 
-def test_an_empty_lenient_read_lists_the_projects_its_validating_read_returns(tmp_path):
-    """The rows the validating read (``list_reserved_projects(require_readable=True)``) returns are the section's: a
-    registry repaired between the wake's lenient read and that read lists its project's work, never a quiet wake;
-    a lenient read that names the project keeps working from its own rows."""
+def test_standing_lists_the_rows_its_validating_read_returns(tmp_path, monkeypatch):
+    """The only read validates the very rows it lists. A subsequent replacement takes effect next wake."""
+    from ouroboros import project_admission
+
     _registry(tmp_path, *PROJECTS)
     _root(tmp_path, "fell", ts=T0 - 1800, ended=T0 - 600)
-    for lenient in ([], PROJECTS):
-        gaps = set()
-        sections = standing.standing_sections(standing.StandingFacts(root=tmp_path, now=T0, registry=lenient), gaps)
-        assert [section.kind for section in sections] == [standing.FALLEN_KIND] and not gaps, lenient
-        assert len(sections[0].lines) == 1 and sections[0].lines[0].startswith("- task fell Stopped (cut off, nobody stopped it) in project Audit")
+    read = project_admission._registry_snapshot
+
+    def changed(*a, **kw):
+        snapshot = read(*a, **kw)
+        _registry(tmp_path, *([] if snapshot[0]["projects"] else PROJECTS))
+        return snapshot
+
+    monkeypatch.setattr(project_admission, "_registry_snapshot", changed)
+    first = _observe(tmp_path)
+    second = _observe(tmp_path, first.boundary)
+    third = _observe(tmp_path, second.boundary)
+    assert not second.standing and not second.gaps
+    for observed in (first, third):
+        assert [section.kind for section in observed.standing] == [standing.FALLEN_KIND] and not observed.gaps
+        line, = observed.standing[0].lines
+        assert line.startswith("- task fell Stopped (cut off, nobody stopped it) in project Audit")
 
 
 def test_every_form_of_the_wake_keeps_the_section_and_the_bare_pointer_folds_it(tmp_path):

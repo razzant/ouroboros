@@ -6,18 +6,15 @@ carry both INTENT and OUTCOME. A lost control event left four children latched
 forever, the post-kill re-check read the latch back as a terminal result, and a
 nonterminal ``task_done`` wedged the parent. This module separates the two:
 
-- ``state/cancel_intents.json`` (per canonical data root) is a COMPACT, locked
-  projection of ACTIVE intents only — ``requested`` → ``claimed`` → settled rows
-  LEAVE the projection — so consulting it on queue restore, worker assignment,
-  and effective-status reads is one small locked read, never a scan of a growing
-  ledger.
+- ``state/cancel_intents.json`` holds only active requests. Writers lock and
+  replace it. Queue restore, assignment and status read one snapshot without
+  locking. Release returns a claim to ``requested``. Settlement removes it.
 - Every state change also appends a typed ``cancel_intent`` row to
   ``logs/supervisor.jsonl`` as a forensic trail (reusing the existing supervisor
   ledger; the trail is never read back for state).
 
-Ownership: every cancel ingress (agent ``cancel_task`` tool, HTTP single, HTTP
-cascade, boot migration of legacy latch files) writes an intent through
-``request_cancel``. ``cancel_task_custody`` claims before teardown and settles
+Each ingress (§5.1) writes through ``request_cancel``, including a parked
+Close. ``cancel_task_custody`` claims before teardown and settles
 cancellations with their terminal outcome. Custody and boot restore may instead
 withdraw an obsolete helper-closure intent without cancelling. The tick watchdog
 re-feeds unclaimed/stale intents; canonical ``status`` never carries intent.
@@ -70,6 +67,7 @@ CLAIM_STALE_SEC = 180.0
 
 INTENT_REQUESTED = "requested"
 INTENT_CLAIMED = "claimed"
+SPLIT_EXIT_WAIT = "split_exit_wait"
 _CLAIM_KEYS = ("claim_owner", "claim_pid", "claim_session", "claimed_at")
 
 # Cancel SCOPE: a cascade intent must be re-fed as a cascade, not as a single
@@ -867,6 +865,7 @@ def claim_intent(drive_root: Any, task_id: str, *, owner: str,
             refused.update(row)
             return None
         row = dict(row)
+        row.pop(SPLIT_EXIT_WAIT, None)  # only this new claimant can hand the request back to boot
         row["state"] = INTENT_CLAIMED
         row["claim_owner"] = str(owner or "")
         row["claim_pid"] = int(os.getpid())
@@ -941,7 +940,8 @@ def release_claim(
     must never revert the claim of the custody attempt that took over from it.
     Returns ``True`` only when this exact claim was durably reopened; ``False``
     means the row was absent, already changed, or did not match the fence.
-    ``waiting_for`` and ``observed_intent`` describe the wait and the releasing attempt's press in Logs only.
+    Only ``SPLIT_EXIT_WAIT`` hands the released generation to a providerless boot.
+    Other waits and the observed press are for diagnostics alone.
 
     A corrupt projection raises ``CancelIntentProjectionCorrupt``; the caller
     logs it and the intent stays CLAIMED for the watchdog, which is the same
@@ -964,6 +964,9 @@ def release_claim(
             mismatch.update({**row, "_reason": reason})
             return None
         row = dict(row)
+        if (waiting_for == SPLIT_EXIT_WAIT and request_id and expected_generation is not None
+                and row.get("task_id") == tid and row.get("scope") == SCOPE_SINGLE and claim_is_ours(row)):
+            row[SPLIT_EXIT_WAIT] = expected_generation
         row["state"] = INTENT_REQUESTED
         row["last_error"] = str(error or "")[:500]
         for key in _CLAIM_KEYS:
@@ -984,6 +987,32 @@ def release_claim(
         _record_press(drive_root, "claim_release_refused", tid, mismatch,
                       reason=mismatch.get("_reason"), expected_generation=expected_generation)
     return bool(released)
+
+
+def _pending_synthesis(root, tid):
+    """At Stop settlement only the addressed, admitted ending can still owe a paid start."""
+    from ouroboros.post_task_checkpoint import is_root_post_task, post_task_synthesis_in_flight
+    from ouroboros.store import open_store
+    from ouroboros.store_hot_facts import VERSION as hot_facts_version
+
+    with open_store(root, write=False, wait_sec=0) as txn:
+        pointers = txn.row(tid, "superseded_by", "retry_task_id")
+        if not pointers:
+            return None
+        if pointers[0] or pointers[1] not in (None, "", tid):
+            tid = _validated_single_cancel_target(root, tid, txn=txn)
+        # An older writer may not have derived the phase column.
+        phase = txn.row(tid, "post_task_synthesis") if int(txn.meta("schema_version") or 1) >= hot_facts_version else None
+        if phase in (None, "pending_once"):
+            row = _cancel_target_document(root, tid, txn=txn)
+            if not row:
+                raise RuntimeError(f"Missing post-task authority for {tid}")
+            phase = (row.get("root_phase_checkpoint") or {}).get("post_task_synthesis")
+            if phase == "pending_once" and row.get("status") in ("failed", "completed") and is_root_post_task(row):
+                return row
+    if phase == "running" and post_task_synthesis_in_flight(root, tid):
+        raise RuntimeError(f"Post-task work still owns {tid}")
+    return None
 
 
 def settle_intent(
@@ -1018,8 +1047,10 @@ def settle_intent(
     settled: Dict[str, Any] = {}
     mismatch: Dict[str, Any] = {}
     cascade_deferred: Dict[str, Any] = {}
+    pending = None
 
     def _mutate(current: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        nonlocal pending
         settled.clear()
         mismatch.clear()
         cascade_deferred.clear()
@@ -1052,6 +1083,14 @@ def settle_intent(
         if reason:
             mismatch.update({**row, "_reason": reason})
             return None
+        # A natural ending can win on any custody path, including copy-back and a
+        # cascade's physical retry. Recheck the current policy here: Stop now can
+        # harden Wrap up without changing the claim's generation.
+        if ((outcome == SETTLED_ALREADY_SETTLED or allow_cascade_scope) and outcome != SETTLED_NOT_FOUND
+                and not conditional_park_close(row) and stop_policy(row) == STOP_POLICY_IMMEDIATE):
+            pending = _pending_synthesis(drive_root, tid)
+            if pending:
+                return None
         from supervisor.followup_policy import legacy_stop_control
         explicit_stop = row.get("followup_stop")
         if stop := explicit_stop or (legacy_stop_control(row) if row.get("task_id") == tid else {}):
@@ -1076,10 +1115,20 @@ def settle_intent(
         settled.update(row)
         return _encode_intents(intents)
 
-    try:
-        update_json_locked(_intents_path(drive_root), _mutate, strict_existing_dict=True)
-    except ValueError as exc:
-        raise _refuse_corrupt(drive_root, tid, "settle_intent", exc) from exc
+    for recheck in (False, True):
+        pending = None
+        try:
+            update_json_locked(_intents_path(drive_root), _mutate, strict_existing_dict=True)
+        except ValueError as exc:
+            raise _refuse_corrupt(drive_root, tid, "settle_intent", exc) from exc
+        if not pending:
+            break
+        if recheck:
+            raise RuntimeError("Another post-task phase appeared during Stop settlement")
+        # Never take the money lock or publish a checkpoint under the Stop lock.
+        from ouroboros.post_task_synthesis import stop_pending_synthesis
+
+        stop_pending_synthesis(drive_root, pending)
     if settled:
         _record_press(drive_root, "settled", tid, settled, outcome=str(outcome or ""),
                       detail=str(detail or "")[:500], generation=settled.get("generation"))

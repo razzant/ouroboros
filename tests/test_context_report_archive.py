@@ -7,16 +7,15 @@ from ouroboros import context_report_archive as archive, dialogue_store
 from ouroboros.launcher_context_report import ContextArchivePage
 from tests._bindings import save_bindings
 from tests._context_reports import context_reports, _dispatch
+from tests._room_archive_world import project_row, write_registry
 
 
 def test_recent_archive_reads_only_selected_room_attempts(tmp_path, monkeypatch, capsys):
     root = tmp_path / 'local'
     reports = context_reports(root, monkeypatch, capsys)
-    monkeypatch.setattr(archive.projects_registry, 'list_sidebar_projects', lambda *a, **kw: [
-        {'chat_id': 1234, 'name': 'Tide tables'}, {'chat_id': 1235, 'name': 'Other work'},
-    ])
-    monkeypatch.setattr(archive.projects_registry, 'list_reserved_projects', lambda *a, **kw: [
-        {'id': 'tide', 'chat_id': 1234, 'name': 'Tide tables'}, {'id': 'other', 'chat_id': 1235, 'name': 'Other work'},
+    write_registry(root, [
+        project_row('tide', 'Tide tables', chat_id=1234),
+        project_row('other', 'Other work', chat_id=1235),
     ])
     dialogue_store.append(root, 'chat', {'chat_id': 1234, 'task_id': 'report-task', 'direction': 'out'})
     dialogue_store.append(root, 'chat', {'chat_id': 1234, 'task_id': 'telegram-turn',
@@ -65,9 +64,8 @@ def test_recent_archive_reads_only_selected_room_attempts(tmp_path, monkeypatch,
 
 def test_picker_reuses_strict_registry_and_defers_legacy_origin_lookup(tmp_path, monkeypatch):
     from hashlib import sha256
-    from ouroboros import chat_chain, project_dialogue, projects_registry
+    from ouroboros import chat_chain, project_admission, project_dialogue, projects_registry
 
-    project = {'id': 'tide', 'chat_id': 1234, 'name': 'Tide tables'}
     origin = {'chat_id': 1, 'ts': '2026-01-01T00:00:00Z', 'user_id': 1, 'source': 'web',
               'direction': 'in', 'text': 'an older originating request'}
     saved = {'chat_id': 1, 'text_sha256': sha256(origin['text'].encode()).hexdigest()}
@@ -77,18 +75,20 @@ def test_picker_reuses_strict_registry_and_defers_legacy_origin_lookup(tmp_path,
         bindings[task] = {'task_id': task, 'project_id': 'tide', 'project_chat_id': 1234, 'source_ref': saved}
         dialogue_store.append(tmp_path, 'chat', {'task_id': task, 'chat_id': 1, 'direction': 'out'})
     registry_reads, origin_reads = [], []
+    raw_read = project_admission._registry_snapshot
     read_origins = project_dialogue.owner_message_entries
 
-    def registry(_root, *, strict):
-        registry_reads.append(strict)
-        return [project]
+    def raw_registry(root, *, allow_missing=False, require_known_absence=False):
+        registry_reads.append(require_known_absence)
+        return raw_read(root, allow_missing=allow_missing, require_known_absence=require_known_absence)
 
     def lookup(root, refs):
         origin_reads.append(tuple(refs))
         return read_origins(root, refs)
 
+    write_registry(tmp_path, [project_row('tide', 'Tide tables', chat_id=1234)])
     save_bindings(tmp_path, {'bindings': bindings})
-    monkeypatch.setattr(projects_registry, 'list_reserved_projects', registry)
+    monkeypatch.setattr(project_admission, '_registry_snapshot', raw_registry)
     monkeypatch.setattr(projects_registry, 'get_reserved_project',
                         lambda *a, **kw: pytest.fail('strict resolver reopened the registry'))
     monkeypatch.setattr(project_dialogue, 'owner_message_entries', lookup)

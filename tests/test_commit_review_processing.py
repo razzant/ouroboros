@@ -288,4 +288,6 @@ def test_filtered_session_rights_stay_with_their_original_seats():
     assert filtered["slot_ids"] == ["write", "native", "full"]
     assert filtered["session_accesses"] == ["workspace_write", "", "full"]
     assert filtered["processing_preferences"] == ["economy", "", "standard"]
+    assert filtered["row_processing"] == [{"processing_preference": "economy"}, None,
+                                          {"processing_preference": "standard"}]
     assert plan["session_accesses"] == ["", "workspace_write", "", "", "full"]

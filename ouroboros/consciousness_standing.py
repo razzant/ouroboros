@@ -13,8 +13,8 @@ cancelled and ``ended_without_success`` holds. A root that starts later in the p
 or closing the project takes it off the list; nothing ages it out. Presence's own rows (a speaker turn, work acting
 for a binding, a carrier that lost its id) neither stand nor retire; the owner's work related to a binding does both.
 Not covered: works with no project, and a root that fails while a later-started root of its project exists. Cost per
-wake: one index probe per open project, one primary-key read of the roots bound to open projects and the bodies of
-the candidates, all in the same snapshot; nothing is stored. An unreadable binding store or a damaged row, or an
+wake: validate every slim binding, probe once per open project, read bound roots by id and only candidate bodies.
+The task snapshot must confirm the bindings' revision. An unreadable binding store or a damaged row, or an
 empty registry not proved empty (lost beside its commit witness, or no row readable), is the section's named gap.
 
 Own clock (``_clock_section``): ``consciousness_clock.own_clock_lines`` over the admitted wake's clock facts, while
@@ -30,6 +30,7 @@ from typing import Any, Callable, Dict, Iterable, List, Mapping, NamedTuple, Opt
 
 from ouroboros.consciousness_authority import is_consciousness_origin, wake_cause
 from ouroboros.deadline_utils import ago_text
+from ouroboros.store_access import published_transactions
 
 
 def _parse_iso(value: Any) -> Optional[float]:
@@ -152,15 +153,27 @@ class StandingSection:
 
 
 @dataclass(frozen=True)
+class FallenRead:
+    """The binding revision confirmed by the root probes, even if no root stands.
+    Missing bindings leave terminals to an addressed read. Rows are (Project id, document), newest first;
+    None means no candidates, () that none qualified. Only a candidate read supplies Safety's tuple."""
+
+    bindings: Optional[dict] = None
+    rows: Optional[Tuple[Tuple[str, dict], ...]] = None
+
+
+@dataclass(frozen=True)
 class StandingFacts:
     """What a section is computed from in the wake's carrier: the data root, the wake's instant, the project
-    registry its observation read (``None``: unreadable) and the own clock's facts the alarm admitted it with
+    registry its observation read and the own clock's facts the alarm admitted it with
     (``consciousness._launch``: this wake's appointment, the named time and my human's last reported zone under their
     state keys, the owner's MIN and MAX as ``floor`` and ``ceiling``; ``None`` when none travelled)."""
 
     root: Any
     now: float
-    registry: Optional[List[Dict[str, Any]]]
+    registry: WakeProjects
+    fallen: FallenRead
+    labels: dict
     clock: Optional[Mapping[str, Any]] = None
     named_above: frozenset = frozenset()  # tasks this observation's interrupted project work lines name
     safety_lines: Optional[Dict[str, Optional[Tuple[str, ...]]]] = None
@@ -216,14 +229,90 @@ def ended_without_success(row: Any) -> bool:
     return not (claim.get("successor_task_id") and claim.get("state") != "bound")
 
 
-def open_projects(projects: Iterable[Mapping[str, Any]]) -> Dict[str, str]:
-    """``{project id: name}`` of the open projects among registry rows: lifecycle active and no ``closed`` record."""
-    from ouroboros.project_closure import select_projects
-    from ouroboros.projects_registry import PROJECT_ACTIVE
+class WakeProjects:
+    """One primary document or one first-use proof. Only Main needs every reservation checked."""
 
-    active = [row for row in projects if isinstance(row, Mapping) and row.get("lifecycle") == PROJECT_ACTIVE]
-    return {str(row["id"]): str(row.get("name") or row["id"]) for row in select_projects(active, closed=False)
-            if str(row.get("id") or "")}
+    def __init__(self, root, gaps):
+        from ouroboros import project_admission
+
+        self.root, self.gaps, self.error = root, gaps, None
+        try:
+            self.document, _ = project_admission._registry_snapshot(
+                root, allow_missing=True, require_known_absence=True)
+        except Exception as exc:
+            self.document, self.error = {"projects": []}, exc
+            gaps.add(f"project names unreadable: {type(exc).__name__}")
+
+    def select_fallen(self) -> FallenRead:
+        """Select before rendering any terminal. A failed probe leaves the other sections independent."""
+        try:
+            if isinstance(self.error, FileNotFoundError):
+                raise self.error
+            if self.error:
+                raise LookupError("project registry unreadable") from self.error
+            return _select_fallen(self.root, self.document["projects"], self.gaps)
+        except Exception as exc:
+            self.gaps.add(f"{FALLEN_KIND} unreadable: {type(exc).__name__}")
+            return FallenRead()
+
+    def reservations(self):
+        from ouroboros.project_admission import validated_registry
+
+        if self.error:
+            raise self.error
+        return validated_registry(self.document, identity_only=True)["projects"]
+
+
+def project_labels(records, ids, chats=(), *, gaps=None):
+    """Only display claims touching these ids or chats, including conflicts on the other key.
+    HistoryReservations checks even a damaged neighbour's surviving claim. Never use this for Main."""
+    from ouroboros.project_admission import _addressed_rows, display_chat_id
+    from ouroboros.room_membership import HistoryReservations
+
+    ids, chats = set(ids), set(chats)
+    if not ids and not chats:
+        return HistoryReservations(())
+    keys, numbers = set(ids), set(chats)
+    for raw in _addressed_rows(records, ids, chats):
+        if (chat := display_chat_id(raw)) is not None:
+            keys.add(raw["id"])
+            numbers.add(chat)
+    # Routing and revision fields play no part in a label. A damaged revision must
+    # neither drop the reservation nor prevent us from naming another room.
+    labels = HistoryReservations.display(
+        {field: raw[field] for field in ("id", "chat_id", "name", "lifecycle") if field in raw}
+        for raw in _addressed_rows(records, keys, numbers))
+    if gaps is not None and any(row is None for row in labels.by_id.values()):
+        gaps.add("project names incomplete: ambiguous reservation")
+    return labels
+
+
+def open_projects(projects: Iterable[Mapping[str, Any]], gaps=None) -> set[str]:
+    """An exact open id can stand even when its room number cannot be shown."""
+    from ouroboros.binding_keys import room_address
+    from ouroboros.project_facts import sanitize_project_id
+    from ouroboros.project_admission import display_chat_id
+    from ouroboros.projects_registry import PROJECT_ACTIVE, PROJECT_LIFECYCLES
+
+    opened, present, readable, incomplete = set(), False, False, False
+    for row in projects:
+        present = True
+        lifecycle = row.get("lifecycle", PROJECT_ACTIVE) if isinstance(row, dict) else None
+        chat = display_chat_id(row)
+        if not isinstance(lifecycle, str) or lifecycle not in PROJECT_LIFECYCLES or room_address(chat) <= 1:
+            incomplete = True
+        if chat is None:
+            pid = row.get("id") if isinstance(row, dict) else None
+            if not isinstance(pid, str) or not pid or sanitize_project_id(pid) != pid:
+                continue
+        readable = True
+        if lifecycle == PROJECT_ACTIVE and "closed" not in row:
+            opened.add(row["id"])
+    if present and not readable:
+        raise ValueError("Project registry contains no readable project")
+    if incomplete and gaps is not None:
+        gaps.add("fallen_work incomplete: unreadable project reservations")
+    return opened
 
 
 def continue_offer_words(offer: Mapping[str, Any]) -> str:
@@ -238,11 +327,11 @@ def continue_offer_words(offer: Mapping[str, Any]) -> str:
     return f"Continue refused ({offer.get('refusal') or 'not offered'}{successor})"
 
 
-def safety_project_label(project_id: str) -> str:
-    """Both a project's name and its folder id can be clipped from a title before masking."""
-    from ouroboros.contracts.chat_id_policy import project_chat_id
+def safety_project_label(chat: int | None) -> str:
+    """Only an unambiguous registry number. Both name and id can be clipped from a title."""
+    from ouroboros.binding_keys import room_address
 
-    return f"room {project_chat_id(project_id)}"
+    return f"room {chat}" if room_address(chat) > 1 else "room unknown"
 
 
 def fallen_line(row: Dict[str, Any], *, project: str, now: float, named_above: bool = False, for_safety=False) -> str:
@@ -267,6 +356,8 @@ def fallen_line(row: Dict[str, Any], *, project: str, now: float, named_above: b
     if of.get("predecessor_task_id"):
         lineage = f"; continuation of {of['predecessor_task_id']}" + (f", work {of['work_id']}" if of.get("work_id") else "")
     outcome = told_outcome(row)
+    # Check the offer before shortening the line so both views use the same readable documents.
+    continuing = continue_offer_words(offer_view(row, task_id) or {})
     if named_above and not for_safety:
         return (f"- task {task_id} {outcome} in project {project}, {ended}: title, cause, Continue and reader on its "
                 f"interrupted project work line above{lineage}")
@@ -277,13 +368,23 @@ def fallen_line(row: Dict[str, Any], *, project: str, now: float, named_above: b
     cause = typed_cause(row) or "not recorded"  # a pre-start ceiling or deadline names itself, as on the wake's line
     if origin.get("source"):  # a cancel records its cause as its origin
         cause += f"; cancel source {origin['source']}"
-    continuing = continue_offer_words(offer_view(row, task_id) or {})
     return (f"- task {task_id} {outcome} in project {project}, {ended}: {title}cause {cause}; {continuing}{lineage}; "
             f"get_task_result(task_id='{task_id}')")
 
 
-def fallen_works(root: Any, *, now: float, projects: Iterable[Mapping[str, Any]],
-                 named_above: frozenset = frozenset(), safety_lines=None) -> List[FallenWork]:
+WORK_DOCUMENT_ERRORS = (ValueError, TypeError, AttributeError, LookupError, OverflowError, RecursionError)
+
+
+def _unreadable_work(task_id, gaps):
+    if gaps is None:
+        from ouroboros.store import StoreError
+
+        raise StoreError(f"Unreadable work body for {task_id}")
+    gaps.add(f"{FALLEN_KIND} unreadable: document of task {task_id}")
+
+
+@published_transactions()
+def _select_fallen(root, projects, gaps) -> FallenRead:
     """The works that stand, newest-started first: in each open project its newest-started work root when it ended
     failed or cancelled and ``ended_without_success`` holds. A root's project is its binding when it has one (owner
     B4=A, ``projects_registry.project_id_for_task``; read strictly: a broken store or row raises): the stored
@@ -291,15 +392,12 @@ def fallen_works(root: Any, *, now: float, projects: Iterable[Mapping[str, Any]]
     reaches, so a root bound elsewhere is skipped there and the roots bound to an open project are read beside it by
     primary key. Rows Presence's authority governs (``presence_authority_recorded``) are skipped by that typed column.
     Bodies are read only for the candidates, by primary key in the probes' snapshot, and decoded after it closes."""
-    from ouroboros import task_store
-    from ouroboros.projects_registry import project_task_bindings
+    from ouroboros import store, store_bindings, task_store
+    from ouroboros.store_binding_rows import checked_binding
 
-    names = open_projects(projects)
-    if not names:
-        return []
-    bindings = project_task_bindings(root, strict=True)
-    bound = {task_id: str(row.get("project_id") or "") for task_id, row in bindings.items()}
-    moved = sorted(task_id for task_id, project_id in bound.items() if project_id in names)
+    opened = open_projects(projects, gaps)
+    if not opened:
+        return FallenRead()
     own = f"{task_store.ROOT_RESULT_WHERE} AND presence_authority_recorded=0"
     newest = (f"SELECT task_id, status, ts FROM tasks INDEXED BY tasks_project_root_ts WHERE project_id=? AND {own} "
               f"{task_store._NEWEST_ORDER}")
@@ -310,48 +408,100 @@ def fallen_works(root: Any, *, now: float, projects: Iterable[Mapping[str, Any]]
         if project_id not in best or key[:3] > best[project_id][:3]:
             best[project_id] = key
 
-    fetched = []
-    with task_store.open_store(root, write=False) as txn:
-        for project_id in names:
-            for task_id, status, ts in txn.conn.execute(newest, (project_id,)):
-                if (bound.get(task_id) or project_id) == project_id:  # one bound elsewhere is that project's root
-                    keep(project_id, task_id, status, ts)
-                    break
-        if moved:  # by primary key: the ids lead (CROSS JOIN); the parent index, null for every root, is never walked
-            bound_roots = ("SELECT tasks.task_id, status, ts FROM json_each(?) CROSS JOIN tasks "
-                           f"ON tasks.task_id = json_each.value WHERE {own}")
-            for task_id, status, ts in txn.conn.execute(bound_roots, (json.dumps(moved),)):
-                keep(bound[task_id], task_id, status, ts)
-        candidates = [(known, ts, task_id, project_id) for project_id, (known, ts, task_id, status) in best.items()
-                      if status in FALLEN_STATUSES]
-        if candidates:
+    for _ in range(2):
+        # Borrow the immutable map. Validate all rows and prepare the probes outside the task read.
+        bindings = store_bindings.projection(root)
+        moved = [tid for tid, row in bindings.items() if checked_binding(row, tid)["project_id"] in opened]
+        probes = json.dumps(moved) if moved else None
+        # An older writer can change just the file while the map is warm.
+        legacy = store_bindings.legacy_present(root)
+        with task_store.open_store(root, write=False) as txn:
+            if not store_bindings.projection_matches(txn, bindings, legacy=legacy):
+                continue  # a bind raced the probe: discard this selection before reading any tasks
+            for project_id in opened:
+                for task_id, status, ts in txn.conn.execute(newest, (project_id,)):
+                    if task_id not in bindings or bindings[task_id]["project_id"] == project_id:
+                        keep(project_id, task_id, status, ts)
+                        break
+            if probes:  # by primary key: the ids lead (CROSS JOIN), never the parent index shared by all roots
+                bound_roots = ("SELECT tasks.task_id, status, ts FROM json_each(?) CROSS JOIN tasks "
+                               f"ON tasks.task_id = json_each.value WHERE {own}")
+                for task_id, status, ts in txn.conn.execute(bound_roots, (probes,)):
+                    keep(bindings[task_id]["project_id"], task_id, status, ts)
+            candidates = [(known, ts, task_id, project_id) for project_id, (known, ts, task_id, status) in best.items()
+                          if status in FALLEN_STATUSES]
+            if not candidates:
+                return FallenRead(bindings)
             fetched = task_store._fetch(txn, "t.task_id IN (SELECT value FROM json_each(?))",
                                         (json.dumps(sorted(task_id for _known, _ts, task_id, _p in candidates)),))
-    bodies = dict(task_store._documents(fetched))
-    works = [FallenWork(task_id, project_id, fallen_line(bodies[task_id], project=names[project_id], now=now,
-                                                       named_above=task_id in named_above))
-            for _known, _ts, task_id, project_id in sorted(candidates, reverse=True)
-            if ended_without_success(bodies.get(task_id))]
-    if safety_lines is not None:
+            break
+    else:
+        raise store.StoreBusy("Project bindings changed during the standing read")
+
+    # Materialize each winner from its own captured parts. A torn handoff must not
+    # cost another Project its reminder or promote an older root in this one.
+    bodies = {}
+    for page, handoffs in fetched:
+        by_task = {}
+        for record in task_store._handoff_records(handoffs):
+            by_task.setdefault(record["task_id"], []).append(record)
+        for record in page.rows():
+            tid = record["task_id"]
+            try:
+                bodies[tid] = store.materialize(tid, record["body"], by_task.get(tid, []), record)
+            except WORK_DOCUMENT_ERRORS:
+                continue
+    rows = []
+    for _, _, tid, pid in sorted(candidates, reverse=True):
+        body = bodies.get(tid)
+        # Imports keep numeric task ids in the document. The store key is their exact string.
+        if not isinstance(body, dict) or str(body.get("task_id") or "") != tid or body.get("status") != best[pid][3]:
+            _unreadable_work(tid, gaps)
+            continue
         try:
-            safety_lines[FALLEN_KIND] = tuple(
-                fallen_line(bodies[work.task_id], project=safety_project_label(work.project_id), now=now, for_safety=True)
-                for work in works)
-        except Exception:  # this view's failure must not hide the mind's standing section
-            safety_lines[FALLEN_KIND] = None
+            if ended_without_success(body):
+                rows.append((pid, body))
+        except WORK_DOCUMENT_ERRORS:
+            _unreadable_work(tid, gaps)
+    return FallenRead(bindings, tuple(rows))
+
+
+def fallen_works(root: Any, *, now: float, projects: List[Dict[str, Any]],
+                 named_above: frozenset = frozenset(), safety_lines=None, gaps=None,
+                 selected: Optional[FallenRead] = None, labels=None) -> List[FallenWork]:
+    """Render the confirmed roots after the wake knows which interruptions it has named."""
+    rows = (selected or _select_fallen(root, projects, gaps)).rows
+    if rows is None:
+        return []
+    if labels is None:
+        labels = project_labels(projects, (pid for pid, _ in rows), gaps=gaps).by_id
+    works = []
+    safe = [] if safety_lines is not None else None
+    for pid, body in rows:
+        task_id = str(body["task_id"])
+        label = labels.get(pid) or {}
+        try:
+            name = str(label.get("name") or pid)
+            line = fallen_line(body, project=name, now=now, named_above=task_id in named_above)
+        except WORK_DOCUMENT_ERRORS:
+            _unreadable_work(task_id, gaps)
+            continue
+        works.append(FallenWork(task_id, pid, line))
+        if safe is not None:
+            try:
+                room = safety_project_label(label.get("chat_id"))
+                safe.append(fallen_line(body, project=room, now=now, for_safety=True))
+            except Exception:  # A partial Safety view cannot stand in for all the works shown.
+                safe = None
+    if safety_lines is not None:
+        safety_lines[FALLEN_KIND] = tuple(safe) if safe is not None else None
     return works
 
 
 def _fallen_section(facts: StandingFacts) -> Optional[StandingSection]:
-    from ouroboros.projects_registry import list_reserved_projects
-
-    if facts.registry is None:
-        raise LookupError("project registry unreadable")
-    # empty is "no projects" only where the registry proves it (``readable_rooms``' rule), and the rows that read
-    # validated are the ones listed: a registry repaired after the wake's lenient read still names its projects
-    projects = facts.registry or list_reserved_projects(facts.root, require_readable=True)
-    works = fallen_works(facts.root, now=facts.now, projects=projects, named_above=facts.named_above,
-                         safety_lines=facts.safety_lines)
+    works = fallen_works(facts.root, now=facts.now, projects=facts.registry.document["projects"],
+                         selected=facts.fallen, labels=facts.labels, named_above=facts.named_above,
+                         safety_lines=facts.safety_lines, gaps=facts.registry.gaps)
     return StandingSection(FALLEN_KIND, FALLEN_TITLE, FALLEN_WORDS, tuple(work.line for work in works)) if works else None
 
 

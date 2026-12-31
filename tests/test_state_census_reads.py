@@ -8,6 +8,7 @@ import pytest
 from ouroboros import store, task_results, task_store
 from ouroboros.gateway import state as gateway_state, work_projection as wp
 from tests._budget_pause_exact_helpers import _install_queue
+from tests._state_publication import _get, _payload, serving_gateway  # noqa: F401
 from tests.test_hot_facts import _task
 
 
@@ -119,6 +120,158 @@ def test_hot_facts_answer_the_phase_and_wait_without_a_body(tmp_path, monkeypatc
     full = gateway_state._task_activity_facts(tmp_path, "waiting")
     assert (full["finalizing"], full["late_phase"]) == (True, "running")
     assert full["owner_wait"]["quiz_id"] == "q", "the waited quiz's id lives in the body alone"
+
+
+def test_an_idless_neighbor_keeps_proven_actor_labels_and_strict_action_gaps(serving, monkeypatch):
+    import json
+
+    from ouroboros import project_admission, project_pages, projects_registry as registry, store_bindings
+    from ouroboros.gateway import state_publication as publication
+    from supervisor.active_activity import get_direct_activity_registry
+
+    root, workers = serving.root, serving.workers
+    direct = get_direct_activity_registry()
+    beyond = registry.create_project(root, "beyond-room", name="Beyond room")
+    outer = registry.create_project(root, "outer-room", name="Outer room")
+
+    task_results.write_task_result(root, "moved-outer", "running", chat_id=1, root_task_id="moved-outer",
+                                   delegation_role="root")
+    task_results.write_task_result(root, "held-helper", "running", chat_id=1, parent_task_id="moved-outer",
+                                   root_task_id="moved-outer", delegation_role="subagent")
+    registry.bind_task_to_project(root, "moved-outer", outer["id"], origin={"absent": "system"})
+    workers.RUNNING["moved-outer"] = {
+        "task": {"id": "moved-outer", "chat_id": 1, "root_task_id": "moved-outer", "delegation_role": "root",
+                 "budget_drive_root": str(root)},
+        "attempt": 1, "started_at": 1.0,
+    }
+    workers.PENDING.append({
+        "id": "held-helper", "chat_id": 1, "budget_drive_root": str(root), "parent_task_id": "moved-outer",
+        "root_task_id": "moved-outer", "delegation_role": "subagent",
+        "_budget_pause_hold": {"reason": "owner_restart_hold", "selected": False, "dispatchable": False},
+    })
+    direct.register("born-outer", outer["chat_id"], project_id=outer["id"], kind="direct_chat", phase="working")
+
+    task_results.write_task_result(root, "moved-beyond", "running", chat_id=1, root_task_id="moved-beyond",
+                                   delegation_role="root")
+    registry.bind_task_to_project(root, "moved-beyond", beyond["id"], origin={"absent": "system"})
+    workers.RUNNING["moved-beyond"] = {
+        "task": {"id": "moved-beyond", "chat_id": 1, "root_task_id": "moved-beyond", "delegation_role": "root",
+                 "budget_drive_root": str(root)},
+        "attempt": 1, "started_at": 2.0,
+    }
+    task_results.write_task_result(root, "born-beyond", "running", chat_id=beyond["chat_id"],
+                                   project_id=beyond["id"], root_task_id="born-beyond", delegation_role="root")
+    workers.PENDING.append({
+        "id": "born-beyond", "chat_id": beyond["chat_id"], "project_id": beyond["id"],
+        "root_task_id": "born-beyond", "budget_drive_root": str(root), "_attempt": 1,
+        "_budget_pause": {"status": "paused_before_dispatch", "reason": "budget", "replay_safe": True,
+                          "auto_resume": False},
+    })
+    for index, (tid, address) in enumerate((("main-lease", {"chat_id": 1}),
+                                            ("unaddressed", {}),
+                                            ("mismatched", {"chat_id": 9})), 3):
+        task_results.write_task_result(root, tid, "running", project_id=outer["id"], root_task_id=tid, **address)
+        workers.RUNNING[tid] = {"task": {"id": tid, "project_id": outer["id"], "root_task_id": tid, **address},
+                                "attempt": 1, "started_at": float(index)}
+
+    path = registry._registry_path(root)
+    document = json.loads(path.read_text(encoding="utf-8"))
+    by_id = {row["id"]: row for row in document["projects"]}
+    by_id["beyond-room"]["created_at"] = by_id["beyond-room"]["last_active_at"] = "2026-01-01T00:00:00Z"
+    by_id["outer-room"]["created_at"] = by_id["outer-room"]["last_active_at"] = "2026-01-03T00:00:00Z"
+    template = by_id["outer-room"]
+    document["projects"].extend(
+        {**template, "id": (pid := f"recent-{i:02d}"), "name": f"Recent {i:02d}",
+         "chat_id": registry.project_chat_id(pid), "routing_incarnation": f"inc-{i:02d}",
+         "created_at": f"2026-01-02T00:{i:02d}:00Z", "last_active_at": f"2026-01-02T00:{i:02d}:00Z"}
+        for i in range(49)
+    )
+    document["projects"].append({"chat_id": 999, "name": "Neighbor without id"})
+    path.write_text(json.dumps(document), encoding="utf-8")
+
+    class _CountedProjects(list):
+        def __init__(self, rows):
+            super().__init__(rows)
+            self.iterations = 0
+
+        def __iter__(self):
+            self.iterations += 1
+            return super().__iter__()
+
+    parses, project_lists, unexpected_calls = [], [], []
+    real_snapshot = project_admission._registry_snapshot
+    real_display = project_admission.display_registry_snapshot
+
+    def counted_snapshot(*args, **kwargs):
+        parses.append(bool(kwargs.get("require_known_absence")))
+        return real_snapshot(*args, **kwargs)
+
+    def counted_display(*args, **kwargs):
+        snap = real_display(*args, **kwargs)
+        if not (kwargs.get("sidebar") is True and kwargs.get("prove_absence") is True
+                and kwargs.get("require_readable") is True):
+            return snap
+        wrapped = _CountedProjects(snap["projects"])
+        project_lists.append(wrapped)
+        return {**snap, "projects": wrapped}
+
+    def unexpected(*_args, **_kwargs):
+        unexpected_calls.append(1)
+        raise AssertionError("extra registry or bindings traversal on /api/state")
+
+    monkeypatch.setattr(project_admission, "_registry_snapshot", counted_snapshot)
+    monkeypatch.setattr(project_admission, "display_registry_snapshot", counted_display)
+    monkeypatch.setattr(registry, "display_registry_snapshot", counted_display)
+    monkeypatch.setattr(registry, "project_thread_name", unexpected)
+
+    with monkeypatch.context() as aborted:
+        aborted.setattr(project_pages, "_room_snapshot", lambda *_a, **_k: (_ for _ in ()).throw(OSError("clock lost")))
+        unverified = {row["activity_id"]: row["project_name"]
+                      for row in _payload(_get(serving.app, b"view=compact"))["active_chat_activities"]}
+    assert (unverified["moved-outer"], unverified["born-outer"],
+            unverified["moved-beyond"], unverified["born-beyond"]) == ("outer-room", "", "beyond-room", "")
+    parses.clear()
+    project_lists.clear()
+
+    with monkeypatch.context() as compact_only:
+        for module, names in ((registry, ("all_task_project_bindings", "list_sidebar_projects", "readable_rooms",
+                                          "projects_summary")),
+                              (store_bindings, ("projection", "display")),
+                              (publication, ("wire_bindings", "map_revision"))):
+            for name in names:
+                compact_only.setattr(module, name, unexpected)
+        compact = _payload(_get(serving.app, b"view=compact"))
+    assert unexpected_calls == []
+    assert parses == [True, False], "only Main decisions' strict check and project_page's one display read"
+    assert [rows.iterations for rows in project_lists] == [1], "snapshot['projects'] is walked once, inside _candidates"
+
+    full = _payload(_get(serving.app))
+    assert unexpected_calls == [] and all(rows.iterations == 1 for rows in project_lists)
+    for body in (compact, full):
+        listed = {row["id"]: row["name"] for row in body["projects"]}
+        assert len(body["projects"]) == 50
+        assert listed["outer-room"] == "Outer room" and "beyond-room" not in listed
+        actors = {row["activity_id"]: row for row in body["active_chat_activities"]}
+        assert (actors["moved-outer"]["chat_id"], actors["moved-outer"]["project_id"],
+                actors["moved-outer"]["project_name"]) == (outer["chat_id"], "outer-room", "Outer room")
+        assert (actors["born-outer"]["chat_id"], actors["born-outer"]["project_id"],
+                actors["born-outer"]["project_name"]) == (outer["chat_id"], "outer-room", "Outer room")
+        assert (actors["moved-beyond"]["chat_id"], actors["moved-beyond"]["project_id"],
+                actors["moved-beyond"]["project_name"]) == (beyond["chat_id"], "beyond-room", "Beyond room")
+        assert (actors["born-beyond"]["chat_id"], actors["born-beyond"]["project_id"],
+                actors["born-beyond"]["project_name"]) == (beyond["chat_id"], "beyond-room", "Beyond room")
+        assert (actors["main-lease"]["chat_id"], actors["main-lease"]["project_id"],
+                actors["main-lease"]["project_name"]) == (1, "outer-room", "")
+        assert (actors["unaddressed"]["chat_id"], actors["unaddressed"]["project_id"],
+                actors["unaddressed"]["project_name"]) == (0, "outer-room", "")
+        assert (actors["mismatched"]["chat_id"], actors["mismatched"]["project_id"],
+                actors["mismatched"]["project_name"]) == (9, "outer-room", "")
+        assert body["main_attention"] == [] and body["main_attention_complete"] is False
+        assert {"reason": "project_registry_unavailable"} in body["main_attention_gaps"]
+        assert {"reason": "owner_action_unconfirmed", "task_id": "held-helper"} in body["works_gaps"]
+        assert {"reason": "owner_action_unconfirmed", "task_id": "born-beyond"} in body["works_gaps"]
+        assert body["rooms"][str(outer["chat_id"])]["amber"] is False
+        assert body["rooms"][str(beyond["chat_id"])]["amber"] is False
 
 
 def test_a_paused_root_review_questions_share_one_stored_read(tmp_path, monkeypatch):
@@ -409,22 +562,74 @@ def test_conversion_room_sets_are_lazy_shared_and_fail_closed(tmp_path, monkeypa
     }, phase="running")
     reads, unavailable = [], False
 
-    def reserved(root, **kw):
-        reads.append("projects")
+    def reserved(root, chats, **kw):
+        asked = frozenset(chats)
+        reads.append(asked)
         if unavailable:
             raise OSError("project registry unavailable")
-        return [{"chat_id": 13}]
+        return {13: {"chat_id": 13}} if 13 in asked else {}
 
-    monkeypatch.setattr(projects_registry, "list_reserved_projects", reserved)
+    def unexpected_full_scan(*args, **kwargs):
+        raise AssertionError("conversion rooms must use batched by_chats, not a full registry scan")
+
+    monkeypatch.setattr(projects_registry, "by_chats", reserved)
+    monkeypatch.setattr(projects_registry, "list_reserved_projects", unexpected_full_scan)
 
     def offers(selection):
-        return {w["work_id"]: w["convertible_to_project"] for w in wp.works_snapshot(tmp_path, selection, {})["works"]}
+        snapshot = wp.works_snapshot(tmp_path, selection, {})
+        return {w["work_id"]: w["convertible_to_project"] for w in snapshot["works"]}, snapshot["works_complete"]
 
     known = {"main": True, "project": False, "presence": False, "place": False}
-    assert offers(owners[:4]) == known and reads == [], "a place room is told by its number, with no read"
-    assert offers(owners) == {**known, "owner-dm": True, "reserved": False}
-    assert reads == ["projects"]
+    assert offers(owners[:4]) == (known, True) and reads == [], "a place room is told by its number, with no read"
+    assert offers(owners) == ({**known, "owner-dm": True, "reserved": False}, True)
+    assert len(reads) == 1 and {12, 13} <= reads[0] and 10 not in reads[0]
     reads.clear()
     unavailable = True
-    assert offers(owners) == {**known, "owner-dm": False, "reserved": False}
-    assert reads == ["projects"]
+    assert offers(owners) == ({**known, "owner-dm": False, "reserved": False}, False)
+    assert len(reads) == 1 and {12, 13} <= reads[0] and 10 not in reads[0]
+
+
+@pytest.mark.parametrize("bound_root", [True, False])
+def test_damaged_nearest_binding_stops_room_inheritance(tmp_path, monkeypatch, bound_root):
+    """Neither a durable root nor its copied queue address can fill a hole in a nearer move."""
+    from tests._bindings import save_bindings
+
+    _, _, workers = _install_queue(tmp_path, monkeypatch)
+    moves = {"parent": {"project_id": "outer", "project_chat_id": 10}} if bound_root else {}
+    for tid, parent in (("parent", ""), ("child", "parent"), ("leaf", "child"), ("sibling", "parent")):
+        row = {"chat_id": 1, "root_task_id": "parent"}
+        if parent:
+            row.update(parent_task_id=parent, delegation_role="subagent")
+        elif not bound_root:
+            row.update(chat_id=10, project_id="outer")
+        task_results.write_task_result(tmp_path, tid, "running", **row)
+        workers.RUNNING[tid] = {"task": {"id": tid, "_attempt": 1, **row}, "attempt": 1, "started_at": 1.0}
+    for move in (None, {"task_id": "wrong", "project_id": "near", "project_chat_id": 20},
+                 {"project_id": "near", "project_chat_id": 20}):
+        save_bindings(tmp_path, {"bindings": {**moves, "child": move}})
+        availability, owners = {"complete": True}, []
+        census = gateway_state._chat_activities_snapshot_safe(
+            tmp_path, wp.WorkBindings(tmp_path), direct_turns=[], availability=availability,
+            decision_owners=owners, question_details=False)
+        assert [r["activity_id"] for r in census] == ["parent"]
+        rooms = {r["activity_id"]: (r["chat_id"], r["project_id"]) for r in owners}
+        intact = bool(move and "task_id" not in move)
+        assert rooms["parent"] == rooms["sibling"] == (10, "outer")
+        assert rooms["child"] == rooms["leaf"] == ((20, "near") if intact else (1, ""))
+        assert availability["complete"] is intact
+
+
+def test_only_the_first_needed_unread_binding_stops_inheritance(tmp_path, monkeypatch):
+    from tests._bindings import save_bindings
+    from tests._state_publication import fail_actor_selection
+
+    save_bindings(tmp_path, {"bindings": {"parent": {"project_id": "outer", "project_chat_id": 10},
+                                          "child": {"project_id": "near", "project_chat_id": 20}}})
+    bindings = wp.WorkBindings(tmp_path)
+    bindings.include(("parent", "child"))
+    fail_actor_selection(monkeypatch, "missing")
+    row = {"chat_id": 1, "parent_task_id": "missing", "root_task_id": "parent"}
+    assert wp.durable_binding({"parent_task_id": "parent"}, "missing", bindings) is None
+    assert wp.durable_binding(row, "leaf", bindings) is None
+    assert wp._bound_room(row, "child", bindings)["chat_id"] == 20
+    assert bindings.unplaced == {"missing", "leaf"}

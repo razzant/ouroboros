@@ -224,6 +224,7 @@ async def _query_model(
     processing_preference: str | None = None, parts: Any = None,
     additional: bool = False, severity_policy: dict = None, engine: str = "", authored_frames: dict = None,
     host_sources: dict = None, held_processing: tuple | None = None,
+    *, row_processing: dict | None = None,
 ):
     slot = None
     try:
@@ -306,6 +307,7 @@ async def _query_model(
             subagent_id=str(subagent_id or ""),
             # Explicit both ways for an api row: the slot's own delivery fact.
             native_retrieval_override=None if delegated else bool(native_retrieval),
+            row_processing=row_processing if delegated else None,
             session_access=str(session_access or "") if delegated else "",
             engine=str(engine or "") if delegated else "",  # the row's remote engine, never dropped to local
         )
@@ -383,6 +385,7 @@ async def _multi_model_review_async(content: str, prompt: str,
     row_held = _row_vector("held_processing", lambda idx: None)
     row_access = _row_vector("session_accesses", lambda idx: "")
     row_engines = _row_vector("engines", lambda idx: "")  # '' = the owned engine (an absent tail too)
+    session_choices = _row_vector("row_processing", lambda idx: None)
     # One brief per seat (PR-3 B): a retrieving row carries ITS OWN two-part
     # brief, answer policy and reading root; an absent entry keeps the shared one.
     row_tasks = _row_vector("session_tasks", lambda idx: "")
@@ -446,6 +449,7 @@ async def _multi_model_review_async(content: str, prompt: str,
                      route=row_routes[idx], session_task=row_tasks[idx] or session_task,
                      session_root=row_roots[idx] or session_root,
                      effort=row_efforts[idx], session_target=row_targets[idx],
+                     row_processing=session_choices[idx],
                      session_profile=row_profiles[idx], surface=surface,
                      processing_preference=row_processing[idx], held_processing=row_held[idx],
                      session_policy=row_policies[idx] or session_policy, usage_attribution=usage_attribution,

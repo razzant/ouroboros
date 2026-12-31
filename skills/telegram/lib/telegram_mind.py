@@ -167,7 +167,7 @@ def show(panels, api, client, chat_id, message_id, command_mode, lang, *, callba
     async def paint():
         if requested is None:
             # Opening the menu need not build the Dashboard's recent-wake history.
-            state = (await _load_runtime_state(api, "/api/state")).get("bg_consciousness_state")
+            state = (await _load_runtime_state(api)).get("bg_consciousness_state")
             state = state if isinstance(state, dict) else {}
         else:
             # Only a fresh read can show the new position; a publication is not a command receipt.

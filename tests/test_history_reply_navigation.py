@@ -330,6 +330,24 @@ def _shown_replies(status, page, answers):
     return [shown[address].get("reply_to") or {} for address, _ in answers]
 
 
+def test_history_quotes_lend_only_complete_reusable_reservations(tmp_path, monkeypatch):
+    from ouroboros import projects_registry as projects
+    from ouroboros.gateway.history_paging import history_quotes
+    from ouroboros.room_membership import HistoryReservations
+
+    index = HistoryReservations([], stamp=17)
+    rooms = projects.RoomResolver(tmp_path, indexed=True, reserved=index)
+    monkeypatch.setattr(projects, "registry_reusable", lambda stamp: stamp == 17)
+    quotes = history_quotes(rooms, 1, ())
+    assert quotes["source_reply_reservations", str(tmp_path)] == (17, index)
+    assert quotes["strict_room", 1][2].index is index
+    rooms.complete = False
+    assert history_quotes(rooms, 1, ()) == {}
+    rooms.complete = True
+    index.stamp = 18
+    assert history_quotes(rooms, 1, ()) == {}
+
+
 def test_latest_page_registry_reads_do_not_grow_with_distinct_generated_replies(tmp_path, monkeypatch):
     """Same rows, bindings and Projects: only the variety of quoted origins changes. Bound source tasks also
     exercise the strict lookup of their own Projects, not just the read of all reserved chat ids."""

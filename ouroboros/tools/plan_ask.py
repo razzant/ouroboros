@@ -1,6 +1,6 @@
 """The paid act of ``plan_task``: one ask to the council over the plan record.
 
-Composition (DESIGN §3): the council uses the review pool (Main for a valid empty pool). Outside Cyber Pro a
+Composition (ARCHITECTURE §6.5): the council uses the review pool (Main for a valid empty pool). Outside Cyber Pro a
 body plan's first ask needs a counted seat and a reason to narrow. Named enabled non-pool rows advise; their
 objections never hold. Scheduled children are not catalog rows. Each participant receives its own host-built
 delivery (``plan_packet``; what it is told is selected by ``plan_delivery``): the
@@ -52,7 +52,7 @@ from ouroboros.plan_intention_ledger import (
     settle_owed_seat,
     write_intention_record,
 )
-from ouroboros.review_execution_projection import plan_reply_name
+from ouroboros.review_execution_projection import plan_reply_name, requested_slot_tier
 from ouroboros.review_wave import review_task_context
 from ouroboros.tools import plan_body_pack, plan_delivery, plan_packet
 from ouroboros.tools.plan_review_runtime import (
@@ -583,7 +583,7 @@ def run_plan_coroutine(coro: Any) -> Any:
     return run_review_coroutine(coro)
 
 
-def frozen_seat(slot: Any) -> Dict[str, Any]:
+def frozen_seat(slot: Any, *, usage: Any = None) -> Dict[str, Any]:
     route = getattr(slot, "route", "api_chat")
     return {
         "slot_id": str(getattr(slot, "slot_id", "") or ""), "model": str(getattr(slot, "model", "") or ""),
@@ -593,7 +593,7 @@ def frozen_seat(slot: Any) -> Dict[str, Any]:
         "delivery": "native" if getattr(slot, "native_retrieval", False) else (
             "session" if str(getattr(route, "value", route)) == "agent_session" else "packet"),
         "subagent_id": str(getattr(slot, "subagent_id", "") or ""), "use_local": bool(getattr(slot, "use_local", False)),
-        "processing_preference": str(getattr(slot, "processing_preference", "") or ""),
+        "processing_preference": requested_slot_tier(slot, usage),
         "session_access": str(getattr(slot, "session_access", "") or ""),
     }
 
@@ -1010,7 +1010,8 @@ def _late_reply_record(task_id: str, ask: Mapping[str, Any], participant: Mappin
 
 
 def _released_assignment(request: Any, slot: Any, task_id: str, row: Mapping[str, Any],
-                         ask_id: str, record_id: str, dispatch: str) -> Optional[tuple[dict, dict]]:
+                         ask_id: str, record_id: str, dispatch: str, *,
+                         usage: Any = None) -> Optional[tuple[dict, dict]]:
     """Use the released producer's frozen dispatch, never a replacement Plan or today's roster."""
     from ouroboros.review_dispatch import recorded_binding_conflicts, review_operation_binding
 
@@ -1020,7 +1021,8 @@ def _released_assignment(request: Any, slot: Any, task_id: str, row: Mapping[str
             or recorded_binding_conflicts(binding, review_operation_binding(request, slot, operation))):
         return None
     return ({"ask_id": ask_id, "record_id": record_id, "revision": request.reconciliation_identity.get("plan_revision"),
-             "retry_key": dispatch}, {"seat_id": row["slot_id"], "slot": frozen_seat(slot), "operation_id": operation})
+             "retry_key": dispatch}, {"seat_id": row["slot_id"], "slot": frozen_seat(slot, usage=usage),
+                                      "operation_id": operation})
 
 
 def settle_released_reply(usage_ctx: Any, *, request: Any, task_id: str, actor: Any, settled_wave: Dict[str, str],
@@ -1057,7 +1059,8 @@ def settle_released_reply(usage_ctx: Any, *, request: Any, task_id: str, actor: 
 
     def settle(ctx, sid, producer, seat_slot, target):
         row = _actor_row(producer, seat_slot)
-        assignment = (_released_assignment(request, seat_slot, task_id, row, ask_id, record_id, dispatch)
+        usage = producer.get("usage") if isinstance(producer, Mapping) else getattr(producer, "usage", None)
+        assignment = (_released_assignment(request, seat_slot, task_id, row, ask_id, record_id, dispatch, usage=usage)
                       if row["slot_id"] == sid and "plan_original" in row["response_ref"] else None)
         return record_reply(ctx, state_root=state_root, task_id=task_id, ask_id=ask_id, seat_id=sid,
                             row=row, retry_key=dispatch, ledger_record_id=target, original_assignment=assignment)

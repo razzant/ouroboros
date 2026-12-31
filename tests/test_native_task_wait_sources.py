@@ -507,6 +507,97 @@ def test_accepted_cold_custody_keeps_the_folder_only_for_work_with_a_project_as_
         assert armed["reason"] == "sleep_armed" and armed["gives_up"].startswith(f"The turn in your folder {shared}")
 
 
+@pytest.mark.parametrize("mode", ["warm", "cold"])
+def test_work_never_sleeps_on_a_task_queued_behind_its_own_delegated_writer(tmp_path, mode):
+    """#6932: a run of mine that writes a folder keeps it while I sleep, whatever lane that sleep gives up. I am told so
+    before I wait for another work queued there. A wait for work elsewhere, or for that run too, begins at once, and so
+    does any once the run ended."""
+    from ouroboros.tools.control_task_results import _await_messages
+    from tests._budget_pause_exact_helpers import IN_PLACE, _delegated
+
+    shared, other = str(tmp_path / "shared"), str(tmp_path / "other")
+    _child(tmp_path, "sleeper", parent="")
+    for task_id in ("neighbor", "elsewhere"):
+        _child(tmp_path, task_id, "scheduled", parent="", project_id="room-b")
+    _queue(tmp_path, _queued_root("neighbor", shared), _queued_root("elsewhere", other))
+    prove_its_end = _delegated(tmp_path, "sleeper", shared, IN_PLACE)
+
+    def wait(**selected):  # unscoped work with no folder of its own: its sleep keeps no lane
+        return _await_messages(_ctx(tmp_path, "sleeper"), mode=mode, **selected)
+
+    assert f"a delegated run of yours still writes in {shared}" in wait(tasks=["neighbor"])
+    assert json.loads(wait(tasks=["elsewhere"]))["reason"] == "sleep_armed"
+    assert json.loads(wait(tasks=["neighbor"], runs=["run-1"]))["reason"] == "sleep_armed"
+    assert prove_its_end()
+    assert json.loads(wait(tasks=["neighbor"]))["reason"] == "sleep_armed"
+
+
+def test_detached_room_only_blocks_sleep_for_a_direct_writer_in_that_room(tmp_path, monkeypatch):
+    from ouroboros import model_sleep, workspace_admission
+    from tests._budget_pause_exact_helpers import IN_PLACE, _delegated
+
+    shared, alias, other = (str(tmp_path / name) for name in ("shared", "alias", "elsewhere"))
+    monkeypatch.setattr(workspace_admission, "directory_file_id",
+                        lambda path: (1, 2) if str(path) in (alias, shared) else (1, 3))
+    _child(tmp_path, "sleeper", parent="")
+    _child(tmp_path, "chat", "scheduled", parent="")
+    basis = {"project_id": "room-b", "project": {"working_dir": alias}}
+    _queue(tmp_path, _queued_root("chat", "", _is_direct_chat=True, detached_at=1,
+                                  _conversation_prepare={"project": basis}))
+
+    def wait():
+        ctx = _folder_sleeper(tmp_path, "sleeper", shared)
+        return model_sleep.request_sleep(ctx, model_sleep.selectors(ctx, tasks=["chat"]), model_sleep.MODE_WARM)
+
+    _delegated(tmp_path, "sleeper", other, IN_PLACE, run_id="other")
+    assert wait()["reason"] == "sleep_armed", "a chat can start beside an ordinary holder"
+    end = _delegated(tmp_path, "sleeper", shared, IN_PLACE)
+    with pytest.raises(ValueError, match="a delegated run of yours still writes"):
+        wait()
+    assert end()
+    assert wait()["reason"] == "sleep_armed"
+
+
+def test_sleep_on_a_detached_turn_with_an_unknown_folder_requires_waiting_for_own_writers(tmp_path):
+    from ouroboros.projects_registry import bind_task_to_project, create_project, project_admission_view
+    from ouroboros.tools.control_task_results import _await_messages
+    from tests._budget_pause_exact_helpers import IN_PLACE, _delegated
+
+    shared = str(tmp_path / "shared")
+    _child(tmp_path, "sleeper", parent="")
+    _child(tmp_path, "chat", "scheduled", parent="")
+    turn = _queued_root("chat", "", _is_direct_chat=True, detached_at=1, _conversation_prepare={})
+    _queue(tmp_path, turn)
+
+    def wait(**selected):
+        ctx = _folder_sleeper(tmp_path, "sleeper", shared)
+        return _await_messages(ctx, mode="warm", tasks=["chat"], **selected)
+
+    assert json.loads(wait())["reason"] == "sleep_armed", "a native holder alone cannot block this turn"
+    _delegated(tmp_path, "sleeper", shared, IN_PLACE)
+    for mode in ("warm", "cold"):
+        ctx = _ctx(tmp_path, "sleeper")  # only the run holds a folder
+        refusal = _await_messages(ctx, mode=mode, tasks=["chat"])
+        assert "TOOL_ARG_ERROR" in refusal and "chat" in refusal and "runs" in refusal
+        assert not getattr(ctx, "_model_sleep", None)
+    assert json.loads(wait(runs=["run-1"]))["reason"] == "sleep_armed"
+
+    empty = {"project_id": "room-b", "project": {"working_dir": ""}}
+    _queue(tmp_path, {**turn, "_conversation_prepare": {"project": empty}})
+    assert json.loads(wait())["reason"] == "sleep_armed", "the opening chose No folder"
+    _queue(tmp_path, {**turn, "_project_admission": empty, "_conversation_prepare": {
+        "project": {"project_id": "room-b", "project": {"working_dir": shared}}}})
+    assert json.loads(wait())["reason"] == "sleep_armed", "the bound choice wins"
+    _queue(tmp_path, {**turn, "detached_at": None})
+    assert json.loads(wait())["reason"] == "sleep_armed"
+
+    _queue(tmp_path, turn)
+    create_project(tmp_path, "destination")
+    bind_task_to_project(tmp_path, "chat", "destination", origin={"absent": "mid_task_no_origin"},
+                         admission_basis=project_admission_view(tmp_path, "destination"), execution_readmission=True)
+    assert json.loads(wait())["reason"] == "sleep_armed", "a pending move supersedes the missing opening"
+
+
 @pytest.mark.parametrize("root_asleep", [False, True])
 def test_a_helper_never_sleeps_on_another_rooms_work_queued_for_its_roots_folder(tmp_path, root_asleep):
     """The tree holds its root's folder whatever copy a helper works in: the helper reads it from its root's queue row,

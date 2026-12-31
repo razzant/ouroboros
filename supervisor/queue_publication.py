@@ -8,9 +8,9 @@ under the lock. A large value that appears in more than one place is published o
 (``$shared``); ``queue_observation.load_queue_document`` expands it, so every reader still sees whole rows.
 
 Two documents. The snapshot is certified by ``queue.alive``: the old certificate is revoked, the snapshot
-lands (fsync, rename), the new certificate names its generation (no fsync). ``queue.alive`` also carries each
-row's pulse (``row_pulse``: heartbeat, model call, waits) and the pool's counts, rewritten only when one of them
-or the generation changed, or its stamp aged past ``QUEUE_ALIVE_REFRESH_SEC``. The dispatch projection
+lands (fsync, rename), the new certificate names its generation (no fsync). ``queue.alive`` carries the rows'
+heartbeats, calls and waits, pool counts and prior worker exit check. Refresh it on change, a new generation
+or after ``QUEUE_ALIVE_REFRESH_SEC``. The dispatch projection
 (``queue_dispatch.json``, the money paths' fence) certifies itself: an atomic replacement under its own
 generation, so admission to a paid call never waits for the snapshot. A tightening may land before the snapshot;
 a relaxation lands only after the durable snapshot and its stamp; a mixed change first publishes the
@@ -51,7 +51,7 @@ from ouroboros.subagents import subagent_intent_fields
 from ouroboros.utils import machine_json, read_json_dict, utc_now_iso, write_text_atomic
 from supervisor.event_observation import PROGRESS_ANCESTORS_FIELD
 from supervisor.queue_snapshot import (QUEUE_SNAPSHOT_SCHEMA_VERSION, RESTORE_PUBLICATION, _PENDING_FIELDS,
-                                       _keeps_saved_queue, retry_pausing_envelopes)
+                                       _keeps_saved_queue, restore_state, retry_pausing_envelopes)
 from supervisor.restart_returns import spend_queue_return
 from supervisor.task_admission import ADMISSION_RECEIPT_HOLD
 from supervisor.task_model_wait import row_pulse
@@ -89,10 +89,7 @@ _LATE_REASONS = frozenset({_LOCATED_REASON, *_ADMISSION_REASONS})
 _ALIVE_NAME = "queue.alive"
 _SNAPSHOT_NAME = "queue_snapshot.json"
 _DISPATCH_NAME = "queue_dispatch.json"
-#: The RUNNING-row facts a publication carries besides the task. The capture writes exactly these and
-#: the tick's census watches exactly these, so a fact a worker report changes under Q without a mark
-#: (a silence episode, the quota clock, an owner wait) is published by the next tick, and a fact added
-#: here later is watched by construction (RV_MAIN M6).
+#: Capture and tick census share these RUNNING fields so even unmarked changes publish next tick (RV_MAIN M6).
 _ROW_FACTS = ("attempt", "worker_id", "owner_wait", "started_at", "model_wait_quota_clock",
               "sleep_parked_at", "budget_paused_sec", "soft_sent")
 #: Task facts a worker reports without a queue transition; every other task fact changes with a mark.
@@ -108,10 +105,8 @@ _STATE: Dict[str, Any] = {"revision": 0, "published": 0, "reason": "", "kept": N
                           "process_export": False, "capture_seq": 0, "published_seq": 0, "write_failed": False,
                           "failed_writes": 0, "failures_answered": 0, "failed_streak": 0,
                           "alive_pulse": None, "alive_pool": None, "alive_written_at": 0.0, "waits": {}}
-#: Consecutive failed writes after which the tick answers False on every tick until a write lands: the supervisor
-#: loop's own ending rule (``server._run_supervisor`` dies after three consecutive crashes), so a disk that fails
-#: every write slowly ends the loop as one that fails fast does, instead of resetting the loop's count on each tick
-#: a retry spends on the disk.
+#: Keep returning False after this many failed writes until one lands. Even slow failures
+#: must trip the supervisor's three-crash rule, despite ticks spent waiting on disk.
 LOOP_CRASH_LIMIT = 3
 _PUBLISHER: Optional[threading.Thread] = None
 _PUBLISH_LOCK = threading.Lock()
@@ -539,10 +534,7 @@ def _census(pool: Optional[Dict[str, Any]] = None) -> str:
 
 def _custody_key() -> tuple:
     """Under Q: what the kept decision depends on (the revision, and whether a restore owns or left the saved queue)."""
-    from supervisor.queue_snapshot import _RESTORE_FAILED, _RESTORED, _RESTORING
-
-    key = str(_queue().QUEUE_SNAPSHOT_PATH.absolute())
-    return (_STATE["revision"], key in _RESTORED, _RESTORING.get(key), _RESTORE_FAILED.get(key))
+    return (_STATE["revision"], *restore_state())
 
 
 def _kept_by_memo() -> bool:
@@ -640,8 +632,15 @@ def _capture(reason: str, *, census: Optional[str] = None, pool: Optional[Dict[s
         "acceptance_fences": acceptance_fences, "budget_root_fences": budget_root_fences,
         "pool": pool,
         "restart_intent": agent_restart_snapshot(), "restart_reply": dict(_AGENT_RESTART_REPLY),
-        "pulse": row_pulse(_queue().RUNNING),
+        "pulse": _pulse(),
     }
+
+
+def _pulse() -> dict:
+    pulse = row_pulse(_queue().RUNNING)
+    if (prior := _queue().prior_worker_exit()) is not None:
+        pulse["prior_workers_ended"] = prior.is_set()
+    return pulse
 
 
 def _pool_counts() -> Dict[str, Any]:
@@ -943,16 +942,14 @@ def _complete_restore_publication(q, handover) -> None:
 
 
 def _refresh_alive(pool: Dict[str, Any], measured_after: int) -> Optional[bool]:
-    """A tick with nothing to publish: keep the certificate fresh for its readers (the pulse, and the counts of the
-    pool that tick measured after capture ``measured_after``), never a new generation. A capture taken after that
-    measurement, once written, certified newer counts of its own: the refresh leaves them."""
+    """Refresh this generation's pulse and counts unless a newer capture already certified its own counts."""
     published = _queue().QUEUE_PUBLICATION
     if published is None:
         return None  # nothing of this process is certified; a kept saved queue stays uncertified
     if _STATE["write_failed"]:
         return False  # the document on disk is older than the facts: no certificate until a write lands
     with _queue()._queue_lock:
-        pulse = row_pulse(_queue().RUNNING)
+        pulse = _pulse()
     pool = _certified_pool(pool)
     if not _alive_due(pulse, pool):
         return True

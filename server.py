@@ -42,7 +42,7 @@ from ouroboros.server_entrypoint import (ResetLaunch, ServerAdmissionRefused, ad
                                          bound_service_socket, find_free_port, parse_server_args,
                                          reserved_service_ports, tune_server_process, unisolated_test_root, write_port_file)
 from ouroboros.launcher_bootstrap import automatic_launch_allowed
-from ouroboros import body_adoption, display_projections, host_notice, places, server_boot, starlette_backport, store_switch
+from ouroboros import body_adoption, display_projections, host_notice, places, queue_observation, server_boot, starlette_backport, store_switch
 from ouroboros.server_web import TEXT_COMPRESSION, ServedUI
 from ouroboros.config import resolve_port_file
 from ouroboros import usage_days, usage_store  # the boot import of the retired journal (run_startup_phase below), its calls by day
@@ -634,6 +634,7 @@ def _run_supervisor(settings: dict, *, body_stop: threading.Event | None = None)
             log.debug("Failed to stop previous consciousness instance", exc_info=True)
         _consciousness = None
     prior_worker_pids: dict[int, dict] | None = None
+    prior_ledger_checked = False
     _watchdog_stop = threading.Event()  # per-generation: set on EVERY exit of this generation
     def server_stopping(*, include_restart=True) -> bool:
         return (body_stop is not None and body_stop.is_set()) or _boot_stopping(include_restart=include_restart)
@@ -688,6 +689,7 @@ def _run_supervisor(settings: dict, *, body_stop: threading.Event | None = None)
         from ouroboros.consciousness import BackgroundConsciousness, owner_chat_of
 
         prior_worker_pids = _startup_worker_pids(DATA_DIR)
+        prior_ledger_checked = True
         interrupted_running = []
         saved_queue = server_boot.SavedQueueWait(_loop_liveness, stop_requested, BOOT, drive_root=DATA_DIR, body_stop=body_stop)
         restored_pending = run_startup_phase(_loop_liveness, "startup:queue_restore", lambda: restore_pending_from_snapshot(
@@ -777,7 +779,7 @@ def _run_supervisor(settings: dict, *, body_stop: threading.Event | None = None)
             # owner for boot recovery. If initialization itself fails, keep the
             # same custody pass instead of serving with orphan RUNNING rows.
             recovery_pids = prior_worker_pids
-            if recovery_pids is None:
+            if not prior_ledger_checked:  # an unreadable pre-spawn ledger stays unknown after custody changes it
                 try:
                     recovery_pids = _startup_worker_pids(DATA_DIR)
                 except Exception:
@@ -1088,6 +1090,7 @@ async def lifespan(app):
         admit_data_root(lifespan_drive_root)
         server_boot.begin_settings_tier_boot(lifespan_drive_root, body_stop)
         server_boot.prepare_process_scope(lifespan_drive_root)
+        queue_observation.bind_prior_pool(lifespan_drive_root)  # Stop can arrive as soon as the store opens
     _event_loop = asyncio.get_running_loop()
     ws_heartbeat_task = start_ws_heartbeat(_event_loop, _set_ws_event_loop, _has_ws_clients, broadcast_ws)
     held = live and server_boot.hold_interrupted_reset(lifespan_drive_root, BOOT)

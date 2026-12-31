@@ -314,6 +314,7 @@ def contract_document() -> Dict[str, Any]:
     names.update(call["peer_messages"].values())
     names.update(call["server_messages"].values())
     names.update(("CallSocketContract", "HostCallOpenRequest", "HostCallOpenResponse"))
+    names.add("StateTaskAddress")  # StateResolveResponse.tasks has dynamic keys, so its values need a named schema.
     document = {
         "abi_version": GATEWAY_ABI_VERSION,
         "runtime_version": get_version(),

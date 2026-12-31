@@ -981,7 +981,7 @@ def _prepare_retry_claim(task: Dict[str, Any], task_id: str) -> Optional[Dict[st
     failure can retain it.  The returned claim stays held until the terminal
     result and event are durable; ``None`` means custody cannot be proven.
     """
-    if not task_id:
+    if not task_id or task.get("_prior_terminal_unchecked"):
         return None
     spec = _terminalization_retry_spec(task)
     if spec is None or not str(spec.get("trigger") or "").startswith("pending_cancel"):
@@ -1176,14 +1176,14 @@ def _settle_terminalization_task(
     event_already_published: bool = False, stop_source: str = "",
 ) -> bool:
     """Write and publish one shutdown outcome, retaining custody on any failure."""
+    task_id = str(task.get("id") or "").strip()
+    if not task_id or task.get("_prior_terminal_unchecked"):
+        return False  # even the boot sweep must leave a split return for the off-lock file check
     if trigger == "deadline":
         # An expired queued row (#939) settles off Q on the reaper, which keeps the row.
         from supervisor.queue_timeouts import _queue_pending_deadline
 
         _queue_pending_deadline(task)
-        return False
-    task_id = str(task.get("id") or "").strip()
-    if not task_id:
         return False
     requested_status = str(status or "failed").strip() or "failed"
     try:
@@ -1279,7 +1279,7 @@ def _retry_terminalization_pending() -> Tuple[List[str], List[str]]:
     survivors: List[Dict[str, Any]] = []
     for task in list(PENDING):
         spec = _terminalization_retry_spec(task)
-        if spec is None:
+        if spec is None or task.get("_prior_terminal_unchecked"):
             survivors.append(task)
             continue
         if spec["trigger"] == "deadline":  # reaper-owned, settled off Q (#939)

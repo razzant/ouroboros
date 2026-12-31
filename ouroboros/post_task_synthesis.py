@@ -94,6 +94,40 @@ def task_tool_metrics(llm_trace: dict) -> dict:
     return metrics
 
 
+def split_project_lane(task: dict, existing: dict) -> dict | None:
+    """Freeze the worker's Project lane before copy-back. A later move only changes publication."""
+    from ouroboros.dialogue_provenance import is_presence_task
+    from ouroboros.post_task_evolution import _eligible
+    from ouroboros.store_bindings import observe_result_project
+    from ouroboros.terminal_time import source_task_attempt
+
+    if not (task.get("project_id") or existing.get("project_id")):
+        bound, error = observe_result_project(task["budget_drive_root"], str(task["id"]))
+        if not bound and (error or not task.get("workspace_root") or task.get("_project_scope_none")):
+            return None
+    return {"task_attempt": source_task_attempt(task), "type": task.get("type"),
+            "eligible": not is_presence_task(task) and _eligible(task)}
+
+
+def recovered_project_promotion(env, task):
+    """Only an adopted split ending can owe the canonical chooser. Its normal gates still apply."""
+    from functools import partial
+    from ouroboros.post_task_evolution import _eligible
+    from ouroboros.task_custody import copied_child_drive
+    from ouroboros.terminal_time import source_task_attempt
+
+    lane = (task.get("loop_outcome") or {}).get("split_project")
+    if not isinstance(lane, dict) or lane.get("eligible") is not True:
+        return None
+    contract = task.get("task_contract")
+    if (task.get("status") not in ("completed", "failed") or copied_child_drive(task) is None
+            or type(lane.get("task_attempt")) is not int or lane["task_attempt"] != source_task_attempt(task, recovered=True)
+            or not lane.get("type") or not isinstance(contract, dict) or contract.get("task_type") != lane["type"]
+            or not isinstance(contract.get("disabled_tools"), list) or not _eligible(task)):
+        return None
+    return partial(_atp()._run_global_backlog_promotion_only, env, {**task, "type": lane["type"]})
+
+
 def capture_task_inputs(ctx: Any, task: dict, drive_root: Any, receipts: list) -> dict:
     """Freeze the existing owner corpus and check receipts before actor cleanup."""
     from ouroboros._outcome_receipts import verification_receipt_ledger_row
@@ -343,7 +377,7 @@ def _record_task_facts(env: Any, task: Dict[str, Any], usage: Dict[str, Any],
     """
     task_id = str(task.get("id") or "unknown")
     try:
-        from ouroboros.project_completion_facts import recorded_attempt
+        from ouroboros.project_completion_facts import completed_tool_metrics, recorded_attempt
         from ouroboros.project_dialogue import append_canonical_task_summary, completion_status_label, outcome_phase
         from ouroboros.task_finalization import artifact_store_roots, rescued_files_fact
         from ouroboros.terminal_time import source_task_attempt
@@ -352,7 +386,11 @@ def _record_task_facts(env: Any, task: Dict[str, Any], usage: Dict[str, Any],
         result_root = pathlib.Path(getattr(env, "drive_root", canonical_root))
         # These counters belong to the supplied loop snapshot, not to the result
         # that happens to be current when the post-task worker reaches this write.
-        attempt = source_task_attempt(task, recovered=bool(llm_trace.get("recovered_post_task_synthesis")))
+        recovered = bool(llm_trace.get("recovered_post_task_synthesis"))
+        attempt = source_task_attempt(task, recovered=recovered)
+        metrics = task_tool_metrics(llm_trace)
+        if recovered and attempt is not None and recorded_attempt(task) == attempt:
+            metrics.update(completed_tool_metrics(task))
         stored_result = _atp().load_task_result(result_root, task_id) or {}
         if recorded_attempt(stored_result) != attempt:
             stored_result = {"status": normalize_outcome_axes(usage)["lifecycle"].get("status") or "completed"}
@@ -376,7 +414,7 @@ def _record_task_facts(env: Any, task: Dict[str, Any], usage: Dict[str, Any],
             # origin label from this row when the task result has been pruned.
             "_is_direct_chat": bool(task.get("_is_direct_chat")), **initiator_meta(task),
             **({"typed_routing_action": str(usage["typed_routing_action"])} if usage.get("typed_routing_action") else {}),
-            "text": "", **task_tool_metrics(llm_trace),
+            "text": "", **metrics,
             "rounds": usage.get("rounds"),
             "outcome_axes": normalize_outcome_axes(usage), "reason_code": str(usage.get("reason_code") or ""),
             "result_ref": {"kind": "task_result", "task_id": task_id, "reader": "get_task_result"},
@@ -494,7 +532,54 @@ def _run_memory_fallback_draft(env: Any, task: Dict[str, Any], llm: Any, drive_l
         return "stage_setup_failed"
 
 
-# --- a Pause an earlier version saved: ended once by the maintenance pass ---
+def skipped_post_task(reason: str) -> dict:
+    """Neither paid stage started. Free Project publication still belongs to the ending."""
+    return {"post_task_synthesis": "degraded",
+            "post_task_stop_reason": f"{reason}:skipped=memory_fallback_draft,promotion"}
+
+
+def stop_pending_synthesis(root, ending):
+    """Withdraw an unsent start before retiring Stop. Publication and cost keep their own debts."""
+    from ouroboros.post_task_checkpoint import (
+        PostTaskCheckpointChanged, is_root_post_task, post_task_checkpoint_witness, post_task_dispatch_evidence,
+        project_root_post_task_checkpoint_fields, release_post_task_synthesis, reserve_post_task_synthesis,
+    )
+    from ouroboros.task_results import require_writable_task_result_schema
+    from ouroboros.task_store import patch_document
+    from ouroboros.terminal_time import same_drive
+    from ouroboros.utils import machine_json
+
+    tid = ending["task_id"]
+    expected = post_task_checkpoint_witness(ending)
+    if (expected["post_task_synthesis"] != "pending_once"
+            or ending.get("budget_drive_root") and not same_drive(ending["budget_drive_root"], root)):
+        raise PostTaskCheckpointChanged(f"No canonical pending phase for {tid}")
+
+    def close(current):
+        if (current.get("task_id") != tid or current.get("status") != ending["status"]
+                or current.get("ts") != ending.get("ts") or not is_root_post_task(current)
+                or current.get("budget_drive_root") != ending.get("budget_drive_root")
+                or machine_json(post_task_checkpoint_witness(current)) != machine_json(expected)):
+            raise PostTaskCheckpointChanged(f"Post-task ending changed for {tid}")
+        require_writable_task_result_schema(current)
+        return {**current, **project_root_post_task_checkpoint_fields(current, {"root_phase_checkpoint": phase})}
+
+    key = reserve_post_task_synthesis(root, tid)
+    if key is None:
+        raise PostTaskCheckpointChanged(f"Post-task work still owns {tid}")
+    try:
+        # Older versions could leave pending_once after a send. Only claim
+        # skipped stages when the exact attempt's ledger proves no dispatch.
+        phase = {"post_task_synthesis": "degraded", "post_task_stop_reason": "owner_ended_indeterminate_post_task"}
+        try:
+            if not post_task_dispatch_evidence(root, tid, ending):
+                phase = skipped_post_task("owner_stopped")
+        except Exception:
+            log.warning("Could not verify skipped post-task stages for %s", tid, exc_info=True)
+        patch_document(root, tid, close)
+    finally:
+        release_post_task_synthesis(key)
+
 
 def end_saved_late_phase_pause(env: Any, task: Dict[str, Any], root: pathlib.Path, authority: Dict[str, Any],
                                *, owner_liveness: Any, claim_guard: Any, stop_requested: Any,

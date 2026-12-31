@@ -479,6 +479,33 @@ def final_answer_registered(root: Any, task_id: str, *, strict: bool = False) ->
 REASON_FINALIZATION_INCOMPLETE = "finalization_incomplete"
 
 
+class RegisteredAnswerPending(RuntimeError):
+    """The reaper must reconcile an already registered answer, even on the last attempt."""
+
+
+def registered_result_after_error(root: Any, task: dict) -> dict:
+    """A lost acknowledgement permits a read, never a second execution or a guessed task_done."""
+    from ouroboros.task_carrier import INLINE_EXECUTORS, carrier_executor
+    from ouroboros.task_results import load_task_result, task_result_ended
+    from ouroboros.terminal_time import held_result, source_task_attempt, superseded_attempt
+
+    tid, attempt = task["id"], source_task_attempt(task)
+    try:
+        row = load_task_result(root, tid, strict=True) or {}
+        if task_result_ended(row) or held_result(row) or superseded_attempt(row, attempt):
+            return row  # retained_end_events owns the winning end, park or displacement
+        # A worker unwinds to the reaper. An inline turn has no reaper: after a confirmed
+        # open row, settle its registered answer here under the same transaction checks.
+        if carrier_executor(task) in INLINE_EXECUTORS and attempt is not None:
+            adopted = adopt_registered_answer(root, task, tid, attempt=attempt, cause="result_store",
+                                              registry_root=task.get("budget_drive_root") or root)
+            if adopted:
+                return adopted
+    except Exception as exc:
+        raise RegisteredAnswerPending(f"Could not verify the ending of {tid}") from exc
+    raise RegisteredAnswerPending(f"The registered answer of {tid} still needs its ending")
+
+
 def delivered_answer_cause(record: Dict[str, Any], reason: str = REASON_FINALIZATION_INCOMPLETE) -> str:
     """Display an adopted final's proven delivery, preserving the legacy display only for already stored records."""
     recovery = record.get("finalization_recovery")
@@ -490,15 +517,15 @@ def delivered_answer_cause(record: Dict[str, Any], reason: str = REASON_FINALIZA
 
 def adopt_registered_answer(root: Any, task: Dict[str, Any], task_id: str, *, attempt: int, cause: str,
                             registry_root: Any = None, registry: Any = None) -> Optional[Dict[str, Any]]:
-    """Finalize a dead attempt whose answer the host already holds, instead of running its prompt again.
+    """Finalize an interrupted attempt whose answer the host already holds, instead of running its prompt again.
 
     Reap and dead-worker recovery check this before retry, cancellation custody before a direct boot fence.
     Answer-first (owner 1A(1)) can leave owed, exhausted, delivered or unreadable outbox evidence before the store.
     Keep its text and the cause of the interrupted finalization (``failed``, ``infra_failed``,
     ``finalization_incomplete``); owed delivery still replays, exhaustion names the given-up send.
     Returns the stored ending (possibly already settled by the monotonic writer), or None only for no registered
-    answer. A failed store write propagates; once stored, binding its delivery is settlement's to retry, never a
-    reason for a caller to write another ending. A registered answer cannot authorize a new model run.
+    answer. An unresolved handoff or failed store write propagates. Settlement can retry binding the delivery
+    without writing another ending. A registered answer cannot authorize a new model run.
     ``registry``: the caller's own read of the outbox, which then is the only one the ending rests on.
     """
     answer = registered_answer(registry_root if registry_root is not None else root, task_id, attempt=attempt,
@@ -511,7 +538,8 @@ def adopt_registered_answer(root: Any, task: Dict[str, Any], task_id: str, *, at
     from ouroboros.terminal_projection import bind_recovered_answer_delivery
 
     # Only causes whose phrase claims no retry name themselves; the rest stay typed.
-    ended = _CAUSES[cause] if cause in {"worker_crash", "app_stop"} else f"its attempt was stopped ({cause or 'unknown cause'})"
+    ended = (_CAUSES[cause] if cause in {"worker_crash", "app_stop", "result_store"}
+             else f"its attempt was stopped ({cause or 'unknown cause'})")
     copy = f"; its copy is kept at {answer['preserved_path']}" if answer.get("preserved_path") else ""
     held = {"owed": ("was authored and is owed to the chat (the outbox delivers it)" if answer["text"]
                      else "has an owed outbox entry, but its words could not be confirmed at recovery"),
@@ -552,10 +580,30 @@ def adopt_registered_answer(root: Any, task: Dict[str, Any], task_id: str, *, at
         fields["terminal_origin"] = origin
     from ouroboros.dialogue_provenance import is_presence_task
     from ouroboros.task_carrier import admitted_opening
+    from ouroboros.terminal_time import (
+        dispatched_attempt, displaced_handoff, ending_attempt, held_result, named_attempt,
+        source_task_attempt, superseded_attempt, task_result_ended,
+    )
 
     delivery, presence = answer.get("presence_delivery"), is_presence_task(task or {})
 
-    def keep_delivery(existing: Dict[str, Any], projected: Dict[str, Any]) -> Dict[str, Any]:
+    def keep_delivery(existing: Dict[str, Any], projected: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        # Even a failed winner is final: the generic writer allows same-status enrichment.
+        if (task_result_ended(existing) or type(attempt) is not int or attempt < 0
+                or (task.get("id") or task.get("task_id") or task_id) != task_id
+                or held_result(existing) or superseded_attempt(existing, attempt)):
+            return None
+        # The outbox identifies the answer, not the dispatch. Only a captured handoff can
+        # replace an older start. Unnumbered legacy recoveries keep their original witness.
+        issued = dispatched_attempt(task, root)
+        if issued is not None:
+            claim = ending_attempt(task, existing, root)
+            if issued != attempt or claim is None:
+                return None
+            projected.update(claim)
+        elif (source_task_attempt(existing, recovered=True) not in (None, attempt)
+              or named_attempt(existing) not in (None, attempt)):
+            return None
         # My human's direct turn adopted before its worker placed it keeps its opening ref (``admitted_opening``).
         projected = admitted_opening(task or {}, existing, projected)
         # A RUNNING row may still carry an older terminal's origin. Unconfirmed
@@ -573,9 +621,15 @@ def adopt_registered_answer(root: Any, task: Dict[str, Any], task_id: str, *, at
             return projected
         return {**projected, "metadata": metadata}
 
+    def still_owned(txn, current, document):
+        return None if displaced_handoff(task, current, txn.root, txn=txn) else document
+
     log.warning("Task %s attempt %s: finalizing from its registered answer (%s) instead of a retry (%s)",
                 task_id, attempt, answer["basis"], cause)
-    stored = write_task_result(pathlib.Path(root), task_id, STATUS_FAILED, _field_projector=keep_delivery, **fields)
+    stored = write_task_result(pathlib.Path(root), task_id, STATUS_FAILED,
+                               _field_projector=keep_delivery, _last_word=still_owned, **fields)
+    if not task_result_ended(stored):
+        raise RegisteredAnswerPending(f"Attempt {attempt} cannot settle the current row of {task_id}")
     try:  # an unreadable room rule or a busy store leaves the stored answer unbound until its settlement
         return bind_recovered_answer_delivery(root, stored, registry_root=registry_root)
     except Exception:
@@ -886,6 +940,7 @@ def close_unanswered_calls(messages: List[Dict[str, Any]], kind: str) -> List[st
 
 
 _CAUSES = {"worker_crash": "its worker process ended unexpectedly",
+           "result_store": "its result write failed",
            "idle_timeout": "its stalled attempt was stopped and retried",
            "restart": "its worker was stopped for a planned restart", "app_stop": "the application stopped",
            "update_aborted": "an update or a Restore was refused before its restart"}

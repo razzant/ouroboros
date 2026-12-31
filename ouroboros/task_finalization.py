@@ -781,7 +781,8 @@ def register_final_answer_owed(
 
 
 def build_completion_observations(drive_root: Any, task: Dict[str, Any], trace: Dict[str, Any], *,
-                                  final_text: str = "", tool_metrics: dict | None = None) -> Dict[str, Any]:
+                                  final_text: str = "", tool_metrics: dict | None = None,
+                                  split_root: bool = False) -> Dict[str, Any]:
     """Retain task-observed actions for synthesis without inventing delivery receipts.
 
     Answers later finals displaced (``delivery_facts.DISPLACED_ANSWER_KEY``) are stored whole, each with its exact
@@ -835,11 +836,11 @@ def build_completion_observations(drive_root: Any, task: Dict[str, Any], trace: 
                   "delivery_results_omitted": len(deliveries) - len(latest),
                   "skill_state": snapshot["skill_state"][:_COMPLETION_SKILL_PREVIEW_ROWS],
                   "skill_state_omitted": max(0, len(skills) - _COMPLETION_SKILL_PREVIEW_ROWS)}
-    if str(task.get("delegation_role") or "").lower() == "subagent":
+    if (split_root and isinstance(calls, list)) or str(task.get("delegation_role") or "").lower() == "subagent":
         from ouroboros.post_task_synthesis import task_tool_metrics
         from ouroboros.terminal_time import source_task_attempt
 
-        # Children have no host_task_facts row. Bind the same live counters to their producing attempt.
+        # Children have no facts row. A split root can owe its row after copy-back, without the loop trace.
         projection["tool_metrics"] = {"task_attempt": source_task_attempt(task),
                                       **(task_tool_metrics(trace) if tool_metrics is None else tool_metrics)}
     if not deliveries and not skills and not displaced:

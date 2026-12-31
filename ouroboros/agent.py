@@ -53,7 +53,9 @@ from ouroboros.task_finalization import (
     TERMINAL_ORIGIN_HOST_NOTICE, exception_notice, schedule_report_run, terminal_result_fields, unregistered_exception_answer,
 )
 from ouroboros.host_notice import fields as host_notice_fields, fixed_source, phrase
-from ouroboros.terminal_time import source_task_attempt
+from ouroboros.history_retention import prepare_resume_drive
+from ouroboros.terminal_time import (captured_task_attempt, displaced_handoff, executor_fields,
+                                     mark_start_refusal, source_task_attempt)
 from ouroboros.task_results import STATUS_RUNNING, write_task_result
 from ouroboros.contracts.task_constraint import normalize_task_constraint
 from ouroboros.consciousness_authority import apply_consciousness_authority
@@ -99,6 +101,7 @@ def _authority_source_terminal(refusal: Dict[str, Any], *, prepared: bool = Fals
         "execution_status": "infra_failed", "reason_code": reason,
         "authority_source_unavailable": refusal, "terminal_origin": TERMINAL_ORIGIN_HOST_NOTICE, **unknown,
     }
+    mark_start_refusal(usage)
     return text, usage, {"reasoning_notes": [reason], "tool_calls": [], **unknown}
 
 
@@ -117,10 +120,10 @@ def _task_exception_terminal(env: Any, task: Dict[str, Any], exc: Exception, dri
                              *, keep_terminal: bool = False, answer_delivery: dict | None = None, winner: dict | None = None):
     """Project captured loop evidence, or its explicit absence, without recovery.
 
-    A failed cold-source read is never permission to read unverified checkpoint
-    bytes as usage. The loop tally stays in loop_outcome; top-level money and
-    counters remain the existing ledger reconstruction's answer. At the worker's
-    ``handle_task`` boundary (``keep_terminal``) no result pipeline follows.
+    Never recover usage from unverified checkpoint bytes. The loop tally stays
+    in loop_outcome and the ledger owns top-level money and counters. At the
+    worker boundary (``keep_terminal``) the carrier needs the same write decision
+    for delivery, but no result pipeline or synthesis follows.
     """
     captured_usage = getattr(exc, "_ouroboros_loop_usage", None)
     captured_trace = getattr(exc, "_ouroboros_loop_trace", None)
@@ -139,39 +142,41 @@ def _task_exception_terminal(env: Any, task: Dict[str, Any], exc: Exception, dri
     })
     try:
         from ouroboros.outcomes import collect_trace_refs, derive_loop_outcome
-        from ouroboros.agent_task_pipeline import build_trace_summary, exception_result
-        from ouroboros.post_task_checkpoint import is_root_post_task, result_placement
-        from ouroboros.task_results import STATUS_FAILED, task_result_ended, write_task_result
+        from ouroboros.agent_task_pipeline import _is_result_root, _result_claim, build_trace_summary, project_executor_result
+        from ouroboros.post_task_checkpoint import result_placement, split_result_authority
+        from ouroboros.task_results import STATUS_FAILED, write_task_result
 
-        # A caught loop error is already the attempt's end, even if the worker dies
-        # before choosing its delivery. A skipped phase still needs the same handoff.
-        skip = task.get("_skip_post_task_synthesis")
-        root = is_root_post_task({**task, "_skip_post_task_synthesis": False})
-        handoff = root and not keep_terminal
+        # The first write owns the end even if the worker dies before choosing its delivery.
+        root = _is_result_root(task)
+        handoff = keep_terminal or root or bool(task.get("_phase_generation"))
         if handoff:
             usage["_exception_end"] = None  # if this write raises, the final write must claim the end itself
+        parent = split_result_authority(env, task)
+        if parent is not None and _result_claim(env, task, parent, text, {}, initial=True) is None:
+            if handoff:
+                usage["_exception_end"] = False
+                if winner is not None:
+                    winner.update(parent)
+            return text, usage, llm_trace
         loop_outcome = derive_loop_outcome(text, usage, llm_trace)
-        place = result_placement(env, task) if handoff and not skip else None
-        attempt = source_task_attempt(task)
+        place = result_placement(env, task) if root and not keep_terminal and not task.get("_skip_post_task_synthesis") else None
         accepted = False
 
         def first(txn, current, document):
             nonlocal accepted
-            document = exception_result(task, None, current, document)
-            if document is not None and place:
+            if displaced_handoff(task, current, txn.root, txn=txn):
+                return None
+            if place:
                 document = place(txn, current, document)
             accepted = document is not None
             return document
 
         stored = write_task_result(
             env.drive_root, str(task.get("id") or ""), STATUS_FAILED,
-            _field_projector=lambda row, new: None if task_result_ended(row) else admitted_opening(task, row, new),
-            _last_word=first if handoff or (root and skip) else None,
+            _field_projector=lambda *row: project_executor_result(env, task, usage, *row, initial=True),
+            _last_word=first,
             **({"ts": utc_now_iso(), "_is_direct_chat": bool(task.get("_is_direct_chat"))} if place else {}),
             _terminal_observed=True, result=text, reason_code="task_exception", loop_outcome={k: v for k, v in loop_outcome.items() if k != "trace_refs"},
-            # A start that failed before its own record (``_persist_running_record``) left no row naming this attempt, and
-            # copy-back refuses a replica naming none beside a canonical row that does (``replica_attempt_matches``).
-            **({"task_attempt": attempt} if attempt is not None else {}),
             outcome_axes=loop_outcome.get("outcome_axes") or infra_failed_axes(
                 "task_exception", review_trigger="agent_exception"),
             trace_summary=build_trace_summary(llm_trace),
@@ -180,7 +185,7 @@ def _task_exception_terminal(env: Any, task: Dict[str, Any], exc: Exception, dri
         )
         if handoff:
             usage["_exception_end"] = (stored["task_id"], stored["terminal_time"]) if accepted else False
-            if not accepted and winner is not None:
+            if winner is not None and (keep_terminal or not accepted):
                 winner.update(stored)  # the same transaction's winner, never put the row in usage
     except Exception:
         log.debug("Failed to persist task exception projection", exc_info=True)
@@ -523,41 +528,60 @@ class OuroborosAgent:
         `resolve_dispatch_axes` moments earlier, so model, effort, route, tool
         profile, effective executor and `capability_delta` all land in a single
         atomic record instead of being minted by whichever surface writes next.
+        A failed mirror leaves the event whole. If a displaced refusal cannot be
+        retained, unwind before consumption so recovery keeps the exact pause.
         """
+        prepare_resume_drive(self.env, task)  # retain any displaced refusal before the loop can spend this grant
         try:
             from ouroboros.project_admission import carried_basis
+            from ouroboros.task_results import _is_status_regression, load_task_result
             from ouroboros.task_status import execution_owner_record
 
-            canonical = pathlib.Path(task.get("budget_drive_root") or getattr(self.env, "budget_drive_root", None)
-                                     or self.env.drive_root)
-            assigned_owner = task.get("_execution_owner") or {}
-            execution_kind = assigned_owner.get("kind") or (
+            tid = str(task.get("id") or "")
+            canonical = pathlib.Path(task.get("budget_drive_root") or getattr(self.env, "budget_drive_root", None) or self.env.drive_root)
+            execution_kind = (task.get("_execution_owner") or {}).get("kind") or (
                 "presence" if task.get("_presence_turn") else "direct" if task.get("_is_direct_chat") else "pooled")
             execution_owner = execution_owner_record(canonical, task, execution_kind)
+            if captured_task_attempt(task) == 0:
+                execution_owner["task_attempt"] = 0  # the first conversation handoff can carry queue ordinal 1
             task["_execution_owner"] = execution_owner
-            started = getattr(self, "_task_started_ts", None)
+            if canonical.resolve() != self.env.drive_root.resolve() and (displaced_handoff(task, {}, canonical) or (
+                    (parent := load_task_result(canonical, tid, strict=True, body_only=True) or {})
+                    and (executor_fields(parent, {"task_attempt": execution_owner["task_attempt"]}) is None
+                         or _is_status_regression(str(parent.get("status") or ""), STATUS_RUNNING)))):
+                return False
+
+            def start(drive, **fields):
+                # A refused write returns CURRENT, possibly the same owner's earlier RUNNING.
+                accepted = False
+
+                def assigned(txn, current, document):
+                    nonlocal accepted
+                    accepted = not displaced_handoff(task, current, txn.root, txn=txn)
+                    return document if accepted else None
+
+                row = write_task_result(drive, tid, STATUS_RUNNING, execution_owner=execution_owner, _last_word=assigned, **fields)
+                return row if accepted and row.get("status") == STATUS_RUNNING and row.get("execution_owner") == execution_owner else None
+
+            started, focus_kw = getattr(self, "_task_started_ts", None), {}
             # Replayed queue focus/name may be stale: accept only newer focus and never overwrite a durable name.
-            focus_kw: Dict[str, Any] = {}
             if task.get("focus"):
                 from ouroboros.focus import compact_focus
-                from ouroboros.task_results import load_task_result
 
                 incoming = compact_focus(task.get("focus"))
-                current = load_task_result(self.env.drive_root, str(task.get("id") or ""))
+                current = load_task_result(self.env.drive_root, tid)
                 durable = compact_focus(current.get("focus")) if isinstance(current, dict) else None
                 if incoming and (durable is None or str(durable.get("authored_at") or "") < str(incoming.get("authored_at") or "")):
                     focus_kw = {"focus": incoming}
-            running = write_task_result(
+            running = start(
                 self.env.drive_root,
-                str(task.get("id") or ""),
-                STATUS_RUNNING,
-                execution_owner=execution_owner,
-                task_attempt=task.get("_attempt", 0),
+                task_attempt=execution_owner["task_attempt"],
                 **({"started_at": datetime.fromtimestamp(started, timezone.utc).isoformat()}
                    if isinstance(started, (int, float)) and started > 0 else {}),
                 **({"queued_at": task["queued_at"]} if task.get("queued_at") is not None else {}),
                 **{key: task[key] for key in ("suggested_name",) if task.get(key)},  # the name its queue row carries
-                _field_projector=lambda current, fields: {k: v for k, v in fields.items() if k != "suggested_name" or not current.get(k)},
+                _field_projector=lambda current, fields: executor_fields(current, {
+                    k: v for k, v in fields.items() if k != "suggested_name" or not current.get(k)}),
                 chat_id=task.get("chat_id"),
                 _is_direct_chat=bool(task.get("_is_direct_chat")),
                 parent_task_id=task.get("parent_task_id"),
@@ -571,36 +595,17 @@ class OuroborosAgent:
                 project_id=str(task.get("project_id") or ""),
                 # A direct turn has no queue row: this record is its only durable basis carrier (#2547).
                 **carried_basis(task),
-                role=task.get("role"),
-                description=task.get("description"),
                 objective=task.get("objective") or task.get("description"),
-                expected_output=task.get("expected_output"),
-                constraints=task.get("constraints"),
-                context=task.get("context"),
-                memory_mode=task.get("memory_mode"),
-                drive_root=task.get("drive_root"),
                 child_drive_root=task.get("child_drive_root") or task.get("drive_root"),
-                budget_drive_root=task.get("budget_drive_root"),
-                workspace_root=task.get("workspace_root"),
-                workspace_mode=task.get("workspace_mode"),
-                task_constraint=task.get("task_constraint"),
-                task_contract=task.get("task_contract"),
-                model_lane=task.get("model_lane"),
-                requested_model_lane=task.get("requested_model_lane"),
-                parent_model_lane=task.get("parent_model_lane"),
-                requested_executor=task.get("requested_executor"),
-                effective_model_lane=task.get("effective_model_lane"),
-                model=task.get("model"),
-                use_local_model=task.get("use_local_model"),
-                effective_executor=task.get("effective_executor"),
-                executor_route=task.get("executor_route"),
-                tool_profile=task.get("tool_profile"),
-                capability_delta=task.get("capability_delta"),
-                reasoning_effort=task.get("reasoning_effort"),
+                **{key: task.get(key) for key in (
+                    "role", "description", "expected_output", "constraints", "context", "memory_mode", "drive_root",
+                    "budget_drive_root", "workspace_root", "workspace_mode", "task_constraint", "task_contract",
+                    "model_lane", "requested_model_lane", "parent_model_lane", "requested_executor",
+                    "effective_model_lane", "model", "use_local_model", "effective_executor", "executor_route",
+                    "tool_profile", "capability_delta", "reasoning_effort", "task_group_id", "task_group",
+                    "subagent_envelope", "configured_subagent", "parent_cognitive_route", "subagent_availability",
+                )},
                 **effort_result_fields(task),
-                task_group_id=task.get("task_group_id"),
-                task_group=task.get("task_group"),
-                subagent_envelope=task.get("subagent_envelope"), configured_subagent=task.get("configured_subagent"), parent_cognitive_route=task.get("parent_cognitive_route"), subagent_availability=task.get("subagent_availability"),
                 metadata=task.get("metadata") if isinstance(task.get("metadata"), dict) else {},
                 # A queue row without a focus (a retry clone, a fresh task) must not
                 # erase the durable focus the same task id already authored, and a
@@ -614,20 +619,21 @@ class OuroborosAgent:
                 **({"admission_author": task["admission_author"]} if task.get("admission_author") else {}),
                 result="Task is running.",
             )
-            if canonical.resolve() != self.env.drive_root.resolve() and running.get("status") == STATUS_RUNNING:
+            if running is None:
+                return False
+            if canonical.resolve() != self.env.drive_root.resolve():
                 # Queue snapshots are transient. A split root or subagent must
                 # retain its real start, attempt and child location after the
                 # worker/OS disappears: copyback accepts the child's end time
                 # only for the attempt the canonical row already names. The
                 # existing writer refuses a late start over a terminal row.
-                write_task_result(
-                    canonical, str(task.get("id") or ""), STATUS_RUNNING,
-                    execution_owner=execution_owner,
+                running = start(
+                    canonical, _field_projector=executor_fields,
                     child_drive_root=str(self.env.drive_root), budget_drive_root=str(canonical),
                     _is_direct_chat=bool(task.get("_is_direct_chat")),
                     **{key: running[key] for key in ("started_at", "ts", "task_attempt") if key in running},
                 )
-            return running.get("status") == STATUS_RUNNING
+            return running is not None
         except Exception:
             log.warning("Failed to persist running task status", exc_info=True)
             return False
@@ -1187,13 +1193,17 @@ class OuroborosAgent:
                 text, usage, llm_trace = _authority_source_terminal(authority_refusal, prepared=ctx is not None)
             elif str(cap_info.get("executor_blocked_reason") or ""):
                 text, usage, llm_trace = _blocked_executor_terminal(cap_info, task)
+                mark_start_refusal(usage)
             elif routing_halt := cap_info.get("model_routing_halt"):
                 task["_skip_post_task_synthesis"] = True
-                return finished(*route_rules.halt_terminal(routing_halt), llm_trace, None)
+                text, usage = route_rules.halt_terminal(routing_halt)
+                mark_start_refusal(usage)
+                return finished(text, usage, llm_trace, None)
             elif realtime_refusal := cap_info.get("realtime_refusal"):
                 text = fixed_source("realtime_restart_required")
                 usage = {"terminal_origin": TERMINAL_ORIGIN_HOST_NOTICE, "execution_status": "infra_failed", "reason_code": realtime_refusal,
                          "host_notice_row": {"text": text, "record": text, **host_notice_fields("realtime_restart_required")}}
+                mark_start_refusal(usage)
             elif getattr(self, "_realtime_turn", None) is not None:
                 text, usage, llm_trace = self._realtime_turn.run(
                     ctx, messages, self.tools, task=task, initial_effort=initial_effort,
@@ -1290,7 +1300,7 @@ class OuroborosAgent:
                     if usage.get("_exception_end") is False:
                         from ouroboros.agent_task_pipeline import retained_end_events
 
-                        return retained_end_events(task, winner)
+                        return retained_end_events(self.env, task, winner)
                     try:
                         from ouroboros.task_continuation import capture_review_continuation_from_state
                         capture_review_continuation_from_state(
@@ -1324,7 +1334,9 @@ class OuroborosAgent:
             # Any other start's known incompatibility is its outcome (#3206), never a crash. No model ran this
             # attempt, so nothing to synthesize; what earlier attempts saved or started keeps its own owners.
             task["_skip_post_task_synthesis"] = True
-            return finished(*_start_refusal_terminal(refusal), self.tools._ctx)
+            text, usage, llm_trace = _start_refusal_terminal(refusal)
+            mark_start_refusal(usage)
+            return finished(text, usage, llm_trace, self.tools._ctx)
 
         except BudgetPauseRequested as exc:
             # The durable pause row already exists (the loop raised only after

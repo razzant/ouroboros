@@ -31,9 +31,11 @@ def _billing_trees(root, *trees):
 
 
 def _requested(root, token, *, task="buyer", tree="tree", wave="", reserve=False, claimed=True, **extra):
+    submitted = (extra.get("processing") or {}).get("submitted")
     assert custody.record_start_requested(
         root, task_id=task, root_task_id=tree, invocation_id=token, idempotency_key=token,
-        request={"prompt": "Review the candidate", "access": "readonly", "mode": "ask"},
+        request={"prompt": "Review the candidate", "access": "readonly", "mode": "ask",
+                 **({"processingPreference": submitted} if submitted else {})},
         route="test", handshake_store_id="store", review_skill="weather" if wave else "", review_wave_id=wave,
         **({MODE: True} if claimed else {}), **({"handoff": HANDOFF_UNSENT} if reserve else {}), **extra)
 
@@ -244,15 +246,19 @@ def test_wave_price_keeps_closed_diagnostic_gap_beside_priced_evidence(tmp_path)
 
 @pytest.mark.parametrize("status,operation", [("turn_sealed", "settled"), (None, "not_dispatched")])
 def test_cold_seat_and_attempt_repair_agree_on_exact_claim_closure(tmp_path, status, operation):
+    from ouroboros.review_session_usage import pending_custody_facts
     from ouroboros.tools.review_change_custody import custody_closed_seats
 
     _billing_trees(tmp_path, "tree")
+    tier = {"requested": "standard", "submitted": "standard"}
     _requested(tmp_path, "seat", source="review_substrate", surface="multi_model_review",
-               slot_id="slot", operation_id="seat-op")
+               slot_id="slot", operation_id="seat-op", processing=tier)
     _close(tmp_path, "seat", status)
     record = {**custody.invocation_record(tmp_path, "seat"), "invocation_id": "seat"}
     row = {"operation_id": "seat-op", "slot_id": "slot", "pending_invocation_id": "seat",
            "operation_state": "in_flight", "status": "not_dispatched", "usage": {"cost": 0.0} if status else {}}
+    row["usage"].update(pending_custody_facts({"pending_invocation_id": "seat", "processing": tier}))
+    row["usage"]["review_source_delivery"]["prompt_cache_ttl"] = "1h"
     if not status:
         row["usage"]["engine_claim"] = "unknown"
         row["failure_details"] = {"engine_claim": "unknown", "provider": "fixture"}
@@ -267,6 +273,9 @@ def test_cold_seat_and_attempt_repair_agree_on_exact_claim_closure(tmp_path, sta
     assert repaired["operation_state"] == operation and repaired["status"] == actor.status
     assert repaired["cost_usd"] == repaired["usage"]["cost"] == actor.usage["cost"]
     assert repaired["usage"]["cost_final"] is actor.usage["cost_final"]
+    for evidence in (repaired["usage"], actor.usage):
+        assert evidence["review_source_delivery"] == {"prompt_cache_ttl": "1h", **({"processing": tier} if status else {})}
+    assert row["usage"]["review_source_delivery"]["processing"] == tier
     if status:
         assert disposition == review_operation.COLLECTED
         assert actor.usage["cost"] is None and actor.usage["cost_final"] is False

@@ -4,9 +4,9 @@ A stopped seat continues only when its author names it: ``continue_seats`` besid
 ``review_reference`` (Plan finds the ask by operation) lists ``{seat_id, operation_id}`` from ``continuable_seats``.
 The passive offer checks the roster, original run, time and writable-copy custody (``checked_offers``, #4281).
 The choice is ONE compared transition of the existing review ledger record: a new operation of
-the same seat in the same paid wave, whose start body is the seat's ORIGINAL retained request
-with only its prompt, its remaining original clock and (one-shot runs) ``continueFrom``
-replaced. Repeating a choice rejoins its recorded successor without a revision; a new choice
+the same seat in the same paid wave. It keeps the first assignment, replaces its prompt,
+clock and (for one-shot runs) ``continueFrom``, and negotiates processing and credit anew.
+Repeating a choice rejoins its recorded successor without a revision. A new choice
 after a definite unsent refusal names the refused operation and continues its target run. A
 choice is recorded only once the chosen operation's worker in this process has finished
 publishing its settlement (``_await_publication``): the successor shares its custody key.
@@ -530,6 +530,7 @@ def _prepare(ctx: Any, custody: Any, record: Dict[str, Any], roster: Roster, sea
     prompt = continuation_prompt(seat_id, target, offer["cause"], stop)
     body = {**copy.deepcopy(original), "prompt": prompt}
     body.pop("creditApproval", None)  # a successor does not inherit the stopped run's grant
+    body.pop("processingPreference", None)  # its original choice can outlive support, or gain it
     body.pop("maxSeconds", None)
     if seconds is not None:
         body["maxSeconds"] = bounded_seconds(seconds, default=1, maximum=_CLAUDEXOR_MAX_SECONDS)
@@ -948,29 +949,66 @@ def _drop_replays(ctx: Any, superseded: set) -> None:
             _NO_RESEND.pop(key, None)
 
 
-def _continuation_source_request(source: dict, body: dict, *, stages_workspace: bool) -> dict:
-    """Keep unchanged sources, but measure the successor's own prepared request, never a remote POST in advance."""
-    from ouroboros.review_session_preparation import _turn_chars
+def _continuation_catalog(source, body, gateway, preparation, *, remote, preference):
+    """One read for a tier or a local ASK turn. Only that framing has a binding text budget."""
+    from ouroboros.claudexor_daemon import ensure_owned_gateway
+    from ouroboros.execution_domain import run_gateway
+    from ouroboros.gateways.claudexor import catalog_ask_limits
+    from ouroboros.review_session_preparation import checked_review_catalog
 
-    facts = copy.deepcopy(source.get("work_order_source_request") or {})
-    facts.pop("original_prompt_sha256", None)
+    basis = (source.get("work_order_source_request") or {}).get("first_send_basis")
+    staged = remote or basis in ("remote_http_body", "remote_body_unobserved")
+    ask = ((body.get("_thread_id") or body.get("_use_thread"))
+           and body.get("mode") == "ask" and "continueFrom" not in body)
+    try:
+        if ask and not staged and gateway is None:
+            # Reading limits alone must not enable credits or claims on an older unbound start.
+            gateway = run_gateway(source, ensure_owned_gateway)
+            preparation.callback(gateway.close)
+        staged = staged or getattr(gateway, "stages_workspace", False)
+        local_ask = ask and not staged
+        if not (preference or local_ask):
+            return None, None, staged
+        harness = body["primaryHarness"]
+        catalog = checked_review_catalog(gateway.agent_capabilities(), harness)
+        limits = catalog_ask_limits(gateway, catalog, strict_for=harness) if local_ask else None
+        return catalog, limits, staged
+    except Exception as exc:
+        raise ContinuationRefused(getattr(exc, "code", "") or "review_capability_unread", str(exc)) from exc
+
+
+def _continuation_source_request(source: dict, body: dict, *, stages_workspace: bool,
+                                 ask_limits: Optional[dict] = None) -> dict:
+    """For a new local ASK turn an empty projection withdraws any earlier budget.
+    Other commands only compare with the earlier budget. Remote sizing waits for staging."""
+    from ouroboros.review_session_preparation import ENGINE_POST_BODY_BYTES, _turn_chars, measure_local_start
+
+    # Neither a predecessor's prompt nor its processing establishes the new command's facts.
+    facts = {k: copy.deepcopy(v) for k, v in (source.get("work_order_source_request") or {}).items()
+             if k not in ("original_prompt_sha256", "processing")}
     (facts.get("turn_sources") or {}).pop("prompt", None)
-    remote_measurement = facts.get("first_send_basis") in ("remote_http_body", "remote_body_unobserved")
-    if remote_measurement:
-        facts["first_send_basis"] = "remote_body_unobserved"
-    remote = stages_workspace or remote_measurement
-    if remote:
+    if stages_workspace:
+        if "first_send_basis" in facts:
+            facts["first_send_basis"] = "remote_body_unobserved"
         facts.pop("first_send_chars", None)
         facts.pop("first_send_bytes", None)
     else:
-        # Same prepared JSON as a local first start, not the gateway's wire encoding or provider usage.
-        serialized = json.dumps(body, ensure_ascii=False)
-        facts.update(first_send_chars=len(serialized), first_send_bytes=len(serialized.encode("utf-8")))
+        size = measure_local_start(body, facts, plan=bool(body.get("_thread_id") or body.get("_use_thread")))
+        if size > ENGINE_POST_BODY_BYTES:
+            raise ContinuationRefused("input_too_large", f"Review continuation POST needs {size} bytes. "
+                                      f"The limit is {ENGINE_POST_BODY_BYTES} bytes. Nothing was sent.")
+        if ask_limits is not None:
+            facts.pop("input_limit", None)
+            if current := ask_limits.get(body["primaryHarness"]):
+                facts["input_limit"] = dict(current)
     if isinstance(limit := facts.get("input_limit"), dict):
         limit.pop("prompt_chars", None)
         limit.pop("fits", None)
-        if not remote and type(budget := limit.get("prompt_budget")) is int and budget >= 0:
+        if not stages_workspace and type(budget := limit.get("prompt_budget")) is int and budget >= 0:
             chars = _turn_chars(body)
+            if ask_limits is not None and chars > budget:
+                raise ContinuationRefused("input_too_large", f"Review continuation needs {chars} Unicode scalars. "
+                                          f"The ASK text budget is {budget}. Nothing was sent.")
             limit.update(prompt_chars=chars, fits=chars <= budget)
     return facts
 
@@ -992,6 +1030,8 @@ def _start_requested(custody: Any, task_id: str, slot_id: str, decision: Dict[st
     from ouroboros.execution_domain import is_remote_ref, recorded_ref, run_gateway
     from ouroboros.observability import read_blob_ref
     from ouroboros.review_execution import _CLAUDEXOR_MAX_SECONDS
+    from ouroboros.review_session_preparation import prepare_review_processing
+    from ouroboros.review_session_usage import processing_for_start
 
     token = str(decision["invocation_id"])
     if custody_module.invocation_record(custody, token):
@@ -1000,7 +1040,11 @@ def _start_requested(custody: Any, task_id: str, slot_id: str, decision: Dict[st
     body.pop("creditApproval", None)  # an older unprojected choice must not carry its predecessor's grant
     origin = custody_module.invocation_record(custody, str(decision.get("origin_invocation_id") or "")) or {}
     source = custody_module.invocation_record(custody, str(decision.get("predecessor_invocation_id") or "")) or origin
-    if is_remote_ref(recorded_ref(source)):
+    # Only a start that recorded its own choice can lend it. Older slots
+    # could carry a retired default that their sessions never requested.
+    preference = origin.get("row_processing") if isinstance(origin.get("row_processing"), str) else None
+    proof = (origin.get("processing") or {}).get("choice")
+    if remote := is_remote_ref(recorded_ref(source)):
         # Narrow the projection on the predecessor's recorded route, before restoring a copy or reaching the engine.
         wall_end = _window_closes(ctx, str(decision.get("window_end") or ""), remote=True)
         closes = min((end for end in (closes, wall_end) if end is not None), default=None)
@@ -1040,12 +1084,14 @@ def _start_requested(custody: Any, task_id: str, slot_id: str, decision: Dict[st
     workspace = str(source.get("registration_workspace") or "") or start_workspace(body, source.get("execution_root"))
     registry_preparation = ExitStack()
     try:  # a gateway that registered the root holds the registration it adopted until the START below lands
-        if predecessor_store or uses_registration or workspace:
+        if predecessor_store or uses_registration or workspace or preference:
             # A wrong store cannot decide this first send's fate. Leave the choice unprojected so
             # returning to its store can send it once, even if no registration is needed.
             gateway = run_gateway(source, ensure_owned_gateway)
             if why := replay_store_unproven({"daemon_store_id": predecessor_store}, getattr(gateway, "store_identity", "")):
                 raise ContinuationRefused("invocation_store_unproven", why)
+        catalog, ask_limits, staged = _continuation_catalog(
+            source, body, gateway, registry_preparation, remote=remote, preference=preference)
         if uses_registration:  # the stopped one-shot's registration may be retired; a thread cannot retarget
             project_id, owned_id, persistent, _, registration_resolution = resolve_for_start(
                 custody, gateway, str(scope.get("root") or ""), "", str(body.get("access") or "readonly"),
@@ -1060,13 +1106,21 @@ def _start_requested(custody: Any, task_id: str, slot_id: str, decision: Dict[st
             with usage_scope(continuation_payer_scope(ctx, custody, task_id=task_id, decision=decision,
                                                       surface=str(decision["surface"]))):
                 add_session_approval(gateway, body, ctx=ctx)
+        # The live slot is gone. Its first START owns both the preference and the proof,
+        # even when the preceding command is itself a continuation.
+        processing_facts = {}
+        prepare_review_processing(
+            body, preference=preference, origin=proof, facts=processing_facts,
+            engine=recorded_ref(gateway) or recorded_ref(source),
+            capabilities=catalog)
         left = _seconds_left(closes)
         if left is not None and left <= 0:
             return None
         if left is not None:
             now = bounded_seconds(left, default=1, maximum=_CLAUDEXOR_MAX_SECONDS)
             body["maxSeconds"] = min(int(body.get("maxSeconds") or now), now)
-        facts = _continuation_source_request(source, body, stages_workspace=getattr(gateway, "stages_workspace", False))
+        facts = _continuation_source_request(source, body, stages_workspace=staged, ask_limits=ask_limits)
+        facts.update(processing_facts)
         # The successor continues its stopped run (or that run's thread) where that run was admitted: the start is for that
         # store, and its first send or exact replay goes nowhere else (``replay_store_unproven``). A predecessor bound to
         # no store (an older engine or receipt) leaves "" and the earlier replay rule; never the cached handshake.
@@ -1083,6 +1137,8 @@ def _start_requested(custody: Any, task_id: str, slot_id: str, decision: Dict[st
             continuation_of="" if decision.get("thread_id") else str(decision.get("continues_run") or ""),
             surface=decision["surface"], slot_id=slot_id, route=str(source.get("route") or ""),
             project_id=project_id, project_owned=owned, work_order_source_request=facts,
+            processing=processing_for_start(processing_facts, proof),
+            **({"row_processing": preference} if preference is not None else {}),
             **({"project_persistent": persistent} if registration_resolution is not None else {}),
             prompt_cache_ttl=source.get("prompt_cache_ttl") or None, **({RESTORE_KEY: restore} if restore else {}),
             **({"engine_ref": source["engine_ref"]} if source.get("engine_ref") else {}),  # the predecessor's engine

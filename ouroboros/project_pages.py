@@ -18,7 +18,6 @@ from ouroboros import dialogue_history_evidence
 from ouroboros import dialogue_store as ds
 from ouroboros import projects_registry as registry
 from ouroboros import room_messages, store
-from ouroboros.store_bindings import display_activity as _binding_activity
 from ouroboros.contracts.chat_id_policy import WEB_UI_CHAT_ID
 from ouroboros.store_access import published_dialogue_reads
 
@@ -89,8 +88,11 @@ def _matcher(mode: str, query: str):
 
 
 def project_page(drive_root: Any, *, mode: str, query: str = "", after: str | None = None,
-                 limit: int | None = None, keep: tuple[int, ...] | list[int] = ()) -> dict:
-    """Return one slice. Only matching ordinary rows spend the limit or advance the key."""
+                 limit: int | None = None, keep: tuple[int, ...] | list[int] = (),
+                 main_route: tuple[str, bool] | None = None, publication: dict | None = None) -> dict:
+    """Only matching ordinary rows spend the limit or advance the key.
+    State supplies its Main route so processing choices reflect the same reading.
+    """
     if mode not in ("browse", "find", "cli") or not isinstance(query, str):
         raise InvalidProjectPage("Invalid Project page mode or query.")
     if limit is None:
@@ -102,10 +104,10 @@ def project_page(drive_root: Any, *, mode: str, query: str = "", after: str | No
     cursor = _decode(after) if after is not None else None
     if cursor and (cursor.mode, cursor.query) != (mode, query):
         raise ProjectCatalogChanged
-    return _read_page(drive_root, mode, query, cursor, limit, set(keep))
+    return _read_page(drive_root, mode, query, cursor, limit, set(keep), main_route, publication)
 
 
-def _candidates(snapshot, mode, query, keep):
+def _candidates(snapshot, mode, query, keep, *, labels=None):
     """Check the entire display snapshot for ambiguity, even outside the search."""
     matches = _matcher(mode, query)
     complete = snapshot["sidebar_complete"]
@@ -117,6 +119,8 @@ def _candidates(snapshot, mode, query, keep):
             raise ValueError("Ambiguous Project identity")
         seen.add(pid)
         chats.add(chat)
+        if labels and (pid, chat) in labels:
+            labels[pid, chat] = _name(project)
         if mode == "cli":
             if project["lifecycle"] != registry.PROJECT_ACTIVE or "closed" in project:
                 continue
@@ -154,12 +158,12 @@ def _room_snapshot(root, chats, *, has_projects):
     return times, facts, gaps
 
 
-def _read_page(root, mode, query, cursor, limit, keep):
-    # The registry is replaced atomically. Its primary and profile must stand across the
-    # clock read, or the pair may describe a catalogue that never existed.
+def _read_page(root, mode, query, cursor, limit, keep, main_route, publication):
+    # Registry identity must stand across the clock read or the pair may describe
+    # a catalogue that never existed.
     stamp = registry._reply_registry_identity(root)
     snapshot = registry.display_registry_snapshot(root, sidebar=True, require_readable=True, prove_absence=True)
-    hits, kept, complete = _candidates(snapshot, mode, query, keep)
+    hits, kept, complete = _candidates(snapshot, mode, query, keep, labels=(publication or {}).get("addressed_names"))
     chats = (p["chat_id"] for group in (hits, kept) for p in group)
     times, facts, gaps = _room_snapshot(root, chats, has_projects=bool(snapshot["projects"]))
     current = registry._reply_registry_identity(root)
@@ -169,8 +173,8 @@ def _read_page(root, mode, query, cursor, limit, keep):
         raise ProjectCatalogChanged
 
     basis = "message" if times is not None else "activity"
-    if stamp[0] is None and "unprepared" in gaps:
-        # With no registry, legacy files still awaiting cutover cannot prove first use.
+    if "unprepared" in gaps and not registry.registry_reusable(stamp):
+        # Legacy files still awaiting cutover cannot prove first use.
         complete = False
     # The registry stamp fixes the order of the matched slots and each creation
     # time. A first message at that same time is a new source. A keep-only room
@@ -188,11 +192,17 @@ def _read_page(root, mode, query, cursor, limit, keep):
     next_key = _Cursor(mode, query, basis, *boundary, revision).encode() if boundary else None
     rows = []
     if selected:
-        quiet = {p["id"] for p in selected if not registry._direct_activity(p, facts.get(p["chat_id"]) or {})}
-        bound, bindings_complete = _binding_activity(root, quiet) if quiet else (frozenset(), True)
         with published_dialogue_reads():
             rows = registry._summary_rows(root, selected, facts, registry.main_cognition(),
-                                          bound=bound, activity_complete=bindings_complete and not gaps)
+                                          activity_complete=True, main_route=main_route)
+    # Import coverage moves ds.STATE_REVISION. Check the binding and progress reads
+    # before hiding negative answers that incomplete history cannot prove.
+    if publication is not None:
+        publication["project_activity_read"] = all(type(row.get("has_thread_activity")) is bool for row in rows)
+    if gaps:
+        for row in rows:
+            if row.get("has_thread_activity") is False:
+                del row["has_thread_activity"]
     return {"projects": rows, "basis": basis, "next_key": next_key, "complete": complete,
             "remaining": remaining if complete else None, "total": total if complete else None,
             "catalog_revision": revision}

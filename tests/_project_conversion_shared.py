@@ -8,6 +8,24 @@ import json
 from types import SimpleNamespace
 
 
+def admit_main(host, producer="promotion", tid="main"):
+    if producer == "promotion":
+        from supervisor.events_project_routing import _handle_promote_chat_to_task
+        result = _handle_promote_chat_to_task({"task_id": tid, "routing_token": tid + "-token",
+            "objective": "Ordinary Main work", "chat_id": 1}, host.ctx)
+        assert result["status"] == "scheduled"
+    else:
+        from starlette.requests import Request
+        from supervisor import workers
+
+        from ouroboros.gateway.tasks import _create_task_from_body
+        request = Request({"type": "http", "app": SimpleNamespace(state=SimpleNamespace(
+            drive_root=host.root, repo_dir=workers.REPO_DIR))})
+        response = _create_task_from_body(request, {"task_id": tid, "description": "Ordinary Main work"})
+        assert response.status_code == 200, response.body
+    return next(row for row in host.pending if row["id"] == tid)
+
+
 def _request(tmp_path, body):
     async def _json():
         return body

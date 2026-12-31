@@ -60,7 +60,7 @@ def _mixed_population(drive):
 
 @pytest.mark.parametrize("consumer", [
     "terminal_audit", "execution_evidence", "unknown_hold",
-    "orphan_sweep", "pending_invocation", "owner_cancellation", "continue_writer_check", "warm_return",
+    "orphan_sweep", "pending_invocation", "owner_cancellation", "continue_writer_check", "warm_return", "folder_lane",
 ])
 def test_only_the_tasks_own_delegation_is_its_delegation(
     tmp_path, monkeypatch, consumer,
@@ -151,6 +151,30 @@ def test_only_the_tasks_own_delegation_is_its_delegation(
         assert {run["run_id"] or run["invocation_id"] for run in observed["runs"]} == {
             "run-leaf", "run-review", "inv-review"}
         assert observed["body_custody"]["runs"] == asked == [["run-leaf", "inv-leaf"]]
+        dc._CUSTODY.clear()
+        return
+
+    if consumer == "folder_lane":
+        # #6932: a folder waits for whoever may still write it. A panel's seat only reads, so its rows hold no folder,
+        # not even the one their subject is in; the task's own run that writes it in place holds it for its task.
+        from ouroboros import project_lease
+        from tests._budget_pause_exact_helpers import _install_queue
+
+        queue, _state, _workers = _install_queue(tmp_path, monkeypatch)
+        (shared := tmp_path / "shared").mkdir()
+        there = {"task_id": TASK, "route_id": "codex", "target_root": str(shared)}
+        other = {"id": "other", "workspace_root": str(shared), "workspace_mode": "external"}
+
+        def writers():
+            project_lease.read_writers(queue, keep=True)
+            return [row["root_task_id"] for row in project_lease._WRITERS[""]["rows"]]
+
+        dc.record_started(tmp_path, dc.RunCustody(run_id="run-seat", source="review_substrate", **there),
+                          shape={"access": "readonly", "mode": "ask"})
+        assert writers() == [] and project_lease.candidate_is_leasable(other, project_lease.lane_holders([], []))
+        dc.record_started(tmp_path, dc.RunCustody(
+            run_id="run-in-place", resource_ref={"workspace_kind": "git", "strategy": "in_place"}, **there))
+        assert writers() == [TASK] and not project_lease.candidate_is_leasable(other, project_lease.lane_holders([], []))
         dc._CUSTODY.clear()
         return
 

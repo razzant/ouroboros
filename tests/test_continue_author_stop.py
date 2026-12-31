@@ -54,7 +54,7 @@ def _stored_author_end(tmp_path, monkeypatch, responses, *, settle=True, ran=Non
     pipeline._store_task_result(env, task, run.result, run.usage, run.trace)
 
     def settled():
-        from tests.test_agent_task_pipeline import _stubbed_stages
+        from tests._post_task_synthesis import _stubbed_stages
 
         _stubbed_stages(monkeypatch, [])
         pipeline._run_post_task_processing_async(env, task, run.usage, run.trace, data / "logs", blocking=True)
@@ -454,7 +454,7 @@ def _image_author_end(tmp_path, monkeypatch, variant, tamper=None):
     from ouroboros import artifacts, loop_round_limits
     from ouroboros.task_results import STATUS_RUNNING, load_task_result, write_task_result
     from tests._owner_image_mail import png_bytes, write_owner_images
-    from tests.test_agent_task_pipeline import _stubbed_stages
+    from tests._post_task_synthesis import _stubbed_stages
 
     uploads = tmp_path / "uploads"
     uploads.mkdir()

@@ -715,8 +715,51 @@ class PanicRecoveryMember(TypedDict):
     root_task_id: NotRequired[str]
 
 
+class StateMaps(TypedDict):
+    """The complete placement maps on the default state read. A null reservation list is unknown.
+    task_bindings maps task ids to {project_id, chat_id}, null only on a matching bindings_since.
+    Names come from the census or Projects. An empty revision means the read failed."""
+
+    project_chat_ids: Optional[list]
+    task_bindings: Optional[dict]
+    task_bindings_revision: str
+    task_bindings_unchanged: bool
+
+
+class StateResolveRequest(TypedDict, total=False):
+    """Up to 200 exact task and chat ids in total, before deduplication."""
+
+    task_ids: List[str]
+    chat_ids: List[int]
+
+
+class TaskProjectAddress(TypedDict):
+    project_id: str
+    chat_id: int
+
+
+class StateTaskAddress(TypedDict):
+    """The requested task's own explicit binding (null if unbound) and last proven admitted
+    episode, possibly itself. A gap in the Continue chain leaves latest_task_id null."""
+
+    binding: Optional[TaskProjectAddress]
+    latest_task_id: Optional[str]
+    next_task_id: NotRequired[str]  # first link when the last proved episode differs from this task
+
+
+class StateResolveResponse(TypedDict):
+    """One entry for each requested id. A task maps to StateTaskAddress or null, a decimal chat id
+    to a boolean (reserved by a Project, including tombstones) or null. A null entry is unknown.
+    Only a non-null placement_revision can be compared with compact state in the same profile."""
+
+    profile_scope: NotRequired[str]
+    placement_revision: Optional[str]
+    tasks: Dict[str, Optional[StateTaskAddress]]
+    chats: Dict[str, Optional[bool]]
+
+
 class WorkStateFields(TypedDict):
-    """Work and recovery fields of ``/api/state``, inherited by ``contracts.StateResponse``."""
+    """Work, decisions and recovery facts common to both views of GET /api/state."""
 
     works: List[Work]
     model_routing: ModelRoutingSettings  # owner settings projection, including the catalog when no policy is saved
@@ -724,6 +767,12 @@ class WorkStateFields(TypedDict):
     work_summary: WorkSummary  # the tray's one line.
     works_complete: bool  # false: a source was unreadable; keep what was seen, never read it as empty.
     works_gaps: List[Dict[str, Any]]  # typed gaps of the work projection.
+    current_questions: NotRequired[List[Dict[str, Any]]]  # Main and Project questions by identity across history windows
+    current_questions_complete: NotRequired[bool]  # False retains previously observed questions its gaps name.
+    current_questions_gaps: NotRequired[List[Dict[str, Any]]]  # reason and known task_id or quiz_id, no read-side repair
+    main_attention: NotRequired[List[Dict[str, Any]]]  # live human recovery owners, including children; census stays root-only
+    main_attention_complete: NotRequired[bool]  # False retains previously observed actions.
+    main_attention_gaps: NotRequired[List[Dict[str, Any]]]  # Typed gaps in current action evidence.
     panic_recovery: NotRequired[List[PanicRecoveryMember]]  # global pending members, not Main's attention filter
     panic_recovery_complete: NotRequired[bool]  # complete post-readiness census with custody of the saved queue; false or absent: do not offer to return all work
     # Why the census is not complete, null when it is: "not_ready" (tasks starting), "read_failed" (a census sub-read,

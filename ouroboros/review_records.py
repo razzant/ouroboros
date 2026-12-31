@@ -325,7 +325,9 @@ def review_processing(slot: Any, model: str, use_local: bool | None, *, profile:
     pin = getattr(slot, "profile_id", getattr(slot, "session_profile", ""))
     if not captured:
         tier = slot.processing_preference
-        if tier not in ACCELERATED_TIERS or getattr(slot, "is_session", False):
+        if getattr(slot, "is_session", False):
+            return {"processing_preference": tier, "row_processing": slot.row_processing}
+        if tier not in ACCELERATED_TIERS:
             return {"processing_preference": tier}
         source = (slot.target_id if hasattr(slot, "target_id") else slot.model, slot.use_local)
         witness = _review_revision(source)
@@ -410,10 +412,17 @@ class ReviewSlot:
     engine: str = ""
     # The live choice survives replace(), outside asdict() including synthetic prompts and paid identities.
     held_processing: InitVar[ReviewTier | None] = None
+    # Session intent travels through replace() but never alters asdict(), prompt or wave identity.
+    # Once admitted, the start record alone owns this choice and its payment source.
+    row_processing: InitVar[dict | None] = None
 
-    def __post_init__(self, held_processing):
+    def __post_init__(self, held_processing, row_processing):
         if held_processing:
             object.__setattr__(self, "held_processing", held_processing)
+        if isinstance(row_processing, dict):
+            from copy import deepcopy
+
+            object.__setattr__(self, "row_processing", deepcopy(row_processing))
 
     @property
     def model_role(self) -> str:

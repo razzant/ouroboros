@@ -45,6 +45,37 @@ class InvalidAnswerSource(ValueError):
     """A ref or its readable bytes disagree with the sender's exact receipt."""
 
 
+def transfer_resume_notice(root, task, row, report):
+    """Pass one accepted frame to the outbox before retiring its drive. Only a fresh debt needs a live put."""
+    from ouroboros.store import StoreError, acquisition_budget
+    from ouroboros.task_custody import CustodyBusy
+    from ouroboros.task_store import patch_document
+    from supervisor.terminal_delivery import register_pending_delivery
+
+    frame = row["resume_notice"]
+    tid = row["task_id"]
+    if task is not None and task.get("_phase_generation") != row["execution_handoff"]:
+        return row  # another Resume won, possibly with the very same delivery id
+    standing = {"unless_answered": tid}
+    with acquisition_budget(0):
+        if not register_pending_delivery(root, frame, standing=standing, observed={}):
+            raise CustodyBusy(f"Resume notice of {tid} still awaits the outbox")
+
+    def retire(current):
+        if any(current.get(k) != row[k] for k in ("execution_handoff", "execution_owner", "resume_notice")):
+            return None
+        return {k: v for k, v in current.items() if k != "resume_notice"}
+
+    try:
+        with acquisition_budget(0):
+            updated = patch_document(root, tid, retire)
+    except StoreError as exc:
+        raise CustodyBusy(f"Resume notice of {tid} awaits acknowledgement") from exc
+    if "state" not in standing:
+        report["resume_notice"] = frame
+    return updated
+
+
 def stop_withdrawn(root: Any, event: dict) -> bool:
     """The completed task won against this provisional Stop, not against its sent receipt."""
     did, task = str(event.get("delivery_id") or ""), str(event.get("task_id") or "")

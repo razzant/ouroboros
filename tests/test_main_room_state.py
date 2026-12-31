@@ -62,6 +62,77 @@ def test_main_room_snapshot_provenance_filters_many_agent_notes_repair_and_place
     assert main_room_snapshot(tmp_path)["last_human"] == "2026-12-06T10:10:00Z"
 
 
+@pytest.mark.parametrize(("colliding", "indexed"), [(False, True), (True, True), (True, False)])
+def test_last_human_in_main_beyond_the_recent_tail(tmp_path, monkeypatch, colliding, indexed):
+    from ouroboros import chat_chain, dialogue_import, main_room_state
+    from tests._dialogue import seed
+
+    project = create_project(tmp_path, "reserved", settings={})
+    reserved = project["chat_id"]
+    chat = reserved if colliding else 42
+    latest = "2026-12-06T10:01:00Z"
+    seed(tmp_path, live={"chat": [
+        *({"chat_id": n, "direction": "in", "text": "Old"} for n in range(100, 200)),
+        {"ts": "2026-12-06T10:00:00Z", "chat_id": 1, "direction": "in", "text": "Web"},
+        {"ts": latest, "chat_id": chat, "direction": "in", "text": "Phone", "source": "skill:telegram",
+         "client_message_id": f"tg:123:{chat}:7"},
+        *({"ts": "2026-12-06T10:02:00Z", "chat_id": reserved, "direction": "in", "text": "Project",
+           "source": "web", "client_message_id": f"tg:123:{reserved}:{i}"} for i in range(8, 40)),
+        {"chat_id": ds.PLACE_ROOMS[0], "direction": "in", "text": "Elsewhere"},
+        *({"chat_id": 1, "direction": "out", "text": f"Answer {i}"} for i in range(513)),
+    ]})
+    dialogue_import.cutover(tmp_path)
+    with ds.transaction(tmp_path, write=True) as conn:
+        conn.execute("UPDATE rooms SET last_seq=NULL WHERE chat_id=?", (chat,))
+        if not indexed:
+            conn.execute("DROP INDEX dialogue_telegram_inbound")
+
+    # A single snapshot across web, the tail and both deep probes. Old rooms stay in SQLite.
+    resolver = RoomResolver(tmp_path, strict=True, reserved={project["id"]: project})
+    leases, eligible = [], []
+    transaction, split = ds.transaction, chat_chain.main_addresses
+
+    def record(physical, projects, inbound):
+        eligible.extend(physical)
+        return split(physical, projects, inbound)
+
+    monkeypatch.setattr(ds, "transaction", lambda *a, **kw: leases.append(1) or transaction(*a, **kw))
+    monkeypatch.setattr(chat_chain, "main_addresses", record)
+    result = main_room_state._last_human_in_main(tmp_path, frozenset({reserved}), resolver)
+    assert result[:2] == (latest, "non_web")
+    assert len(leases) == 1 and set(eligible) == {chat, reserved}
+
+
+def test_transport_only_deep_read_keeps_the_address_list_in_sqlite(tmp_path, monkeypatch):
+    from ouroboros import dialogue_import, main_room_state
+    from tests._dialogue import seed
+
+    latest = "2026-12-06T10:01:00Z"
+    seed(tmp_path, live={"chat": [
+        *({"chat_id": n, "direction": "in", "text": "Old"} for n in range(100, 200)),
+        {"ts": latest, "chat_id": 42, "direction": "in", "text": "Phone"},
+        {"chat_id": 43, "direction": "in", "text": "Repair", "source": "skill_repair"},
+        *({"chat_id": 1, "direction": "out", "text": f"Answer {i}"} for i in range(513)),
+    ]})
+    dialogue_import.cutover(tmp_path)
+    with ds.transaction(tmp_path, write=True) as conn:
+        conn.execute("UPDATE rooms SET last_seq=NULL WHERE chat_id=42")
+
+    # Count only arrays crossing the SQLite/Python boundary, not the decoded owner messages.
+    arrays = []
+
+    def observed(value, *args, **kwargs):
+        result = json.loads(value, *args, **kwargs)
+        if isinstance(result, list):
+            arrays.append(len(result))
+        return result
+
+    monkeypatch.setattr(main_room_state, "json", SimpleNamespace(loads=observed, dumps=json.dumps))
+    result = main_room_state._last_human_in_main(tmp_path, frozenset(), RoomResolver(tmp_path, strict=True, reserved={}))
+    assert result[:2] == (latest, "non_web")
+    assert max(arrays, default=0) <= main_room_state._INBOUND_MAX_PAGES + 1
+
+
 def test_main_room_snapshot_colliding_telegram_dm_past_35_outbound_rows_and_persisted_task(tmp_path):
     proj = create_project(tmp_path, "collide", name="Colliding Project", origin="owner_ui")
     shared_chat = proj["chat_id"]

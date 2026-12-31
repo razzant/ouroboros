@@ -55,16 +55,11 @@ class ConfiguredReviewerSlot:
     # The owner's pin. Empty is Auto: a level in the model name when present, else a
     # wave's order clamped into the owner's effort range, else the range's top (``row_effort``).
     effort: str = ""
-    # The opaque per-row session spec. Structured agent_session rows carry
-    # their target here; api rows carry ''. Legacy session rows resolve the
-    # same shared route once into this row so delivery/fingerprint see one fact.
+    # Opaque session spec shared by delivery and fingerprint. Empty for API rows.
     session_target: str = ""
     # Optional managed account pin for session or raw-model delivery; '' = Auto.
     profile_id: str = ""
-    # Optional configured-subagent reference (OUROBOROS_SUBAGENTS row id).
-    # Mutually exclusive with an inline route in the STORED form; when set, the
-    # execution fields above were resolved from the frozen roster row at load
-    # time and the roster stays their SSOT. '' = ordinary direct row.
+    # Catalog reference resolved once from the frozen roster. Empty for a direct row.
     subagent_id: str = ""
     use_local: Optional[bool] = None  # Runtime task override only; never a second settings policy.
     processing_preference: str = ""  # Effective preference captured when the row is loaded.
@@ -80,10 +75,13 @@ class ConfiguredReviewerSlot:
     # transport as a delegated run; '' = the owned engine. Never run locally in its place.
     engine: str = ""
     held_processing: InitVar[ReviewTier | None] = None
+    row_processing: InitVar[dict | None] = None  # Session choice outside asdict and the paid key.
 
-    def __post_init__(self, held_processing):
+    def __post_init__(self, held_processing, row_processing):
         if held_processing:
             object.__setattr__(self, "held_processing", held_processing)
+        if self.is_session and row_processing is not None:
+            object.__setattr__(self, "row_processing", row_processing)
 
     @property
     def is_session(self) -> bool:
@@ -155,10 +153,14 @@ def _catalog_row_slot(row: Any, settings: Any, *, where: str = "", allow_env_fal
     processing = actor_processing(intent, target, options=options, settings=settings)
     if route.is_session:
         _validate_concrete_session_target(route, where)
+        # Keep the original payer for the physical send. A legacy default may be
+        # part of the seat's identity but was never a choice for its session.
+        choice = intent if intent.pop("processing_explicit", False) else {}
         return ConfiguredReviewerSlot(
             slot_id=row.subagent_id, kind=ROUTE_KIND_SESSION, target_id=route.target_id,
             effort=row.effort, session_target=route.target_id, profile_id=route.credential_profile_id,
             subagent_id=row.subagent_id, processing_preference=processing, access=row.access, engine=route.engine,
+            row_processing=choice,
         )
     # Preserve the original choice for Switch back, even if this seat starts elsewhere.
     # Rebinding at delivery could grant a replacement API key the previous key's Fast.
@@ -598,14 +600,10 @@ def triad_delivery_slots(
 
 
 def commit_triad_delivery() -> Dict[str, Any]:
-    """Aligned per-row delivery vectors for the commit triad and skill review.
+    """Aligned delivery vectors for commit, change, preflight, result and skill panels.
 
-    Those surfaces consume rows as parallel lists (models for display and slot
-    construction, routes for delivery, efforts/session targets/ids as row
-    properties); projecting them from ``triad_delivery_slots`` keeps the
-    surfaces at their size gates, keeps the vectors impossible to misalign,
-    and keeps ONE reader of the triad rows. Raises ValueError on a malformed
-    configuration — the caller turns that into its typed infra block.
+    Every vector follows the same slots, even after a seat is dropped. Callers
+    turn a malformed roster's ValueError into a typed infrastructure refusal.
     """
     from ouroboros.model_wait import current_model_wait
     from ouroboros.review_ledger import seat_parts
@@ -625,6 +623,7 @@ def commit_triad_delivery() -> Dict[str, Any]:
         "session_profiles": [slot.session_profile for slot in slots],
         "session_accesses": [slot.session_access for slot in slots],
         "engines": [slot.engine for slot in slots],  # a session seat's remote engine ('' = owned)
+        "row_processing": [slot.row_processing for slot in slots],
         "slot_ids": [slot.slot_id for slot in slots],
         "subagent_ids": [slot.subagent_id for slot in slots],
         # Per-row delivery class (#1334, F8): the row's own explicit fact; no
@@ -713,8 +712,6 @@ _LAST_EXECUTION_CAP = 64  # the pool is ≤ MAX_CONFIGURED_SUBAGENTS rows; the c
 
 
 def _last_execution_path() -> "pathlib.Path":
-    import pathlib
-
     from ouroboros.config import DATA_DIR
 
     return pathlib.Path(DATA_DIR) / "state" / LAST_EXECUTION_FILENAME
@@ -740,7 +737,7 @@ def reviewer_slot_execution_rows(surface: str, actors: Any, slots_by_id: Dict[st
     from ouroboros.review_records import TYPED_FAILURE_FACT_KEYS, reported_review_cost
     from ouroboros.utils import utc_now_iso
 
-    from ouroboros.review_execution_projection import api_reply_model, api_review_dispatch_evidence
+    from ouroboros.review_execution_projection import api_reply_model, api_review_dispatch_evidence, requested_slot_tier
 
     rows: Dict[str, Dict[str, Any]] = {}
     for actor in actors or []:
@@ -751,7 +748,8 @@ def reviewer_slot_execution_rows(surface: str, actors: Any, slots_by_id: Dict[st
         if operation_state == "pending_dispatch":
             continue  # released at the dispatch barrier: still running, recorded when it settles
         usage = dict(getattr(actor, "usage", {}) or {})
-        route_kind = str(getattr(getattr(slot, "route", None), "value", "") or "api_chat")
+        route = getattr(slot, "route", None)
+        route_kind = str(getattr(route, "value", route) or ROUTE_KIND_API)
         delegated_route = str(usage.get("delegated_route") or "")
         session = route_kind == "agent_session" or bool(delegated_route)
         # Explicit refusal (with or without a billing receipt) is not an execution, on either
@@ -759,6 +757,9 @@ def reviewer_slot_execution_rows(surface: str, actors: Any, slots_by_id: Dict[st
         # Absence of legacy evidence keeps the prior reading; a dispatched session is unchanged.
         dispatch_evidence = api_review_dispatch_evidence(usage, operation_state=operation_state)
         dispatched = operation_state != "not_dispatched" and (session or dispatch_evidence is not False)
+        if session and (usage.get("delegated_start_unrequested") is True or usage.get("engine_claim") == "refused") and not any(
+                usage.get(k) for k in ("pending_invocation_id", "delegated_run_id", "delegated_run_started")):
+            dispatched = False  # A sealed refusal also proves no run, though its price stays unknown.
         reported = api_reply_model(usage) if dispatched and not session else ""
         effective: Dict[str, Any] = {
             "route": (f"agent_session:{delegated_route}" if delegated_route
@@ -820,7 +821,7 @@ def reviewer_slot_execution_rows(surface: str, actors: Any, slots_by_id: Dict[st
                 # Actor binding, when the row is a configured-subagent
                 # reference ('' = direct row) — disclosure, never routing.
                 "subagent_id": str(getattr(slot, "subagent_id", "") or ""),
-                "processing_preference": str(getattr(slot, "processing_preference", "") or ""),
+                "processing_preference": requested_slot_tier(slot, usage),
             },
             "effective": effective,
             **({"reported_model": reported} if reported else {}),
@@ -836,10 +837,7 @@ def reviewer_slot_execution_rows(surface: str, actors: Any, slots_by_id: Dict[st
         # B1: typed failure facts, present only when the substrate carried them
         # (a later health surface reads them; absence stays honest absence).
         # ONE shared key list with the plan-row/wave projections (sources differ).
-        for key in TYPED_FAILURE_FACT_KEYS:
-            value = getattr(actor, key, None)
-            if value:
-                row[key] = value
+        row.update({key: value for key in TYPED_FAILURE_FACT_KEYS if (value := getattr(actor, key, None))})
         rows[str(actor.slot_id)] = row
     return rows
 
@@ -867,6 +865,7 @@ def collected_slot_execution(seat: Dict[str, Any], raw: Dict[str, Any], *, surfa
     requested = seat.get("requested") if isinstance(seat.get("requested"), dict) else {}
     seat_id = str(seat.get("seat_id") or "")
     slot = SimpleNamespace(route=SimpleNamespace(value=str(requested.get("route") or ROUTE_KIND_API)),
+                           row_processing=requested.get("row_processing"),
                            session_profile=str(requested.get("profile") or ""),
                            **{key: str(requested.get(key) or "") for key in (
                                "model", "effort", "session_target", "subagent_id", "processing_preference")})

@@ -224,11 +224,12 @@ def test_an_unknown_presence_outcome_keeps_its_producers_facts_under_the_mask(tm
                                         "_pending_transport_outcome": {"operation_id": "op-" + secret}})
     assert set(unknown) == {"source", "error_kind", "operation_id"} and all(unknown.values())
     event = _place(tmp_path, "asked", {"message_id": "one"})["transport"]
-    result = {"task_id": "turn", "status": "failed", "metadata": {
+    result = {"task_id": "turn", "status": "failed", "chat_id": 222, "metadata": {
         "presence": {"event": event, "place_id": "office", "observed_text": "Text"}, "presence_unknown_outcome": unknown}}
     row = {"type": "task_summary", "task_id": "turn"}
-    retained = {**row, "summary_kind": "host_task_facts", "presence_recovery": retained_turn_facts(result, "turn"),
-                "source_event": event, "source_text": "Text"}
+    retained = {**row, "summary_kind": "host_task_facts", "chat_id": 333,
+                "presence_recovery": retained_turn_facts(result, "turn"), "source_event": event, "source_text": "Text"}
+    assert _capture(retained, result)["room"] == 333
     for captured in (_capture(row, result), _capture(retained)):
         assert captured["facts"]["uncertainty"] == unknown
         masked = safety_wake.masked(captured, lambda text: text.replace(secret, "***"))
@@ -485,6 +486,447 @@ def test_continue_title_stays_in_the_minds_view_only(wake, monkeypatch):
     [line] = [event[2] for event in view["other"] if event[1] == "fallen_work"]
     assert "task successor" in line and "continuation of first" in line
     assert view["works"][0][-1]["project"] == f"room {project['chat_id']}" in line
+
+
+@pytest.mark.parametrize("announced", [False, True])
+@pytest.mark.parametrize("interrupted", [False, True])
+@pytest.mark.parametrize("copy", ["old", ""])
+def test_moved_work_keeps_its_physical_origin_and_one_reserved_number(wake, announced, interrupted, copy):
+    from ouroboros.artifacts import read_actor_source_bytes
+    from tests._consciousness_wake_shared import _promoted_turn
+
+    tid = "report"
+    _promoted_turn(wake.root, tid, ts=STAMP, updated_at=STAMP, chat_id=1, project_id=copy,
+                   _is_direct_chat=interrupted, title="Private title", wake_summary="Recorded outcome.",
+                   **({} if interrupted else {"_execution_owner": {}}))
+    projects = [{"id": "fixture-project", "name": "Private name", "chat_id": 777},
+                {"id": "old", "name": "Previous name", "chat_id": 2}]
+    (wake.root / "state" / "projects.json").write_text(json.dumps({"projects": projects}), encoding="utf-8")
+    if announced:
+        dialogue_store.append(wake.root, "chat", {"type": "task_summary", "direction": "system",
+                              "summary_kind": "host_task_facts", "status": "completed", "outcome": "Done",
+                              "chat_id": 2, "task_id": tid, "project_id": "old", "ts": STAMP})
+    bound = wake.prepare()
+    opening = wake.ctx.messages[1]["content"]
+    assert "Private name" in opening and "Previous name" not in opening
+    source = read_actor_source_bytes(wake.root, "work", bound["source"])
+    [terminal] = [row for row in map(json.loads, source.splitlines()) if row["kind"] in (
+        "task_terminal", "interrupted_project_turn")]
+    assert (terminal["chat_offset"] is not None) == announced and "Recorded outcome." in terminal["line"]
+    assert "Private name" in terminal["line"] and "Previous name" not in terminal["line"]
+    assert "announcement" not in terminal["line"] and "completed" not in terminal["line"]
+    again = consciousness_wake.observe_wake(wake.root, boundary=bound["accepted_boundary"], since=NOW - 3600, now=NOW + 60)
+    assert not again.events and again.counts() == {"fallen_work": 1}
+    saved = read_actor_source_bytes(wake.root, "work", bound["safety_source"])
+    assert wake.check()[0]
+    view = _view(wake.calls[-1]["user_prompt"])
+    for text in (saved.decode(), json.dumps(view)):
+        assert all(value not in text for value in ("Private name", "Previous name", "Private title", "fixture-project"))
+    [report] = view["works"]
+    assert report[1:5] == [tid, "failed", "", "Recorded outcome."]
+    assert report[-1]["room"] == 1 and report[-1]["project"] == "room 777"
+    assert ("interruption" in report[-1]) == interrupted
+    [line] = [row[2] for row in view["other"] if row[1] == "fallen_work"]
+    assert "in project room 777," in line
+    assert saved.count(b"room 777") == 2
+
+
+@pytest.mark.parametrize("conflict", [False, True])
+@pytest.mark.parametrize("announced", [False, True])
+def test_a_moved_presence_interruption_keeps_its_route_and_masked_project(wake, conflict, announced):
+    from ouroboros.artifacts import read_actor_source_bytes
+    from tests._consciousness_wake_shared import _promoted_turn
+
+    route = ["slack", "A", "C", "42"]
+    unknown = {"source": "transport", "error_kind": "outcome_unknown", "operation_id": "op-5"}
+    event = {"provider": "slack", "account_id": "A", "conversation_id": "C", "thread_id": "42",
+             "message": {"message_id": "51"}, "source_event_id": "source-a"}
+    _promoted_turn(wake.root, "moved", source="presence", ts=STAMP, updated_at=STAMP, chat_id=222,
+                   _execution_owner={"kind": "presence", "lane": "project", "executor": "worker"},
+                   metadata={"presence": {"event": event, "observed_text": "Original message."},
+                             "presence_unknown_outcome": unknown})
+    projects = [{"id": "fixture-project", "name": "Private name", "chat_id": 777}]
+    if conflict:
+        projects.append({"id": "other", "name": "Private neighbour", "chat_id": 777})
+    (wake.root / "state" / "projects.json").write_text(json.dumps({"projects": projects}), encoding="utf-8")
+    if announced:
+        dialogue_store.append(wake.root, "chat", {"type": "task_summary", "direction": "system",
+                              "chat_id": 777, "task_id": "moved", "ts": STAMP})
+    bound = wake.prepare()
+    assert "Interrupted project work" in wake.ctx.messages[1]["content"]
+    saved = read_actor_source_bytes(wake.root, "work", bound["safety_source"])
+    [data] = [row for kind, row in json.loads(saved)["rows"] if kind == "interrupted_project_turn"]
+    assert data["route"] == route and data["text"] == "Original message."
+    assert wake.check()[0]
+    view = _view(wake.calls[-1]["user_prompt"])
+    [thread] = view["threads"]
+    assert thread[1:5] == route and thread[5] == data["room"] == 222
+    [entry] = thread[-1]
+    assert entry[1] == "51" and entry[4] == data["text"]
+    for facts in (data["facts"], entry[6]):
+        assert facts["uncertainty"] == unknown
+        assert facts["interrupted_presence"]["source_event_id"] == "source-a"
+        assert facts["interrupted_presence"]["project"] == ("room unknown" if conflict else "room 777")
+    for text in (saved.decode(), json.dumps(view)):
+        assert "Private " not in text and "fixture-project" not in text
+        assert ("room 777" in text) is not conflict
+
+
+@pytest.mark.parametrize("order,expected", [
+    ("preliminary", "completed"), ("preliminary-final", "Done"), ("final-preliminary", "Done with warnings"),
+    ("preliminary-old", "completed"), ("preliminary-old-final", "Done with warnings"),
+])
+def test_a_completed_transition_never_takes_a_preliminary_outcome(wake, order, expected):
+    from ouroboros.artifacts import read_actor_source_bytes
+    from tests._store_shared import seed_result
+
+    attempt = 2 if "old" in order else None
+    seed_result(wake.root, "report", {"status": "completed", "task_attempt": attempt, "ts": STAMP, "updated_at": STAMP,
+                                      "wake_summary": "Final report."})
+    common = {"type": "task_summary", "direction": "system", "task_id": "report", "chat_id": 1,
+              "ts": STAMP, "status": "completed"}
+    rows = {"preliminary": {**common, "summary_kind": "host_task_facts", "outcome": "Working",
+                            "outcome_final": False, "outcome_authority": "pre_finalization_host_facts"},
+            "final": {**common, "summary_kind": "terminal_root_projection", "outcome": expected, "chat_id": 777,
+                      "terminal_time": {"attempt": {"task_attempt": attempt}},
+                      "outcome_final": True, "outcome_authority": "canonical_task_result_after_finalization"}}
+    rows["old"] = {**rows["final"], "outcome": "Stopped", "terminal_time": {"attempt": {"task_attempt": 1}}}
+    positions = [dialogue_store.append(wake.root, "chat", rows[key]).seq for key in order.split("-")]
+    bound = wake.prepare()
+    source = read_actor_source_bytes(wake.root, "work", bound["source"])
+    [terminal] = [r for r in map(json.loads, source.splitlines()) if r["kind"] == "task_terminal"]
+    assert terminal["chat_offset"] == positions[0] and terminal["line"].startswith("- task report Done")
+    assert terminal["line"] in wake.ctx.messages[1]["content"]
+    saved = json.loads(read_actor_source_bytes(wake.root, "work", bound["safety_source"]))
+    [capture] = [row for kind, row in saved["rows"] if kind == "task_terminal"]
+    assert wake.check()[0]
+    [report] = _view(wake.calls[-1]["user_prompt"])["works"]
+    assert report[1:5] == ["report", expected, "", "Final report."]
+    assert capture["status"] == report[2] and capture["text"] == report[4]
+    assert capture["origin"]["room"] == report[-1]["room"] == rows[order.split("-")[0]]["chat_id"]
+    if order == "preliminary":
+        dialogue_store.append(wake.root, "chat", {**rows["final"], "outcome": "Done"})
+    later = consciousness_wake.observe_wake(wake.root, boundary=bound["accepted_boundary"], since=NOW, now=NOW + 60,
+                                            safety_mask=str)
+    assert not later.events and later.safety_rows == []
+
+
+def test_owner_only_attempt_zero_accepts_its_own_published_warning(tmp_path):
+    from ouroboros.terminal_time import task_attempt_witness
+    from tests._store_shared import seed_result
+
+    for tid, token in (("matching", "current"), ("other", "old"), ("missing", "")):
+        result = {"status": "completed", "updated_at": STAMP, "task_attempt": None,
+                  "execution_owner": {"task_id": tid, "task_attempt": 0}}
+        witness = task_attempt_witness(result)
+        seed_result(tmp_path, tid, {**result, "canonical_terminal_projection": {
+            "written_at": STAMP, "token": "current", "attempt": witness, "task_attempt": 0, "answer_sent_to": {}}})
+        row = {"type": "task_summary", "summary_kind": "terminal_root_projection", "direction": "system",
+               "task_id": tid, "chat_id": 1, "ts": STAMP, "status": "completed", "outcome": "Done with warnings",
+               "terminal_time": {"attempt": witness}, "terminal_projection_token": token, "outcome_final": True}
+        dialogue_store.append(tmp_path, "chat", row)
+        dialogue_store.append(tmp_path, "chat", {**row, "task_attempt": 2, "outcome": "Stopped"})
+    seen = consciousness_wake.observe_wake(tmp_path, boundary=None, since=0, now=NOW, safety_mask=str)
+    assert [r["status"] for _, r in seen.safety_rows] == ["Done with warnings", "completed", "completed"]
+
+
+def test_late_announcement_stays_with_its_attempt(wake):
+    from ouroboros.artifacts import read_actor_source_bytes
+    from tests._store_shared import seed_result
+
+    seed_result(wake.root, "split", {"status": "running", "task_attempt": 2, "chat_id": 1,
+                                     "wake_summary": "Current words."})
+    row = dialogue_store.append(wake.root, "chat", {
+        "type": "task_summary", "summary_kind": "host_task_facts", "direction": "system", "ts": STAMP,
+        "task_id": "split", "task_attempt": 0, "chat_id": 7, "project_id": "old-hint", "parent_task_id": "old",
+        "status": "completed", "outcome": "Working", "outcome_final": False}).row
+    bound = wake.prepare()
+    assert bound["composition"] == {"task_terminal": 1}
+    source = read_actor_source_bytes(wake.root, "work", bound["source"])
+    [line] = [r["line"] for r in map(json.loads, source.splitlines()) if r["kind"] == "task_terminal"]
+    current, old = line.split("attempt 0 provisional announcement")
+    assert "current attempt 2 result running" in current and "Current words." in current
+    assert "completed, outcome Working" in old and 'unverified project in announcement: "old-hint"' in old
+    assert chat_chain.format_address(chat_chain.row_address(row)) in old and "Current words." not in old
+    saved = read_actor_source_bytes(wake.root, "work", bound["safety_source"])
+    assert wake.check()[0]
+    [report] = _view(wake.calls[-1]["user_prompt"])["works"]
+    assert report[2] == ("attempt 0 provisional announcement (completed, outcome Working) in room 7; "
+                         "current attempt 2 result running")
+    assert report[4] == "Current words." and report[-1] == {"room": 1} and b"old-hint" not in saved
+
+
+@pytest.mark.parametrize("case", ["matching", "foreign", "missing", "stale", "numbered"])
+def test_owner_only_attempt_zero_before_publication_receipt(tmp_path, case):
+    from ouroboros.terminal_time import task_attempt_witness
+    from tests._store_shared import seed_result
+
+    result = {"status": "completed", "task_attempt": None, "ts": STAMP, "updated_at": STAMP,
+              "execution_owner": {"task_id": "report", "task_attempt": 0}}
+    witness = task_attempt_witness(result)
+    ready = {"token": "current", "attempt": task_attempt_witness({**result, "task_attempt": 2})
+             if case == "stale" else witness}
+    seed_result(tmp_path, "report", {**result, "canonical_terminal_projection_ready": ready})
+    row = {"type": "task_summary", "direction": "system", "ts": STAMP, "task_id": "report", "chat_id": 1,
+           "summary_kind": "terminal_root_projection", "status": "completed", "outcome": "Done with warnings",
+           "outcome_final": True, "terminal_time": {"attempt": witness},
+           "terminal_projection_token": {"foreign": "other", "missing": ""}.get(case, "current")}
+    if case == "numbered":
+        row["task_attempt"] = 2
+    final = dialogue_store.append(tmp_path, "chat", row).seq
+    early = dialogue_store.append(tmp_path, "chat", {**row, "summary_kind": "host_task_facts", "task_attempt": 0,
+                                  "outcome": "Working", "outcome_final": False}).seq
+    seen = consciousness_wake.observe_wake(tmp_path, boundary=None, since=0, now=NOW, safety_mask=str)
+    [(kind, offset, line)] = seen.events
+    assert kind == "task_terminal" and line.startswith("- task report Done") and "Working" not in line
+    assert ("published: Done with warnings" in line) == (case == "matching")
+    assert offset == (early if case == "numbered" else final)
+    assert seen.safety_rows[0][1]["status"] == ("Done with warnings" if case == "matching" else "completed")
+    seed_result(tmp_path, "report", {**result, "canonical_terminal_projection": {
+        "token": "current", "attempt": witness, "task_attempt": 0, "answer_sent_to": {}, "written_at": STAMP}})
+    dialogue_store.append(tmp_path, "chat", {**row, "task_attempt": 0, "terminal_projection_token": "current"})
+    later = consciousness_wake.observe_wake(tmp_path, boundary=seen.boundary, since=NOW, now=NOW + 60, safety_mask=str)
+    assert not later.events and later.safety_rows == []
+
+
+def test_provisional_announcement_keeps_its_lifecycle_when_results_are_unreadable(wake, monkeypatch):
+    def unavailable(*args):
+        raise OSError("unreadable task results")
+
+    monkeypatch.setattr(consciousness_wake, "_task_window", unavailable)
+    dialogue_store.append(wake.root, "chat", {"direction": "system", "type": "task_summary", "ts": STAMP,
+                          "task_id": "early", "chat_id": 1, "status": "completed", "summary_kind": "host_task_facts",
+                          "outcome": "Working", "outcome_final": False, "outcome_authority": "pre_finalization_host_facts"})
+    assert "task_results unreadable: OSError" in wake.prepare()["gaps"]
+    assert wake.check()[0]
+    [report] = _view(wake.calls[-1]["user_prompt"])["works"]
+    assert report[2] == "provisional announcement (completed, outcome Working)" in wake.ctx.messages[1]["content"]
+
+
+def test_a_childs_publication_can_be_its_only_project_hint(tmp_path):
+    from ouroboros.project_dialogue import append_terminal_task_projection
+    from ouroboros.task_results import write_task_result
+
+    lineage = {"parent_task_id": "root", "root_task_id": "root", "delegation_role": "subagent"}
+    result = write_task_result(tmp_path, "child", "completed", **lineage)
+    task = {**lineage, "id": "child", "chat_id": 777, "project_id": "desk"}
+    assert append_terminal_task_projection(tmp_path, "child", task, result, {"chat_id": 777, "status": "completed"})
+    row = dialogue_store.newest(tmp_path, "chat", limit=1)[0].row
+    assert row["project_id"] == "desk" and not result.get("project_id")
+    address = chat_chain.format_address(chat_chain.row_address(row))
+    (tmp_path / "state" / "projects.json").write_text(json.dumps({"projects": [
+        {"id": "desk", "name": "Private name", "chat_id": 777}]}), encoding="utf-8")
+    seen = consciousness_wake.observe_wake(tmp_path, boundary=None, since=0, now=NOW, safety_mask=str)
+    [(kind, offset, line)] = seen.events
+    assert kind == "task_terminal" and offset is not None and address in line
+    assert 'unverified project in announcement: "desk" ("Private name")' in line
+    [(_, report)] = seen.safety_rows
+    assert report["origin"]["project"] == "room unknown"
+    assert all(value not in str(report) for value in ("desk", "Private name", address))
+
+
+def test_an_unreadable_task_window_keeps_the_announced_project_unverified(wake, monkeypatch):
+    from ouroboros.artifacts import read_actor_source_bytes
+    from tests._bindings import save_bindings
+    from tests._store_shared import seed_result
+
+    seed_result(wake.root, "earlier", {"status": "completed", "project_id": "actual", "updated_at": STAMP})
+    save_bindings(wake.root, {"bindings": {}})
+    (wake.root / "state" / "projects.json").write_text(json.dumps({"projects": [
+        {"id": "hint", "name": "Private name", "chat_id": 777, "closed": {}},
+        {"id": "actual", "name": "Current", "chat_id": 2, "closed": {}}]}), encoding="utf-8")
+    row = dialogue_store.append(wake.root, "chat", {"type": "task_summary", "direction": "system",
+                                "task_id": "earlier", "chat_id": 1, "ts": STAMP, "project_id": "hint",
+                                "status": "completed", "outcome": "Done"}).row
+    address = chat_chain.format_address(chat_chain.row_address(row))
+
+    def unavailable(*args):
+        raise OSError("unreadable task results")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(consciousness_wake, "_task_window", unavailable)
+        bound = wake.prepare()
+    assert "task_results unreadable: OSError" in bound["gaps"]
+    assert not any("project binding" in gap for gap in bound["gaps"])
+    source = read_actor_source_bytes(wake.root, "work", bound["source"])
+    [line] = [r["line"] for r in map(json.loads, source.splitlines()) if r["kind"] == "task_terminal"]
+    assert 'unverified project in announcement: "hint"' in line and address in line
+    assert "in project Private name" not in line and line in wake.ctx.messages[1]["content"]
+    saved = json.loads(read_actor_source_bytes(wake.root, "work", bound["safety_source"]))
+    [capture] = [row for kind, row in saved["rows"] if kind == "task_terminal"]
+    assert wake.check()[0]
+    [report] = _view(wake.calls[-1]["user_prompt"])["works"]
+    assert capture["origin"] == report[-1] == {"room": 1, "project": "room unknown"}
+    assert capture["status"] == report[2] == "Done"
+    for text in (str(saved), str(report)):
+        assert "room 777" not in text and "Private name" not in text and address not in text
+    recovered = consciousness_wake.observe_wake(wake.root, boundary=bound.get("accepted_boundary"), since=NOW - 3600,
+                                                now=NOW + 60, safety_mask=str)
+    assert "in project Current" in recovered.full_text()
+    assert recovered.safety_rows[0][1]["origin"]["project"] == "room 2"
+
+
+@pytest.mark.parametrize("result", [None, {}, {"_is_direct_chat": True},
+                                    {"_is_direct_chat": True, "wake_summary": "Report"}],
+                         ids=["missing", "running", "direct", "direct-summary"])
+def test_an_announcement_without_a_transition_keeps_its_unverified_hint_out_of_safety(wake, result):
+    from ouroboros.artifacts import read_actor_source_bytes
+    from tests._bindings import break_bindings
+    from tests._store_shared import seed_result
+
+    if result is not None:
+        seed_result(wake.root, "earlier", {"status": "running", "project_id": "private-copy", "chat_id": 1, **result})
+    break_bindings(wake.root)
+    (wake.root / "state" / "projects.json").write_text(json.dumps({"projects": [
+        {"id": "private-hint", "name": "Private name", "chat_id": 777, "closed": {}}]}), encoding="utf-8")
+    dialogue_store.append(wake.root, "chat", {"type": "task_summary", "summary_kind": "host_task_facts",
+                          "direction": "system", "task_id": "earlier", "chat_id": 1, "ts": STAMP,
+                          "project_id": "private-hint", "text": "", "status": "completed"})
+    row = dialogue_store.newest(wake.root, "chat", limit=1)[0].row
+    address = chat_chain.format_address(chat_chain.row_address(row))
+    bound = wake.prepare()
+    kind = "direct_turn_summary" if (result or {}).get("_is_direct_chat") else "task_terminal"
+    assert bound["composition"] == {kind: 1}
+    assert any("project binding of earlier unreadable" in gap for gap in bound["gaps"])
+    opening = wake.ctx.messages[1]["content"]
+    assert 'unverified project in announcement: "private-hint"' in opening and address in opening
+    assert "Private name" not in opening and "private-copy" not in opening
+    saved = read_actor_source_bytes(wake.root, "work", bound["safety_source"])
+    assert wake.check()[0]
+    view = _view(wake.calls[-1]["user_prompt"])
+    assert view["works"][0][-1] == {"room": 1, "project": "room unknown"}
+    status = "completed" if result is None else "result running (announcement completed)"
+    assert view["works"][0][2] == status and status in opening
+    for text in (saved.decode(), json.dumps(view)):
+        assert "room unknown" in text and "room 777" not in text
+        assert all(value not in text for value in ("private-hint", "Private name", "private-copy", address))
+
+
+@pytest.mark.parametrize("direct", [False, True])
+@pytest.mark.parametrize("outcome", [{}, {"outcome": "Done"}])
+def test_a_running_task_keeps_its_announced_project_only_as_a_hint(wake, direct, outcome):
+    from ouroboros.artifacts import read_actor_source_bytes
+    from tests._store_shared import seed_result
+
+    start = {"_is_direct_chat": direct, "status": "running", "ts": STAMP}
+    seed_result(wake.root, "split", start)
+    (wake.root / "state" / "projects.json").write_text(json.dumps({"projects": [
+        {"id": "private-hint", "name": "Private name", "chat_id": 777, "closed": {}}]}), encoding="utf-8")
+    dialogue_store.append(wake.root, "chat", {"type": "task_summary", "summary_kind": "host_task_facts",
+                          "direction": "system", "task_id": "split", "chat_id": 1, "ts": STAMP,
+                          "project_id": "private-hint", "status": "completed", "outcome_final": False, **outcome})
+    bound = wake.prepare()
+    kind = "direct_turn_summary" if direct else "task_terminal"
+    status = "result running (announcement completed" + (", outcome Done)" if outcome else ")")
+    source = read_actor_source_bytes(wake.root, "work", bound["source"])
+    [line] = [r["line"] for r in map(json.loads, source.splitlines()) if r["kind"] == kind]
+    assert status in line and line in wake.ctx.messages[1]["content"]
+    assert 'unverified project in announcement: "private-hint" ("Private name")' in line
+    assert "in project Private name" not in line and not bound["gaps"]
+    saved = read_actor_source_bytes(wake.root, "work", bound["safety_source"])
+    assert wake.check()[0]
+    [report] = _view(wake.calls[-1]["user_prompt"])["works"]
+    assert report[1:5] == ["split", status, "", ""] and report[-1] == {"room": 1, "project": "room unknown"}
+    assert json.loads(saved)["rows"][0][1]["status"] == status
+    assert all(word not in saved.decode() for word in ("private-hint", "Private name", "room 777"))
+
+    seed_result(wake.root, "split", {**start, "status": "completed", "updated_at": STAMP, "wake_summary": "Final report."})
+    later = consciousness_wake.observe_wake(wake.root, boundary=bound["accepted_boundary"], since=NOW, now=NOW + 60,
+                                            safety_mask=str)
+    [(event, offset, line)] = later.events
+    assert event == kind and offset is None and "Final report." in line and "announcement" not in line
+    assert later.safety_rows[0][1]["status"] == "completed"
+
+
+def test_an_announcement_cannot_displace_a_binding_or_a_recorded_project(tmp_path):
+    from tests._bindings import save_bindings
+    from tests._store_shared import seed_result
+
+    save_bindings(tmp_path, {"bindings": {"moved": {"project_id": "current", "project_chat_id": 2}}})
+    (tmp_path / "state" / "projects.json").write_text(json.dumps({"projects": [
+        {"id": "current", "name": "Desk", "chat_id": 2}, {"id": "hint", "name": "Other", "chat_id": 777}]}))
+    for task in ("moved", "recorded", "quiet"):
+        seed_result(tmp_path, task, {"status": "running", "_is_direct_chat": task == "quiet",
+                                     "project_id": "current" if task == "recorded" else ""})
+        dialogue_store.append(tmp_path, "chat", {"type": "task_summary", "summary_kind": "host_task_facts",
+                              "direction": "system", "task_id": task, "chat_id": 1, "ts": STAMP, "status": "running",
+                              "project_id": "hint" if task != "quiet" else ""})
+    seen = consciousness_wake.observe_wake(tmp_path, boundary=None, since=0, now=NOW, safety_mask=str)
+    assert seen.counts() == {"task_terminal": 2, "direct_turn": 1}
+    assert seen.full_text().count("Working in project Desk") == 2 and "announcement" not in seen.full_text()
+    assert [row.get("origin", {}).get("project") for _, row in seen.safety_rows] == ["room 2", "room 2", None]
+
+
+@pytest.mark.parametrize("conflict", [
+    [], [{"id": "private-id", "chat_id": 8}], [{"id": "other", "chat_id": 777}],
+    [{"id": "private-id", "chat_id": True}], [{"id": "Bad id", "chat_id": 777}],
+])
+def test_an_unproved_room_keeps_the_report_and_its_healthy_neighbour(wake, conflict):
+    from ouroboros.artifacts import read_actor_source_bytes
+    from tests._store_shared import seed_result
+
+    for tid, pid in (("ambiguous", "private-id"), ("healthy", "private-neighbour")):
+        seed_result(wake.root, tid, {"status": "failed", "reason_code": "provider_unavailable",
+                    "project_id": pid, "ts": STAMP, "updated_at": STAMP, "chat_id": 19,
+                    "title": "Private title", "wake_summary": f"Report {tid}"})
+    rows = [{"id": "private-neighbour", "name": "Private neighbour", "chat_id": 2}, *conflict]
+    if conflict:
+        rows.append({"id": "private-id", "name": "Private name", "chat_id": 777})
+    (wake.root / "state" / "projects.json").write_text(json.dumps({"projects": rows}), encoding="utf-8")
+    bound = wake.prepare()
+    saved = read_actor_source_bytes(wake.root, "work", bound["safety_source"])
+    assert wake.check()[0]
+    view = _view(wake.calls[-1]["user_prompt"])
+    for text in (saved.decode(), json.dumps(view)):
+        assert "private-" not in text and "Private " not in text and "room 777" not in text
+        assert "room unknown" in text and "Report ambiguous" in text
+    assert {work[1]: work[-1]["project"] for work in view["works"]} == {
+        "ambiguous": "room unknown", "healthy": "room 2"}
+    lines = [row[2] for row in view["other"] if row[1] == "fallen_work"]
+    assert any("task healthy " in line and "in project room 2," in line for line in lines)
+    if conflict:
+        assert any("task ambiguous " in line and "in project room unknown," in line for line in lines)
+
+
+@pytest.mark.parametrize("failure", [None, "missing", "render"])
+def test_only_standing_work_never_lends_its_display_text_to_safety(wake, monkeypatch, failure):
+    from ouroboros import consciousness_standing as standing
+    from ouroboros.artifacts import read_actor_source_bytes
+    from tests._bindings import save_bindings
+    from tests._store_shared import seed_result
+
+    old = "2029-11-01T00:00:00Z"
+    seed_result(wake.root, "earlier", {"status": "failed", "reason_code": "provider_unavailable",
+                "title": "Private title", "ts": old, "updated_at": old})
+    save_bindings(wake.root, {"bindings": {"earlier": {"project_id": "private-id", "project_chat_id": 777}}})
+    (wake.root / "state" / "projects.json").write_text(json.dumps({"projects": [
+        {"id": "private-id", "name": "Private name", "chat_id": 2}]}), encoding="utf-8")
+    if failure == "missing":
+        read = standing.fallen_works
+
+        def without_safety(*args, **kwargs):
+            return read(*args, **{**kwargs, "safety_lines": None})
+
+        monkeypatch.setattr(standing, "fallen_works", without_safety)
+    elif failure == "render":
+        render = standing.fallen_line
+
+        def broken_safety(*args, **kwargs):
+            if kwargs.get("for_safety"):
+                raise TypeError("Safety rendering failed")
+            return render(*args, **kwargs)
+
+        monkeypatch.setattr(standing, "fallen_line", broken_safety)
+    bound = wake.prepare()
+    assert bound["composition"] == {"fallen_work": 1} and "Private name" in wake.ctx.messages[1]["content"]
+    if failure:
+        assert not any("fallen_work" in gap for gap in bound["gaps"])
+        assert "safety_source" not in bound and bound["safety_source_error"] == "observation_mask_failed"
+        return
+    saved = read_actor_source_bytes(wake.root, "work", bound["safety_source"])
+    assert wake.check()[0]
+    for text in (saved.decode(), json.dumps(_view(wake.calls[-1]["user_prompt"]))):
+        assert "in project room 2," in text and "Private " not in text and "private-id" not in text
 
 
 def test_a_knowledge_change_is_a_count_because_a_projects_id_can_hold_a_part_of_a_secret(wake, monkeypatch):
