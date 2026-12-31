@@ -277,11 +277,12 @@ def test_the_work_reads_what_my_marks_took_of_the_room_and_nothing_when_i_kept_n
         assert "mark" not in occasion.opening(look, "t1")
 
 
-def test_the_work_reads_what_else_of_mine_stands_whole_and_which_heads_are_the_heaviest(body):
+def test_the_work_reads_what_else_of_mine_stands_whole_and_which_heads_are_the_heaviest(body, monkeypatch):
     """In ten days one note's head grew to 22 thousand tokens and stood whole in 82 works of its room a day; no work about
     my memory saw it, since none of them tells it. The line names the index, the scratchpad and the heaviest heads: only
-    notes that stand somewhere, by the size above their first ``## ``."""
-    from ouroboros import knowledge
+    notes that stand somewhere, by the size above their first ``## ``. A shelf that cannot be measured costs the work
+    this one fact, and an ending that writes no line reads no note."""
+    from ouroboros import held_notes, knowledge
 
     def note(topic, head, claims=("room:1",), below=""):
         metadata = f"claims: [{', '.join(repr(name) for name in claims)}]\n" if claims else ""
@@ -293,11 +294,33 @@ def test_the_work_reads_what_else_of_mine_stands_whole_and_which_heads_are_the_h
     note("nowhere", "Word. " * 9_000, claims=())
     assert occasion.open_look(body.root, HIS, {**LOOK, "beside": {"knowledge": 79_180, "scratchpad": 18_447}}) == ""
     text = body.rows()["memory-his-work"]["task"]["text"]
-    assert "the index of my notes 79,180 tokens; my scratchpad 18,447 tokens; heads of notes" in text
-    named = text[text.index("the heaviest ") + 13:text.index(". What is over leaves")]
+    assert "the index of notes included, 79,180 tokens; my scratchpad 18,447 tokens; heads of notes" in text
+    assert "my human's standing words first" in text
+    named = text[text.index("the heaviest ") + 13:text.index(". What still guides me")]
     assert [part.rsplit(" ", 1)[0] for part in named.split(", ")] == ["work/first", "work/third", "work/second"]
     for look in (LOOK, {**LOOK, "beside": {}, "heads": []}):  # a trace an earlier body wrote; nothing beside the talk
-        assert "every start" not in occasion.opening(look, "t1")
+        assert "No telling shrinks" not in occasion.opening(look, "t1")
+
+    def unread(_root):
+        raise RuntimeError("a note no one can read")
+    asked = []
+    monkeypatch.setattr(held_notes, "heaviest_heads", lambda root: asked.append(root) or unread(root))
+    assert occasion.open_look(body.root, {**HIS, "id": "late"}, LOOK) == "looked_since" and not asked
+    body.queue.mutate_scheduled_task("delete", "memory-his-work", reason="told", actor="owner", drive_root=body.root)
+    assert occasion.open_look(body.root, {**HIS, "id": "next"}, {**LOOK, "since": LOOK["newest"], "newest": 90}) == "" and asked
+    assert "heads of notes" not in body.rows()["memory-next"]["task"]["text"]
+
+
+def test_an_ending_overtaken_while_it_measures_my_notes_writes_no_second_line(body, monkeypatch):
+    from ouroboros import held_notes
+
+    def overtaken(_root):
+        monkeypatch.setattr(held_notes, "heaviest_heads", lambda _root: [])
+        assert occasion.open_look(body.root, {**HIS, "id": "first"}, LOOK) == ""
+        return []
+    monkeypatch.setattr(held_notes, "heaviest_heads", overtaken)
+    assert occasion.open_look(body.root, {**HIS, "id": "second"}, LOOK) == "looked_since"
+    assert list(body.rows()) == ["memory-first"] and body.frontier() == LOOK["newest"]
 
 
 @pytest.mark.parametrize("outgrew", [True, False])

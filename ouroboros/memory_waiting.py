@@ -60,7 +60,7 @@ def measure(marks, notes, conversations=(), drafts=None):
             "notes": {**facts(unsealed, lambda item: item[1].get("date")),
                       "rooms": sorted(rooms.items(), key=lambda item: (-item[1], item[0]))[:3]},
             **({"drafts": {**facts(drafts, lambda item: item[1][:10]),
-                           "rooms": [list(i) for i in sorted(Counter(room for room, _ts, _id in drafts).items(),
+                           "rooms": [list(i) for i in sorted(Counter(room for room, _ts, _id in drafts if room).items(),
                                                              key=lambda i: (-i[1], i[0]))[:3]],  # lists: the frame is JSON
                            "in_rooms": len({room for room, _ts, _id in drafts if room})}} if drafts is not None else {}),
             **({} if conversations is None else {"conversations": {
@@ -163,7 +163,7 @@ def listing(kind, marks, notes, label=None, outcome=mark_outcome, landing=None, 
                 + f"; {sum(row['clean'] for row in rows)} PASS with no findings"
                 + (f"; {sum(row['idle'] for row in rows)} PASS commit reviews with no commit under that review and no "
                    "merged receipt of their task" if landing else ""), "\n".join(lines))
-    rows = ([{"id": ident, "room": room or "none (a part of my story)", "date": ts[:10] or "unknown"} for room, ts, ident in drafts]
+    rows = ([{"id": ident, "room": room or "none", "date": ts[:16].replace("T", " ") or "unknown"} for room, ts, ident in drafts]
             if kind == "drafts" else
             [{"id": n["id"], "room": room, "date": str(n.get("date") or "unknown")} for room, n in mind_notes(notes)])
     rows.sort(key=lambda row: (row["date"], row["id"]))

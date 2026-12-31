@@ -8,8 +8,8 @@ Whether, what and how wide I tell is mine there. Decided by my human on 22.12.20
 
 One number is kept, ``LOOK`` beside the rows of the schedule's own table: the stream position the last such line reached.
 It moves under the lock that writes the line, so a look that told nothing, his Stop and a crash mean the same: what I left
-stays as it was, and I am asked again when as much new has come. Nothing here reads a text, calls a model or judges what
-matters.
+stays as it was, and I am asked again when as much new has come. Nothing here calls a model or judges what matters: it
+counts, and measures the heads of my notes for the line it writes.
 """
 from __future__ import annotations
 
@@ -184,7 +184,12 @@ def open_look(root: Any, task: Mapping[str, Any], look: Mapping[str, Any]) -> st
         return "letter_work"
     if why := _refusal(root, look):  # most endings stop here, before any note is read
         return why
-    text = opening({**look, "heads": heaviest_heads(root)}, task_id)
+    try:
+        heads = heaviest_heads(root)
+    except Exception:  # a note that cannot be measured costs the work this one fact, never the line itself
+        log.warning("The heads of my notes were not measured", exc_info=True)
+        heads = []
+    text = opening({**look, "heads": heads}, task_id)
     with schedule_table_transaction(root):  # orders two endings: the second reads what the first moved
         if why := _refusal(root, look):
             return why
@@ -214,18 +219,18 @@ def opening(look: Mapping[str, Any], task_id: str) -> str:
     count, weight = look.get("marks") or (0, 0)  # a start of an earlier body left none
     marks = "" if not count else (
         f" My marks never step down: {count:,} of them took {weight:,} of that room before any talk, as they do in every view "
-        "that shows them. Ended ones, and my own excess words in the others, I tidy (memory_mark). My human's standing rules, "
-        "permissions and limits stay, each on its own row and whole in their words: such a mark also brings them to my helpers "
-        "and reviewers.")
+        "that shows them. Ended ones I release (memory_mark). My human's standing rules, permissions and limits stay, each on "
+        "its own row and whole in their words: such a mark also brings them to my helpers and reviewers.")
     beside, heads = look.get("beside") or {}, look.get("heads") or ()
     whole = [f"{name} {beside[key]:,} tokens" for key, name in (
-        ("knowledge", "the index of my notes"), ("scratchpad", "my scratchpad")) if beside.get(key)]
+        ("knowledge", "my knowledge, the index of notes included,"), ("scratchpad", "my scratchpad")) if beside.get(key)]
     if heads:
         whole.append("heads of notes, each where its claims hold, the heaviest " + ", ".join(
             f"{topic} {size:,}" for topic, size in heads))
     others = "" if not whole else (
-        f" No telling shrinks what else of mine stands whole at every start: {'; '.join(whole)}. What is over leaves the "
-        "scratchpad; history moves word for word below a note's head; a summary says when to open its note, not what happened.")
+        f" No telling shrinks what else of mine stands whole at a start: {'; '.join(whole)}. What still guides me there stays "
+        "in its place and whole, my human's standing words first. A finished entry can leave the scratchpad, and closed history "
+        "can move word for word below a note's head.")
     return (
         f"Nobody asked for this work and nobody waits for it: my memory is its whole matter. My body opened it after {task_id}: "
         f"{came}. A conversation like that one has room for {look['room']:,}. What does not fit stands for the next start as an "

@@ -327,14 +327,10 @@ def _head_tokens(shelf: knowledge.KnowledgeAddress, topic: str, written: knowled
 
 def heaviest_heads(root: Path, most: int = 3) -> list[tuple[str, int]]:
     """The heaviest heads that stand whole somewhere (``standing``), by topic with their tokens as ``standing_heads``
-    counts them; none from a shelf that cannot be read. No start reads it: only the occasion my body opens for my memory
-    (``memory_occasion``), about as rarely as that opens."""
+    counts them. No start reads it: only the occasion my body opens for my memory (``memory_occasion``), about as rarely
+    as that opens."""
     shelf = knowledge.resolve_knowledge_address(root, knowledge.OVERVIEW_TOPIC, "global")
-    try:
-        topics = [topic for topic in standing(root) if topic != knowledge.OVERVIEW_TOPIC]
-    except (OSError, ValueError):
-        return []
-    sizes = ((topic, _head_tokens(shelf, topic)) for topic in topics)
+    sizes = ((topic, _head_tokens(shelf, topic)) for topic in standing(root) if topic != knowledge.OVERVIEW_TOPIC)
     return sorted(((topic, tokens) for topic, tokens in sizes if tokens), key=lambda row: (-row[1], row[0]))[:most]
 
 

@@ -1523,13 +1523,15 @@ def test_helper_drafts_awaiting_my_decision_are_counted_and_listed_by_id_until_i
     assert len(waiting) == 3 and all(r == room and ts for r, ts, _id in waiting)  # the part has its room and date too
     facts = measure([], {}, (), waiting)["drafts"]
     assert facts["count"] == 3 and facts["in_rooms"] == 1 and facts["oldest"] != "unknown" and facts["rooms"] == [[room, 3]]
+    roomless = measure([], {}, (), [("", waiting[0][1], "part"), *waiting])["drafts"]
+    assert roomless["count"] == 4 and roomless["in_rooms"] == 1 and roomless["rooms"] == [[room, 3]]
     assert "memory_read(room_id='drafts', start=0)" in waiting_text({"drafts": facts})
     assert "drafts" not in measure([], {}, ())
     ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path)
     owed, listed = [*(d.record["id"] for d in drafts[1:]), part.record["id"]], _memory_read(ctx, room_id="drafts", start=0)
     assert all(f"{ident}; room {room}; " in listed and f"memory_read(node_id='{ident}')" in listed for ident in owed)
     assert "awaiting my decision: 3" in listed and drafts[0].record["id"] not in listed
-    assert all("A helper's telling." in _memory_read(ctx, node_id=ident) for ident in owed[:2])
+    assert all(words in _memory_read(ctx, node_id=ident) for ident, words in zip(owed, ["A helper's telling."] * 2 + ["Both."]))
     for ident in reversed(owed):  # the part first: what it holds is free only then
         assert store.decide(ident, False, shared.MIND, "Told better elsewhere.").ok
     assert "awaiting my decision: 0" in _memory_read(ctx, room_id="drafts")
