@@ -722,6 +722,11 @@ def test_same_endpoint_retries_incomplete_winner_capture(windows_manager, monkey
         assert manager.ensure_running(startup_wait_sec=10) == endpoint
         assert [row['pid'] for row in manager._panic_targets] == [0]
         assert 'PermissionError' in manager._panic_capture_error
+        # An earlier, successful provisional census can publish after the partial authenticated one.
+        # Its snapshot knew only the loser; a cleared error cannot prove a complete attachment.
+        first.setattr(process_custody, 'process_stop_snapshot', lambda *args: [{'pid': 0}])
+        manager._remember_stop_targets(None)
+        assert not manager._panic_capture_error and manager._panic_endpoint == endpoint
     gone = platform.pid_provably_gone
     monkeypatch.setattr(platform, 'pid_provably_gone', lambda pid: pid == 0 or gone(pid))
     assert manager.ensure_running(startup_wait_sec=10) == endpoint
