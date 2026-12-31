@@ -68,6 +68,7 @@ def _adopt_view_facts(tool_ctx: Any, plan: Any, mode: str) -> None:
 TICKET = "_overload_return"
 CLAIM = "_overload_claim"
 SETTING = "OUROBOROS_RETURN_AFTER_OVERLOAD"
+POLICY = "_return_after_overload_enabled"
 
 
 def enabled() -> bool:
@@ -103,7 +104,7 @@ def on_adoption(slot, usage, failure, role, choice, answer, index, primary, answ
             and failure.get("attempt_custody_state") == "settled" and failure.get("attempt_end_known") is not False
             and failure.get("failure_cause") == "overload" and failure.get("failure_generation") in ("unknown", "not_started")
             and failure.get("model_role") == target.get("role") and failure.get("round") == index
-            and type(until) in (float, int) and math.isfinite(until) and until > 0 and enabled()
+            and type(until) in (float, int) and math.isfinite(until) and until > 0 and usage.get(POLICY)
             and (requested := _request_binding(failure)) and retry_key(requested) != retry_key(spare)):
         usage[TICKET] = dict(primary=requested, role=target["role"], spare=spare, spare_role=role,
                              after=until, until=failure["retry_after_until_iso"], opened=index,
@@ -139,7 +140,7 @@ def _bindings(call, ticket):
 
     slot = call.tools._ctx
     primary = getattr(slot, "primary_route", None) or {}
-    if (not enabled() or primary.get("role") != ticket["role"] or not primary.get("model")
+    if (not call.accumulated_usage.get(POLICY) or primary.get("role") != ticket["role"] or not primary.get("model")
             or getattr(slot, "route_wait_on_primary", False) or getattr(slot, "exact_model_route", False)
             or getattr(slot, "_owner_model_applied_id", None) != ticket["owner"]
             or attempt_source(getattr(slot, "route_choice", None)) != "fallback"):
@@ -338,7 +339,7 @@ def exhausted_loss(limit, model, rows, waiter):
     """
     from ouroboros.failure_classification import RecoveryRoutes
     from ouroboros.loop_transport import _acting_binding
-    from ouroboros.loop_routes import walk_route_hold
+    from ouroboros.loop_routes import held_acting_key, walk_route_hold
     from ouroboros.primary_route_observation import _prepared_binding
 
     usage, index, slot = limit.accumulated_usage, limit.round_idx, limit.tools._ctx
@@ -348,7 +349,8 @@ def exhausted_loss(limit, model, rows, waiter):
             and ticket["lost"] == pending.get("physical_attempt_id")):
         return False
     recovery = RecoveryRoutes(usage, index, llm=limit.llm)
-    if not recovery.holds(_acting_binding(slot, model))[1]:
+    acting = _acting_binding(slot, model)
+    if not recovery.holds(acting)[1] and not held_acting_key(usage, index, *acting[:2], limit.llm):
         return False
     for name, role, local, _ in rows:
         binding = _prepared_binding(slot, name, local, role, waiter)

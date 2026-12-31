@@ -1297,7 +1297,8 @@ def _call_round_model_once(ctx: _RoundModelCallContext) -> Tuple[Any, float, str
         _loop()._append_or_merge_user_message(ctx.messages, facts)
     leave_nano(ctx)
     _fit_route_tool_ceiling(ctx)
-    if not ctx.overload_trial:  # a return trial already carries these from the acting transcript
+    trial = getattr(ctx, "overload_trial", None)
+    if not trial:  # a return trial already carries these from the acting transcript
         routing_wait.append_routing_receipts(ctx)
         from ouroboros.project_placement import append_placement_notice
         append_placement_notice(ctx.tools._ctx, ctx.messages)
@@ -1307,7 +1308,7 @@ def _call_round_model_once(ctx: _RoundModelCallContext) -> Tuple[Any, float, str
     loop_trial.follow_claim(ctx)
     captions = {}
     msg, cost = _loop()._dispatch_round_model(ctx, disposition, attempt_cap=ctx.attempt_cap, start_captions=captions)
-    if ctx.overload_trial and msg is None:  # no second send on a refused trial (including size or image repair)
+    if trial and msg is None:  # no second send on a refused trial (including size or image repair)
         return lapse_round_refusal(ctx, cost)
     if msg is None and (TIMEOUT_REPEAT_KEY in ctx.accumulated_usage
                         or ctx.accumulated_usage.get("_last_llm_error_kind") == HOST_DISPATCH_WITHHELD):

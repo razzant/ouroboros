@@ -310,11 +310,13 @@ def test_lost_trial_does_not_authorize_an_incomplete_spare_tool(main_call, monke
     assert "tool-5" not in str(run.uploads[-1][0]["messages"])
 
 
-def test_rejected_nonlimit_spare_answer_is_not_salvage(main_call, monkeypatch, clock):
+@pytest.mark.parametrize('limited', [True, False])
+def test_rejected_spare_answer_is_not_salvage(main_call, monkeypatch, clock, limited):
     from ouroboros.observability import latest_llm_response_text
 
     row, state = _cut()
-    row['problem']['context'] = {}
+    if not limited:
+        row['problem']['context'] = {}
     row['message']['tool_calls'] = [{'id': 'fragment', 'type': 'function', 'function': {
         'name': 'finish_task', 'arguments': json.dumps({'action': 'finish', 'answer': 'rejected spare answer'})}}]
     run = _scripted_round(main_call, monkeypatch, [SIBLING], {
@@ -335,6 +337,28 @@ def test_lost_trial_then_final_spare_refusal_cannot_spin(main_call, monkeypatch,
         assert run.models[4:] and set(run.models[4:]) == {C} and run.text == 'alternative'
     else:
         assert len(run.models) == 4 and run.source == 'provider_outcome_unknown_no_resend'
+
+
+def test_spent_primary_and_refused_spare_key_leave_no_route():
+    from ouroboros import loop, loop_routes, route_health
+    from ouroboros.llm import LLMClient
+    from ouroboros.llm_routing import resolve_target
+    from ouroboros.openrouter_cost import binding_for_target
+
+    model = 'openrouter::vendor/spare'
+    stamp = route_health._payer('s', binding_for_target(resolve_target(model, api_key_override='fixture')))
+    loss = dict(round_id='work:round:2', physical_attempt_id='p', failure_code='provider_outcome_unknown', model=MODEL)
+    refusal = dict(round_id='work:round:2', physical_attempt_id='s', model=model, failure_code='quota_exhausted',
+                   status_code=403, refused_key=stamp, ts='2026-10-01')
+    usage = dict(execution_id='work', llm_call_refs=[loss, refusal], _pending_transport_outcome=loss,
+                 _overload_return=dict(primary=(MODEL, False, ''), spent=2, lost='p'))
+    tools = SimpleNamespace(_ctx=SimpleNamespace())
+    ctx = SimpleNamespace(tools=tools, round_idx=2, llm=LLMClient(api_key='fixture'), accumulated_usage=usage)
+    assert loop._skip_acting_round_call(SimpleNamespace(wait_cause='provider_outcome_unknown'), ctx, tools,
+                                        active_model=model, active_use_local=False, passive_move=False)
+    assert loop_trial.exhausted_loss(ctx, model, [(MODEL, 'main', False, True)], None)
+    loop_routes.note_owner_choice(usage, model, False, ts='2026-10-03')
+    assert not loop_trial.exhausted_loss(ctx, model, [], None)
 
 
 def test_spare_can_wait_out_its_own_overload_after_a_lost_trial(main_call, monkeypatch, clock):
@@ -445,6 +469,7 @@ def test_ready_spare_round_cannot_become_a_trial_after_restart(main_call, monkey
     tools = _sibling_main(monkeypatch, ctx, owner, [SIBLING])
     tools._ctx.task_attempt = 2
     monkeypatch.setattr('ouroboros.loop._load_working_recovery', lambda *_: saved)
+    monkeypatch.setenv(OPTION, 'false')  # a new worker's setting is for new work only
     clock[0] = 400
     text, usage, _, _ = _run_sibling_loop(ctx, tools, events)
     assert [payload['model'] for payload, _ in gateway.uploads[3:]] == [B, A, A]

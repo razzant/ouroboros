@@ -1473,7 +1473,7 @@ def call_llm_with_retry(
             rejected = overload_trial and overload_trial.rejects(usage, msg, response_finish_reason(usage, msg)[1], later_output_limit)
             response_ref = record_main_response(
                 drive_root, task_id=task_id, llm_call_id=llm_call_id,
-                **({"rejected_trial": True} if rejected else {}),
+                rejected_trial=bool(rejected), later_output_limit=later_output_limit,
                 msg=msg, usage=usage, accumulated_usage=accumulated_usage, call_ids=call_ids,
                 model=model, display_model=display_model, provider=provider, use_local=use_local,
                 request_ref=request_ref, physical=physical, host_route=host_route,

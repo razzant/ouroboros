@@ -1044,11 +1044,8 @@ def _skip_acting_round_call(transport_wait: Any, limit_ctx: _RoundLimitContext, 
     ctx, usage = tools._ctx, limit_ctx.accumulated_usage
     held = held_acting_refusal(transport_wait, ctx, usage, active_model, limit_ctx.round_idx, passive_move=passive_move)
     if not held and (passive_move or transport_wait is not None):
-        from ouroboros.loop_routes import _overruled, model_identity
-        from ouroboros.route_health import refused_key_in_round
-        held = refused_key_in_round(usage, limit_ctx.round_idx, active_model, active_use_local, limit_ctx.llm)
-        if held and _overruled(usage, model_identity(active_model, active_use_local), held):
-            held = {}  # an explicit choice applies to this solve only, never an automatic recap
+        from ouroboros.loop_routes import held_acting_key
+        held = held_acting_key(usage, limit_ctx.round_idx, active_model, active_use_local, limit_ctx.llm)
     if not held and not (transport_wait is not None and transport_wait.wait_cause == "provider_outcome_unknown"
                          and not _continue_unknown_transport(transport_wait, llm=limit_ctx.llm, tools=tools, messages=limit_ctx.messages,
                              accumulated_usage=usage, drive_logs=limit_ctx.drive_logs, task_id=limit_ctx.task_id,
@@ -1078,6 +1075,7 @@ def _opening_state(ctx, messages, usage, model, local, plan, mode, task_id, even
     working = _load_working_recovery(ctx, messages) if not (saved or paused) else {}
     if not (saved or paused or working):
         usage["initial_model_request"] = {"model": model, "use_local": local}
+        usage[loop_trial.POLICY] = loop_trial.enabled()  # a cold wake restores this choice with its usage
         _emit_physical_mode(event_queue, task_id, drive_logs, plan, mode)
         if mode != "nano":  # Nano has its own line after its first answer (window_learning.note_nano)
             _note_low_start(ctx, plan, mode, task_id or str(getattr(ctx, "task_id", "") or ""), event_queue)
