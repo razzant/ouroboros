@@ -97,6 +97,7 @@ from ouroboros.loop_transport import (
 from ouroboros.pricing import estimate_cost_optional  # noqa: F401 -- the loop module keeps its historical import surface for the L-B leaves
 from ouroboros.budget_pause import load_budget_pause, resume_paused_loop
 from ouroboros.owner_wait import load_owner_wait, park_for_left_review, resume_native_loop, wait_after_tools
+from ouroboros.owner_wait_store import wait_for_store
 from ouroboros.native_task_wait import deliver_owed as deliver_owed_task_wait
 from ouroboros.presence_continuation import (
     conversation_lost as _presence_conversation_lost,
@@ -836,6 +837,7 @@ def _reset_turn_state(ctx: Any) -> None:
     # A reused context cannot acknowledge a previous turn's unsaved mail.
     # Its durable mailbox will deliver those entries to the next real consumer.
     ctx._pending_content_acks, ctx._restore_accepted_owner_mail = [], False
+    ctx._last_returned_wait_id, ctx._received_owner_grant, ctx._waiting_questions = None, None, {}
     ctx._restored_owner_revision, ctx._restored_owner_inputs, ctx._restored_held_read_pending = None, None, False
     ctx._presence_completion, ctx._presence_completion_accepted, ctx._update_quiz_post_answer = None, False, None
     ctx._presence_forced_declaration = ctx._presence_forced_pending = ctx._forced_completion = ctx._forced_attachment_access = None
@@ -932,6 +934,8 @@ def _load_working_recovery(ctx: Any, messages: List[Dict[str, Any]]) -> Dict[str
         if not state and getattr(ctx, "working_recovery", None) is not None:
             raise ValueError("working recovery locator is unusable")
         return state
+    except ModelWaitInterrupted:
+        raise
     except Exception as exc:
         log.warning("Working recovery source unusable for %s", getattr(ctx, "task_id", ""), exc_info=True)
         if kept.get("_working_handoff") and kept["_working_handoff"] == getattr(ctx, "working_recovery", None):
@@ -1103,7 +1107,7 @@ def run_llm_loop(
     invalidate_task_cache_splits(task_id or getattr(ctx, "task_id", ""))  # rebuilt attempt = new prefix
     max_retries = 3
     saved = load_owner_wait(ctx)
-    saved_pause = load_budget_pause(ctx) if not saved else {}
+    saved_pause = wait_for_store(ctx, lambda: load_budget_pause(ctx)) if not saved else {}
     saved_working = _load_working_recovery(ctx, messages) if not (saved or saved_pause) else {}
     continuation = saved or saved_pause or saved_working
     if not continuation:
@@ -1129,6 +1133,13 @@ def run_llm_loop(
     limit_ctx: Optional[_RoundLimitContext] = None
     ctx._execution_trace, ctx._standard_retry_mark = llm_trace, standard_retry_marker(
         accumulated_usage, event_queue, task_id, work_attempt(ctx, task_id), drive_root=canonical_data_root(ctx))
+
+    def round_limits(index):
+        return _finalize_limit_ctx(_RoundLimitContext(
+            messages, llm, active_model, active_effort, max_retries, drive_logs, task_id, index, event_queue,
+            accumulated_usage, task_type, active_use_local, MAX_ROUNDS, drive_root=drive_root, emit_progress=emit_progress,
+            incoming_messages=incoming_messages, owner_msg_seen=_owner_msg_seen, tool_schemas=tool_schemas), tools, llm_trace)
+
     try:
         (active_model, active_effort, active_use_local, active_context_mode, round_idx, context_fit_plan, cost_ceiling,
          pending_tool_budget, pending_no_tool_budget, free_redial) = _resume_continuation(
@@ -1155,13 +1166,7 @@ def run_llm_loop(
                 tools, messages, (active_model, active_use_local, active_effort), context_fit_plan,
                 active_context_mode, _preferred_context_mode, tool_schemas, llm=llm, pending_tool_budget=pending_tool_budget)
 
-            # One context per round, shared by budget, round-limit and finalize_now rails.
-            limit_ctx = _RoundLimitContext(
-                messages, llm, active_model, active_effort, max_retries, drive_logs,
-                task_id, round_idx, event_queue, accumulated_usage, task_type, active_use_local, MAX_ROUNDS,
-                drive_root=drive_root, llm_trace=llm_trace, emit_progress=emit_progress,
-                incoming_messages=incoming_messages, owner_msg_seen=_owner_msg_seen, tool_schemas=tool_schemas)
-            _finalize_limit_ctx(limit_ctx, tools, llm_trace)
+            limit_ctx = round_limits(round_idx)
             limit_ctx.resume_candidate = pending_candidate
             limit_ctx.budget_tail = ((candidate_tail if pending_candidate else None)
                                      or ("tool" if pending_tool_budget else "no_tool"))
@@ -1367,7 +1372,8 @@ def run_llm_loop(
         except ModelWaitInterrupted as interrupted:  # a refused-dispatch HOLD ended by control: the sibling clause below never sees it
             return _loop_exit_after_exception(interrupted, limit_ctx, exit_ctx, llm_trace, transport_wait)
     except Exception as exc:
-        # A budget-pause HOLD ended by control rejoins the model-wait rails; else re-raise with evidence.
+        if limit_ctx is None and saved and isinstance(exc, ModelWaitInterrupted):
+            limit_ctx = round_limits(saved["round_idx"])  # a hard stop during the restored park precedes round setup
         return _loop_exit_after_exception(exc, limit_ctx, exit_ctx, llm_trace, transport_wait)
     finally:
         from ouroboros.delegate_custody_reconcile import defer_loop_exit_audit

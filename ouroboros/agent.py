@@ -36,6 +36,7 @@ from ouroboros.utils import (
 from ouroboros.budget_pause import BudgetPauseRequested
 from ouroboros.usage_accounting import BudgetExceeded
 from ouroboros.llm import LLMClient
+from ouroboros.model_wait import ModelWaitInterrupted, current_model_wait, settle_execution_carry
 from ouroboros.tools import ToolRegistry
 from ouroboros.tools.registry import ToolContext
 from ouroboros.memory import Memory
@@ -195,44 +196,41 @@ def _task_exception_terminal(env: Any, task: Dict[str, Any], exc: Exception, dri
 def _settle_start_origin(task: Dict[str, Any]) -> float:
     """Keep a continuation's original origin, else the pool's dispatch wall sample (direct starts use now).
     The pre-origin offset follows the same decision assignment made (#939)."""
-    from ouroboros.model_wait import settle_execution_carry
-
     continuation = task.get("_owner_wait_resume") or task.get("_budget_pause_resume") or task.get("_working_recovery") or {}
     settle_execution_carry(task, origin_preserved=bool(continuation.get("started_at")))
     dispatched_at = task.pop("_execution_dispatched_at", None)
     return float(continuation.get("started_at") or dispatched_at or time.time())
 
 
-def _load_start_continuation(ctx: Any, task: Dict[str, Any]) -> dict:
-    """Read the existing validated continuation before dispatch or context assembly."""
+def _load_start_continuation(ctx: Any, task: Dict[str, Any], saved: Optional[dict] = None) -> dict:
+    """Bind the same carriers before dispatch and at loop setup, reusing the first read."""
     ctx.owner_wait_resume = task.get("_owner_wait_resume")
     ctx.budget_pause_resume = task.get("_budget_pause_resume")
     ctx.working_recovery = (task.get("_working_recovery") or {}) if "_working_recovery" in task else None
+    if saved is not None:
+        return saved
     from ouroboros.owner_wait import governing_continuation, load_owner_wait
     carrier = governing_continuation(task)
     if carrier == "owner_wait":
         return load_owner_wait(ctx)
     if carrier == "exact_pause":
         from ouroboros.budget_pause import load_budget_pause
-        return load_budget_pause(ctx)
-    saved_wait = {}
+        from ouroboros.owner_wait_store import wait_for_store
+        return wait_for_store(ctx, lambda: load_budget_pause(ctx))
     if carrier == "working":
         from ouroboros.working_checkpoint import load_recovery
         try:
-            saved_wait = load_recovery(ctx)
+            return load_recovery(ctx)
+        except ModelWaitInterrupted:
+            raise
         except Exception:
             pass  # The loop discloses the selected source's gap, without fallback.
-    return saved_wait
+    return {}
 
 
 def _restore_saved_clocks(ctx: Any, task: Dict[str, Any], saved_wait: Optional[dict] = None) -> None:
     """Restore clocks from the same start capture; the loop later revalidates its grant."""
-    if saved_wait is None:
-        saved_wait = _load_start_continuation(ctx, task)
-    else:
-        ctx.owner_wait_resume = task.get("_owner_wait_resume")
-        ctx.budget_pause_resume = task.get("_budget_pause_resume")
-        ctx.working_recovery = (task.get("_working_recovery") or {}) if "_working_recovery" in task else None
+    saved_wait = _load_start_continuation(ctx, task, saved_wait)
     if saved_wait:
         from ouroboros.held_notes import restored_capture
         from ouroboros.settings_integrity import restore_cognition
@@ -837,8 +835,6 @@ class OuroborosAgent:
         ctx.owner_message_admission_agent = self
         # Attempt-scoped owner controls (hurry) use the carrier's identity, not timeout_retry_from.
         ctx.task_attempt = task.get("_attempt")
-        from ouroboros.model_wait import current_model_wait
-
         ctx.model_wait_context = waiter = current_model_wait()
         ctx.task_started_at = self._task_started_ts
         if waiter is not None:
@@ -1143,6 +1139,7 @@ class OuroborosAgent:
     def _handle_task_scoped(self, task: Dict[str, Any]) -> List[Dict[str, Any]]:
         from ouroboros.context_fit import MinimumViewUnfit
         from ouroboros.delegate_resume import finish_selected_answer
+        from ouroboros.evidence_packs import evidence_read_contended
         from ouroboros.llm_ollama import OllamaUpgradeRequired
 
         def finished(text: Any, usage: Dict[str, Any], llm_trace: Dict[str, Any], ctx: Any) -> List[Dict[str, Any]]:
@@ -1173,11 +1170,7 @@ class OuroborosAgent:
             task_type_str = str(task.get("type") or "").lower()
             initial_effort = cap_info.get("opening_effort") or (
                 _initial_effort_for(dict(task, metadata=ctx.task_metadata), task_type_str) if ctx is not None else "")
-            # The owner's first phase-6 UI directive: the LEDE must show that THIS
-            # bubble / subagent runs on codex (a chip, not a badge). The fact is
-            # recorded onto the live task metadata that `_subagent_progress_meta`
-            # already projects — read from the ONE record the dispatch resolution
-            # stamped onto the task, never re-derived per surface.
+            # The executor chip on each bubble reads the dispatch resolution through live task metadata.
             self._record_executor_facts(task, cap_info)
             # Executor facts are part of the same by-value identity snapshot
             # used by late custody callbacks and by the wait of this work's reply.
@@ -1286,8 +1279,9 @@ class OuroborosAgent:
                 except (BudgetExceeded, BudgetPauseRequested):
                     raise
                 except Exception as e:
-                    from ouroboros.model_wait import current_model_wait
-
+                    if (isinstance(e, ModelWaitInterrupted) and not getattr(e, "control_rails_seen", False)
+                            and evidence_read_contended(e.__cause__)):
+                        raise  # the loop rechecks the grant before its first round
                     if _worker_immediate_stop(e, current_model_wait()):
                         # Empty events leave its queue slot/project owned until
                         # supervisor cancellation kills and settles this task.
@@ -1318,25 +1312,33 @@ class OuroborosAgent:
                 usage["terminal_origin"] = TERMINAL_ORIGIN_HOST_NOTICE
                 usage.pop("presence_completion_outcome", None)
 
-            # A task that scoped ITSELF mid-run (ensure_project_scope) set the scope on
-            # ctx, but persistence/finalization read the task dict — sync it back so the
-            # stored result and the post-task phase see the project (C4.1 gap). Fill
-            # only, never overwrite, to preserve the "no re-scope" invariant.
+            # Fill any Project scope acquired mid-run for storage and finalization. Never replace one.
             _sync_task_project_scope(task, ctx)
 
             events = finished(text, usage, llm_trace, ctx)
             _retire_working_checkpoint(self.tools._ctx, task)  # retire only after durable persistence readback
             return events
 
-        except (MinimumViewUnfit, OllamaUpgradeRequired) as refusal:
-            if inline_execution(task) and (getattr(self, "_realtime_turn", None) is not None or execution_kind(task) == "presence"):
+        except (MinimumViewUnfit, OllamaUpgradeRequired, ModelWaitInterrupted) as refusal:
+            if isinstance(refusal, ModelWaitInterrupted):
+                from ouroboros.working_checkpoint import SOURCE_OWNER_WAIT
+                from supervisor.owner_stop import runner_reads_stop
+
+                if not evidence_read_contended(refusal.__cause__):
+                    raise
+                waiter = current_model_wait()
+                if not runner_reads_stop(waiter) and _worker_immediate_stop(refusal, waiter):
+                    return []
+                if not task.get("_owner_wait_resume") and (task.get("_budget_pause_resume")
+                        or (task.get("_working_recovery") or {}).get("source_kind") != SOURCE_OWNER_WAIT):
+                    raise  # an unconsumed exact grant belongs to worker recovery
+            elif inline_execution(task) and (getattr(self, "_realtime_turn", None) is not None or execution_kind(task) == "presence"):
                 raise  # an inline call or Presence body reports its own refusal (``inline_carrier``, ``presence_runner``)
-            # Any other start's known incompatibility is its outcome (#3206), never a crash. No model ran this
-            # attempt, so nothing to synthesize; what earlier attempts saved or started keeps its own owners.
+            # No model ran. The first restore read precedes binding this task's tool context.
             task["_skip_post_task_synthesis"] = True
             text, usage, llm_trace = _start_refusal_terminal(refusal)
             mark_start_refusal(usage)
-            return finished(text, usage, llm_trace, self.tools._ctx)
+            return finished(text, usage, llm_trace, None if isinstance(refusal, ModelWaitInterrupted) else self.tools._ctx)
 
         except BudgetPauseRequested as exc:
             # The durable pause row already exists (the loop raised only after
@@ -1577,9 +1579,7 @@ def make_agent(
     )
     return OuroborosAgent(env, event_queue=event_queue)
 
-# The v7 agent-dispatch split (D38): the members below moved into
-# ouroboros/agent_dispatch.py; this facade keeps their historical
-# ouroboros.agent bindings for consumers and for the _agent() call-time handle.
+# Keep historical agent bindings for callers and agent_dispatch._agent().
 from ouroboros.agent_dispatch import (  # noqa: E402, F401 -- intentional public re-exports
     _record_executor_resolution,
     _blocked_executor_terminal,

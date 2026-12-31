@@ -105,7 +105,7 @@ def record_question_notice(ctx: Any, external: list) -> None:
     ctx._sleep_interaction_seen = seen
 
 
-def _replace(root: Any, task_id: str, expected: dict, replacement: dict) -> dict:
+def _replace(root: Any, task_id: str, expected: dict, replacement: dict, *, row_update=None) -> dict:
     """One conditional writer for acceptance AND withdrawal; neither can win late."""
     from ouroboros.budget_pause import BudgetPauseSuperseded
     from ouroboros.task_results import _TRULY_TERMINAL_STATUSES, require_writable_task_result_schema
@@ -118,7 +118,7 @@ def _replace(root: Any, task_id: str, expected: dict, replacement: dict) -> dict
         updated = {**current, "budget_pause": replacement}
         if replacement.get("state") == "abandoned":
             updated.pop("park_task", None)
-        return updated
+        return row_update(updated) if row_update else updated
 
     patch_document(root, task_id, update)
     return replacement
@@ -132,12 +132,14 @@ def confirm_release(ctx: Any, prepared: dict, seed: dict, *, control: Any) -> di
     """
     from ouroboros.budget_pause import budget_pause_row, end_dispatch_fence, _HOLD_POLL_SEC
     from ouroboros.model_wait import ModelWaitInterrupted
+    from ouroboros.owner_wait_store import pause_publication
     from ouroboros.routing_wait import _confirm_wait_sec
 
     root, tid = pathlib.Path(ctx.budget_drive_root or ctx.drive_root), str(ctx.task_id)
     current = budget_pause_row(root, tid)
     if current == seed:
-        current = _replace(root, tid, seed, prepared)
+        with pause_publication(ctx) as update:
+            current = _replace(root, tid, seed, prepared, **update)
     deadline = time.monotonic() + _confirm_wait_sec(None)
     while True:
         reason = control(ctx)

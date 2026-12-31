@@ -363,6 +363,10 @@ def validate_quiz_payload(
     }
 
 
+QUESTION_WAKE = ("Messages, including notes from other tasks, Hurry and model switches can wake the task. "
+                 "Passive copies, tier-only changes and non-waking place events cannot.")
+
+
 # The escalate catalog entry lives beside its validator and handler: the
 # description and field texts define the same wire shape validate_quiz_payload
 # enforces (core.get_tools registers it).
@@ -413,7 +417,11 @@ ESCALATE_TOOL_SCHEMA: Dict[str, Any] = {
         }, "required": ["label"]}, "description": "Choices that exclude each other. My human can always answer in their own words instead, so no option is needed for that."},
         "stake": {"type": "string", "description": "What depends on this decision for my human or the work."},
         "assumption": {"type": "string", "description": "What I do until the answer comes. Required unless wait_for_answer=true. It is my assumption, not my human's answer."},
-        "wait_for_answer": {"type": "boolean", "default": False, "description": "true, in a live root task only: after this batch of calls the work waits, without model calls. It stays alive with what it holds (its browser, task-session connections, services and, when it holds one, its folder's lane) until the answer, the wait bound, a restart or another ending. My waiting questions share one wait. The first incoming message ends it, even from another sender; only my human's answer answers the question. Waited for or not, the card stays answerable from Main after the task ends, and a late answer still arrives."},
+        "wait_for_answer": {"type": "boolean", "default": False, "description": (
+            "True in a live root only. After this batch I wait without model calls, keeping my browser, task-session "
+            "connections, services and any folder lane until wake, restart or stop. The last waiting question sets "
+            f"the shared bound. {QUESTION_WAKE} Only my human answers. All cards stay answerable in Main after the "
+            "task ends and late answers still arrive.")},
         "max_wait_minutes": {"type": "integer", "description": "With wait_for_answer: the longest wait in whole minutes, within the task's own time limit; omitted, only that limit binds. When it runs out the work goes on with a notice. Silence is not an answer."},
     }},
 }
@@ -663,7 +671,7 @@ def _escalate(
             return "⚠️ ESCALATE_UNAVAILABLE: this machine-to-machine chat has no owner question delivery."
         from ouroboros.native_task_wait import armed_conflict
 
-        if conflict := armed_conflict(ctx):  # checked before any card is recorded or sent
+        if conflict := armed_conflict(ctx, question=True):  # checked before any card is recorded or sent
             return (f"⚠️ ESCALATE_UNAVAILABLE: {conflict}. The quiz was not sent; ask with "
                     "wait_for_answer=false now, or wait for the answer in a later turn.")
     if delegation_role not in ("", "root") and not parent_task_id:
@@ -771,7 +779,7 @@ def _escalate(
                 + (f" ({notes.strip().rstrip('.')})" if notes else ""))
 
     # Root task: the owner gets a typed quiz card.
-    from ouroboros.owner_quiz import _QUIZ_CAP, asked_or_full, record_asked
+    from ouroboros.owner_quiz import _QUIZ_CAP, asked_or_full, record_asked, request_quiz_wait
 
     fingerprint = ""
     if origin is not None or request_id:
@@ -784,8 +792,7 @@ def _escalate(
             return argument_refusal(ctx, "QUIZ_REQUEST_INVALID", [str(exc)], effect="The quiz was not sent.")
     else:
         quiz_id = uuid.uuid4().hex
-    # The card's own chat, stored with the block: a late answer arriving after
-    # this task is gone is delivered there, exactly where the card was shown.
+    # The proposed chat is saved here. Publication fixes the address for late answers.
     try:
         card_chat_id = int(getattr(ctx, "current_chat_id", None) or 0)
     except (TypeError, ValueError):
@@ -823,8 +830,8 @@ def _escalate(
         host_facts=host_facts,
         materials=material_refs,
         **({"reply_to": reply_to} if reply_to else {}),
-        presence_contact=origin,
-        request_fingerprint=fingerprint,
+        presence_contact=origin, request_fingerprint=fingerprint,
+        received_grant=getattr(ctx, "_received_owner_grant", None),
         **({"_computer_offer": _computer_offer} if _computer_offer is not None else {}),
     )
     if asked.get("refused"):
@@ -863,25 +870,11 @@ def _escalate(
     show = f"\n{show}" if show else ""
     if wait_for_answer:
         bound = payload.get("max_wait_minutes")
-        ctx._owner_wait_requested = quiz_id
-        # One batch shares one wait: an earlier question's bound must not outlive it.
-        ctx._owner_wait_deadline_at, ctx._owner_wait_max_minutes = "", 0
-        if bound:
-            # An ABSOLUTE stamp, not a countdown: the bound must survive a
-            # planned restart instead of starting over on the warm resume.
-            import datetime
-
-            from ouroboros.deadline_utils import utc_now
-
-            ctx._owner_wait_deadline_at = (
-                utc_now() + datetime.timedelta(minutes=int(bound))).isoformat()
-            ctx._owner_wait_max_minutes = int(bound)
+        request_quiz_wait(ctx, quiz_id, bound)
         limit = (f"the task waits up to {int(bound)} minutes after this tool batch, then "
                  "continues with a notice" if bound else "the task waits after this tool batch")
-        return (f"OK: quiz {quiz_id} {delivered}; {limit}, "
-                "preserving its live browser and releasing active execution capacity. "
-                "Any incoming mail or an owner hurry request ends the wait; only an owner answer "
-                "answers the question. Other mail leaves the card open. Stop and task deadlines still apply." + notes + show)
+        return (f"OK: quiz {quiz_id} {delivered}. Unless superseded, {limit}. "
+                f"Browser kept, slot free, card open. {QUESTION_WAKE} Stop and deadlines apply." + notes + show)
     return (f"OK: quiz {quiz_id} {delivered}; continuing under assumption: "
             f"{payload['assumption']}. The answer (if any) arrives as an owner "
             "quiz answer in a later round; the card stays answerable after this "
@@ -900,7 +893,7 @@ _CLOSE_REFUSALS = {  # what each refusal of ``owner_quiz.record_closed`` says to
 
 def _close_owner_question(ctx: ToolContext, quiz_id: str, reason: str, question_task_id: str) -> str:
     """Explicit model closure through the existing canonical quiz and delivery seam."""
-    from ouroboros.owner_quiz import record_closed
+    from ouroboros.owner_quiz import record_closed, withdraw_quiz_wait
     from ouroboros.tools.owner_delivery import deliver_owner_event
 
     task_id = str(getattr(ctx, "task_id", "") or "")
@@ -909,16 +902,14 @@ def _close_owner_question(ctx: ToolContext, quiz_id: str, reason: str, question_
         return argument_refusal(ctx, "QUIZ_CLOSE_UNAVAILABLE", ["Only an active root may close an owner question."], effect="The question remains unchanged.")
     root = pathlib.Path(str(meta.get("budget_drive_root") or getattr(ctx, "budget_drive_root", "") or ctx.drive_root))
     source_task = str(question_task_id or task_id)
-    outcome = record_closed(root, source_task, quiz_id=quiz_id, reason=reason, actor_task_id=task_id)
+    outcome = record_closed(root, source_task, quiz_id=quiz_id, reason=reason, actor_task_id=task_id,
+                            received_grant=getattr(ctx, "_received_owner_grant", None) if task_id == source_task else None)
     if not outcome.get("ok"):
         error = str(outcome.get("error"))
         return argument_refusal(ctx, "QUIZ_CLOSE_REFUSED", [_CLOSE_REFUSALS.get(error, error)], effect="The question remains unchanged.")
     block = outcome["block"]
-    if source_task == task_id and getattr(ctx, "_owner_wait_requested", "") == str(quiz_id):
-        # A model may ask and explicitly close within the same tool batch;
-        # its next boundary must not sleep on a question it just retired.
-        ctx._owner_wait_requested = ""
-        ctx._owner_wait_deadline_at, ctx._owner_wait_max_minutes = "", 0
+    if source_task == task_id:
+        withdraw_quiz_wait(ctx, str(quiz_id))
     # Retries preserve the first explanation and still heal an unwritten close row.
     mode = deliver_owner_event(ctx, {
         "type": "send_quiz_state", "task_id": source_task, "quiz_id": str(quiz_id),

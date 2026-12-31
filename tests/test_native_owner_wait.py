@@ -6,22 +6,9 @@ from types import SimpleNamespace
 import pytest
 
 from ouroboros.owner_mailbox import drain_owner_entries, write_owner_message
-from ouroboros.model_wait import TaskModelWait
 from ouroboros.owner_wait import direct_owner_wait, wait_after_tools
 from ouroboros.task_results import load_task_result
-from tests.test_owner_wait import context
-
-
-def native_context(tmp_path):
-    ctx = context(tmp_path)
-    ctx.owner_wait_callback = direct_owner_wait
-    ctx.event_queue = queue.Queue()
-    ctx.model_wait_context = TaskModelWait(
-        task={"id": ctx.task_id}, drive_root=tmp_path,
-        event_queue=ctx.event_queue, worker_slot_held=False,
-    )
-    ctx.model_wait_context.tool_context = ctx
-    return ctx
+from tests._owner_wait_helpers import _spent_bound, native_context
 
 
 def test_native_wait_retains_source_and_leaves_answer_delivery_to_loop(tmp_path, monkeypatch):
@@ -106,17 +93,6 @@ def test_answer_before_capacity_grant_replaces_a_stale_timeout(tmp_path):
     assert write_owner_message(tmp_path, "Owner answered", ctx.task_id,
                                msg_id="quiz_answer:q1", kind=KIND_QUIZ_ANSWER)
     assert _fresh_wake(ctx, "q1", "timeout") == "answer"
-
-
-def _spent_bound(ctx, minutes=5):
-    """An absolute stamp already in the past — the bound of a wait that ended."""
-    import datetime
-
-    from ouroboros.deadline_utils import utc_now
-
-    ctx._owner_wait_deadline_at = (utc_now() - datetime.timedelta(seconds=1)).isoformat()
-    ctx._owner_wait_max_minutes = minutes
-    return ctx._owner_wait_deadline_at
 
 
 def test_bounded_wait_resumes_with_a_notice_that_names_the_recorded_assumption(tmp_path, monkeypatch):
@@ -352,7 +328,8 @@ def test_answer_frame_describes_only_work_that_continued(required):
 
 
 @pytest.mark.parametrize("cold", [False, True])
-def test_expired_wait_clock_precedes_post_tool_budget(tmp_path, monkeypatch, cold):
+@pytest.mark.parametrize("busy", [False, True])
+def test_expired_wait_clock_precedes_post_tool_budget(tmp_path, monkeypatch, cold, busy):
     """A saved tail may have spent its budget, but an expired clock keeps its cause."""
     import json
     import time
@@ -380,7 +357,21 @@ def test_expired_wait_clock_precedes_post_tool_budget(tmp_path, monkeypatch, col
             owner_wait.direct_owner_wait(context, checkpoint)
         ctx.owner_wait_callback = expire_and_wait
         if not cold:
+            # The fixture's earlier wait must be spent before a new one can park.
+            owner_wait.set_owner_wait(tmp_path, ctx.task_id, lambda row: {**row, "state": "resumed"})
             ctx.owner_wait_resume, ctx._owner_wait_requested = None, ""
+        writes = []
+        if busy:
+            write = owner_wait.set_owner_wait
+
+            def contended(*args, **kwargs):
+                if kwargs.get("expected_state") == "waiting":
+                    writes.append("resume")
+                    assert len(writes) == 1
+                    raise owner_wait.StoreBusy("held", reason="contention")
+                return write(*args, **kwargs)
+
+            monkeypatch.setattr(owner_wait, "set_owner_wait", contended)
 
         def dispatch(call, _disposition, **_kwargs):
             calls.append("ordinary_send")
@@ -396,5 +387,6 @@ def test_expired_wait_clock_precedes_post_tool_budget(tmp_path, monkeypatch, col
             **_loop_kwargs(tmp_path, registry, []), "event_queue": ctx.event_queue})
 
     assert calls == ([] if cold else ["ordinary_send"])
+    assert writes == (["resume"] if busy else [])
     assert usage["reason_code"] != "budget_exhausted"
     assert trace["forced_finalization"]["control_reason"] == "absolute_ceiling"

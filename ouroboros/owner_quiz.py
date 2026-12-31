@@ -17,7 +17,7 @@ like the hurry projection):
             "assumption", "state": open|answered|expired_terminal|closed,
             "asked_at", "answered_at"?, "answered_index"?, "request_id"?,
             "comment"?, "attachments"?, "_attachment_route"?,
-            "reconciled_at"?, "chat_id"?, "max_wait_minutes"?,
+            "reconciled_at"?, "chat_id"?, "max_wait_minutes"?, "wait_for_answer"?, "wait_ended_at"?,
             "answered_after_terminal"?, "host_facts"?, "materials"?,
             "publication_chat_id"?, "publication_bound_at"?,
             "closed_reason"?, "closed_at"?, "closed_by_task_id"?, "discharged_at"?,
@@ -365,9 +365,119 @@ def asked_or_full(drive_root: Any, task_id: str, quiz_id: str) -> bool:
         1 for row in quizzes.values() if str(row.get("state") or STATE_OPEN) == STATE_OPEN) >= _QUIZ_CAP
 
 
+# A queue put can outlive its worker. Only the receiving stack and the server
+# holding its receipt can settle the question before the card write lands.
+_DELIVERED: dict[str, dict] = {}
+
+
+def delivered_wait(token: str, receipt: dict | None) -> None:
+    if receipt:
+        _DELIVERED[token] = receipt
+    else:
+        _DELIVERED.pop(token, None)
+
+
+def request_quiz_wait(ctx, quiz_id, bound=None):
+    """Required cards in one batch share the last one's wait and absolute bound."""
+    from ouroboros.deadline_utils import utc_now
+
+    minutes = int(bound or 0)
+    deadline = (utc_now() + datetime.timedelta(minutes=minutes)).isoformat() if minutes else ""
+    batch = getattr(ctx, "_waiting_questions", {})
+    batch.pop(quiz_id, None)
+    batch[quiz_id] = (deadline, minutes)
+    ctx._waiting_questions = batch
+    ctx._owner_wait_requested = quiz_id
+    ctx._owner_wait_deadline_at, ctx._owner_wait_max_minutes = batch[quiz_id]
+
+
+def withdraw_quiz_wait(ctx, quiz_id):
+    """A question withdrawn within the batch cannot erase another question's wait."""
+    batch = getattr(ctx, "_waiting_questions", {})
+    batch.pop(quiz_id, None)
+    if getattr(ctx, "_owner_wait_requested", "") == quiz_id:
+        ctx._owner_wait_requested = next(reversed(batch), "")
+        ctx._owner_wait_deadline_at, ctx._owner_wait_max_minutes = batch.get(ctx._owner_wait_requested, ("", 0))
+
+
+def wait_questions(wait):
+    """Only cards named by this park. Older parks name one."""
+    return tuple(wait.get("quiz_ids") or ([wait["quiz_id"]] if wait.get("quiz_id") else []))
+
+
+def quiz_grant(wait, token):
+    """The address of one grant, independent of its cause and of the lifetime clock."""
+    return {"wait_id": wait["wait_id"], "resume_grant_id": token,
+            "source_ref": wait.get("source_ref"), "task_attempt": wait.get("task_attempt"),
+            "quiz_ids": list(wait_questions(wait))}
+
+
+def matches_quiz_grant(wait, receipt):
+    return bool(isinstance(receipt, dict) and wait.get("state") == "resumed" and wait.get("wait_ended_at")
+                and not receipt.get("paused") and not str(wait.get("resume_reason") or "").startswith("control:")
+                and wait.get("quiz_id") and wait.get("wait_id") == receipt.get("wait_id")
+                and wait.get("resume_grant_id") and wait["resume_grant_id"] == receipt.get("resume_grant_id")
+                and all(receipt[key] == wait.get(key) for key in ("task_attempt", "source_ref") if key in receipt)
+                and ("quiz_ids" not in receipt or receipt["quiz_ids"] == list(wait_questions(wait))))
+
+
+def wait_for_display(wait, quizzes, *, quiz_id=None):
+    """A pooled grant prevents replay immediately. Only its question's matching
+    end proves a return to readers of that snapshot, even in another process.
+    Direct and older waits have no grant token. A control alone proves no return."""
+    public = {key: value for key, value in wait.items() if key not in ("resume_grant_id", "quiz_ids")}
+    cards = quizzes if isinstance(quizzes, dict) else {}
+    ids = (quiz_id,) if quiz_id else wait_questions(wait)
+    # The last card sets the bound, but an answer can leave an earlier card waiting.
+    if not quiz_id and len(ids) > 1:
+        for qid in reversed(ids):
+            if isinstance(card := cards.get(qid), dict) and card.get("state") == STATE_OPEN:
+                public["quiz_id"] = qid
+                if qid != wait.get("quiz_id"):
+                    public.pop("resume_reason", None)  # the other card's answer is not this one's
+                break
+    if (not wait.get("quiz_id") or wait.get("state") != "resumed"
+            or "resume_grant_id" not in wait and not str(wait.get("resume_reason") or "").startswith("control:")):
+        return public
+    ended = wait.get("wait_ended_at")
+    if ended and any(isinstance(card := cards.get(qid), dict) and card.get("wait_ended_at") == ended
+                     and card.get("reconciled_at") != ended for qid in ids):
+        return public
+    block = cards.get(quiz_id or public["quiz_id"])
+    for key in ("state", "resume_reason", "wait_ended_at"):
+        public.pop(key, None)
+    if isinstance(block, dict) and block.get("state") == STATE_OPEN:
+        public["state"] = "waiting"
+    return public
+
+
+def project_wait_end(quizzes, wait, received_grant=None):
+    """Carry the granted end into its still-open question before a decision
+    or another park can overtake the announcement. Both share one task row."""
+    if not isinstance(wait, dict) or wait.get("state") != "resumed" or not wait.get("wait_ended_at"):
+        return
+    token = wait.get("resume_grant_id")
+    if (matches_quiz_grant(wait, received_grant)
+            or isinstance(token, str) and matches_quiz_grant(wait, _DELIVERED.get(token))
+            or "resume_grant_id" not in wait and not str(wait.get("resume_reason") or "").startswith("control:")):
+        return end_open_questions(quizzes, wait_questions(wait), wait["wait_ended_at"])
+
+
+def end_open_questions(quizzes, ids, stamp):
+    return [qid for qid in ids if _end_wait(quizzes.get(qid), stamp)]
+
+
+def _end_wait(block, stamp):
+    if isinstance(block, dict) and block.get("state") == STATE_OPEN and block.pop("wait_for_answer", None):
+        block["wait_ended_at"] = stamp
+        return True
+    return False
+
+
 def _mutate_projection(
     drive_root: Any, task_id: str,
-    mutator: Callable[[Dict[str, Dict[str, Any]]], Any], *, last_word=None,
+    mutator: Callable[[Dict[str, Dict[str, Any]]], Any], *, last_word=None, settle_wait=False, received_grant=None,
+    expected_grant_id="",
 ) -> Dict[str, Dict[str, Any]]:
     """Locked writer for the ``owner_quiz`` key only (hurry idiom).
 
@@ -387,8 +497,16 @@ def _mutate_projection(
         # ABI 7.0 (hurry idiom): never write over a row another schema owns;
         # every write stamps the row (stamp-on-write, not a converter).
         require_writable_task_result_schema(current)
+        if expected_grant_id:
+            wait = current.get("owner_wait")
+            if (not isinstance(wait, dict) or wait.get("state") != "resumed"
+                    or wait.get("resume_grant_id") != expected_grant_id
+                    or expected_grant_id in _DELIVERED and not matches_quiz_grant(wait, _DELIVERED.get(expected_grant_id))):
+                return None
         raw = current.get("owner_quiz")
         quizzes = _projection(raw)
+        if settle_wait:
+            project_wait_end(quizzes, current.get("owner_wait"), received_grant)
         outcome = mutator(quizzes)
         if outcome is _KEEP:
             view.update(quizzes)
@@ -433,6 +551,7 @@ def record_asked(
     reply_to: Optional[Dict[str, Any]] = None,
     presence_contact: Optional[Dict[str, Any]] = None,
     request_fingerprint: str = "",
+    received_grant: Optional[dict] = None,
     secret_request: Optional[Dict[str, Any]] = None,
     _computer_offer: Optional[ComputerOffer] = None,
 ) -> Dict[str, Any]:
@@ -507,7 +626,7 @@ def record_asked(
     from ouroboros.store import StoreError
     try:
         # The ask and its ``owner_questions`` flag commit in one store transaction.
-        view = _mutate_projection(drive_root, task_id, _mutator)
+        view = _mutate_projection(drive_root, task_id, _mutator, settle_wait=True, received_grant=received_grant)
     except StoreError:
         return {"refused": "owner_questions_unavailable"}
     if refused:
@@ -647,7 +766,7 @@ def mark_discharged(drive_root: Any, task_id: str, quiz_id: str) -> Dict[str, An
 def record_closed(
     drive_root: Any, task_id: str, *, quiz_id: str, reason: str, actor_task_id: str = "",
     actor: str = "model", request_id: str = "", secret_outcome: Optional[Dict[str, Any]] = None,
-    mail_route: Optional[Dict[str, str]] = None,
+    mail_route: Optional[Dict[str, str]] = None, received_grant: Optional[dict] = None,
 ) -> Dict[str, Any]:
     """The owner closes any unanswered question; a model closes its own, a recorded Continue/retry
     predecessor's, or a question whose task already finished (``expired_terminal``), always with
@@ -715,7 +834,7 @@ def record_closed(
         outcome.update(ok=True, state=STATE_CLOSED, duplicate=False, block=dict(block))
         return True
 
-    _mutate_projection(drive_root, task_id, mutate)
+    _mutate_projection(drive_root, task_id, mutate, settle_wait=True, received_grant=received_grant)
     return outcome
 
 
@@ -842,11 +961,12 @@ def record_answered(
         outcome.update({"ok": True, "state": STATE_ANSWERED, "duplicate": False, "block": dict(block)})
         return True
 
-    _mutate_projection(drive_root, task_id, _mutator)
+    _mutate_projection(drive_root, task_id, _mutator, settle_wait=True)
     return outcome
 
 
-def mark_wait_ended(drive_root: Any, task_id: str, quiz_id: str) -> bool:
+def mark_wait_ended(drive_root: Any, task_id: str, quiz_id: str, *, ended_at: str = "", grant_id: str = "",
+                    quiz_ids=()) -> bool:
     """The wait behind an OPEN card ended and the task resumed: the block stops
     saying ``wait_for_answer`` (replay renders the truth) and keeps the instant for audit.
     The card stays open and answerable. Returns whether a block changed — and it
@@ -855,16 +975,12 @@ def mark_wait_ended(drive_root: Any, task_id: str, quiz_id: str) -> bool:
     changed: List[bool] = []
 
     def _mutator(quizzes: Dict[str, Dict[str, Any]]) -> Any:
-        block = quizzes.get(str(quiz_id))
-        if (not isinstance(block, dict) or block.get("state") != STATE_OPEN
-                or not block.get("wait_for_answer")):
+        if not end_open_questions(quizzes, quiz_ids or (str(quiz_id),), ended_at or utc_now_iso()):
             return _KEEP
-        block.pop("wait_for_answer", None)
-        block["wait_ended_at"] = utc_now_iso()
         changed.append(True)
-        return block
+        return True
 
-    _mutate_projection(drive_root, task_id, _mutator)
+    _mutate_projection(drive_root, task_id, _mutator, expected_grant_id=grant_id)
     return bool(changed)
 
 
@@ -895,7 +1011,7 @@ def reconcile_terminal(drive_root: Any, task_id: str) -> List[str]:
                 terminal_quizzes.append(str(key))
         return True if expired else _KEEP
 
-    _mutate_projection(drive_root, task_id, _mutator)
+    _mutate_projection(drive_root, task_id, _mutator, settle_wait=True)
     if terminal_quizzes:
         from ouroboros.task_results import (
             require_writable_task_result_schema,

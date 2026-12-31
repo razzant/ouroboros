@@ -610,13 +610,15 @@ def test_a_worker_parked_for_its_owner_services_what_it_owes(monkeypatch):
         if len(written) == 1:
             raise OSError("the store is busy")
 
-    def hold(_ctx):
+    def receive(timeout):
         polls.append(1)
-        return "test_stop" if written == [1, 1] or len(polls) > 50 else ""  # fails, never hangs, without the drain
+        assert len(polls) <= 3, "the worker did not drain its debt or check Stop"
+        raise stdqueue.Empty
+
     custody_owed.owe("late", write, label="late-call")
-    monkeypatch.setattr("ouroboros.budget_pause._hold_control_reason", hold)
+    monkeypatch.setattr(owner_wait, "hard_wait_control", lambda _: "cancelled" if written == [1, 1] else "")
     ctx = SimpleNamespace(task_id="t1", task_attempt=1, pending_events=[], drive_root="/nonexistent")
-    empty = SimpleNamespace(get=lambda timeout: (_ for _ in ()).throw(stdqueue.Empty()))
+    empty = SimpleNamespace(get=receive)
     with pytest.raises(ModelWaitInterrupted):
         owner_wait.worker_owner_wait(0, empty, SimpleNamespace(put=lambda _m: None), ctx, {"wait_id": "w"})
     assert written == [1, 1] and custody_owed.pending() == 0, "the park's poll retried and landed it"

@@ -86,6 +86,156 @@ def cold_registry(tmp_path, monkeypatch, ceiling=None, contract=None):
     return registry
 
 
+def test_busy_held_wait_keeps_completed_tools_on_both_reads(tmp_path, monkeypatch):
+    from ouroboros import agent, artifacts, owner_wait_store, store
+    from supervisor.restart_retention import _recovery_source
+
+    ctx = cold_registry(tmp_path, monkeypatch)._ctx
+    task = {"id": ctx.task_id, "_attempt": 2}
+    assert _recovery_source(tmp_path, task, 1, "app_stop")
+    ctx.task_attempt = 2
+    read, attempts = artifacts.read_actor_source_bytes, []
+
+    def busy(*args):
+        attempts.append(args[-1])
+        if len(attempts) in (1, 3):
+            raise store.StoreBusy("busy", reason="contention")
+        return read(*args)
+
+    monkeypatch.setattr(artifacts, "read_actor_source_bytes", busy)
+    monkeypatch.setattr(owner_wait_store, "time", SimpleNamespace(sleep=lambda _: None))
+    start = agent._load_start_continuation(ctx, task)
+    messages = []
+    resumed = loop._load_working_recovery(ctx, messages)
+    assert attempts == [task["_working_recovery"]["source_ref"]] * 4
+    assert not messages and start["messages"] == resumed["messages"]
+    assert resumed["messages"][-1] == {"role": "tool", "tool_call_id": "saved", "content": "Saved object 42"}
+
+
+@pytest.mark.parametrize("carrier,interrupt_at,reason", [
+    ("owner", 1, "cancelled"), ("owner", 1, "deadline"), ("owner", 2, "deadline"),
+    ("owner", 1, "absolute_ceiling"),
+    ("held_wait", 1, "deadline"), ("held_wait", 2, "deadline"), ("held_wait", 1, "cancelled"),
+    ("newer_dispatch", 1, "deadline"),
+    ("split_owner", 1, "deadline"), ("split_replaced", 1, "deadline"),
+    ("split", 1, "deadline"), ("split_newer_dispatch", 1, "deadline"), ("split_newer_local", 1, "deadline"),
+    ("budget", 1, "deadline"), ("budget", 2, "deadline"),
+])
+def test_hard_control_during_restore_ends_before_any_round(tmp_path, monkeypatch, carrier, interrupt_at, reason):
+    from ouroboros import agent, artifacts, cancel_intents, model_wait, obligations, owner_wait, store
+    from ouroboros.task_results import load_task_result, task_result_ended
+    from ouroboros.task_status import execution_owner_record
+    from supervisor.task_admission import record_project_dispatch_possible
+    from supervisor.worker_assignment import _mirror_assigned_running_status
+    from supervisor.worker_process import _record_task_exception
+    from tests._budget_pause_exact_helpers import _install_queue, _parked
+
+    queue, state, workers = _install_queue(tmp_path, monkeypatch)
+    drive = tmp_path
+    if carrier != "budget":
+        handoff = cold_registry(tmp_path, monkeypatch)._ctx.owner_wait_resume
+        task = {"id": "t-wait", "type": "task", "chat_id": 1, "_attempt": 1, "_owner_wait_resume": handoff}
+        reader = owner_wait
+        if carrier not in ("owner", "split_owner"):
+            from supervisor.restart_retention import _recovery_source
+            write_task_result(tmp_path, task["id"], "running", task_attempt=1,
+                              execution_owner=execution_owner_record(tmp_path, task, "pooled"),
+                              started_at="2023-11-14T22:13:20Z")
+            task.pop("_owner_wait_resume")
+            task["_attempt"] = 2
+            assert _recovery_source(tmp_path, task, 1, "app_stop")
+            reader = artifacts
+        if carrier.startswith("split"):
+            drive = tmp_path / "project"
+            task.update(drive_root=str(drive), budget_drive_root=str(tmp_path), project_id="project")
+            write_task_result(drive, task["id"], "running", task_attempt=3 if carrier == "split_newer_local" else 1)
+        # The launch has its real handoff and physical owner, but neither RUNNING mirror has landed.
+        assert record_project_dispatch_possible(task)
+        task["_phase_generation"] = "return"
+        obligations.drive_started(tmp_path, task)
+        _mirror_assigned_running_status(task, defer=True)
+        if carrier.endswith("newer_dispatch"):
+            write_task_result(tmp_path, task["id"], "running", admitted_dispatch_attempt=3)
+        if carrier == "split_replaced":
+            obligations.drive_started(tmp_path, {**task, "_phase_generation": "replacement"})
+    else:
+        task, _ = _parked(tmp_path, monkeypatch, task_id="t-wait")
+        monkeypatch.setattr(state, "budget_remaining", lambda *_a, **_k: 5.0)
+        assert queue.resume_budget_paused_task(task["id"])["ok"]
+        workers.PENDING.remove(task)
+        grant = load_task_result(tmp_path, task["id"])["budget_pause"]["grant"]
+        reader = artifacts
+
+    def build(*, ctx, **_kwargs):
+        ctx.context_fit_plan = _plan(window=500_000, known=True)
+        return ctx.context_fit_plan.messages_for("max"), {}
+
+    read, reads = reader.read_actor_source_bytes, []
+
+    def busy(*args):
+        reads.append(True)
+        if len(reads) < interrupt_at:
+            return read(*args)
+        assert len(reads) == interrupt_at
+        if reason == "cancelled":
+            cancel_intents.request_cancel(tmp_path, task["id"], source="owner")
+        elif reason == "absolute_ceiling":
+            monkeypatch.setattr("ouroboros.config.get_task_abs_ceiling_sec", lambda: 0)
+        else:
+            task["deadline_at"] = "2000-01-01T00:00:00Z"
+        raise store.StoreBusy("source held", reason="contention")
+
+    monkeypatch.setattr(agent.OuroborosAgent, "_log_worker_boot_once", lambda self: None)
+    runner = agent.OuroborosAgent(agent.Env(tmp_path, drive, budget_drive_root=tmp_path))
+    monkeypatch.setattr(runner, "_start_task_heartbeat_loop", lambda *_: None)
+    monkeypatch.setattr(runner, "_capture_mutation_baseline", lambda *_: None)
+    monkeypatch.setattr(agent, "build_llm_messages", build)
+    monkeypatch.setattr(reader, "read_actor_source_bytes", busy)
+    monkeypatch.setattr(loop, "_dispatch_round_model", lambda *a, **k: pytest.fail("model ran"))
+    monkeypatch.setattr("ouroboros.agent_task_pipeline._dispatch_root_post_task", lambda *a, **k: pytest.fail("synthesis"))
+    with model_wait.task_model_wait_scope(task=task, drive_root=tmp_path, event_queue=None, worker_slot_held=True):
+        if carrier == "budget":
+            # No terminal over an unconsumed grant. Worker recovery returns this id to its pause.
+            with pytest.raises(model_wait.ModelWaitInterrupted) as stop:
+                runner._handle_task_scoped(task)
+            assert stop.value.control_reason == reason
+            _record_task_exception(runner, task, stop.value, tmp_path)
+        else:
+            events = runner._handle_task_scoped(task)
+    if carrier in ("split", "split_owner"):
+        from ouroboros.headless import prepare_terminal_task_files
+
+        local = load_task_result(drive, task["id"])
+        assert local["status"] == "failed" and local["task_attempt"] == task["_attempt"]
+        assert local["execution_handoff"] == task["_phase_generation"]
+        assert "admitted_dispatch_attempt" not in local
+        report = prepare_terminal_task_files(tmp_path, task)
+        assert report["terminal_source_present"] and not report["error"], report
+    stored = load_task_result(tmp_path, task["id"])
+    assert len(reads) == interrupt_at
+    if carrier == "budget":
+        assert not task_result_ended(stored) and stored["budget_pause"]["state"] == "resume_granted"
+        assert stored["budget_pause"]["grant"] == grant and not grant.get("consumed_at")
+    elif carrier.endswith("newer_dispatch"):
+        assert not events and stored["status"] == "running" and stored["admitted_dispatch_attempt"] == 3
+        if drive != tmp_path:
+            assert load_task_result(drive, task["id"])["task_attempt"] == 1
+    elif carrier in ("split_newer_local", "split_replaced"):
+        assert not events and stored["task_attempt"] == 1 and stored["status"] == "running"
+        local = load_task_result(drive, task["id"])
+        assert local["status"] == "running" and local["task_attempt"] == (3 if carrier == "split_newer_local" else 1)
+    elif reason == "cancelled":
+        assert events == [] and stored["status"] == "running"  # supervisor owns the Stop
+    else:
+        done = next(e for e in events if e["type"] == "task_done")
+        assert stored["task_attempt"] == task["_attempt"]
+        assert stored["execution_owner"] == done["execution_owner"] == task["_execution_owner"]
+        if carrier in ("held_wait", "split") and interrupt_at == 1:
+            assert not stored.get("started_at")
+        assert stored["reason_code"] == done["reason_code"] == reason
+        assert stored["loop_outcome"]["usage"]["total_rounds"] is None
+
+
 def test_cold_switched_model_keeps_actual_overflow_recovery_and_retry(tmp_path, monkeypatch):
     from ouroboros import loop_model_call
 

@@ -34,10 +34,14 @@ def test_ended_wait_reask_refuses_same_identity_and_new_key_can_wait(contact_run
     from ouroboros.gateway.history import _assemble_history_response
     from ouroboros.model_wait import TaskModelWait
     from ouroboros.owner_wait import wait_after_tools
+    from ouroboros.presence_continuation import conversation_lost
+    from supervisor.state import save_state
 
     r = contact_runtime
+    # Admission is stubbed by focus. Reacquisition checks the saved switch independently.
+    save_state({"bg_consciousness_enabled": True, "owner_chat_id": 1}, drive_root=r.root)
 
-    def during(ctx, _task, _agent):
+    def during(ctx, _task, agent):
         args = {"question": "May I take on the requested work?", "options": [{"label": "Research only"}],
                 "wait_for_answer": True, **({"request_id": request_id} if request_id else {})}
         def ask(**changes):
@@ -54,6 +58,8 @@ def test_ended_wait_reask_refuses_same_identity_and_new_key_can_wait(contact_run
         ctx.model_wait_context.tool_context = ctx
         ctx._owner_wait_deadline_at = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(seconds=1)).isoformat()
         wait_after_tools(ctx, [], {}, {}, 1, [], set())
+        binding = agent.review_wait_callback.args[0]
+        assert binding.lent and binding.lease.held(), conversation_lost(ctx)
         r.pump()
         ended = quiz_states(r.root, ctx.task_id)[qid]
         assert ended["state"] == "open" and ended["wait_ended_at"] and not ended.get("wait_for_answer")
@@ -98,6 +104,7 @@ def test_ended_wait_reask_refuses_same_identity_and_new_key_can_wait(contact_run
             presentation = observer.submit(observe_new_wait)
             wait_after_tools(ctx, [], {}, {}, 3, [], set())
             presentation.result(timeout=20)
+        assert binding.lent and binding.lease.held(), conversation_lost(ctx)
         assert quiz_states(r.root, ctx.task_id)[qid]["state"] == "answered"
         assert not ctx._owner_wait_requested
         assert load_task_result(r.root, ctx.task_id)["owner_wait"]["quiz_id"] == new_id

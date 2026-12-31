@@ -17,6 +17,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import pytest
 
 from devtools.benchmarks.common.server_runner import _api
+from ouroboros.llm_messages import local_notice
 from ouroboros.owner_mailbox import write_owner_message
 from ouroboros.queue_observation import load_queue_document
 from tests._browser_candidate import wait_clone as wait_clone
@@ -25,9 +26,9 @@ from tests.system_e2e.harness import (
     ModelGate,
     ScriptedStubModel,
     body_text,
-    message_text,
     keyless_settings,
     start_server,
+    turn_texts,
     wait_durable_result,
     wait_until,
 )
@@ -105,23 +106,26 @@ def _running(oracle, task_id):
 
 
 def _actor(body):
-    """The task's own first user message, never the peer-root catalogue."""
-    first = next((message_text(message) for message in body.get("messages", [])
-                  if message.get("role") == "user"), "")
+    """Only the first task text after the local route's host notice identifies this work."""
+    texts = turn_texts(body)
+    first = texts[0] if texts else ""
     matches = [tag for tag in (_FORM_TASK, _OTHER_TASK) if first.startswith(f"[{tag}]")]
     assert len(matches) == 1, "scripted request lacks its current task identity"
     return matches[0]
 
 
 @pytest.mark.parametrize("own,peer", [(_FORM_TASK, _OTHER_TASK), (_OTHER_TASK, _FORM_TASK)])
-def test_peer_catalogue_cannot_retarget_current_task(own, peer):
+@pytest.mark.parametrize("with_notice", [False, True])
+def test_peer_catalogue_cannot_retarget_current_task(own, peer, with_notice):
+    prefix = local_notice(f"[INDEPENDENT_ROOTS] [{peer}]") + "\n\n" if with_notice else ""
     body = {"tools": [{}], "messages": [
         {"role": "system", "content": f"[INDEPENDENT_ROOTS] [{peer}]"},
-        {"role": "user", "content": f"[{own}] Execute this task. Peer: [{peer}]"},
+        {"role": "user", "content": f"{prefix}[{own}] Execute this task. Peer: [{peer}]"},
         {"role": "user", "content": f"[{peer}] Later peer context."}]}
     assert _actor(body) == own
+    body["messages"][1]["content"] = f"{prefix}Unknown task mentions [{own}]"
     with pytest.raises(AssertionError):
-        _actor({"messages": [{"role": "user", "content": f"Unknown task mentions [{own}]"}]})
+        _actor(body)
 
 
 def _rounds(stub, marker):
