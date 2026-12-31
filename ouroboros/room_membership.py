@@ -4,12 +4,13 @@ A row is written once, to one address. ``row_rooms`` says every room that shows 
 its work lives in by the room rule, the room it was written to for host rows and Main for private
 Presence contact (which also joins its work's Project), and, for the owner's direct Reply to a
 Project message, that Project as well. Readers address
-their candidates through the dialogue store (``gateway.history_paging.room_lens``,
+their candidates through the dialogue store (``gateway.history_paging.history_source``,
 ``chat_chain.room_rows``: a superset, including ``appearance_keys`` for rows written elsewhere);
 this rule decides each one.
 """
 from __future__ import annotations
 
+from collections.abc import KeysView
 from contextvars import ContextVar
 from typing import Any, Callable, FrozenSet, List, Mapping, Optional
 
@@ -41,6 +42,12 @@ CURRENT_GAP_KEY = "gap2:"
 GAP_KEYS = (CURRENT_GAP_KEY, GAP_KEY)
 
 
+class ReservedChatIds(KeysView):
+    """The reservation index's keys, with their actual extent including legacy addresses."""
+
+    first = last = None
+
+
 class HistoryReservations:
     """One indexed read's identities, including closed and deleted rooms. Never used to send.
 
@@ -50,11 +57,16 @@ class HistoryReservations:
 
     def __init__(self, rows, *, stamp=None):
         self.by_id, self.by_chat = {}, {}
+        self.chat_ids = ReservedChatIds(self.by_chat)
         self.stamp = stamp
         self.direct_only = False
         self._selection = None
         for row in rows:
             pid, chat = row["id"], row["chat_id"]
+            if self.chat_ids.first is None or chat < self.chat_ids.first:
+                self.chat_ids.first = chat
+            if self.chat_ids.last is None or chat > self.chat_ids.last:
+                self.chat_ids.last = chat
             if chat in self.by_chat:
                 if other := self.by_chat[chat]:
                     self.by_id[other["id"]] = None
@@ -880,7 +892,7 @@ def row_rooms(entry_chat: int, row: Mapping[str, Any], project_chat_ids, rooms: 
                           *({extra} if extra and (decided or extra != entry_chat) else ())})
     if private_main_row(dict(row)):
         work = work_room() if project_chat_ids is not None else None
-        return frozenset({1, work} & {1, *(project_chat_ids or ())})
+        return frozenset({1, work}) if work in (project_chat_ids or ()) else frozenset({1})
     kind = row.get("type")
     if entry_chat == 1 and kind == "task_summary" and row.get("schedule_report_only") is True:
         return frozenset({1})  # a schedule's local terminal card is not a Place reply
@@ -969,7 +981,7 @@ def room_membership(chat_id: int, project_chat_ids: set, source_refs: list | Cal
                     rooms: Callable[..., int], *, on_unreadable=None):
     """Canonical room membership shared by history, exact-row and evidence readers.
 
-    ``gateway.history_paging.room_lens`` (a candidate superset) and ``chat_chain.room_holds`` (a filter)
+    ``gateway.history_paging.history_source`` (the resolved lens) and ``chat_chain.room_holds`` (a filter)
     address the Project admissions in the dialogue store; change them with this rule. A Project also shows the owner
     message a binding names (its origin), kept by the room it was written in.
     Bounded readers can defer the origin lookup until a row actually needs it.

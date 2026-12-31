@@ -205,6 +205,79 @@ def test_an_unfound_task_is_still_importing_never_absent_until_the_archive_is_in
     assert status == 200 and page["anchor"]["state"] == "found" and "t-x 1" in _texts(page)
 
 
+def test_main_pivot_and_replay_before_a_later_pending_segment(tmp_path, healthy_main):
+    """The clock moved back. The rotated live file was imported first but sorts before the archive."""
+    from ouroboros import dialogue_import
+
+    ready = [_said(name, i) for i, name in enumerate(("prior", "pivot", "beside", "last"))]
+    dialogue_test.seed(tmp_path, archives={"chat_99991231T235959.jsonl": [_said("later", 4)]},
+                       live={"chat": ready})
+    dialogue_import.cutover(tmp_path)
+    pending, = dialogue_import.pending_segments(tmp_path)
+    pivot = ds.task_rows(tmp_path, ["pivot"], stream="chat")[0]
+    for quota in (1, 2, 4):
+        status, page = _read(tmp_path, around="task:pivot", n_human=quota, n_progress=0)
+        assert status == 200 and page["anchor"]["history_id"] == pivot.history_id, page
+        start = 0 if quota == 4 else 1
+        assert _texts(page) == [row["text"] for row in ready[start:start + quota]]
+        span = page["coverage"]["spans"]["chat"]
+        assert span["from"] == (0 if quota == 4 else pivot.seq) and span["to"] <= pending["base"]
+        status, replay = _read(tmp_path, cursor=page["page_cursor"])
+        assert status == 200 and replay["coverage"] == page["coverage"] and _texts(replay) == _texts(page)
+    status, waiting = _read(tmp_path, around="task:pivot", n_human=5, n_progress=0)
+    assert status == 503 and waiting["reason_code"] == "migrating"
+
+
+def test_row_replay_between_pending_archives_keeps_the_older_frontier(tmp_path, healthy_main):
+    """After a clock rollback the rotated live file sorts between two archives still awaiting import."""
+    from ouroboros import dialogue_import
+    from ouroboros.chat_chain import format_address, row_address
+
+    pivot = _said("pivot", 1)
+    dialogue_test.seed(tmp_path, archives={
+        "chat_00010101T000000.jsonl": [_said("earlier", 0)],
+        "chat_99991231T235959.jsonl": [_said("later", 3)],
+    }, live={"chat": [pivot, _said("beside", 2)]})
+    dialogue_import.cutover(tmp_path)
+    later, earlier = dialogue_import.pending_segments(tmp_path)
+    status, page = _read(tmp_path, around=format_address(row_address(pivot)), n_human=2, n_progress=0)
+    assert status == 200 and _texts(page) == ["pivot 1", "beside 2"]
+    span = page["coverage"]["spans"]["chat"]
+    assert 0 < earlier["base"] + earlier["size"] == span["from"] < span["to"] == later["base"]
+    assert "chat_importing" in page["window"]["truncated_by"]
+    status, replay = _read(tmp_path, cursor=page["page_cursor"])
+    assert status == 200 and replay["coverage"] == page["coverage"] and _texts(replay) == _texts(page)
+    assert "chat_importing" in replay["window"]["truncated_by"]
+    status, waiting = _read(tmp_path, cursor=replay["next_cursor"])
+    assert status == 503 and waiting["reason_code"] == "migrating" and waiting["next_cursor"] == page["next_cursor"]
+    dialogue_test.import_all(tmp_path)
+    status, older = _read(tmp_path, cursor=waiting["next_cursor"])
+    assert status == 200 and _texts(older) == ["earlier 0"] and not older["has_more"]
+
+
+def test_older_from_main_pivot_stays_before_a_later_pending_segment(tmp_path, healthy_main):
+    from ouroboros import dialogue_import
+
+    ready = [_said(name, i) for i, name in enumerate(("first", "prior", "pivot", "beside", "last"))]
+    progress = [{"ts": _ts(5), "chat_id": 1, "task_id": "first", "content": "Early step"},
+                {"ts": _ts(6), "chat_id": 1, "task_id": "pivot", "content": "Pivot step"}]
+    dialogue_test.seed(tmp_path, archives={"chat_99991231T235959.jsonl": [_said("later", 7)]},
+                       live={"chat": ready, "progress": progress})
+    dialogue_import.cutover(tmp_path)
+    status, page = _read(tmp_path, around="task:pivot", n_human=4, n_progress=1)
+    assert status == 200 and _texts(page) == [row["text"] for row in ready[1:]] + ["Pivot step"]
+    status, older = _read(tmp_path, cursor=page["next_cursor"])
+    assert status == 200 and _texts(older) == ["first 0", "Early step"]
+    span = older["coverage"]["spans"]["chat"]
+    assert span["from"] == 0 < span["to"] == page["coverage"]["spans"]["chat"]["from"]
+    assert not older["has_more"]
+    status, replay = _read(tmp_path, cursor=older["page_cursor"])
+    assert status == 200 and replay["coverage"] == older["coverage"] and _texts(replay) == _texts(older)
+    dialogue_test.import_all(tmp_path)
+    status, again = _read(tmp_path, cursor=page["next_cursor"])
+    assert status == 200 and again["coverage"] == older["coverage"] and _texts(again) == _texts(older)
+
+
 def test_an_around_page_is_not_the_present(tmp_path, monkeypatch):
     """The live lifecycle row and current-work evidence belong to the newest page only."""
     from ouroboros.gateway import history

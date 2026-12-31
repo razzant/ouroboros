@@ -438,11 +438,11 @@ class _UnavailableWorkRooms:
         self.root, self.reserved, self._bindings, self.gap = root, reserved, bindings, gap
 
     def partial_scope(self, room):
-        from ouroboros import chat_chain, dialogue_store as ds
-        from ouroboros.room_membership import row_rooms
+        from ouroboros import chat_chain
+        from ouroboros.room_membership import HistoryReservations, row_rooms
 
-        projects = None if self.reserved is None else {r["chat_id"] for r in self.reserved.values()}
-        keys = (chat_chain.main_chat_probes(ds.rooms(self.root), projects) if room == 1 else
+        projects = None if self.reserved is None else HistoryReservations(self.reserved.values()).chat_ids
+        keys = (chat_chain.main_room_probes(self.root, projects)[0]["chat"] if room == 1 else
                 [("chat_id", room), ("appearance", f"room:{room}")])
 
         def admits(row):

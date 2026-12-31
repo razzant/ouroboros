@@ -901,6 +901,79 @@ def test_long_promoted_objective_is_marked_apart_from_actual_opening_text(tmp_pa
     assert _read_all(view, work["objective_ref"]) == objective
 
 
+def test_main_conversation_keeps_an_unplanned_gap_across_pages(tmp_path, monkeypatch):
+    from ouroboros import dialogue_import
+    from tests._dialogue import confirm_first_use, seed
+
+    confirm_first_use(tmp_path)
+    first, missing, recent, opening = [
+        {"chat_id": chat, "direction": "in", "ts": _stamp(i), "text": text, "client_message_id": f"m-{i}"}
+        for i, (chat, text) in enumerate(((1, "First"), (42, "Restored"), (1, "Recent"), (1, "Go on")))]
+    # Interrupt the first cutover after rotating chat. A restored segment starting with the
+    # same row can occupy the blank line's bytes without moving the opening.
+    seed(tmp_path, live={"chat": [first, " " * len(json.dumps(missing)) + "\n", recent, opening]})
+    rotate = dialogue_import.rotate_final
+
+    def interrupted(root, stream):
+        if stream == "progress":
+            raise OSError("interrupted cutover")
+        return rotate(root, stream)
+
+    with monkeypatch.context() as stop:
+        stop.setattr(dialogue_import, "rotate_final", interrupted)
+        with pytest.raises(OSError, match="interrupted cutover"):
+            dialogue_import.cutover(tmp_path)
+    assert dialogue_store.range_coverage(tmp_path, "chat")["unplanned"]
+    assert not dialogue_import.pending_segments(tmp_path)
+    work = _send(tmp_path, opening)
+    monkeypatch.setattr(work_sources, "_PAGE_ROWS", 1)
+    view = work_sources.open_work_sources(work, ctx=_ctx(tmp_path, work), reads=["conversation"])
+    page = view.request["conversation"]
+    gap = {"kind": "conversation", "code": "history_incomplete"}
+    assert [row["text"] for row in page["rows"]] == ["Recent"] and gap in view.request["gaps"]
+    seed(tmp_path, archives={"chat_20000101T000000.jsonl": [first, missing]})
+    assert dialogue_import.run_dialogue_import(tmp_path)["state"] == "done"
+    older = view.read_source(page["next"])
+    assert [row["text"] for row in json.loads(older["text"])] == ["First"] and gap in older["gaps"]
+    fresh = work_sources.open_work_sources(work, ctx=_ctx(tmp_path, work), reads=["conversation"])
+    restored = fresh.read_source(fresh.request["conversation"]["next"])
+    assert [row["text"] for row in json.loads(restored["text"])] == ["Restored"] and not restored["gaps"]
+
+
+def test_main_conversation_keeps_a_first_bridge_row_imported_between_pages(tmp_path, monkeypatch):
+    from ouroboros import dialogue_import
+    from tests._dialogue import seed
+
+    chat = create_project(tmp_path, "reserved", settings={})["chat_id"]
+    seed(tmp_path, archives={"chat_20260901T000000.jsonl": [
+        {"chat_id": 42, "direction": "in", "ts": _stamp(-1), "text": "New address"},
+        {"chat_id": chat, "direction": "in", "ts": _stamp(0), "text": "From the archive",
+         "source": "skill:telegram", "client_message_id": f"tg:123:{chat}:7"},
+    ]})
+    dialogue_import.cutover(tmp_path)
+    _row(tmp_path, 1, "Before")
+    _row(tmp_path, 2, "Now")
+    work = _send(tmp_path, _row(tmp_path, 3, "Go on"))
+    monkeypatch.setattr(work_sources, "_PAGE_ROWS", 1)
+    view = work_sources.open_work_sources(work, ctx=_ctx(tmp_path, work), reads=["conversation"])
+    first = view.request["conversation"]
+    assert [row["text"] for row in first["rows"]] == ["Now"] and first["next"]
+    assert dialogue_import.pending_segments(tmp_path)
+    assert dialogue_import.run_dialogue_import(tmp_path)["state"] == "done"
+    second = view.read_source(first["next"])
+    assert [row["text"] for row in json.loads(second["text"])] == ["Before"] and second["previous"]
+    assert not second["gaps"]  # this page is wholly above the frontier
+    third = view.read_source(second["previous"])
+    assert [row["text"] for row in json.loads(third["text"])] == ["From the archive"]
+    # The original invocation cannot certify a complete address list. A fresh one has the extra chat.
+    assert {"kind": "conversation", "code": "history_incomplete"} in third["gaps"]
+    monkeypatch.setattr(work_sources, "_PAGE_ROWS", 10)
+    fresh = work_sources.open_work_sources(work, ctx=_ctx(tmp_path, work), reads=["conversation"])
+    assert [row["text"] for row in fresh.request["conversation"]["rows"]] == [
+        "New address", "From the archive", "Before", "Now"]
+    assert not any(gap["kind"] == "conversation" for gap in fresh.request["gaps"])
+
+
 def test_telegram_physical_collision_and_directed_reply_keep_separate_logical_pages(tmp_path, monkeypatch):
     from supervisor import message_bus
     from tests.test_chat_references import _bot_message, _drain, _reply_world, _route, _web_bridge
