@@ -119,7 +119,9 @@ def test_checkout_reset_fetch_uses_configured_bound_and_keeps_local_head(tmp_pat
 
     assert git_ops.checkout_and_reset("main", reason="restart", unsynced_policy="ignore") == (True, "ok")
     assert captured["cmd"] == [
-        "git", "-c", "http.lowSpeedLimit=1024", "-c", "http.lowSpeedTime=30", "fetch", "origin",
+        # ``maintenance.auto=false``: a bounded command never starts an upkeep it could leave locked (#5879).
+        "git", "-c", "http.lowSpeedLimit=1024", "-c", "http.lowSpeedTime=30", "-c", "maintenance.auto=false",
+        "fetch", "origin",
     ]
     assert captured["timeout"] == 117
     assert captured["cwd"] == repo

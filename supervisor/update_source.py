@@ -94,8 +94,11 @@ def _git_network_bounded(
             return 127, "", f"git cwd is not a directory: {repo_dir}"
     limit = float(timeout or get_managed_update_fetch_timeout_sec())
     env = {**(os.environ if base_env is None else base_env), "LC_ALL": "C", "LANG": "C", "GIT_TERMINAL_PROMPT": "0"}
+    # ``maintenance.auto=false``: an upkeep Git starts inside a bounded command is killed with it and
+    # leaves ``objects/maintenance.lock`` for good (issue #5879); the store's upkeep runs on its own
+    # schedule (the body's ``body_git`` job) or outside the app.
     rc, out, err = _g._run_git_process_bounded(
-        ["git", "-c", "http.lowSpeedLimit=1024", "-c", "http.lowSpeedTime=30",
+        ["git", "-c", "http.lowSpeedLimit=1024", "-c", "http.lowSpeedTime=30", "-c", "maintenance.auto=false",
          *(arg for setting in config for arg in ("-c", setting)), *args],
         timeout=limit,
         cwd=repo_dir,
