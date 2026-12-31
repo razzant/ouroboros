@@ -272,6 +272,48 @@ def test_strip_markdown_is_the_single_shared_stripper():
     assert strip_markdown(once) == once
 
 
+def test_strip_markdown_keeps_the_underscores_of_paths_and_file_names():
+    """Issue #7051: a whitespace-delimited path or file name is a token, not
+    prose — the emphasis rules read its underscore pairs as ``_em_``/``__bold__``
+    markup and the served row said ``src/_init_.py`` where the stored row said
+    ``src/__init__.py``. The Windows temp folder of the paging test lost its
+    trailing underscore the same way (``_temp\\ob-v887dfw_.noindex`` served as
+    ``temp\\ob-v887dfw.noindex``), so a path a person copies may not exist.
+    Every case here is byte-identical through the stripper, and idempotent."""
+    from ouroboros.utils import strip_markdown
+
+    cases = (
+        "see src/__init__.py",
+        "/home/u/__pycache__/x",
+        "/Users/me/_work/my_project_/x.txt",
+        "/Users/me/*draft*/a.md",
+        "__init__.py on its own",
+        r"saved at _temp\ob-v887dfw_.noindex",
+    )
+    for text in cases:
+        assert strip_markdown(text) == text, text
+        assert strip_markdown(strip_markdown(text)) == text, text
+    # A path rides beside legitimate markers: the markers strip, the path stays.
+    mixed = {
+        "keep **bold** beside src/__init__.py": "keep bold beside src/__init__.py",
+        "run `pytest src/__init__.py` now": "run pytest src/__init__.py now",
+    }
+    for text, expected in mixed.items():
+        assert strip_markdown(text) == expected, text
+        assert strip_markdown(expected) == expected, text
+
+
+def test_strip_markdown_still_strips_the_emphasis_outside_paths():
+    """The guard of #7051: the path hold covers path tokens only. The markers
+    the shared stripper exists for still strip around and away from them, and
+    an ordinary ``snake_case`` word was never emphasis to begin with."""
+    from ouroboros.utils import strip_markdown
+
+    assert strip_markdown("**bold** *italic* _em_ ~~strike~~") == "bold italic em strike"
+    assert strip_markdown("# Title\n- item src/x.py") == "Title\n• item src/x.py"
+    assert strip_markdown("the my_project_name file") == "the my_project_name file"
+
+
 def test_cancel_receipt_rides_verbatim_live_durable_and_on_replay(
     monkeypatch, tmp_path,
 ):
