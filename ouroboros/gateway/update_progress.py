@@ -352,6 +352,39 @@ def link(tx: dict, *, keep_branch: str = "") -> None:
     _note(tx_attempt_id=str(tx.get("attempt_id") or ""), **({"keep_branch": str(keep_branch)} if keep_branch else {}))
 
 
+def writer_refusal(blockers, writers, *, held, returned, restart_required, stash_note, running) -> str:
+    """The primary advice for this attempt; raw blocker details remain separate."""
+    files = "" if stash_note else " The repository was not changed."
+    if blockers and blockers[0].startswith("custody_ledger: prior writers unknown"):
+        return "No work was stopped. Restart Windows, then reopen Ouroboros to rule out earlier writers."
+    handoff = all(item.startswith("conversation_handoff:") for item in blockers)
+    if returned is None and blockers and (handoff or all(item.startswith("active:") for item in blockers)):
+        # Only the lane row's own folder fact: a placement retry alone can have other causes.
+        folder = handoff and any(running.get(item.partition(":")[2], {}).get("_placement_folder_wait") for item in blockers)
+        turns = {row["kind"] for row in writers.values() if row.get("executor") != "inline_call"}
+        advice = ("New work is held. Restart Ouroboros to continue." if held
+                  else "A conversation is waiting for its Project folder. Restore the folder or choose a usable one, then try again." if folder
+                  else "A conversation was waiting to start. Please try again shortly." if handoff
+                  else "Answer any open question, then try again when the work finishes." if turns
+                  else "Try again when it finishes.")
+        if not held and "direct_chat" in turns:
+            advice = "If you paused the chat, resume it. " + advice
+        error = f"No work was stopped by this request.{files} {advice}"
+    elif restart_required:
+        left = ("Work is held: it could not be proven stopped or brought back." if held
+                else "Work was interrupted and the workers did not start again.")
+        error = f"Nothing was applied.{files} {left} Restart Ouroboros to continue. The blockers name what did not settle."
+    elif returned:
+        error = (f"Nothing was applied.{files} Work goes on: saved tasks are back in the queue or wait for Resume. A "
+                 "task with nothing saved may have been interrupted, and services that were stopped stay stopped. The blockers "
+                 "name what may still be running.")
+    else:
+        error = ("Nothing was applied: background maintenance, a handoff or a service's record had not settled. This attempt stopped "
+                 f"no work.{files} Try again later.")
+    summary = " " + writer_summary(writers) if writers else ""
+    return error + summary
+
+
 def writer_summary(writers: dict) -> str:
     """Also identify the turns for readers of the plain refusal, including vcs_rollback. A turn registers the chat
     it came from. Its card may since have moved to another room, so the text says source."""

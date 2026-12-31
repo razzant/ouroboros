@@ -644,6 +644,17 @@ class OwnedClaudexorDaemon:
                 status_code=503,
             ) from exc
 
+    def _join_startup(self, state: str) -> bool:
+        """Keep the same measured stop targets at either join, including a peer that won during preparation."""
+        from ouroboros.platform_layer import IS_WINDOWS
+
+        if not self._startup_pids():
+            return False
+        if IS_WINDOWS and self._proc is None and (state in (_TRANSPORT_UNREACHABLE, _TRANSPORT_TIMED_OUT)
+                or (state == "not_provisioned" and not os.path.lexists(owned_descriptor_path()))):
+            self._remember_stop_targets(None)
+        return True
+
     def _accept_endpoint(self, endpoint: Any, generation: int) -> Any:
         self._check_start_generation(generation)
         _write_ownership_marker()
@@ -764,14 +775,7 @@ class OwnedClaudexorDaemon:
             serving = (self._engine_version, self._engine_build_sha)
             if pin is not None and (serving == (pin.version, pin.build_sha) or release_below(pin.version, serving[0])):
                 return self._accept_endpoint(endpoint, generation)  # the pin's build, or a newer one: no lower pin
-        elif self._startup_pids():
-            from ouroboros.platform_layer import IS_WINDOWS
-
-            # A recovering daemon can outlive the server and not yet have a usable listener.
-            # Pin the same measured targets Stop could take now, not a PID obtained from the port.
-            if IS_WINDOWS and self._proc is None and (state in (_TRANSPORT_UNREACHABLE, _TRANSPORT_TIMED_OUT)
-                    or (state == "not_provisioned" and not os.path.lexists(owned_descriptor_path()))):
-                self._remember_stop_targets(None)
+        elif self._join_startup(state):
             return self._wait_for_start(generation, startup_wait_sec)
         else:
             self._refuse_latched_spawn()  # before preparation: the refusal is immediate
@@ -794,11 +798,13 @@ class OwnedClaudexorDaemon:
         problem = verify_owned_home()
         if problem:
             raise ClaudexorUnavailable("foreign_daemon_home", problem)
-        endpoint = self._alive_endpoint(timeout_sec=SHORT_POLL_TIMEOUT_SEC)
+        endpoint, state, detail = self._classify_liveness(timeout_sec=SHORT_POLL_TIMEOUT_SEC)
+        if detail:
+            self._last_error = detail
         self._check_start_generation(generation)
         if endpoint is not None:
             return self._accept_endpoint(endpoint, generation)
-        if not self._startup_pids():
+        if not self._join_startup(state):
             self._refuse_latched_spawn()  # a peer's failure may have latched during preparation
             self._spawn(selected, generation)
         return self._wait_for_start(generation, startup_wait_sec)
@@ -1152,9 +1158,18 @@ class OwnedClaudexorDaemon:
                 if _fingerprint_matches(entry, require_measured=True):
                     target["custody"] = entry
                     targets.append(target)
-            self._panic_targets = tuple(targets)
-            self._panic_capture_error = "" if targets else "no measured attached process identity"
-            self._panic_endpoint = endpoint
+            from ouroboros.platform_layer import IS_WINDOWS, pid_provably_gone
+
+            with self._lock:  # merge concurrent normal captures; Panic itself never takes this lock
+                if IS_WINDOWS:
+                    # A lost probe cannot revoke a pinned OS handle. A handle keeps its number reserved.
+                    seen = {target['pid'] for target in targets}
+                    targets.extend(old for old in self._panic_targets
+                                   if old['pid'] not in seen and not pid_provably_gone(old['pid']))
+                self._panic_targets = tuple(targets)
+                self._panic_capture_error = "" if targets else "no measured attached process identity"
+                if endpoint is not None:
+                    self._panic_endpoint = endpoint
             if self._panic_requested:  # publication raced the immediate request
                 self.panic_stop(request_only=True)
         except Exception as exc:

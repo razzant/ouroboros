@@ -2868,15 +2868,17 @@ def test_first_spawn_loser_attaches_to_the_winners_endpoint(monkeypatch, tmp_pat
     monkeypatch.setattr(custody_mod, "spawn_supervised", lambda *_args, **_kwargs: child)
     endpoint = DaemonEndpoint(host="127.0.0.1", port=45681, token="winner-token")
     manager = owned.OwnedClaudexorDaemon()
-    monkeypatch.setattr(manager, "_classify_liveness", lambda **_kwargs: (None, "not_provisioned", ""))
     monkeypatch.setattr(owned, "_SPAWN_POLL_SEC", 0.0)
     probe_bounds = []
 
     def delayed_winner(*, timeout_sec=None):
-        probe_bounds.append(timeout_sec)
-        return endpoint if len(probe_bounds) == 3 else None
+        if timeout_sec is not None:
+            probe_bounds.append(timeout_sec)
+        if len(probe_bounds) == 3:
+            return endpoint, "running", ""
+        return None, "not_provisioned", ""
 
-    monkeypatch.setattr(manager, "_alive_endpoint", delayed_winner)
+    monkeypatch.setattr(manager, "_classify_liveness", delayed_winner)
 
     assert manager.ensure_running() is endpoint
     assert len(probe_bounds) == 3
@@ -3395,7 +3397,7 @@ def test_staged_update_activates_only_at_the_next_natural_start(monkeypatch, tmp
     daemon = owned.OwnedClaudexorDaemon()
     old_alive = {"value": True}
 
-    def classify():
+    def classify(**_kwargs):
         if old_alive["value"]:
             daemon._engine_version = "3.2.1"
             daemon._engine_build_sha = "2" * 40

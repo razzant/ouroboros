@@ -62,12 +62,12 @@ def _survivors(root, rows):
     """
     versions = []
     records = owned_records(root, strict=True, pid_versions=versions)
-    occupied = {row['pid'] for row in rows}
+    occupied = {custody.custody_key(row) for row in rows}
     for entry in records:
         row = entry.get('ledger_entry')
         pid = entry.get('host_pid')
         if (entry.get('kind') != 'supervised' or not isinstance(row, dict) or type(pid) is not int
-                or not 0 < pid < 2**32 or pid in occupied or entry.get('record_id') != f'pid-{pid}'
+                or not 0 < pid < 2**32 or ('pid', pid) in occupied or entry.get('record_id') != f'pid-{pid}'
                 or entry.get('drive_root') != str(root) or entry.get('record_path') != str(custody.ledger_path(root))
                 or type(row.get('pid')) is not int or row['pid'] != pid or custody.custody_key(row) != ('pid', pid)
                 or row.get('scope') not in ('session', 'daemon') or row.get('purpose') != 'claudexor_daemon'
@@ -87,6 +87,8 @@ def _plan(root, raw, place, boot, reference):
     body, rows, lost = _split(root, raw[old.end():] if old else raw)
     if old and (old[1].decode() != place or not 0 < int(old[2]) < 2**32):
         raise ValueError('gap belongs to a different installation; cannot retire it here')
+    if old:
+        lost = [number + 1 for number in lost]  # the backup includes the previous header
     if not lost:
         if not old or not boot or boot == int(old[2]):
             return None

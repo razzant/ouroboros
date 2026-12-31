@@ -649,58 +649,6 @@ def consistent_executor_name(path, record: dict) -> bool:
             and foreground_task_tokens(path.stem) == (_token(task), _token(root)))
 
 
-def _registration(entry):
-    # A stop may have stamped the same launch while it waited for the index lock.
-    return {k: v for k, v in entry.items() if k not in ('stop_requested_at', 'unconfirmed_since')}
-
-
-def _foreground_index(folder, names, task_ids):
-    """All copies of the commands in this directory, before an index fold can hide a conflict.
-
-    The index is not required for a new file to exist. Only a legacy file needs a positive,
-    unretired local registration, and then only to exclude *other* tasks from the hold.
-    """
-    from pathlib import Path
-    from ouroboros.owned_shutdown import _read_document, installation_root
-
-    if not names:
-        return {}, set()
-    drive = folder.parents[1]
-    home = installation_root(drive)
-    copies, damaged, index = [], set(), {}
-    document = _read_document(home, strict=True, only=set(), damaged=damaged, before_fold=copies)
-    foreign = set()
-    for key, entry in copies:
-        if not entry:
-            damaged.add(key)  # a zero-filled pending copy cannot corroborate a legacy file
-            continue
-        path = Path(entry.get("record_path") or "")
-        if key not in names and entry.get("record_id") not in names and path.stem not in names:
-            continue
-        other = Path(entry.get("drive_root") or "")
-        if (key != entry.get("record_id") or entry.get("kind") != "foreground"
-                or path != other / "state" / folder.name / f"{key}.json"
-                or not consistent_executor_name(path, {**entry, "record_type": "foreground", "id": key})):
-            raise ValueError("workspace_executor_custody_invalid")
-        facts = _registration(entry)
-        if facts != index.setdefault(key, facts):
-            raise ValueError("workspace_executor_custody_invalid")
-        if other != drive:
-            # Never open an original install's record. A copied registration cannot prove
-            # exit or attribute a legacy zero, though a checked name still rules out other tasks.
-            from ouroboros.install_identity import _read
-
-            origins = (_read(home) or {}).get("copied_from", ())
-            if (not any(other == Path(origin) / drive.relative_to(home) for origin in origins)
-                    or not task_ids.isdisjoint((entry.get("task_id"), entry.get("root_task_id")))):
-                raise ValueError("workspace_executor_custody_invalid")
-            foreign.add(key)
-    for key in foreign:
-        index[key].update(drive_root=str(drive), record_path=str(folder / f"{key}.json"))
-    confirmed = index.keys() & document["records"].keys() if document.get("schema_version") == 1 else set()
-    return index, confirmed - damaged - foreign
-
-
 @lru_cache(maxsize=64)
 def _report_damaged_command(name: str) -> None:
     # The same hold may be polled repeatedly; log the basename, never the command or its folder.
@@ -714,11 +662,9 @@ def _unrelated_legacy_zero(path, entry, task_ids):
 
     if not entry or not re.fullmatch('foreground-[a-f0-9]{32}', path.stem):
         return False
-    if (entry.get('executor_type') != 'local' or type(entry.get('host_pid')) is not int or not 0 < entry['host_pid'] < 2**32
-            or entry.keys() != {'record_id', 'kind', 'executor_type', 'host_pid', 'birth',
-                                'task_id', 'root_task_id', 'drive_root', 'record_path'}
-            or not all(isinstance(entry.get(k), str) and entry[k].strip() for k in ('task_id', 'root_task_id', 'birth'))
-            or not task_ids.isdisjoint((entry['task_id'], entry['root_task_id']))):
+    from ouroboros.owned_shutdown import unrelated_local_command
+
+    if not unrelated_local_command(entry, task_ids):
         return False
     try:
         info = path.lstat()
@@ -740,7 +686,7 @@ def task_process_blockers(drive_root: Any, task_ids: set[str]) -> list[dict]:
     or an independently attributed legacy zero. Neither proves completion.
     """
     import pathlib
-    from ouroboros.owned_shutdown import _executor_entry
+    from ouroboros.owned_shutdown import foreground_index, foreground_matches
     from ouroboros.platform_layer import pid_provably_gone
     from ouroboros.process_containment import pid_is_zombie
     from ouroboros.workspace_executor import _PROCESS_STATE_DIR, _load_process_record, _valid_process_record
@@ -754,7 +700,7 @@ def task_process_blockers(drive_root: Any, task_ids: set[str]) -> list[dict]:
     except OSError as exc:
         raise ValueError("workspace_executor_custody_unreadable") from exc
     names = {path.stem for path in paths if path.name.startswith("foreground-") and path.suffix == ".json"}
-    index, confirmed = _foreground_index(folder, names, task_ids)
+    index, confirmed = foreground_index(folder, names, task_ids)
     blockers = []
     selected = None
     for path in paths:
@@ -763,6 +709,8 @@ def task_process_blockers(drive_root: Any, task_ids: set[str]) -> list[dict]:
                 raise ValueError("workspace_executor_custody_invalid")
             continue
         entry = index.get(path.stem)
+        if entry and not consistent_executor_name(path, {**entry, 'record_type': 'foreground', 'id': path.stem}):
+            raise ValueError('workspace_executor_custody_invalid')
         record = _load_process_record(path)
         if record is None:
             if os.path.lexists(path):  # a finished command can disappear between listing and open
@@ -776,12 +724,8 @@ def task_process_blockers(drive_root: Any, task_ids: set[str]) -> list[dict]:
                 continue
             raise ValueError("workspace_executor_custody_unreadable")
         task_id = str(record.get("task_id") or "")
-        if entry:
-            expected = _registration(_executor_entry(path, record))
-            if 'root_task_id' not in entry and not path.name.startswith('foreground-t'):
-                expected.pop('root_task_id')  # older UUID entries did not record the root
-            if entry != expected:
-                raise ValueError('workspace_executor_custody_invalid')
+        if entry and not foreground_matches(path, record, entry):
+            raise ValueError('workspace_executor_custody_invalid')
         if path.stem not in names and task_id not in task_ids:
             continue
         if not consistent_executor_name(path, record) or not _valid_process_record(path, record, check_identity=False):

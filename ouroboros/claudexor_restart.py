@@ -138,6 +138,13 @@ def restart_preview() -> Dict[str, Any]:
                     calls = None
         except Exception as exc:
             error = f"{getattr(exc, 'code', type(exc).__name__)}: {exc}"
+    elif os.name == 'nt':
+        from ouroboros.claudexor_daemon import CUSTODY_PURPOSE
+        from ouroboros.config import DATA_DIR
+        from ouroboros.process_custody import pending_process_stops
+
+        if pending_process_stops(DATA_DIR, {CUSTODY_PURPOSE}):
+            state, error = ENGINE_NOT_ANSWERING, 'Engine startup or process records remain unconfirmed.'
     runs: Dict[str, Any] = {"status": RUNS_KNOWN, "total": 0, OWNER_OUROBOROS: 0, OWNER_OTHER: 0,
                             "error": None, "items": [], "items_omitted": 0}
     fingerprint: Any = []

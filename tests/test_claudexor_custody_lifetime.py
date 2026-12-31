@@ -530,7 +530,7 @@ def _lose_ledger():
     recover_at_start(root)
 
 
-@pytest.mark.parametrize('listener', ['ready', 'absent', 'foreign'])
+@pytest.mark.parametrize('listener', ['ready', 'absent', 'foreign', 'timeout-after-attach'])
 def test_panic_reaches_a_surviving_engine_after_its_ledger_row_is_lost(windows_manager, monkeypatch, listener):
     from ouroboros import claudexor_runtime, config, owned_shutdown
     from ouroboros.gateways.claudexor import ClaudexorUnavailable
@@ -546,12 +546,22 @@ def test_panic_reaches_a_surviving_engine_after_its_ledger_row_is_lost(windows_m
 
     monkeypatch.setattr(claudexor_runtime.get_runtime_manager(), "ensure", lambda: pytest.fail("second launch"))
     replacement = claudexor_daemon.OwnedClaudexorDaemon()
-    if listener == 'ready':
+    if listener in ('ready', 'timeout-after-attach'):
         assert replacement.ensure_running(startup_wait_sec=10) == endpoint
+        if listener == 'timeout-after-attach':
+            monkeypatch.setattr(replacement, '_classify_liveness', lambda **kw: (
+                None, claudexor_daemon._TRANSPORT_TIMED_OUT, 'no reply'))
+            monkeypatch.setattr(process_custody, '_fingerprint_matches', lambda entry, *, require_measured=False: not require_measured)
+            with pytest.raises(ClaudexorUnavailable):
+                replacement.ensure_running(startup_wait_sec=0)
+            assert replacement._panic_endpoint == endpoint
     else:
         descriptor = claudexor_daemon.owned_descriptor_path()
         if listener == 'absent':
             descriptor.unlink()
+            from ouroboros import claudexor_restart
+            preview = claudexor_restart.restart_preview()
+            assert preview['engine']['state'] == 'not_answering' and preview['runs']['total'] is None
         else:
             (descriptor.parent / 'token').write_text('different-fixture-token')
         with pytest.raises(ClaudexorUnavailable) as waiting:
@@ -573,3 +583,31 @@ def test_no_survivor_allows_a_cold_start(windows_manager):
     endpoint = manager.ensure_running(startup_wait_sec=10)
     assert endpoint.port and manager._proc.poll() is None
     assert process_custody.live_daemon_root_pids(config.DATA_DIR, strict=True, known_only=True) == {manager._proc.pid}
+
+
+def test_panic_during_join_of_peer_that_started_during_preparation(windows_manager, monkeypatch):
+    joiner = claudexor_daemon.OwnedClaudexorDaemon()
+    select = claudexor_daemon.served_runtime.select_daemon_runtime
+    _lose_ledger()
+
+    def prepare(*args, **kwargs):
+        with monkeypatch.context() as m:
+            m.setattr(claudexor_daemon.served_runtime, 'select_daemon_runtime', select)
+            windows_manager.ensure_running(startup_wait_sec=10)
+        claudexor_daemon.owned_descriptor_path().unlink()
+        return object()  # peer already owns startup, so the joiner must never spawn
+
+    def while_waiting(*args, **kwargs):
+        child = windows_manager._proc
+        assert child.poll() is None and joiner._proc is None
+        request, = joiner.panic_stop(request_only=True)
+        assert request['pid'] == child.pid and request['requested']
+        assert child.wait(timeout=5) == 1
+        return 'stopped'
+
+    monkeypatch.setattr(claudexor_daemon.served_runtime, 'select_daemon_runtime', prepare)
+    monkeypatch.setattr(joiner, '_alive_endpoint', while_waiting)
+    from ouroboros.gateways.claudexor import ClaudexorUnavailable
+    with pytest.raises(ClaudexorUnavailable) as interrupted:
+        joiner.ensure_running(startup_wait_sec=10)
+    assert interrupted.value.code == 'daemon_start_cancelled'

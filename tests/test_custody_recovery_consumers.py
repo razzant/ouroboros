@@ -94,7 +94,10 @@ def test_update_and_restore_writer_fence(damaged, monkeypatch, door):
     assert control._stop_repo_writers(door) == ["custody_ledger:unreadable"]
     workers.begin_repo_writer_drain.reset_mock()
     assert recovery.recover_at_start(damaged)['lost_lines'] == [2]
-    assert 'restart Windows' in control._stop_repo_writers(door)[0]
+    blocked = control._stop_repo_writers(door)
+    assert 'restart Windows' in blocked[0]
+    response = control._fence_failure(blocked)
+    assert response.status_code == 409 and b'No work was stopped. Restart Windows' in response.body
     workers.begin_repo_writer_drain.assert_not_called()
     monkeypatch.setattr(platform, 'windows_boot_id', lambda: 73)
     recovery.recover_at_start(damaged)
@@ -227,6 +230,9 @@ def test_never_adopt_foreign_reused_or_conflicting_survivor(damaged, monkeypatch
     entry = next(r for r in owned_shutdown.owned_records(damaged) if r.get('host_pid') == 41001)
     monkeypatch.setattr(recovery, 'observe_process', lambda _: (entry['birth'], True))
     assert list(recovery._survivors(damaged, [])) == [entry['ledger_entry']]
+    old_launch = {'pid': 41001, 'instance': 'old', 'exit_unmeasured': {'boot': 72}}
+    assert list(recovery._survivors(damaged, [old_launch])) == [entry['ledger_entry']]
+    assert not list(recovery._survivors(damaged, [{'pid': 41001}]))
     monkeypatch.setattr(recovery, 'observe_process', lambda _: ('other', True))
     assert not list(recovery._survivors(damaged, []))
     monkeypatch.setattr(recovery, 'observe_process', lambda _: (entry['birth'], True))
@@ -239,3 +245,15 @@ def test_never_adopt_foreign_reused_or_conflicting_survivor(damaged, monkeypatch
 
     monkeypatch.setattr(recovery, 'owned_records', conflict)
     assert not list(recovery._survivors(damaged, []))
+
+
+def test_second_loss_names_physical_line_in_second_backup(damaged):
+    path = custody.ledger_path(damaged)
+    assert recovery.recover_at_start(damaged)['lost_lines'] == [2]
+    with path.open('ab') as stream:
+        stream.write(b'\0' * 312 + b'\n')
+    facts = recovery.recover_at_start(damaged)
+    assert facts['lost_lines'] == [4]
+    saved = path.parent / 'custody-recovery' / facts['backup'] / path.name
+    assert saved.read_bytes().splitlines()[3] == b'\0' * 312
+    assert custody.WINDOWS_GAP.match(path.read_bytes())
