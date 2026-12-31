@@ -31,7 +31,7 @@ _ATOMIC_TEMP_PRUNED = (("state", "headless_tasks"), ("state", "review_checkouts"
 _NAME_MAX_BYTES = 255
 # What the writers put after the final ``.tmp.``: pid, tid and an 8-hex uuid (``atomic_temp_path``), pid and an 8-hex
 # uuid (``observability``), pid and a 32-hex uuid (``verified_download``, ``betterleaks_runtime``), or a 32-hex uuid
-# alone (``source_retention``, ``chat_annotations``, ``peer_link_store``).
+# alone (``chat_annotations``, ``peer_link_store``).
 _SIGNATURE = re.compile(r"(?:[0-9]+\.){1,2}[0-9a-f]{8}|(?:[0-9]+\.)?[0-9a-f]{32}")
 _SCRIPT_NAME = re.compile(r"script_[0-9a-f]{32}\.(?:py|sh|js|cjs|mjs)")  # tools/shell.py fallback writer
 

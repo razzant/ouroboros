@@ -1510,7 +1510,7 @@ def test_a_switch_export_writes_the_call_bodies_an_older_body_reads_on_their_own
 
     def loose(drive):
         directory = drive / "observability" / "blobs"
-        return sorted(path.name for path in directory.iterdir()) if directory.is_dir() else []
+        return sorted(path.name for path in directory.glob("*.gz")) if directory.is_dir() else []
 
     assert store_switch.export_sources_for_older_body(root, tse.CURRENT)["status"] == "nothing_to_export"
     report: dict = {}

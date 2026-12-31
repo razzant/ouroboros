@@ -18,7 +18,6 @@ import os
 import pathlib
 import shutil
 import sqlite3
-import uuid
 import zlib
 from contextlib import ExitStack, contextmanager, suppress
 from functools import partial
@@ -730,13 +729,12 @@ class RetentionWalk:
 
     def _carry_loose(self, target, source, origin, raw):
         from ouroboros import observability as obs
-        from ouroboros.utils import replace_atomic
+        from ouroboros.platform_file_rename import place_content, staged_beneath
 
         _within_observability(self.parent, target.parent, strict=False)
         _check_open()
         target.parent.mkdir(parents=True, exist_ok=True)
-        temporary = target.with_name(f".{target.name}.tmp.{uuid.uuid4().hex}")
-        try:
+        with staged_beneath(target) as temporary:
             if source is not None:
                 source = _within_observability(origin, source)
                 try:
@@ -757,9 +755,7 @@ class RetentionWalk:
                     stream.write(raw)
             _check_open()
             obs._chmod_private(temporary)
-            replace_atomic(temporary, target)
-        finally:
-            temporary.unlink(missing_ok=True)
+            place_content(temporary, target, lambda: obs._held_gzip(target, len(raw)) == raw)
 
     def _carry_parts(self, skeleton, task, *, rows=False, source_root=None, replay_task=None, tagged=False) -> int:
         """Carry a view's parts before its skeleton, also when no manifest declared them."""

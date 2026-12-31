@@ -50,7 +50,7 @@ def test_promoted_blob_shares_inode_or_copies_and_survives_child_removal(tmp_pat
 
 
 def test_failed_blob_publication_retains_child_until_retry(tmp_path, monkeypatch, link_error):
-    from ouroboros import utils
+    from ouroboros import platform_file_rename
     from ouroboros.task_results import write_task_result
 
     parent, task = tmp_path / "canonical", "failed-placement"
@@ -60,19 +60,18 @@ def test_failed_blob_publication_retains_child_until_retry(tmp_path, monkeypatch
     as_an_earlier_body_wrote_it(child)  # the loose placement this legacy promotion path carries
     write_task_result(child, task, "completed", result="answer", artifact_status="ready")
     headless.copy_child_task_result(parent, {"id": task, "drive_root": str(child)})
-    replace, attempts = utils.replace_atomic, []
+    attempts = []
 
-    def fail_blob_publication(source, destination, *args, **kwargs):
-        if destination.parent == parent / "observability" / "blobs":
-            original = child / "observability" / "blobs" / destination.name
-            assert source.read_bytes() == original.read_bytes()
-            assert (source.stat().st_ino == original.stat().st_ino) is (link_error is None)
-            attempts.append(source)
-            raise OSError("blob publication failed")
-        return replace(source, destination, *args, **kwargs)
+    def fail_blob_publication(source, destination, _held):
+        assert destination.parent == parent / "observability" / "blobs"
+        original = child / "observability" / "blobs" / destination.name
+        assert source.read_bytes() == original.read_bytes()
+        assert (source.stat().st_ino == original.stat().st_ino) is (link_error is None)
+        attempts.append(source)
+        raise OSError("blob publication failed")
 
     with monkeypatch.context() as failure:
-        failure.setattr(utils, "replace_atomic", fail_blob_publication)
+        failure.setattr(platform_file_rename, "place_content", fail_blob_publication)
         copied = headless.retry_child_task_refs(parent, child, task)
         assert copied["child_ref_promotion"]["status"] == "incomplete"
         assert copied["child_ref_promotion"]["pending_refs"]
@@ -83,6 +82,50 @@ def test_failed_blob_publication_retains_child_until_retry(tmp_path, monkeypatch
     assert headless.remove_subagent_task_drive(parent, task, live=lambda _task: False) is True
     assert not child.exists()
     assert observability.read_call_payload(parent, task_id=task, call_id="call")[1] == payload
+
+
+def test_a_loose_body_enters_its_folder_once_and_by_a_link(tmp_path, monkeypatch, link_error):
+    """While a program lists a folder, a rename into it holds every rename of an APFS volume, and any name made or
+    removed there stops the folder's look-ups. So both writers of loose bodies, a call's and a promotion's, write
+    beneath the folder and link the result; a rename is left to a volume without links and to damaged bytes."""
+    parent, task = tmp_path / "canonical", "listed-folder"
+    child, blobs = headless.prepare_task_drive(parent, task, "empty"), parent / "observability" / "blobs"
+    carried, touched = observability.write_blob(child, {"carried": "Ω"}), []
+
+    def watch(name):
+        real = getattr(source_retention.os, name)
+
+        def call(*paths, **kwargs):
+            touched.extend((name, Path(path).name) for path in paths if Path(path).parent == blobs)
+            return real(*paths, **kwargs)
+        monkeypatch.setattr(source_retention.os, name, call)
+
+    for name in ("link", "replace", "rename", "unlink"):
+        watch(name)
+    written = observability.write_blob(parent, {"written": "Ω"})
+    _, state = observability.promote_child_task_refs(parent, child, task,
+        {"trace_refs": {"timeout_repeat": {"first": carried}}})
+    assert state["status"] == "complete", state
+    names = [Path(ref["path"]).name for ref in (written, carried)]
+    assert sorted(path.name for path in blobs.iterdir()) == sorted([".staged", *names])
+    assert not any((blobs / ".staged").iterdir())
+    if link_error is None:
+        assert touched == [("link", name) for name in names]
+    Path(written["path"]).write_bytes(b"damaged")
+    assert observability.write_blob(parent, {"written": "Ω"})["path"] == written["path"]
+    assert observability.read_blob_ref(parent, written) == {"written": "Ω"}
+
+
+def test_a_body_another_writer_placed_first_is_kept(tmp_path, monkeypatch):
+    path, link = tmp_path / "body.json.gz", source_retention.os.link
+
+    def raced(source, target):
+        shutil.copyfile(source, target)
+        return link(source, target)
+
+    monkeypatch.setattr(source_retention.os, "link", raced)
+    assert observability._publish_blob_file(path, b"the same bytes") is False
+    assert gzip.decompress(path.read_bytes()) == b"the same bytes" and path.stat().st_nlink == 1
 
 
 def test_promotion_copies_a_body_addressed_in_another_retained_drive(tmp_path):
@@ -160,8 +203,8 @@ def test_promotion_refuses_a_loose_link_to_bytes_outside_its_drive(tmp_path, mon
 def test_a_retry_after_the_parent_packed_its_copies_reads_each_member_once(tmp_path, monkeypatch):
     """The maintenance retry re-walks a child whose bytes the parent's packer already holds: each member is
     decoded once, as its node's destination proof or a view's own read, never again by the same node."""
-    from ouroboros import utils
     from ouroboros import evidence_packs as packs
+    from ouroboros import platform_file_rename
     from ouroboros.task_results import write_task_result
     from tests import _legacy_packs as legacy
 
@@ -177,15 +220,15 @@ def test_a_retry_after_the_parent_packed_its_copies_reads_each_member_once(tmp_p
     write_task_result(child, task, "completed", result="answer", artifact_status="ready")
     headless.copy_child_task_result(parent, {"id": task, "drive_root": str(child)})
     manifest = json.loads(observability.call_manifest_path(child, task, "response").read_text(encoding="utf-8"))
-    failing, replace = Path(manifest["full_payload_ref"]["path"]).name, utils.replace_atomic
+    failing, place = Path(manifest["full_payload_ref"]["path"]).name, platform_file_rename.place_content
 
-    def fail_once(source, destination, *args, **kwargs):  # one transient publication keeps the row pending
+    def fail_once(source, destination, held):  # one transient publication keeps the row pending
         if Path(destination).name == failing:
             raise OSError("transient publication failure")
-        return replace(source, destination, *args, **kwargs)
+        return place(source, destination, held)
 
     with monkeypatch.context() as failure:
-        failure.setattr(utils, "replace_atomic", fail_once)
+        failure.setattr(platform_file_rename, "place_content", fail_once)
         assert headless.retry_child_task_refs(parent, child, task)["child_ref_promotion"]["status"] == "incomplete"
     assert legacy.pack_settled(parent)["packed"] == 1  # the parent's copies are pack members only now
     members = {(packs.pack_name(sidecar["task_id"], sidecar["generation"]), member["offset"])

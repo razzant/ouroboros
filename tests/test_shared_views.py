@@ -267,7 +267,7 @@ def test_a_verified_loose_whole_needs_no_publication(root, monkeypatch, task_id)
     assert "shared_parts" not in manifest and ref["path"] == legacy["path"] == shared_ref["path"]
     assert ref["compressed_size"] == shared_ref["compressed_size"] == len(original)
     assert obs.read_blob_ref(root, ref, raw_bytes=True, admit=admitted.append) == _json_bytes(obs.redact_projection(payload).value)
-    assert admitted == [loose] and loose.read_bytes() == original and list(loose.parent.iterdir()) == [loose]
+    assert admitted == [loose] and loose.read_bytes() == original and list(loose.parent.glob("*.gz")) == [loose]
 
 
 @pytest.mark.skipif(not obs.posix_private_modes_supported(), reason="POSIX file modes")
@@ -314,7 +314,7 @@ def test_reused_loose_whole_repairs_modes_only_while_open(root, monkeypatch, tas
             ref = obs.write_shared_blob(root, payload, parts, task_id=task_id)
             assert ref["path"] == str(loose) and ref["compressed_size"] == len(original)
     assert attempts == (["task"] if task_id == "task" else [])
-    assert verified == [loose] and not parts and list(loose.parent.iterdir()) == [loose]
+    assert verified == [loose] and not parts and list(loose.parent.glob("*.gz")) == [loose]
     assert stat.S_IMODE(loose.parent.stat().st_mode) == (0o755 if stopped else 0o700)
     assert stat.S_IMODE(loose.stat().st_mode) == (0o644 if stopped else 0o600)
     assert (loose.stat().st_ino, loose.stat().st_mtime_ns) == (identity.st_ino, identity.st_mtime_ns)
@@ -419,7 +419,7 @@ def test_loose_fallback_prunes_only_parts_exclusive_to_the_reused_view(root, mon
     assert refs[other_side]["compressed_size"] == placement.stat().st_size
     assert refs[legacy_side]["compressed_size"] == legacy_path.stat().st_size
     assert {part["sha256"] for part in manifest["shared_parts"]} == set(wanted)
-    assert {path.name for path in legacy_path.parent.iterdir()} == {
+    assert {path.name for path in legacy_path.parent.glob("*.gz")} == {
         legacy_path.name, placement.name, *(f"{digest}.json.gz" for digest in wanted)}
 
 
@@ -947,16 +947,16 @@ def test_shared_publication_prepares_directories_once_per_operation(tmp_path, mo
             modes.clear()
             parts = {}
             ref = obs.write_shared_blob(tmp_path, payload, parts)
-            assert len(directories) == 2, directories
+            assert len(directories) == 2 + (publication == "new"), directories  # and the folder new files are staged in
             folders = 2 if publication == "new" or not obs.posix_private_modes_supported() else 0
             assert sum(mode == obs._PRIVATE_DIR_MODE for _path, mode in modes) == folders, "a private folder is only checked"
             assert all(stat.S_IMODE(path.stat().st_mode) == obs._PRIVATE_DIR_MODE or
                        not obs.posix_private_modes_supported() for path in (blobs, blobs.parent))
             assert len(parts) == count
-            moded = [path.name for path, mode in modes if mode == obs._PRIVATE_FILE_MODE and path.parent == blobs]
+            moded = [path.name for path, mode in modes if mode == obs._PRIVATE_FILE_MODE and path.is_relative_to(blobs)]
             if not obs.posix_private_modes_supported():
                 pass  # Windows reports a writable file as 0666 whatever chmod set: the counts below are POSIX facts
-            elif publication == "new":  # at most each new file's temporary (parts, envelope), once, before its rename
+            elif publication == "new":  # at most each new file's temporary (parts, envelope), once, before it gets its name
                 assert len(set(moded)) == len(moded) <= count + 1 and all(".gz.tmp." in name for name in moded), moded
             else:
                 assert moded == ([widened] if widened else []), "a present private file is only checked"
