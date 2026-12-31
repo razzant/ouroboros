@@ -539,6 +539,96 @@ def test_preparing_an_upload_does_not_rewrite_a_continuations_contract(runtime, 
     assert task["task_contract"] == task["metadata"]["task_contract"] == before
 
 
+def test_a_queued_chat_message_keeps_its_attachment_manifest_across_a_cold_wake(tmp_path, monkeypatch, ingress):
+    """(#6926) A document staged for an ordinary queued chat message keeps its verified identity through the cold
+    sleep, the queue restore and the re-dispatch: the resumed worker still selects the original staged file."""
+    from copy import deepcopy
+    from ouroboros.agent import OuroborosAgent
+    from ouroboros.delegate_documents import task_inputs
+    from ouroboros.owner_mailbox import write_owner_message
+    from ouroboros.projects_registry import create_project
+    from supervisor import conversation_lane, restart_retention, worker_assignment, worker_chat_lane
+    from supervisor.sleep_wake import wake_ready_sleepers
+    from tests._budget_pause_exact_helpers import cold_park
+    from tests.conversation_carrier_support import carry, dispatched_tasks, install_lane_spare
+
+    runtime = restart_runtime(tmp_path, monkeypatch)
+    root, q, pool = runtime.root, runtime.queue, runtime.workers
+    tx, spare = _assisted_lane(runtime, monkeypatch)
+    room = create_project(root, "reports")["chat_id"]
+    _waiting(root, ingress, room)
+    origin, _ = owner_row_source(_web(root, ingress, room, "new", "Write a report."))
+    document = root / "table.txt"
+    document.write_bytes(b"row 1")
+    metadata = {"origin_message_ref": origin, "project_id": "reports",
+                "chat_attachment_uploads": [{"path": str(document), "label": document.name, "mime": "text/plain"}]}
+    publish = conversation_lane.publish_awaiting_rows
+    seen = []
+
+    def finish_merge():
+        assert not q._queue_lock._is_owned()
+        saved = publish()
+        [running] = pool.RUNNING
+        seen.append(running)
+        tx.update(phase="pending_boot_smoke", pre_restart_smoke="passed", merge_commit="b" * 40)
+        return saved
+
+    with monkeypatch.context() as patch:
+        patch.setattr(conversation_lane, "publish_awaiting_rows", finish_merge)
+        worker_chat_lane.admit_owner_turn(room, "Write a report.", task_metadata=metadata)
+    [tid] = seen
+    pool.WORKERS.clear()
+    cut = q.name_queue_returns(pool.PENDING, "planned_restart", update_return_id="apply")
+    restart_retention.prepare_restart_returns(root, pool.RUNNING, cut, transaction_id="apply", quiz_reader=True)
+    _ack(root, "apply")
+    q.RETURNS_NAMED.clear()
+    pool.open_repo_writer_admission()
+    _stop_and_boot(q, pool)
+    [row] = pool.PENDING
+    assert row["id"] == tid
+
+    # The first dispatch: the worker packet and the supervisor's row are independent copies, as a real process
+    # handoff leaves them. The worker stages the document on its own copy.
+    spare = install_lane_spare(pool)
+    assert worker_assignment._assign_returned_turns(q, 10., set())
+    [packet] = dispatched_tasks(spare)
+    worker_copy = deepcopy(packet)
+    supervisor_row = pool.RUNNING[tid]["task"]
+    spare.in_q.append(worker_copy)
+    [first] = carry(pool, spare, SimpleNamespace(handle_task=lambda task: []))
+    [file] = first["attachments"]
+    assert first["task_contract"]["attachment_manifest"] == [file]
+    assert supervisor_row["task_contract"]["attachment_manifest"] == []  # the supervisor's row stayed provisional
+    assert supervisor_row["attachments"] == [file]  # the carrier's bound frame taught the row the verified manifest (#6926)
+
+    # The worker's running record, then a cold sleep parks the exact attempt on the supervisor's row.
+    assert OuroborosAgent._persist_running_record(
+        SimpleNamespace(env=SimpleNamespace(drive_root=root, budget_drive_root=root)), worker_copy)
+    cold_park(root, monkeypatch, pool, q, tid, wake_after_sec=3600)
+    [parked] = pool.PENDING
+    assert parked["id"] == tid and parked["_budget_pause"]["reason"] == "sleep"
+
+    # The wake grants the exact resume; the re-dispatch hands the parked row to the carrier again.
+    assert write_owner_message(root, "Go on", tid, msg_id="wake-6926")
+    [wake] = wake_ready_sleepers(q, only=tid)
+    assert wake["ok"], wake
+    assert worker_assignment._assign_returned_turns(q, 10., set())
+    [resumed_packet] = dispatched_tasks(spare)
+    assert resumed_packet["_budget_pause_resume"]
+    resumed_copy = deepcopy(resumed_packet)
+    spare.in_q.append(resumed_copy)
+    [resumed] = carry(pool, spare, SimpleNamespace(handle_task=lambda task: []))
+
+    # The resumed worker retains the original verified document: one staged file, and its contract selects it.
+    [file] = resumed["attachments"]
+    assert file["status"] == "staged"
+    ctx = SimpleNamespace(drive_root=root, task_id=tid, task_metadata=resumed["metadata"])
+    [selected] = task_inputs(ctx, [file["relpath"]])
+    assert selected["sha256"] == file["sha256"] and Path(selected["abs_path"]).read_bytes() == b"row 1"
+    assert resumed["task_contract"] == resumed["metadata"]["task_contract"]
+    assert resumed["task_contract"]["attachment_manifest"] == [file]
+
+
 @pytest.mark.parametrize("gate", ["ordinary", "assisted", "recovered"])
 def test_available_carrier_still_takes_the_project_answer_immediately(runtime, ingress, monkeypatch, gate):
     from ouroboros.projects_registry import project_binding_for_task

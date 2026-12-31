@@ -1351,8 +1351,9 @@ BOUND_FACTS = ("_project_admission", "project_id")  # the carrier's first-step f
 
 
 def handle_direct_turn_bound(evt: Dict[str, Any], ctx: Any) -> None:
-    """The carrier bound its turn (the Project basis of a room turn, its admitted model and tier): the RUNNING row's task
-    learns the facts everything rebuilt from the row needs — the snapshot's running rows, the pooled park, restore."""
+    """The carrier bound its turn (the Project basis of a room turn, its admitted model and tier, a staged turn's
+    verified manifest): the RUNNING row's task learns the facts everything rebuilt from the row needs — the
+    snapshot's running rows, the pooled park, restore."""
     from supervisor.queue_snapshot import persist_queue_snapshot
 
     task_id, facts = str(evt.get("task_id") or ""), evt.get("facts")
@@ -1370,6 +1371,9 @@ def handle_direct_turn_bound(evt: Dict[str, Any], ctx: Any) -> None:
         for key in BOUND_FACTS:
             if key in facts and facts[key] is not None:
                 meta["task"][key] = facts[key]
+        staged = facts.get("attachments")  # the manifest a previous attempt verified and staged: the park, the
+        if isinstance(staged, list) and staged:  # restore and the re-dispatch rebuild from it (#6926).
+            meta["task"]["attachments"] = [dict(row) for row in staged if isinstance(row, dict)]
         from ouroboros.remote_recipients import STARTED_KEY, complete
         from ouroboros.route_choice import LEAD_KEY, PROCESSING_KEY, lead_snapshot, processing_snapshot
 
