@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import re
+import sqlite3
 
 import pytest
 
@@ -90,33 +91,37 @@ def test_the_selection_answers_with_a_counted_receipt_of_what_it_tells_never_the
         assert not re.search(r"\b(leave|leaves|return|returns)\b", receipt)
 
 
-def test_post_write_receipt_failure_keeps_the_successful_selection(tmp_path, monkeypatch):
+@pytest.mark.parametrize("error", [OSError, sqlite3.OperationalError])
+def test_post_write_receipt_failure_keeps_the_successful_selection(tmp_path, monkeypatch, error):
     _rooms_map, _alpha, _beta, a1, _b1, _h1 = _rooms(tmp_path)
     account = _write(tmp_path, kind="account", text=G_TEXT, sources=[a1])["node_id"]
 
     def unavailable(*_args, **_kwargs):
-        raise OSError("fixture read failure after publication")
+        raise error("fixture read failure after publication")
 
     monkeypatch.setattr(tools, "selection_facts", unavailable)
     result = _write(tmp_path, kind="selection", target_id=account, replaces=[a1], reason="chosen")
     assert result["ok"] is True and "Selection saved" in result["receipt"]
     assert "Do not repeat the write" in result["receipt"]
+    assert f"memory_read(node_id='{account}')" in result["receipt"]
     assert result["effect"] == "\n".join([f"saved: selection {result['node_id']}; what the account tells now could not "
-                                          "be read back (OSError)", UNCONFIRMED])
+                                          f"be read back ({error.__name__})", UNCONFIRMED])
     store = ChronicleStore(tmp_path)
     assert store.interpret([store.get(account)])[0]["selection"]["id"] == result["node_id"]
 
 
 def test_a_saved_selection_whose_readback_fails_untyped_answers_saved_not_an_error(tmp_path, monkeypatch):
-    import sqlite3
-
     _rooms_map, _alpha, _beta, a1, _b1, _h1 = _rooms(tmp_path)
     account = _write(tmp_path, kind="account", text=G_TEXT, sources=[a1])["node_id"]
-    monkeypatch.setattr(tools, "selection_facts", lambda *_a, **_k: (_ for _ in ()).throw(sqlite3.OperationalError("interrupted")))
+
+    def unexpected(*_args, **_kwargs):
+        raise RuntimeError("unexpected readback failure")
+
+    monkeypatch.setattr(tools, "selection_facts", unexpected)
     result = _write(tmp_path, kind="selection", target_id=account, replaces=[a1], reason="chosen")
     assert result["ok"] is True and result["receipt"] == f"Selection saved as {result['node_id']}; its readback could not be read."
     assert result["effect"] == "\n".join([
-        f"saved: selection {result['node_id']}; the rest of this receipt could not be read back (OperationalError); "
+        f"saved: selection {result['node_id']}; the rest of this receipt could not be read back (RuntimeError); "
         f"memory_read(node_id='{result['node_id']}') prints what it recorded", UNCONFIRMED])
 
 
