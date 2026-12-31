@@ -687,6 +687,7 @@ def recorded_commit_plan(ctx) -> dict:
     Missing physical source remains a custody gap in the normal collector.
     """
     from ouroboros.review_dispatch import fit_withheld, recorded_withheld_operations
+    from ouroboros.review_execution_projection import session_processing_fields
     from ouroboros.review_ledger import ledger_root, load_record, seat_parts
     from ouroboros.review_records import ReviewSlot
 
@@ -695,7 +696,7 @@ def recorded_commit_plan(ctx) -> dict:
     prior = {str(row.get("seat_id") or ""): row for row in recorded.get("rows") or []}
     withheld = recorded_withheld_operations(recorded) or {}
     rows = list(((getattr(ctx, "_review_frozen_rows", {}) or {}).get("multi_model_review", {}) or {}).values())
-    slots, composition = [], []
+    slots, composition, choices = [], [], []
     for row in rows:
         sid = str(row.get("slot_id") or "")
         if sid not in prior and (fit_withheld(row) or _matched_withheld(row, withheld)):
@@ -707,12 +708,19 @@ def recorded_commit_plan(ctx) -> dict:
                               model=str(row.get("model_id") or row.get("model") or "unknown"),
                               route=str(row.get("route") or "api_chat"))
         slots.append(slot)
-        composition.append({**prior.get(slot.slot_id, {}), **dict(row.get("review_plan") or {})})
+        saved = {**prior.get(slot.slot_id, {}), **dict(row.get("review_plan") or {})}
+        composition.append(saved)
+        # The synthetic prompt only binds the operation. Reconstruct its public request
+        # from the reservation or its ledger, without loading a catalog or a payer proof.
+        requested = saved.get("requested") if isinstance(saved.get("requested"), dict) else {}
+        tier = saved.get("processing_preference", requested.get("processing_preference"))
+        choice = {"processing_preference": tier} if isinstance(tier, str) else getattr(slot, "row_processing", None)
+        choices.append(session_processing_fields(slot.route, choice, row.get("usage")) or None)
     plan = {key: [getattr(slot, attr) for slot in slots] for key, attr in (
         ("models", "model"), ("slot_ids", "slot_id"), ("routes", "route"), ("efforts", "effort"),
         ("session_targets", "session_target"), ("session_profiles", "session_profile"),
         ("subagent_ids", "subagent_id"), ("use_local", "use_local"), ("session_accesses", "session_access"))}
-    plan.update(retrieves=[slot.retrieves for slot in slots],
+    plan.update(retrieves=[slot.retrieves for slot in slots], row_processing=choices,
                 parts=[tuple(row.get("parts") or seat_parts(slot)) for slot, row in zip(slots, composition)],
                 additional=[bool(row.get("additional")) for row in composition],
                 brief_shas=[str(row.get("brief_sha") or "") for row in composition])
@@ -1281,6 +1289,7 @@ def custody_closed_seats(root, attempt, record, covered=(), reads=None):
     keeps the row held for a later $0 read (#3813). Pending/unbound or foreign stays open.
     ``covered``: ``(surface, slot)`` pairs already proven."""
     from ouroboros.delegate_invocation import NOTHING_RAN
+    from ouroboros.review_execution_projection import unsent_review_usage
     from ouroboros.review_ledger import seat_open
     from ouroboros.review_session_usage import claim_failure_details, claim_usage
 
@@ -1325,9 +1334,7 @@ def custody_closed_seats(root, attempt, record, covered=(), reads=None):
                 seat["outcome"] = {}
             if "service_gap" in seat:
                 seat["service_gap"] = ""
-            delivery = seat["usage"].get("review_source_delivery")
-            if isinstance(delivery, dict) and "service_gap" in delivery:
-                seat["usage"]["review_source_delivery"] = {key: value for key, value in delivery.items() if key != "service_gap"}
+            seat["usage"] = unsent_review_usage(seat["usage"])
             closed.append({**seat, "status": "not_dispatched", "operation_state": "not_dispatched", "failure_code": "",
                            "error": NOTHING_RAN})
         elif outcome and not seat_open(outcome) and "not_dispatched" not in (outcome.get("status"), outcome.get("operation_state")):

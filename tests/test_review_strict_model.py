@@ -10,13 +10,14 @@ from types import SimpleNamespace
 
 import pytest
 
+from ouroboros.gateways.claudexor import ClaudexorGateway, ClaudexorUnavailable
 from ouroboros.review_session_preparation import (
     prepare_review_session_request,
     session_strict_model_request,
     strict_model_candidate,
 )
 from ouroboros.review_thread_continuity import thread_turn_request
-from ouroboros.review_execution import SessionInvocation, run_delegated_review_session
+from ouroboros.review_execution import ReviewRouteUnavailable, SessionInvocation, run_delegated_review_session
 from tests._review_session_route_shared import FakeGateway, fake_route as _fake_route
 
 fake_route = _fake_route
@@ -207,6 +208,63 @@ def test_named_send_reaches_both_transports_and_undeclaring_engine_keeps_ordinar
     assert ordinary["review_source_delivery"]["strict_model"] == {
         "requested": True, "submitted": None, "reason": "engine_capability_missing"}
     assert "strictModel" not in _sent(fake_route)[-1][1]
+
+
+def test_next_plan_turn_needs_a_readable_catalog_but_not_tier_support(tmp_path, monkeypatch, fake_route):
+    from ouroboros import delegate_custody
+    from ouroboros.subagents import DelegationRoute
+
+    _thread_transport(monkeypatch)
+    gateway = FakeGateway()
+    gateway.engine_build_sha = "a" * 40
+    gateway.ask_input_limits = ClaudexorGateway.ask_input_limits.__get__(gateway)
+    monkeypatch.setattr("ouroboros.execution_domain.seat_gateway", lambda *_a, **_kw: ({}, gateway))
+    monkeypatch.setenv("OUROBOROS_PROMPT_CACHE_TTL", "1h")
+    unavailable = ClaudexorUnavailable("daemon_unreachable", "catalog timed out")
+    invalid = [
+        None, {}, {"harnesses": []}, {"harnesses": "worker"}, {"harnesses": [{"id": "other"}]},
+        {"harnesses": [{"id": "worker"}, {"id": "worker", "processingPreferences": ["standard"]}]},
+        {"harnesses": [{"id": "worker", "processingPreferences": "standard"}]},
+        {"harnesses": [{"id": "worker", "processingPreferences": None}]},
+    ]
+    reads = []
+
+    def catalog():
+        reads.append(True)
+        if len(reads) == 1:
+            raise unavailable
+        if len(reads) <= len(invalid) + 1:
+            return invalid[len(reads) - 2]
+        limit = {"scope": "turn_text", "unit": "unicode_scalars", "limit": 50_000, "source": "fixture",
+                 "verified_against": "v1", "askPromptBudget": {"shape": "ordinary_initial_attempt", "engineOverheadMax": 500}}
+        return {**SUPPORTING, "harnesses": [{**SUPPORTING["harnesses"][0], "inputLimits": [limit]}]}
+
+    gateway.agent_capabilities = catalog
+    invocation = SessionInvocation("t-strict", "plan_review", "reader", 30, use_thread=True, thread_id="thr-strict",
+                                   session_route=DelegationRoute("worker", "model-a"),
+                                   row_processing={"processing_preference": "standard"})
+
+    def ask():
+        return run_delegated_review_session(prompt="Check the revision.", root=str(tmp_path),
+                                            custody_drive=tmp_path, invocation=invocation)
+
+    with monkeypatch.context() as unread:
+        unread.setattr(delegate_custody, "record_start_requested", lambda *_a, **_kw: pytest.fail("unexpected START"))
+        with pytest.raises(ClaudexorUnavailable) as refused:
+            ask()
+        assert refused.value is unavailable and unavailable.delegated_start_unrequested
+        for expected in range(2, len(invalid) + 2):
+            with pytest.raises(ReviewRouteUnavailable) as malformed:
+                ask()
+            assert malformed.value.code == "review_capability_unread" and malformed.value.delegated_start_unrequested
+            assert len(reads) == expected and not _sent(fake_route)
+
+    delivery = ask()["review_source_delivery"]
+    [(key, turn)] = _sent(fake_route)
+    assert len(reads) == len(invalid) + 2 and turn["strictModel"] and turn["promptCacheTtl"] == "1h"
+    assert delivery["input_limit"]["prompt_budget"] == 49_500
+    assert "processingPreference" not in turn and delivery["processing"]["reason"] == "processing_not_submitted"
+    assert delegate_custody.invocation_record(tmp_path, key)["request"]["_thread_id"] == "thr-strict"
 
 
 @pytest.mark.parametrize("thread", [False, True])

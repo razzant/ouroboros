@@ -19,6 +19,7 @@ import re
 from hashlib import sha256
 from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional
 
+from ouroboros.review_execution_projection import requested_slot_tier
 from ouroboros.tools.plan_review_runtime import slot_retrieves
 from ouroboros.utils import utc_now_iso
 from ouroboros.review_session_usage import plan_seat_cash
@@ -40,7 +41,7 @@ def _ledger_seat(participant: Participant, facts: Mapping[str, Any]) -> Dict[str
                  "profile": str(getattr(slot, "session_profile", "") or ""),
                  "delivery": "retrieving" if slot_retrieves(slot) else "packet",
                  "session_target": str(getattr(slot, "session_target", "") or ""),
-                 "processing_preference": str(getattr(slot, "processing_preference", "") or ""),
+                 "processing_preference": requested_slot_tier(slot),
                  "subagent_id": str(getattr(slot, "subagent_id", "") or "")}
     status = _LEDGER_STATUS.get(facts.get("status"), "pending")
     effective = {**{k: requested[k] for k in ("route", "model", "effort", "profile", "delivery")}, "verdict_method": "", "source": "requested"}

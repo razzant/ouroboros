@@ -823,6 +823,11 @@ def remote_ref(published: Mapping[str, Any]) -> dict:
             "remote_root": str(published.get("remote_root") or "")}
 
 
+def start_body(staged: Mapping[str, Any]) -> dict:
+    """The run POST fields, shared with the pre-transfer sizing of a staged review."""
+    return {key: value for key, value in staged.items() if not str(key).startswith("_")}
+
+
 class RemoteEngineGateway(FactMirror, ClaudexorGateway):
     """The Claudexor transport to one remote engine through the installation's published tunnel.
 
@@ -991,7 +996,7 @@ class RemoteEngineGateway(FactMirror, ClaudexorGateway):
                     self, idempotency_key, admit=self.admit_new, author_check=author_check)
             before_create(idempotency_key, lambda: self._claim_create_admitted(
                 idempotency_key, staged["deadline"]["at"], before_post))
-            body = {key: value for key, value in staged.items() if not str(key).startswith("_")}
+            body = start_body(staged)
             if posting is not None:
                 try:
                     posting(body)
@@ -1176,7 +1181,7 @@ class RemoteEngineGateway(FactMirror, ClaudexorGateway):
         """Stage the request, adding task-group recovery only for one-shots: threads, delegated runs and ``kind`` cannot carry it."""
         from ouroboros.delegate_continuation import unreturned_predecessor
         from ouroboros.remote_directory import directory_request
-        from ouroboros.remote_stops import TASK_GROUPS_ROUTE, task_group_id
+        from ouroboros.remote_stops import start_task_group
         from ouroboros.remote_workspace import staged_request
 
         if request.get("_thread_id") or request.get("threadId"):
@@ -1184,19 +1189,13 @@ class RemoteEngineGateway(FactMirror, ClaudexorGateway):
         workspace, evidence = self.check_start_workspace(request)
         if unreturned := unreturned_predecessor(getattr(self, "custody_root", None), request):
             raise _unavailable("continuation_remote_result_unread", unreturned)
-        one_shot = not any(key in request for key in ("threadId", "delegatedFromRunId", "kind", "_thread_id"))
-        grouped = bool(one_shot and idempotency_key and self.serves(*TASK_GROUPS_ROUTE))
-        if not grouped and workspace:  # a staged copy is also found by its run folder; a workspace run is not
-            raise _unavailable("remote_engine_too_old" if one_shot else "remote_workspace_thread_unsupported",
-                               ("This remote engine cannot find a start again by its task group" if one_shot else
-                                "A thread turn or delegated start cannot carry the task group a lost answer is "
-                                "looked for by") + ", so a run in a remote workspace could not be stopped by "
-                               "Emergency Stop if its answer were lost; nothing was started.")
+        if getattr(prepared_transfer, "group_fitted", False) is True and not workspace and not evidence:
+            return prepared_transfer()  # The mapped review was already fitted with this engine's group.
+        group = start_task_group(self, request, idempotency_key, workspace=workspace)
         stage = directory_request if evidence else staged_request  # a folder copy is staged as plain files
         staged = (prepared_transfer() if prepared_transfer is not None else
                   stage(self, request, idempotency_key=str(idempotency_key or "")))
-        if grouped:  # saved before the POST: an answer lost to Emergency Stop is looked for on this store, never re-sent
-            staged["taskGroupId"] = task_group_id(str(idempotency_key))
+        staged.update(group)
         return staged
 
     def ensure_full_access(self, root: str, *, temporary: bool = False) -> Dict[str, Any]:
@@ -1593,7 +1592,7 @@ __all__ = [
     "CONNECTION_NAME", "DEFAULT_ENGINE_HOME", "DEFAULT_REMOTE_FOLDER", "default_remote_root", "ENGINE_CONNECTIONS_KEY", "REMOTE_ENGINE", "RemoteEngineGateway",
     "bound_gateway", "check", "engine_connection", "engine_connection_rows", "fact_mirror_root", "gateway",
     "normalize_engine_connections", "panic_close", "published", "remote_path_error", "remote_ref", "remote_shell_path",
-    "retire", "run_ssh", "status", "tunnel", "tunnel_purpose", "BINDING_KINDS", "CAPABILITY_MARKER",
+    "retire", "run_ssh", "start_body", "status", "tunnel", "tunnel_purpose", "BINDING_KINDS", "CAPABILITY_MARKER",
     "before_next_generation", "capability_kinds", "check_next_generation", "downgrade_report", "next_generation_kinds",
     "stop_remote_sessions", "target_kinds",
 ]

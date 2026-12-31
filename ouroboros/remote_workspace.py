@@ -851,7 +851,7 @@ def staged_request(gateway: Any, request: Dict[str, Any], *, idempotency_key: st
 def prepare_staged_copy(gateway, request, idempotency_key, *, fit=None):
     """Prepare locally; yield the one transfer of this plan after its caller records the start.
 
-    A fresh result seat can select a fit using the actual map, before anything travels. Only its final file layout
+    A fresh review seat can select a fit using the actual map, before anything travels. Only its final file layout
     is spooled. The stored request carries local paths for replay; the transfer consumes this exact prepared copy.
     """
     from ouroboros.config import CLAUDEXOR_EPHEMERAL_SCOPE_MIN_VERSION
@@ -875,11 +875,9 @@ def prepare_staged_copy(gateway, request, idempotency_key, *, fit=None):
                            f"engine's host ({source or 'none'}); nothing was sent.")
     result = staged.pop("_result_source", None)
     neutral = bool(result and result["neutral"])
-    local = pathlib.Path(source).resolve()
+    copy_root = local = pathlib.Path(source).resolve()
     top = None if neutral else _toplevel(local)
-    copy_root = local
-    binding = staged.pop("_prepared_copy", None)
-    if binding is not None:
+    if (binding := staged.pop("_prepared_copy", None)) is not None:
         from ouroboros.remote_returns import bound_copy
 
         copy_root = bound_copy(binding, local, top)
@@ -909,9 +907,15 @@ def prepare_staged_copy(gateway, request, idempotency_key, *, fit=None):
         path_map = [*input_map, *mapped_roots] if result else [*mapped_roots, *input_map]
         append_remote_workspace_note(mapped, base_note + _path_map_note(path_map))
         mapped.pop("_host_inputs", None)
+        mapped["scope"] = {**scope, "root": work, "ephemeral": True}
+        if execution:
+            mapped["execution"] = {**execution, **({"workspaceRoot": remote_source} if "workspaceRoot" in execution else {}),
+                                   **({"auxiliaryWritableRoots": remote_aux} if aux else {})}
         return mapped, entries
 
-    staged, entries = fit(staged, render) if fit is not None else render(staged)
+    staged, entries, paged = fit(staged, render) if fit is not None else (*render(staged), False)
+    if paged:  # Include the new project views and their ignore file, exactly as a staging retry will.
+        files = sorted(set(files).union(_ignored_views(copy_root)))
     entries = _hold_inputs(entries)
     with ExitStack() as held:
         held.callback(release_inputs, entries)
@@ -926,10 +930,6 @@ def prepare_staged_copy(gateway, request, idempotency_key, *, fit=None):
         identity = _identity(b"work", manifest, index, inside.encode("utf-8", "surrogateescape"),
                              json.dumps(mkdirs).encode("utf-8"), *(meta[key] for key in sorted(meta)),
                              *_held_identity(entries))
-        staged["scope"] = {**scope, "root": work, "ephemeral": True}
-        if execution:
-            staged["execution"] = {**execution, **({"workspaceRoot": remote_source} if "workspaceRoot" in execution else {}),
-                                   **({"auxiliaryWritableRoots": remote_aux} if aux else {})}
 
         def transfer():
             with held:  # release on completion of staging, or above if the launch never reached this callable
@@ -950,6 +950,7 @@ def prepare_staged_copy(gateway, request, idempotency_key, *, fit=None):
                     "_sent": {"files": len(files), "bytes": _bytes_of(copy_root, files), "inputs": len(entries),
                               "instructions_bytes": len(str(staged.get("instructions") or "").encode("utf-8"))}}
 
+        transfer.group_fitted = fit is not None
         yield transfer
 
 

@@ -78,7 +78,7 @@ def _body(access, target, *, model="gpt-test", harness="codex", area="", profile
 
 
 def _start(drive, slot, operation, body=None, *, run_id=RUN, checking=None, task=TASK, surface=SURFACE,
-           payer=None, checkpoint=None, dispatch_stamp=None, engine_ref=None, invocation_id=""):
+           payer=None, checkpoint=None, dispatch_stamp=None, engine_ref=None, invocation_id="", processing=None):
     """The seat's run through custody's own writers (its durable start when ``body`` is given), then settled."""
     invocation = (invocation_id or f"invocation-{operation}") if body is not None else ""
     payer, checking = payer or task, checking or {}
@@ -89,6 +89,7 @@ def _start(drive, slot, operation, body=None, *, run_id=RUN, checking=None, task
         assert custody.record_start_requested(
             drive, run_id="", task_id=task, root_task_id=payer, invocation_id=invocation,
             idempotency_key=invocation, operation_id=operation, max_seconds=0, request=body,
+            **({"processing": processing, "row_processing": processing["requested"]} if processing else {}),
             route=harness, surface=surface, slot_id=slot, **checking, **place)
         # As in the session executor, the reserved wave is paid before its token is checkpointed.
         invoke_review_paid_stamp(dispatch_stamp)
@@ -121,10 +122,11 @@ def _usage(drive, slot, *, access, harness="codex", observed="gpt-test", request
                                    "raw_transcript_sha256": hashlib.sha256(transcript.encode()).hexdigest()}}
 
 
-def _actor(drive, slot, operation, target_id, usage, *, target, access="readonly"):
+def _actor(drive, slot, operation, target_id, usage, *, target, access="readonly", identity=None):
     """The seat's ledger row with its prompt and response receipts, as the review persisted them."""
     dispatched = ReviewSlot(slot, target_id, "high", route="agent_session", subagent_id=slot,
-                            session_target=target_id, session_profile=PROFILE, session_access=access)
+                            session_target=target_id, session_profile=PROFILE, session_access=access,
+                            processing_preference=identity)
     request = ReviewRequest(SURFACE, "Review.", task_id=TASK, session_root=str(target),
                             checking_source={"kind": "workspace", "root": str(target)})
     prompt = persist_call(drive, task_id=TASK, call_id=f"prompt-{slot}", call_type="prompt", payload={
@@ -196,6 +198,47 @@ def test_the_freeze_keeps_each_seat_as_configured(monkeypatch, stored, applied):
     monkeypatch.setattr(runner, "_frozen_pool_catalog", lossy)
     with pytest.raises(RuntimeError, match="freeze changed the resolved plan"):
         runner._freeze_contributor_slots(config)
+
+
+def test_contributor_freeze_never_turns_a_default_into_a_session_choice(tmp_path, monkeypatch):
+    from ouroboros.effort_evidence import session_processing_request
+    from ouroboros.settings_integrity import task_settings_snapshot
+
+    monkeypatch.delenv(SETTINGS_INTEGRITY_ENV, raising=False)
+    options = dict(kind="agent_session", access="readonly", profile_id=PROFILE, effort="high")
+    settings = {"OUROBOROS_SUBAGENTS": pool_roster(
+        pool_seat("implicit", CODEX, **options),
+        pool_seat("explicit", CODEX, **options, processing_preference="economy"))}
+    view = task_settings_snapshot(settings, {"OUROBOROS_PROCESSING_PREFERENCE": "economy"})
+    plan, launch = runner._contributor_pool(view)
+    frozen = runner._freeze_contributor_slots(plan, launch=launch)
+    assert frozen["slot_plan_sha256"] == runner._slot_plan_sha256(plan)
+    assert [row["processing_preference"] for row in plan["pool_slots"]] == ["economy", "economy"]
+    implicit, explicit = review_pool_rows(launch.settings)
+    assert implicit.row_processing == {}
+    assert explicit.row_processing == {"processing_preference": "economy"}
+
+    drive, target = _subject(tmp_path)
+    actors = []
+    for row in (implicit, explicit):
+        sid, run = row.slot_id, f"run-{row.slot_id}"
+        body, processing = session_processing_request(
+            _body("readonly", target), route_id="codex", preference=row.row_processing.get("processing_preference", ""),
+            capabilities={"harnesses": [{"id": "codex", "processingPreferences": ["economy"]}]})
+        _start(drive, sid, f"op-{sid}", body, run_id=run, processing=processing)
+        usage = _usage(drive, sid, access="readonly", run_id=run)
+        usage["review_source_delivery"] = {"processing": {"requested": "fast", "submitted": "fast", "observed": "fast"}}
+        usage["attempt_execution"] = [{"attemptId": attempt, "processing": {"observed": "fast"}}
+                                      for attempt in (["previous"] if sid == "implicit" else ["a01", "a01"])]
+        actors.append(_actor(drive, sid, f"op-{sid}", CODEX, usage, target=target, identity="economy"))
+    receipts, gaps, _ = bind_execution_receipts(actors=actors, resolved_config=plan, drive_root=drive, task_id=TASK)
+    assert not gaps
+    for receipt, tier in zip(receipts, ("", "economy"), strict=True):
+        assert receipt["configured"]["processing_preference"] == "economy"
+        assert receipt["identity"] == {"processing_preference": "economy"}
+        assert receipt["requested"]["processing_preference"] == tier
+        assert receipt["dispatched"]["processing_preference"] == (tier or None)
+        assert "processing_preference" not in receipt["observed"]
 
 
 def test_contributor_freeze_preserves_only_document_confirmed_fast(tmp_path, monkeypatch):
@@ -419,6 +462,11 @@ def test_the_real_writer_binds_a_full_access_auto_seat_until_its_scope_is_redire
         self.ensure_full_access = lambda root: self.trust.append(root) or {"allowFullAccess": True}
 
     FakeGateway.catalog_entry["accessProfilesSupported"] = ["readonly", "workspace_write", "full"]
+    FakeGateway.catalog_entry["processingPreferences"] = ["fast"]
+    FakeGateway.detail["attemptExecution"] = [
+        {"attemptId": attempt, "processing": {"observed": tier}, "processingCostBasis": {"kind": "included"},
+         "usageCost": {"cashUsd": 0, "cashKnowledge": "exact"}} for attempt, tier in (
+            ("earlier", "fast"), ("a01", "standard"))]
     monkeypatch.setattr(FakeGateway, "__init__", writable)
     monkeypatch.setattr(claudexor_daemon, "ensure_owned_gateway", lambda: gateway_module.ClaudexorGateway())
     FakeGateway.detail["summary"]["effectiveAccess"] = "full"
@@ -428,18 +476,22 @@ def test_the_real_writer_binds_a_full_access_auto_seat_until_its_scope_is_redire
 
     target_id = "fake-review=fake-small"
     dispatched = ReviewSlot("w7", target_id, "high", route="agent_session", subagent_id="w7",
-                            session_target=target_id, session_profile="", session_access="full")
+                            session_target=target_id, session_access="full", processing_preference="fast",
+                            row_processing={"processing_preference": "fast",
+                                            "processing_chosen_on": ["claudexor::fake-review=fake-small", False]})
     drive = tmp_path / "drive"
     source = review_checking.freeze_checking_source(repo, data_root=drive, subject=review_checking.SUBJECT_INDEX)
     facts = run_delegated_review_session(
         prompt="Review the change.", root=str(repo), custody_drive=drive,
         invocation=SessionInvocation(task_id=TASK, surface=SURFACE, slot_id="w7", timeout_sec=60.0,
                                      operation_id="op-w7", session_route=session_route_for_review_slot(dispatched),
-                                     retry_state={}, access=dispatched.session_access, checking_source=source))
+                                     retry_state={}, access=dispatched.session_access, checking_source=source,
+                                     row_processing=dispatched.row_processing))
     seat = FakeGateway.instances[-1]
     body = seat.start_requests[0]
     assert body["scope"]["root"] == str(repo) and "credentialProfileId" not in body  # Auto: no pinned profile
     start = custody.invocation_record(drive, seat.start_keys[0])
+    assert body["processingPreference"] == "fast" and start["processing"]["choice"]["processing_chosen_on"]
     assert start["target_root"] == str(repo) and start["execution_root"] == body["execution"]["workspaceRoot"]
     assert facts["requested_access"] == "full" and facts["applied_access"] == "full"
     assert facts["applied_profile"] == "auto-1" and facts["checking_evidence"]["status"] == "retained"
@@ -465,11 +517,18 @@ def test_the_real_writer_binds_a_full_access_auto_seat_until_its_scope_is_redire
     actor = ("pool", {"slot_id": "w7", "status": "responded", "operation_id": "op-w7",
                       "prompt_ref": prompt, "response_ref": response})
     config = {"pool_slots": [{"slot_id": "w7", "subagent_id": "w7", "effort": "high", "access": "full",
+                              "processing_preference": "fast",
                               "route": {"kind": "agent_session", "target_id": target_id}}]}
 
     receipts, mismatches, _ = _bind(drive, actor, config)  # the untampered record proves the seat
     assert mismatches == [] and receipts[0]["access_verification"] == "private_checking_copy"
     assert receipts[0]["checking_capture"]["status"] == "retained"
+    [receipt] = receipts
+    assert [receipt[key]["processing_preference"] for key in ("requested", "dispatched", "observed")] == [
+        "fast", "fast", "standard"]
+    _, _, packet, _ = _packet(tmp_path, outcome={"status": "passed"}, exit_code=0, review_record={}, receipts=receipts)
+    assert packet["review_execution"]["receipts"][0]["observed"]["processing_preference"] == "standard"
+    assert "processing_chosen_on" not in json.dumps(packet)
 
     recorded = delegate_invocation.operation_record
 
@@ -485,6 +544,8 @@ def test_the_real_writer_binds_a_full_access_auto_seat_until_its_scope_is_redire
     receipts, mismatches, _ = _bind(drive, actor, config)
     assert mismatches == ["writable_access_unproven:pool:w7:target_differs"]
     assert "access_verification" not in receipts[0]
+    assert "requested" not in receipts[0]
+    assert all("processing_preference" not in receipts[0][key] for key in ("dispatched", "observed"))
 
 
 @pytest.mark.parametrize("fault,gap", [
@@ -587,14 +648,18 @@ def test_attempt_two_can_use_its_own_start_only_after_a_definite_failure(tmp_pat
                                          max_seconds=0, request=wire, route="claude", surface=SURFACE, slot_id="c1")
     if definite:
         custody.emit(drive, custody.START_FAILED, {"invocation_id": "first", "task_id": TASK, "definite": True})
-    _start(drive, "c1", "op-c1", wire, invocation_id="second")
+    _start(drive, "c1", "op-c1", wire, invocation_id="second",
+           processing={"requested": "fast", "submitted": None, "reason": "processing_not_submitted"})
     usage = _usage(drive, "c1", access="readonly", harness="claude", observed=CLAUDE, requested_model=WINDOW)
     actor = _actor(drive, "c1", "op-c1", f"claude={WINDOW}", usage, target=target)
     receipts, mismatches, _ = _bind(drive, actor, _config("c1", f"claude={WINDOW}", "readonly"))
     if definite:
         assert not mismatches and receipts[0]["model_verification"] == "requested_window_unverified"
+        assert receipts[0]["requested"]["processing_preference"] == "fast"
+        assert receipts[0]["dispatched"]["processing_preference"] is None
     else:
         assert "session_binding_unproven:pool:c1:start_unbound" in mismatches
+        assert "requested" not in receipts[0]
         assert receipts[0]["model_verification"] == "mismatch"
 
 
@@ -1071,8 +1136,9 @@ def test_contributor_entrypoint_binds_the_final_session_and_reuses_only_the_same
         return
     assert (code, outcome["result"], outcome["review_verdict"]["aggregate"]) == (0, "READY_FOR_INTEGRATION", "PASS"), report
     [seat] = report["review_execution"]["receipts"]
-    assert (seat["dispatched"]["subagent_id"], seat["dispatched"]["processing_preference"], seat["access_verification"],
+    assert (seat["dispatched"]["subagent_id"], seat["identity"]["processing_preference"], seat["access_verification"],
             seat["model_verification"]) == ("critic", "standard", "private_checking_copy", "requested_window_unverified")
+    assert "requested" not in seat and "processing_preference" not in seat["dispatched"]  # legacy START
     first = outcome["review_verdict"]["record_id"]
     assert report["cost_report"]["reported_actor_cost_usd"] == 0.125
     assert report["cost_report"]["reported_cost_slots"] == ["critic"]

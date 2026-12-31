@@ -1480,7 +1480,9 @@ def test_failed_fresh_credit_start_releases_token_only_after_its_own_closure(cre
     assert getattr(failure.value, "delegated_start_unsent", False) is landed
     expected_state = "not_dispatched" if landed else "in_flight"
     assert _worker_exception_operation_state(failure.value, state) == expected_state
-    assert _review_exception_projection(failure.value, {}, _ReviewAttemptHistory(), state)[3] == expected_state
+    usage, _, _, operation, _ = _review_exception_projection(failure.value, {}, _ReviewAttemptHistory(), state)
+    assert operation == expected_state and "delegated_start_unrequested" not in usage
+    assert (usage.get("cost"), usage.get("cost_final")) == ((0.0, True) if landed else (None, None))
     if not landed:
         assert isinstance(failure.value.__cause__, failure_type)
         assert failure.value.code == REVIEW_START_LOOKUP_ONLY
@@ -1490,8 +1492,9 @@ def test_failed_fresh_credit_start_releases_token_only_after_its_own_closure(cre
 def test_closed_credit_stamp_failure_retains_collectable_not_dispatched_outcome(credit_engine):
     from types import SimpleNamespace
 
-    from ouroboros import review_operation, store
+    from ouroboros import review_ledger, review_operation, reviewer_slot_config as settings, store
     from ouroboros.review_dispatch import ReviewPaidStamp, review_reconciliation_identity
+    from ouroboros.review_records import reported_review_cost
     from ouroboros.review_substrate import ReviewCoordinator
     from tests._review_session_route_shared import FakeLLM, _agent_request, _agent_slot
     from tests.test_credit_session_flow import MODEL, _scope
@@ -1519,6 +1522,15 @@ def test_closed_credit_stamp_failure_retains_collectable_not_dispatched_outcome(
     recovered = review_operation.recover_review_producer(engine.root, request, slot, asdict(actor))
     assert recovered.operation_state == "not_dispatched" and recovered.outcome == actor.outcome
     assert recovered.error == actor.error and not engine.posts and not engine.lookups
+    for current in (actor, recovered):
+        assert current.usage.get("cost_final") is True and "delegated_start_unrequested" not in current.usage
+        rows = settings.reviewer_slot_execution_rows(request.surface, [current], {slot.slot_id: slot})
+        shown = settings.public_slot_executions(rows)[slot.slot_id]
+        assert shown["cost"] == {"kind": "usd", "usd": 0.0} and shown["effective"] == {"route": "", "model": ""}
+        raw = {**asdict(current), "route": slot.route.value, "cost_usd": reported_review_cost(current.usage)}
+        seats = review_ledger.build_rows({"triad_raw": [raw], "slot_executions": rows})
+        assert (seats[0]["cost_kind"], seats[0]["cost_usd"]) == ("measured", 0.0)
+        assert review_ledger.record_cost(seats) == {"usd": 0.0, "unknown": False}
 
 
 @pytest.mark.parametrize("credit, continued", [(True, False), (False, False), (False, True)],

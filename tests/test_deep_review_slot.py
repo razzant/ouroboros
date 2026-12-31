@@ -569,26 +569,53 @@ def test_a_report_never_served_whole_fails_and_keeps_its_saved_a_addressable(rev
         earlier["text"])
 
 
-def test_retrieving_failure_is_typed_and_recorded_never_a_report(review_repo, review_drive, monkeypatch):
+@pytest.mark.parametrize("unrequested", [True, False], ids=["before-start", "engine-refusal"])
+def test_retrieving_failure_is_typed_and_recorded_never_a_report(review_repo, review_drive, monkeypatch, unrequested):
     import ouroboros.review_execution as review_execution
+    from ouroboros.review_ledger import load_record
+    from ouroboros.review_session_custody import review_claim_failure
+    from ouroboros.reviewer_slot_config import public_slot_executions
+    from ouroboros.tools import review_change
+    from ouroboros.tools.registry import ToolContext
 
-    class _Refusing(_FakeSessionExecutor):
-        def execute(self):
-            raise ReviewRouteUnavailable("delegated review route unavailable: route_disabled", code="route_disabled")
+    code = "route_disabled" if unrequested else "engine_claim_refused"
 
-    monkeypatch.setattr(review_execution, "_review_route_executor", _Refusing)
+    def refuse(*_args, **_kwargs):
+        if unrequested:
+            raise ReviewRouteUnavailable("delegated review route unavailable: route_disabled", code=code)
+        raise review_claim_failure(code, "The engine declined the start", {"status": "refused", "cost_kind": "unknown"})
+
+    monkeypatch.setattr(review_execution, "session_route_for_review_slot" if unrequested else "run_delegated_review_session", refuse)
     monkeypatch.setattr(deep_self_review, "_session_route_reason", lambda row: "")
-    text, usage = run_deep_self_review(review_repo, review_drive, object(), lambda _m: None, slot=_session_row())
-    assert text.startswith("Deep self-review failed: ReviewRouteUnavailable: delegated review route unavailable")
+    monkeypatch.setattr(review_change, "system_review_row", lambda *_: _session_row())
+    monkeypatch.setattr(review_change, "_system_tree", lambda _: ("1" * 40, "2" * 40))
+    monkeypatch.setattr("ouroboros.reviewer_slot_config._last_execution_path", lambda: review_drive / "last.json")
+    ctx = ToolContext(repo_dir=review_repo, system_repo_dir=review_repo, drive_root=review_drive, task_id="dsr-refusal")
+    result = review_change.run_system_review(ctx, llm=object())
+    text, usage = result["report"], result["usage"]
+    assert not result["report_delivered"] and text.startswith("Deep self-review failed: ReviewRouteUnavailable:")
     assert usage["execution_status"] == "infra_failed" and usage["reason_code"] == "deep_self_review_error"
     # The host ends it: its row is a System notice whose details keep the executor's refusal (DESIGN principle 7).
     assert usage["terminal_origin"] == "host_notice"
-    assert "delegated review route unavailable" in usage["host_notice_row"]["notice"]["details"]
-    # The typed failure usage carries the memory fact and the executor's failure
-    # custody — the same usage the «Выполняется как» error row was recorded from.
+    reason = "delegated review route unavailable" if unrequested else "The engine declined the start"
+    assert reason in text and reason in usage["host_notice_row"]["notice"]["details"]
     assert usage["deep_review_memory"]["total"] == 6 and usage["delegated_run_started"] is False
-    last = reviewer_slot_last_executions()[_DEEP_SLOT_ID]
-    assert last["status"] == "error" and last["surface"] == "deep_self_review"
+    assert (usage.get("delegated_start_unrequested") is True) == unrequested
+    saved = reviewer_slot_last_executions()
+    last = saved[_DEEP_SLOT_ID]
+    assert public_slot_executions(saved)[_DEEP_SLOT_ID]["cost"] == (
+        {"kind": "usd", "usd": 0.0} if unrequested else {"kind": "unknown", "usd": None})
+    [seat] = load_record(review_drive, result["record_id"])["rows"]
+    assert last["surface"] == "deep_self_review" and last["effective"] == {"route": "", "model": ""}
+    assert seat["effective"]["route"] == "" and not seat.get("physical_dispatch_observed")
+    assert seat["operation_state"] == ("not_dispatched" if unrequested else "settled")
+    assert result["cost"] == {"usd": 0.0, "unknown": not unrequested}
+    assert (result["aggregate"] == "NOT_DISPATCHED") == unrequested
+    for row in (last, seat, result["rows"][0]):
+        assert row["failure_code"] == code
+        assert (row["failure_details"].get("delegated_start_unrequested") is True) == unrequested
+        assert row["status"] == ("not_dispatched" if unrequested else "error")
+        assert (row["cost_kind"], row["cost_usd"]) == (("measured", 0.0) if unrequested else ("unknown", None))
 
 
 def test_memory_fact_precedes_every_runs_as_record_and_rides_the_returned_usage(review_repo, review_drive, monkeypatch):
@@ -635,6 +662,8 @@ def test_memory_fact_precedes_every_runs_as_record_and_rides_the_returned_usage(
             assert usage["execution_status"] == "infra_failed" and usage["reason_code"] == "deep_self_review_error"
         last = reviewer_slot_last_executions()[_DEEP_SLOT_ID]
         assert last["status"] == status and last["surface"] == "deep_self_review"
+        if executor_cls is _Boom:
+            assert last["cost_usd"] is None and "cost" not in usage  # a lost answer proves no zero
         assert last["requested"]["session_target"] == "codex=gpt-5.6-sol" and "capability_delta" in last
         assert "deep_review_memory" not in json.dumps(last)  # intentionally absent from the durable projection
 
@@ -1041,8 +1070,11 @@ def test_budget_exhaustion_propagates_out_of_the_review(review_repo, review_driv
 
     monkeypatch.setattr(review_execution, "_review_route_executor", _Broke)
     monkeypatch.setattr(deep_self_review, "_session_route_reason", lambda row: "")
+    errors = []
+    monkeypatch.setattr("ouroboros.triad_review.emit_review_execution_error", lambda *a, **kw: errors.append(a))
     with pytest.raises(BudgetExceeded):
         run_deep_self_review(review_repo, review_drive, object(), lambda _m: None, slot=_session_row())
+    assert not errors
     # ...while any other executor failure stays a typed, returned review error.
     class _Boom(_FakeSessionExecutor):
         def execute(self):
