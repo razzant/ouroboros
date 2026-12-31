@@ -1462,7 +1462,7 @@ def settle_child_drive(canonical_root: Any, task_id: str, drive: Any, *, live: O
         prepared = [prepare(tid, rollback=True)] if admission_rollback and occupants == [tid] else []
         rollback = tid if prepared and prepared[0].get("rollback") else ""
         if not rollback and (hold := selection.observe(drive, occupants).reason):
-            if hold == drive_use.RELATED_ACTIVE:
+            if hold in (drive_use.RELATED_ACTIVE, drive_use.OPEN_START_UNANSWERED):
                 _require_not_live(occupants, live)  # name a live occupant as such, not as its relative
             raise _Retained(hold)
         if not prepared:

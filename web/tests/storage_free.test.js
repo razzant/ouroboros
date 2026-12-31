@@ -549,7 +549,7 @@ const CONTRACT_CAUSES = ['child_result_unadopted', 'adoption_deferred', 'child_r
     'artifact_source_missing', 'canonical_changed', 'drive_occupant_changed', 'canonical_not_settled', 'post_work_open',
     'artifacts_not_terminal', 'child_drive_mismatch', 'task_live', 'liveness_unknown', 'owner_processes_live', 'owner_not_terminal',
     'task_not_terminal', 'parent_not_terminal', 'parent_decision_pending', 'parent_unreadable', 'not_proven_over',
-    'related_work_active', 'related_work_unreadable', 'continuation_pending', 'task_process_exit_unconfirmed',
+    'related_work_active', 'related_work_unreadable', 'open_start_unanswered', 'continuation_pending', 'task_process_exit_unconfirmed',
     'task_process_custody_unreadable', 'populated_gitlink',
     'custody_held', 'owner_paused', 'review_custody_active',
     'seat_checking', 'operation_live', 'checkout_ownership_unproven', 'checkout_git_locked', 'review_environment_held', 'copy_source_in_use', 'copy_records_unreadable', 'copy_records_changed',
