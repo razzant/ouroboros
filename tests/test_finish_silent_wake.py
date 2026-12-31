@@ -237,6 +237,23 @@ def test_wake_summary_titles_the_stored_wake_without_changing_its_words(wake, ca
     assert stored["result"] == "Whole note.\n\nSecond paragraph stays as written."
 
 
+def test_finish_with_summary_drops_until_restated(wake):
+    """A finish carrying a summary is met with the plain-answer-drops sentence in the next model
+    request (real loop, no mocking of _append_or_merge_user_message); finishing again keeps the
+    new summary on the run."""
+    text, usage, trace, bus = wake.run([
+        call("write_file", {"path": "report.md", "content": "Report"}),
+        finish("Internal note.", summary="S1"),
+        finish("The whole answer.", summary="S2"),
+    ])
+    assert len(wake.calls) == 3, f"expected write_file + finish(S1) + finish(S2) rounds, got {len(wake.calls)}"
+    next_request = json.dumps(wake.calls[-1])
+    assert ("A plain answer drops the summary your finish_task carried; to keep them, "
+            "give the whole answer in finish_task with values that fit it.") in next_request
+    assert usage.get("wake_summary") == "S2"
+    assert text == "The whole answer."
+
+
 @pytest.mark.parametrize("summary", [None, "", " \n\t"])
 def test_absent_summary_keeps_the_existing_title(wake, summary):
     text, usage, trace, bus = wake.run([finish(silent=True, **({"summary": summary} if summary is not None else {}))])

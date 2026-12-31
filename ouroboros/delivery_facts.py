@@ -67,19 +67,24 @@ def note_delivery_facts(tools: Any, limit_ctx: Any, llm_trace: Dict[str, Any], *
             carried.append("told")
         if selected.get("about_work_task_id"):
             carried.append("about_work")
+        if selected.get("fold_read") is True:
+            carried.append("fold_read")
+        if selected.get("swarm_comparison"):
+            carried.append("swarm_comparison")
         silent = bool(selected.get("wake_silent"))
-        if carried or silent:
-            if carried:
-                names = ", ".join(carried)
-                extra = f"Your finish_task carried {names}; give it again with finish_task"
-            else:
-                extra = "Your finish_task carries nothing new; give it again with finish_task"
+        if carried:
+            names = ", ".join(carried)
+            extra = (f"A plain answer drops the {names} your finish_task carried; to keep them, "
+                     f"give the whole answer in finish_task with values that fit it")
             if silent:
                 extra += ", silent=true"
             extra += "."
-    base = line + (FACTS_NOTED_QUIET if candidate.quiet else "")
+    quiet_suffix = FACTS_NOTED_QUIET if candidate.quiet else ""
+    if quiet_suffix and not line:
+        quiet_suffix = quiet_suffix.lstrip(" ")
+    base = line + quiet_suffix
     if extra:
-        text = (base + " " + extra) if base else (" " + extra)
+        text = (base + " " + extra) if base else extra
     else:
         text = base
     if text:
