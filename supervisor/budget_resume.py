@@ -1040,6 +1040,10 @@ def _grant_exact_resume(task: Dict[str, Any], pause: Dict[str, Any], *, selected
     hold = continuation_refusal(task)
     if sleep_wake and not _sleep_policy_allows(task, row, result_root):
         return {"ok": False, "error": "sleep_wake_vetoed"}
+    from supervisor.exact_resume_publication import recover_unpublished_hold, report_resume
+    if not previous and recover_unpublished_hold(task, row, result_root):
+        return release_refusal(observed_control_stop(result_root, task), resume_author()) or {
+            "ok": False, "error": "selection_authority_changed"}
     row, refusal = _retire_orphaned_grant(q, task_id, result_root, row, hold, defer_revoke=names_start())
     if refusal:
         return refusal
@@ -1116,6 +1120,7 @@ def _grant_exact_resume(task: Dict[str, Any], pause: Dict[str, Any], *, selected
     lift = {} if selected_by or sleep_wake else owner_allowance_lift(task, result_root)  # decided once (#2566)
     grant = {
         "by": author, **({"selection_door": "direct"} if direct else {}),
+        **({"released_hold": stop} if saved_warm_sleep(pause) and (stop := hold_fact(task)) else {}),
         **({"accepted_start_risks": risks} if risks else {}),
         **({"owner_pause_fence_id": owner_fence_id, "owner_pause_presses": pause_identity(observed_fence)}
            if owner_fence_id else {}),  # a press that joins this Pause after them is not lifted with it
@@ -1168,8 +1173,6 @@ def _grant_exact_resume(task: Dict[str, Any], pause: Dict[str, Any], *, selected
                          expected_pause_id=pause_id, expected_state=row["state"],
                          expected_grant_id=str((row.get("grant") or {}).get("grant_id") or ""),
                          row_update=(lambda current: lifted_record(current, lift)) if lift else None)
-
-    from supervisor.exact_resume_publication import report_resume
 
     held_siblings, rebound_holds, released_hold = [], {}, None
     prior_owner = task.get("_execution_owner")
@@ -1354,24 +1357,23 @@ def revoke_exact_budget_resume(task: Dict[str, Any], reason: str, *, door: str =
     prior_pause = dict(handoff.get("pause") or {}) if isinstance(handoff.get("pause"), dict) else {}
     expected_pause_id = str(handoff.get("pause_id") or "").strip()
     handoff_grant_id = str(handoff.get("grant_id") or "")
-    if not expected_pause_id or not handoff_grant_id.strip() or not prior_pause:
+
+    def refuse_handoff(cause, detail, grant=None):
+        # The refusal retires the carrier. Its saved stop still binds this pause even when the grant cannot be read.
         task["_budget_pause"] = prior_pause
-        hold_budget_row(task, reason=HOLD_MALFORMED_RESUME_IDENTITY, detail="malformed_resume_identity",
-                        extra={"pause_id": expected_pause_id, "grant_id": handoff_grant_id}, result_root=None)
+        hold_budget_row(task, reason=cause, detail=detail,
+                        extra={"pause_id": expected_pause_id, "grant_id": handoff_grant_id})
+        restore_released_hold(task, handoff, grant, result_root, door)
         return False
+
+    if not expected_pause_id or not handoff_grant_id.strip() or not prior_pause:
+        return refuse_handoff(HOLD_MALFORMED_RESUME_IDENTITY, "malformed_resume_identity")
     try:
         row = budget_pause_row(result_root, task_id)
     except Exception:
         log.warning("Exact resume grant revocation could not read the pause row for %s",
                     task_id, exc_info=True)
-        # The saved pause is retained: the marker stays the locator the owner's
-        # next Resume validates; the hold keeps the row off the dispatch path.
-        task["_budget_pause"] = prior_pause
-        hold_budget_row(task, reason=HOLD_RECORD_UNREADABLE_AT_REVOKE,
-                         detail=str(reason or ""),
-                         extra={"pause_id": expected_pause_id, "grant_id": handoff_grant_id},
-                         result_root=result_root)
-        return False
+        return refuse_handoff(HOLD_RECORD_UNREADABLE_AT_REVOKE, str(reason or ""))
     current_pause_id = str(row.get("pause_id") or "")
     row_state = str(row.get("state") or "")
     grant = dict(row["grant"]) if isinstance(row.get("grant"), dict) else {}
@@ -1382,10 +1384,7 @@ def revoke_exact_budget_resume(task: Dict[str, Any], reason: str, *, door: str =
         return True
     if (not current_pause_id.strip() or (current_pause_id == expected_pause_id or row_state == STATE_RESUME_GRANTED)
             and not str(grant.get("grant_id") or "").strip()):
-        task["_budget_pause"] = prior_pause
-        hold_budget_row(task, reason=HOLD_MALFORMED_RESUME_IDENTITY, detail="malformed_durable_resume_identity",
-                        extra={"pause_id": expected_pause_id, "grant_id": handoff_grant_id}, result_root=None)
-        return False
+        return refuse_handoff(HOLD_MALFORMED_RESUME_IDENTITY, "malformed_durable_resume_identity")
     same_pause = current_pause_id == expected_pause_id
     same_grant = str(grant.get("grant_id") or "") == handoff_grant_id
     consumed = bool(grant.get("consumed_at")) or row_state == STATE_RESUMED
@@ -1472,19 +1471,9 @@ def revoke_exact_budget_resume(task: Dict[str, Any], reason: str, *, door: str =
                          expected_grant_id=str(grant.get("grant_id") or ""))
     except Exception:
         log.warning("Exact resume grant revocation not recorded for %s", task_id, exc_info=True)
-        # Retained, typed, un-dispatchable: the marker stays so the owner's next
-        # Resume finds the exact pause; the grant named here is proven
-        # undispatched (its handoff leaves the row with this hold), so that
-        # Resume writes the deferred revocation before minting a new grant.
-        task["_budget_pause"] = prior_pause
-        hold_budget_row(task, reason=(HOLD_RESTART_REVOCATION_UNWRITTEN
-                                      if str(reason or "") == "restart_before_dispatch"
-                                      else HOLD_REVOCATION_UNWRITTEN),
-                         detail=str(reason or ""),
-                         extra={"pause_id": current_pause_id, "grant_id": grant.get("grant_id")},
-                         result_root=result_root)
-        restore_released_hold(task, handoff, grant, result_root, door)
-        return False
+        # Without its carrier the unused grant cannot dispatch. The next Resume records its deferred revocation.
+        cause = HOLD_RESTART_REVOCATION_UNWRITTEN if reason == "restart_before_dispatch" else HOLD_REVOCATION_UNWRITTEN
+        return refuse_handoff(cause, str(reason or ""), grant)
     task["_budget_pause"] = prior_pause
     task.pop("_budget_pause_resume", None)
     restore_released_hold(task, handoff, grant, result_root, door)

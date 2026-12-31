@@ -7,7 +7,7 @@ import logging
 
 from ouroboros.budget_pause import STATE_RESUME_GRANTED
 from ouroboros.owner_pause import recovered_start_over_latch
-from ouroboros.work_stop import SELECTION_KEY, declare_stop, saved_warm_sleep
+from ouroboros.work_stop import SELECTION_KEY, declare_stop, hold_fact, reason_policy, saved_warm_sleep
 
 log = logging.getLogger(__name__)
 
@@ -39,8 +39,8 @@ def apply_handoff(q, task, handoff, grant, prior_pause, lift, *, actor, observed
     if contract:
         task["task_contract"] = contract
     released_hold = task.pop(BUDGET_HOLD_KEY, None)
-    if released_hold is not None and saved_warm_sleep(prior_pause):
-        handoff["released_hold"] = released_hold  # the queue's own rollback, never sent to a worker
+    if "released_hold" in grant:
+        handoff["released_hold"] = grant["released_hold"]  # queue rollback if the store goes away before dispatch
     prior_selection = task.pop(SELECTION_KEY, None)
     owner_fence_id = grant.get("owner_pause_fence_id")
     fence = q.BUDGET_ROOT_FENCES.get(root_id)
@@ -89,8 +89,9 @@ def apply_handoff(q, task, handoff, grant, prior_pause, lift, *, actor, observed
 def restore_released_hold(task, handoff, grant, result_root, door=""):
     """A saved warm sleep needs Resume even if its conversion landed before the queue saved the hold.
 
-    Only the same pause's explicit grant can restore a particular stop. A new Panic takes precedence, including
-    when a failed update returns work in this process without a boot pass."""
+    A grant can reach the store before its queue snapshot. Each keeps the stop that grant lifted. If we cannot
+    read the grant, the handoff can restore its own stop but authorize nothing. A new Panic takes precedence,
+    including when a failed update returns work in this process without a boot pass."""
     from ouroboros.store import acquisition_budget
     from supervisor import queue as q
     from supervisor.events_budget import HOLD_PANIC, project_hold_result
@@ -100,13 +101,36 @@ def restore_released_hold(task, handoff, grant, result_root, door=""):
         return
     if panic_recorded(q.DRIVE_ROOT):
         door = HOLD_PANIC
-    stop = handoff.get("released_hold") if (grant.get("authority") == "explicit_resume"
-                                           and handoff.get("pause_id") == pause_ids(task)[0]) else None
+    pause_id = pause_ids(task)[0]
+    if grant is None:
+        grant = handoff
+    stop = None
+    if (pause_id and grant.get("pause_id") == pause_id and grant.get("authority") == "explicit_resume"
+            and not grant.get("consumed_at")):
+        stop = grant.get("released_hold")
+        if stop is None and handoff.get("pause_id") == pause_id and grant.get("grant_id") == handoff.get("grant_id"):
+            stop = handoff.get("released_hold")  # an older grant saved it only in its own queue snapshot
     with acquisition_budget(0):  # the queue owns the stop even when the card cannot be updated now
-        if door == HOLD_PANIC or not isinstance(stop, dict):
+        if reason_policy(door)["cause"] == "panic" or not isinstance(stop, dict):
             hold_after_stop(task, result_root, door or HOLD_SAVED_SLEEP_RECOVERY, existing_result_only=True)
         elif declare_stop(task, stop) is stop:
             project_hold_result(result_root, str(task["id"]), stop, existing_result_only=True)
+
+
+def recover_unpublished_hold(task, row, result_root):
+    """Under Q, before granting again. A failed read at withdrawal may have left an older stop on this pause.
+    If the saved grant restores a stronger one, the caller's earlier observation no longer applies."""
+    from supervisor.queue_publication import mark_dirty_locked
+
+    grant = row.get("grant")
+    if not (isinstance(grant, dict) and grant.get("released_hold") and saved_warm_sleep(row)):
+        return False
+    before = hold_fact(task)
+    restore_released_hold(task, {}, grant, result_root)
+    if hold_fact(task) is before:
+        return False
+    mark_dirty_locked("warm_resume_stop_restored")
+    return True
 
 
 def report_resume(q, root, task, prior_owner, handoff, grant, automatic, after, event):
