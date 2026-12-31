@@ -848,6 +848,11 @@ def _measured_frame(
             and (_neighbor_cost(ordinary, full, envelopes, whole, minimum, measure_batch) or 0) <= unsolicited_allowance):
         return rows, {**receipt, "status": complete}
 
+    # #6596: when even this batch emptied of every unasked body leaves the caller's next send no room, that send is
+    # refused whatever is shown here and the pre-send narrowing runs and frees the room. Cutting the unasked bodies
+    # to the window that stands now would only lose their text, so they keep it and the receipt names the recovery.
+    doom_tail = _send_tail(chosen) if can_quote and price_batch else None
+    doomed = doom_tail is not None and p_chosen + reserve + doom_tail > capacity
     allocation = [wants.get(i, 0) if i in protected else 0 for i in range(count)]
     if room is None or p_chosen - p_min <= room:  # unknown window, or every chosen form fits it whole
         allocation = [wants.get(index, 0) for index in range(count)]
@@ -857,11 +862,16 @@ def _measured_frame(
                 int(max(0, room - sum(body_costs[i] for i in protected)) / requested_rate)).items():
             allocation[index] = chars
         requested_tokens = float(room) if low_input_only else sum(allocation[i] for i in wants) * requested_rate
-    left = ((float("inf") if room is None else room) if low_input_only
-            else min(free, float("inf") if room is None else room)) - requested_tokens
-    pool = int(max(0.0, min(left, float(unsolicited_allowance))) / unsolicited_rate)
-    for index, chars in _water_fill({i: body_chars[i] for i in range(count) if requests[i] is None}, pool).items():
-        allocation[index] = chars
+    if doomed:
+        for index in range(count):  # the narrowing that follows frees the room, so the text is not cut away now
+            if requests[index] is None:
+                allocation[index] = len(texts[index])
+    else:
+        left = ((float("inf") if room is None else room) if low_input_only
+                else min(free, float("inf") if room is None else room)) - requested_tokens
+        pool = int(max(0.0, min(left, float(unsolicited_allowance))) / unsolicited_rate)
+        for index, chars in _water_fill({i: body_chars[i] for i in range(count) if requests[i] is None}, pool).items():
+            allocation[index] = chars
     # Explain the bound that actually allocated this batch (Nano keeps target_pressure; Low uses eighth/physical only).
     unasked_bounds = {"unsolicited_share": float(eighth)}
     if target is not None and not low_input_only:
@@ -913,6 +923,8 @@ def _measured_frame(
             over = max(over, physical, body - unsolicited_allowance)  # a rejected page shares the eighth again
             shrink_chosen = capacity is not None and _tokens(empty) + reserve > capacity
             shrinking = [i for i in range(count) if (shrink_chosen and i not in protected) or requests[i] is None]
+            if doomed:  # their room is the narrowing's to free, not a cut's: they are not shrunk here
+                shrinking = [i for i in shrinking if requests[i] is not None]
             if over > 0 and any(widths[i] for i in shrinking):
                 for i in shrinking:
                     if physical > 0:
