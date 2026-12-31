@@ -6,14 +6,15 @@ import re
 
 import pytest
 
-from ouroboros import memory_view as mv, projects_registry as pr
+from ouroboros import chat_chain, memory_view as mv, projects_registry as pr
 from ouroboros.chronicle_store import ChronicleStore
 from ouroboros.context_view_facts import memory_facts
 from ouroboros.late_review_marks import publish_late_review
 from ouroboros.memory_waiting import WAITING_CLASSES
 from ouroboros.store import StoreLost
 from ouroboros.tools.chronicle import _chronicle_write, _memory_mark, _memory_read
-from tests import _memory_inventory_shared as shared
+from ouroboros.tools.registry import ToolRegistry
+from tests import _memory_inventory_shared as shared, _memory_view_synthetic as syn
 from tests.test_late_review_marks import _ctx, _record
 from tests.test_memory_view_lever import plan
 from tests._chronicle_pages import read_everything
@@ -298,6 +299,72 @@ def _event_row(provider, thread, minute, author="own", text=None, **extra):
 
 def _event_group(snapshot, provider="harbor"):
     return next(g for g in snapshot.conversations if g["key"] == f"{provider}:account:garden")
+
+
+@pytest.mark.parametrize("imported", [False, True], ids=["as they came", "an import stored later"])
+def test_the_list_of_untold_messages_leads_to_each_of_them_and_loses_what_i_told(tmp_path, imported):
+    """A tight view shows my human's untold messages of other rooms as one number; this list is what that line leads to. It
+    names every room that holds such messages, the oldest first, those the view shows among them: how many, from when to
+    when, and one call that returns exactly those rows. A room with imported earlier messages reads by send time in a view
+    and by the stored order in that call: bounded by the first and the last shown, it missed two messages of three."""
+    rooms = shared.world(tmp_path)
+    alpha, beta = rooms["alpha"], rooms["beta"]
+    said = [shared.msg(f"2026-09-10T00:0{minute}:00+00:00", f"Limit {minute}.", chat_id=alpha, client_message_id=f"w{minute}")
+            for minute in ((8, 7, 6) if imported else (6, 7, 8))]
+    mine = shared.msg("2026-09-10T00:09:00+00:00", "I keep to them.", chat_id=alpha, direction="out", task_id="ta")
+    shared.append(tmp_path / "logs" / "chat.jsonl", *said, mine)
+    if imported:  # one such row makes the whole room read by send time
+        shared.append(tmp_path / "logs" / "chat.jsonl", shared.msg("2026-09-10T00:01:00+00:00", "Imported arrival.", chat_id=alpha, source="presence:test",
+                                                                   type="place_arrival", historical_import={"authorship": "platform_account"}))
+    ctx, registry = _ctx(tmp_path, "reader01"), ToolRegistry(repo_dir=tmp_path, drive_root=tmp_path)
+    registry.set_context(ctx)
+
+    def listed():
+        head, _window, *lines = _memory_read(ctx, room_id="untold").split("\n")
+        return head, [re.fullmatch(r"(.+); (\d+) messages, (.+) → (.+); memory_read\(room_id='(-?\d+)', rows=true, untold=true, "
+                                   r"from='(\S+)', to='(\S+)'\)", line).groups() for line in lines]
+
+    def returned(line):  # the call as the list prints it, short ids and all, through the tool's own dispatch
+        return registry.execute_result("memory_read", {"room_id": line[4], "rows": True, "untold": True, "from": line[5], "to": line[6]}).text
+    head, lines = listed()
+    assert [(int(line[4]), int(line[1])) for line in lines] == [(1, 2), (alpha, 4), (beta, 1)]  # by their oldest message
+    assert head == "My human's messages I have not told: 7 in 3 rooms"
+    assert lines[1][2:4] == ("2026-09-03 00:03Z", "2026-09-10 00:08Z") and lines[1][0].startswith("Project Alpha")
+    found = returned(lines[1])
+    assert all(row["text"] in found for row in said) and "alpha again" in found and "alpha question" not in found
+    # What a tight view counts is what the list names, and each such message is told by its address as any other.
+    snapshot = view(tmp_path)
+    counted = [f"count:{word['id']}" for group in snapshot.conversations for room in group["rooms"] for word in room["words"] if word["owner_side"]]
+    text = mv.render_room(snapshot, mv.FloorLevel((("F7", tuple(counted)),)))
+    assert [(many, places) for many, places, *_days in syn.one_number(text)] == [(5, 2)] and "memory_read(room_id='untold')" in text
+    told = [chat_chain.row_address(row)["row_sha256"] for row in said[:2]]
+    assert ChronicleStore(tmp_path).publish_telling(room_id="1", text="Two limits stand.", author=shared.MIND, rooms={str(alpha): told}).ok
+    head, lines = listed()
+    assert head == "My human's messages I have not told: 5 in 3 rooms" and [int(line[1]) for line in lines] == [2, 2, 1]
+    found = returned(lines[1])
+    assert said[2]["text"] in found and not any(row["text"] in found for row in said[:2])
+
+
+def test_a_row_stored_twice_is_one_untold_message_and_is_read_where_it_stands_first():
+    """One row can stand twice in the stream after a recovery, under one address. It was one message in no two of the three
+    places that count it, and the list, which kept its later copy, printed a call whose first row came after its last."""
+    from ouroboros import memory_floor as mf
+    from ouroboros.memory_waiting import untold_listing
+
+    group = syn.conversation(1, words=3, owner=True)
+    [room] = group["rooms"]
+    for number, word in enumerate(room["words"]):
+        word["seq"] = number + 1
+    first, _second, last = room["words"]
+    room["words"].append({**first, "pos": last["pos"] + 1, "seq": 9})
+    ids = [f"r{word['seq']}#{word['address'].rpartition('#')[2][:4]}" for word in (first, last)]
+    head, body = untold_listing([group])
+    assert head == "My human's messages I have not told: 3 in 1 rooms" and "; 3 messages, " in body
+    assert f"from='{ids[0]}', to='{ids[1]}')" in body
+    snapshot = syn.snapshot(conversations=[group])
+    level = mv.FloorLevel((("F7", tuple(f"count:{word['id']}" for word in room["words"][:3])),))
+    assert [many for many, *_rest in syn.one_number(mv.render_room(snapshot, level))] == [3]
+    assert mf.form_counts(snapshot, level)["emergency"]["my human's messages by count"] == {"lines": 1, "sources": 3}
 
 
 @pytest.mark.parametrize("provider", ["harbor", "kiln", "fern", "kite"])

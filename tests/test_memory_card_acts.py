@@ -11,7 +11,7 @@ from ouroboros.dialogue_words import fields_of
 from ouroboros.quiz_input_facts import OWNER_CLOSE_REASON, late_answer_message_id
 from ouroboros.tools.chronicle import _memory_read
 from ouroboros.tools.plan_dialogue import late_act
-from tests import _memory_inventory_shared as shared
+from tests import _memory_inventory_shared as shared, _memory_view_synthetic as syn
 from tests.test_chronicle_telling import ctx_for
 from tests.test_memory_view_room import MAIN_TASK, _addr, _ts, _view
 
@@ -99,19 +99,19 @@ def test_a_line_names_the_sentence_that_asks_and_marks_what_it_leaves_out(questi
 
 
 def test_an_act_gives_its_place_to_an_address_that_does_not_call_it_no_characters(world):
-    """As any message of theirs, the earliest first, and in another room never what they typed for a longer address."""
+    """As any message of theirs, the earliest first: here to an address, which says that a card was answered without words or
+    how long the typed ones are. In another room it is one of a count, as every message that has no first words."""
     root, rows, chats = world
     ds.append(root, "chat", shared.msg(_ts(9), "Noted.", direction="out"))  # what came after my last reply never yields
     here, there = _view(root, MAIN_TASK)[0], _view(root, {"id": "ra1", "chat_id": chats["alpha"]})[0]
-    for snapshot, idents, said, yielding in (
-            (here, [_addr(row) for row in rows.values()], "[Owner; {}] ({} — read by address)", list(rows)),
-            (there, ["bare:" + ident for ident in forms.owner_items(there.conversations)], "[{}] ({})", [
-                name for name in rows if name not in ("comment", "typed", "closed with words")])):
-        offered = [ident for step, ident, *_ in mf.floor_elements(snapshot) if step == "F7"]
-        assert offered == [ident for name, ident in zip(rows, idents) if name in yielding]
+    for snapshot, idents in ((here, [_addr(row) for row in rows.values()]),
+                             (there, ["count:" + ident for ident in forms.owner_items(there.conversations)])):
+        assert [ident for step, ident, *_ in mf.floor_elements(snapshot) if step == "F7"] == idents and len(idents) == len(rows)
         drawn = mv.render_room(snapshot, mv.FloorLevel((("F7", tuple(idents)),)))
-        assert said.format(_addr(rows["press"]), "a card, no words") in drawn
-        assert said.format(_addr(rows["comment"]), "words, 27 chars" if snapshot is here else "27 chars") in drawn
+        for name, size in (("press", "a card, no words"), ("comment", "words, 27 chars")):
+            assert (f"[Owner; {_addr(rows[name])}] ({size} — read by address)" in drawn) is (snapshot is here)
+        assert [many for many, *_rest in syn.one_number(drawn)] == [len(rows)] * (snapshot is there)
+    assert not any(_addr(row) in drawn for row in rows.values())
 
 
 def test_the_first_words_of_a_press_keep_what_the_host_says_of_it(tmp_path):

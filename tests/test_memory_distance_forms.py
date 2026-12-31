@@ -787,8 +787,8 @@ def _relayed_limit(root, *, quoted):
 def test_a_relay_quoting_my_humans_words_keeps_them_whole_at_every_ordinary_stage(tmp_path, quoted):
     """rev_fable REV2 F1: a relay's summary became the gist of the row that also holds my human's quoted words, so a
     clean start replaced them by the relay summary when their own row was sealed. Such a relay belongs to no work and
-    stands whole through the ordinary stages; it yields only in counted emergencies. A note quoting nobody still folds
-    into its own summary."""
+    stands whole through the ordinary stages, and past them while the room kept for the work can pay for it. Where a window
+    keeps no such room it is a row of the talk like any other. A note quoting nobody still folds into its own summary."""
     from ouroboros.chat_chain import short_address
 
     snap, row = _relayed_limit(tmp_path, quoted=quoted)
@@ -805,17 +805,18 @@ def test_a_relay_quoting_my_humans_words_keeps_them_whole_at_every_ordinary_stag
         def fit(short, physical=None):  # the window itself presses, unless a wider ``physical`` leaves it the work's room
             fitted = mf.fit_memory_view(snap, {"margin": whole - short, "physical": physical or whole - short, "budget": None})
             return dict(fitted.addressed), mv.render_story(snap, fitted) + "\n" + mv.render_room(snap, fitted)
-        # A short gap is paid by forms of earlier stages: my last reply here, the other rooms' lines.
-        taken, shown = fit(150)
-        assert OWNER_LIMIT in shown and row["address"] not in taken.get("F2", ()), taken
-        # The relay yields only once every earlier stage has given what it can: the other rooms' counts and my
-        # last reply's address went first.
-        taken, shown = fit(1200)
-        assert "bare:" + row["address"] in taken.get("F2", ()) and OWNER_LIMIT not in shown, taken
-        assert len(taken.get("F6a", ())) == 3 and any(i != "bare:" + row["address"] for i in taken["F2"]), taken
-        # The work's room alone takes neither: what counts as my human's words comes back first, then my last reply.
-        taken, shown = fit(1200, physical=10**9)
-        assert OWNER_LIMIT in shown and "F2" not in taken and len(taken["F6a"]) == 3, taken
+        last = snap.room["lane1"][-1]
+        assert last["protected_reply"]
+        # The work's room pays for my last reply and for the relay, however little the rest of the window holds.
+        for short in (150, 1200):
+            taken, shown = fit(short, physical=10**9)
+            assert OWNER_LIMIT in shown and last["line"] in shown and "F2" not in taken, taken
+        assert len(taken["F6a"]) == 3
+        # Without it (a running view that narrows) forms of earlier stages pay for a short gap: my story, the other rooms'
+        # lines. Below my tellings the rows of the talk have their turns from the newest: my last reply, then this older relay.
+        for short, copy, reply in ((100, True, True), (150, False, True), (1200, False, False)):
+            taken, shown = fit(short)
+            assert (OWNER_LIMIT in shown, last["line"] in shown) == (copy, reply), (short, taken)
     else:
         assert mf.form_counts(snap, ordinary)["retold"]["works"]["sources"] == 1 and row["line"] not in text
 

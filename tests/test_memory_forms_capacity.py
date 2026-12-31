@@ -5,7 +5,10 @@ these exact synthetic bytes, not in the candidate branch. No owner data.
 One text joined every view since 13.11.2026: Main's chat id in its room
 heading, which every reader of its rows names. Where it stands it
 is credited at its own measured price (``identity_price``), never by moving a
-ceiling; every other growth still fails.
+ceiling; every other growth still fails. One case has another form since
+31.12.2026: each of my human's 594 messages elsewhere stood by an address of its
+own, 18,771 tokens in all; one line now counts them and names the list that reads
+each (``owner``). Its ceiling and its readers are measured in that form.
 """
 import hashlib
 import re
@@ -64,10 +67,10 @@ def fingerprint(items):
 
 
 # Snapshot hashes: detached 89c7ded33216 plus Z on known UTC minutes only.
-# Removing those markers recovered every original snapshot byte. Capacity ceilings and readers are unchanged.
+# Removing those markers recovered every original snapshot byte. Capacity ceilings and readers are unchanged, but for ``owner``.
 BASELINE = {
-    "owner": {"snapshot": "b7271e32b57187b6cf969929cd6e4016a1ef20d4e4831e71100b0844111a56f9", "tokens": 18771,
-              "readers": "bd260c811e47493b0a948fed576942b929d4ae2745c50a4e90c18cfbbde2248b"},
+    "owner": {"snapshot": "b7271e32b57187b6cf969929cd6e4016a1ef20d4e4831e71100b0844111a56f9", "tokens": 499,
+              "readers": "c3ccab0e04b2166da580f086710ea4e7bc882f7112e49a2d66ba41a0a467ae96"},
     "read-people": {"snapshot": "dd20f284cc3439ea45fb1a4ccfd0248c09d6d041227df9b18b947a03139e9ce5", "tokens": 486,
                     "readers": "ca54eb34a3a6cbf517646706f45dd8f05d45471a7490c5e0db1345b549a897b4"},
     "replies-one": {"snapshot": "ee2c10f36545d7e7c967af0a7ccc808a0c3069b537179bac68e9252214c153b6", "tokens": 303,
@@ -90,3 +93,4 @@ def test_physical_floor_preserves_baseline_capacity_and_readers(name):
     credit = identity_price(shown.room)  # the id's 12 characters when its heading stands, by construction no more
     assert mf.view_tokens(shown.story) + mf.view_tokens(shown.room) <= baseline["tokens"] + credit
     assert fingerprint(readers(shown.story + "\n" + shown.room)) == baseline["readers"]
+    assert [many for many, *_rest in syn.one_number(shown.room)] == [594] * (name == "owner")  # the line counts every one of them

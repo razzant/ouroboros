@@ -157,7 +157,8 @@ def test_a_child_view_carries_its_parents_story_floor_through_the_job(tmp_path, 
     root = env.drive_root
     from ouroboros.memory_floor import FORMS_VERSION
 
-    task = {**_TASK, "id": "kid", "delegation_role": "subagent", "story_floor": {"forms": FORMS_VERSION, "sequence": 1}}
+    task = {**_TASK, "id": "kid", "delegation_role": "subagent", "story_floor": {"forms": FORMS_VERSION, "sequence": 1},
+            "governing_owner_words": [{"source": "initial_user", "text": "Count the crates.", "ref": "chat 1 / m1"}]}
     spec, here, there = dataclasses.replace(mv.ROLE_DEFAULTS["child"], room_id="1"), [], []
     local = job.held_view(root, task, spec, rendered=here)
     monkeypatch.setattr(job, "JOBS_SINCE", time.time())

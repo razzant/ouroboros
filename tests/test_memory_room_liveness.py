@@ -10,7 +10,7 @@ from ouroboros.chronicle_store import ChronicleStore
 from ouroboros.tools.chronicle import _memory_read, page_covers
 from ouroboros.tools.registry import ToolContext
 from tests import _memory_inventory_shared as shared
-from tests._memory_view_synthetic import conversations_text
+from tests._memory_view_synthetic import conversations_text, one_number
 from tests._store_shared import seed_result
 from tests.test_memory_view_room import MAIN_TASK, _addr, _install, _ts, _view
 
@@ -545,8 +545,8 @@ def test_one_row_several_rooms_hold_is_whole_once_and_my_humans_copy_keeps_its_f
     """My human's message in Main that a Project's binding names as its origin is one canonical row in both rooms
     (``memory_inventory.rooms_of_row``): whole once, in the room it was written in; the Project keeps its entry as one
     line naming that room and the row's reader, its text never read. The whole copy survives its group's line (F6g)
-    and the count (F6a); only F7 addresses it, and it is the copy F7 and an owner-note capsule
-    (``memory_floor.owner_rows``) see; the repeated-delivery fact is not a word to fold (R12).
+    and the count (F6a); only F7 takes it, as one of its own count, and it is the copy F7 and an owner-note capsule
+    (``memory_floor.owner_rows``) see; the repeated-delivery fact is not a word to fold (R12) or to count.
     Equal words of another row stay whole."""
     from ouroboros import memory_inventory
     from ouroboros.project_dialogue import build_owner_message_ref
@@ -593,7 +593,7 @@ def test_one_row_several_rooms_hold_is_whole_once_and_my_humans_copy_keeps_its_f
     assert second and all(words in word["line"] and not word.get("again") for word in second)
     steps = {step: [ident for ident, *_ in elements] for step, elements in conversations.floor_steps(
         snapshot.conversations).items()}
-    assert f"bare:1:{address}" in steps["F7"] and not any(ident.endswith(f"{alpha}:{address}") for ident in steps["F7"])
+    assert f"count:1:{address}" in steps["F7"] and not any(ident.endswith(f"{alpha}:{address}") for ident in steps["F7"])
     assert f"{alpha}:{address}" not in steps["F6w"] and f"1:{address}" not in steps["F6w"]
     assert copies[alpha]["line"] in conversations_text(snapshot.conversations, {"F6w": list(steps["F6w"])})
     assert set(memory_floor.owner_rows(snapshot)) & {f"1:{address}", f"{alpha}:{address}"} == {f"1:{address}"}
@@ -602,6 +602,6 @@ def test_one_row_several_rooms_hold_is_whole_once_and_my_humans_copy_keeps_its_f
                  {"F6w": list(steps["F6w"]), "F6g": keys}):  # the group holding it lined, every group, the count
         shown = conversations_text(snapshot.conversations, gone)
         assert shown.count(f"{words}") == 1 + len(second), gone  # once, besides the other row's own copies
-    folded = conversations_text(snapshot.conversations, {"F7": [f"bare:1:{address}"]})
-    assert folded.count(words) == len(second)  # F7 alone turns it into its address
-    assert f"[{copies['1']['mark']}] ({len(words)} chars)" in folded
+    folded = conversations_text(snapshot.conversations, {"F7": [f"count:1:{address}"]})
+    assert folded.count(words) == len(second) and copies[alpha]["line"] in folded  # F7 alone takes it, once
+    assert one_number(folded) == [(1, 1, "2026-09-05", "2026-09-05")]

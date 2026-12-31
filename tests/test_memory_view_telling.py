@@ -800,43 +800,56 @@ def test_an_account_written_with_the_lead_instruction_steps_down_where_a_marked_
     assert "(record opening, no lead)" not in mv.render_story(snapshot, mv.FloorLevel((("F5l", (account,)),)))
 
 
-def test_an_account_i_selected_never_takes_room_from_my_humans_words():
-    """My human's words yield last (15.11.2026): at no size of the window does a message of theirs, or a quote of theirs on
-    a record, stand shorter than it would if no account of mine ever came back whole. Where all of theirs stands whole and
-    there is room, each account stands whole with the corrections of what it cites."""
+def test_an_account_i_selected_goes_before_any_word_of_my_humans_and_comes_back_in_its_own_turn():
+    """While my tellings fit, an account goes to its first sentence before a message of my human's elsewhere, or a quote of
+    theirs on a record, gets any shorter; with room for all, each account stands whole with the corrections of what it
+    cites. Below my tellings accounts had come back first of my story, and by another rule never beside a word of theirs
+    that stood shorter. My story is one side among the others now: an account stands whole beside words of theirs that do
+    not, in its own turn, and beside forty accounts as many of their messages stand as beside twelve, but for the line that
+    each account keeps in my story."""
     from ouroboros import memory_floor as mf
     from tests import _memory_view_synthetic as syn
 
-    def record(n, kind, lead, **more):
+    def record(n, kind, lead, chars=9_000, **more):
         return {"kind": kind, "id": f"{kind}-{n}", "room_id": "1", "label": "Mine", "scope": "conversation", "period": f"day {n}",
-                "text": f"{kind} {n} in one sentence. " + syn.prose(9_000), "status": "", "stamp": "", "fixes": [], "quotes": [],
+                "text": f"{kind} {n} in one sentence. " + syn.prose(chars), "status": "", "stamp": "", "fixes": [], "quotes": [],
                 "selection": f"choice-{n}", "sources": [], "holds": {}, "floor_order": [n, n], **({"lead_rule": 1} if lead else {}), **more}
+
+    def standing(snapshot, bound):
+        """``(the forms the start took, how many messages elsewhere stand whole, the accounts that stand whole)``"""
+        level = dict(mf.fit_memory_view(snapshot, {"margin": bound, "physical": 10**9, "budget": None}).addressed)
+        gone = {ident for step, ids in level.items() if step != "F5w" for ident in ids}
+        theirs = [word["id"] for group in snapshot.conversations for word in group["rooms"][0]["words"]]
+        return level, sum(not {ident, "count:" + ident} & gone for ident in theirs), [
+            entry["id"] for entry in snapshot.story if entry["kind"] == "account" and (entry["id"] not in gone or entry["id"] in level.get("F5w", ()))]
 
     fix = {"id": "page-x", "kind": "page", "room_id": "1", "room_label": "Main", "revision": "page-x", "revision_known": True,
            "status": "final", "status_now": "final", "later_fixes": ["Eleven crates, not twelve."]}
     said = {"speaker": "human", "address": "row:1@q", "text": "Keep this decision of mine word for word."}
     accounts = [record(1, "account", True, sources=[fix]), record(2, "account", False), record(3, "account", True)]
-    # Of their three messages elsewhere the middle one is long: while it does not fit, the oldest stays an address with it.
-    snapshot = syn.snapshot(story=[*accounts, record(9, "telling", True, quotes=[said])],
-                            room_facts=syn.room(lane1=[syn.spoken(1, "human", 4_000)]),
-                            conversations=[syn.conversation(5 + n, words=1, word_chars=chars, owner=True)
-                                           for n, chars in enumerate((900, 30_000, 900))])
-    names, room = [entry["id"] for entry in accounts], snapshot.room["lane1"][0]["address"]
-    theirs = {word["id"] for group in snapshot.conversations for word in group["rooms"][0]["words"]} | {"quote:telling-9:0", room}
-    never = mv.FloorLevel((("F5l", tuple(names)),))  # a walk in which no account comes back
-    seen, whole = set(), mf.tokens_of(mv.story_chars(snapshot)) + mf.tokens_of(mv.room_chars(snapshot))
-    for bound in (*range(whole, 2_000, -200), *range(2_000, 0, -50)):
-        frame = {"margin": bound, "physical": bound, "budget": None}
-        level, bare, last = (mf.fit_memory_view(snapshot, frame, **more) for more in ({}, {"kept": never}, {"final": 0}))
-        gone, without, counted = ({ident for _step, ids in each.addressed for ident in ids} for each in (level, bare, last))
-        assert theirs & gone == theirs & without
-        assert "owner" not in counted or set(names) <= counted  # their words by a count, the last form of all
-        short = sum(ident in gone for ident in names)
-        seen |= {(bool(theirs & gone), short), "owner" in counted}
-        if not theirs & gone and not short:
-            story = mv.render_story(snapshot, level)
+    snapshot = syn.snapshot(story=[*accounts, record(9, "telling", True, quotes=[said])], conversations=[
+        syn.conversation(5 + n, words=1, word_chars=900, owner=True) for n in range(12)])
+    whole, seen = mf.tokens_of(mv.story_chars(snapshot)) + mf.tokens_of(mv.room_chars(snapshot)), set()
+    for bound in range(whole, 1_000, -200):
+        level, words, stand = standing(snapshot, bound)
+        quote = "quote:telling-9:0" not in level.get("F7", ())
+        assert (words == 12 and quote) or not stand, (bound, words, stand)
+        seen.add((words == 12, len(stand)))
+        if len(stand) == 3 and words == 12:
+            story = mv.render_story(snapshot, mv.FloorLevel(tuple(level.items())))
             assert all(mv._indented(entry["text"]) in story for entry in accounts) and "Eleven crates, not twelve." in story
-    assert {(False, 0), (False, 3), (True, 3), True} <= seen, seen
+    assert {(True, 3), (True, 0), (False, 0)} <= seen, seen
+
+    many = {count: syn.snapshot(story=[record(n, "account", n % 3 != 1, 3_000) for n in range(count)], conversations=[
+        syn.conversation(5 + n, words=1, word_chars=900, owner=True) for n in range(40)]) for count in (0, 12, 40)}
+    for free in (4_000, 6_000, 8_000):  # what is left beside the shortest form of all
+        starts = {}
+        for count, each in many.items():
+            least = mv.FloorLevel(tuple(standing(each, 0)[0].items()))
+            starts[count] = standing(each, free + mf.tokens_of(mv.story_chars(each, least)) + mf.tokens_of(mv.room_chars(each, least)))
+        words = {count: whole for count, (_level, whole, _stand) in starts.items()}
+        assert abs(words[12] - words[40]) <= 1 and 40 > words[0] > words[12] + 2, (free, words)
+        assert all(stand and set(stand) == set(level["F5w"]) for level, _whole, stand in (starts[12], starts[40])), free
 
 
 @pytest.mark.parametrize("lead", [True, False], ids=["with a lead", "without"])
@@ -1079,7 +1092,7 @@ def test_a_helpers_telling_waits_where_its_page_waits_and_an_offer_enters_no_lis
     snapshot, text, _room = story_of(tmp_path)
     entry = entry_of(snapshot, draft)
     assert entry["status"] == "draft" and snapshot.waiting["drafts"] == {
-        "count": 1, "oldest": store.get(draft)["ts"][:10], "rooms": [["1", 1]], "in_rooms": 1}
+        "count": 1, "oldest": store.get(draft)["ts"][:10], "rooms": [["1", 1]], "in_rooms": 1, "without_room": 0}
     assert f"(draft by a helper ({entry['signer']}), not yet accepted or rejected by me)" in block(text, draft)
     # My decision meets it: accepted, it stands as an accepted draft and waits no more.
     assert store.decide(draft, True, shared.MIND, "matches the rows").ok

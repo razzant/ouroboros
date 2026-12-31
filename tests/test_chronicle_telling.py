@@ -917,7 +917,7 @@ def test_a_room_read_credits_each_record_it_returned_whole_and_not_the_stub_of_o
 def test_words_of_another_conversation_the_view_drew_whole_are_shown_for_a_write_and_considered_as_before(tmp_path):
     """"Shown whole or read" holds for every room: the words of my other conversations that this start's view drew
     whole are shown to its focus, so it may stand over them without a second delivery of rows already in view. A
-    word the level drew as its address is not. What an act of mine *considers* is untouched: the finish stamp
+    word that is one of the level's count is not. What an act of mine *considers* is untouched: the finish stamp
     names its own room's spans and its exact reads, and nothing of those drawn words."""
     rooms, _rows = _install(tmp_path)
     alpha, store = rooms["alpha"], ChronicleStore(tmp_path)
@@ -948,9 +948,9 @@ def test_words_of_another_conversation_the_view_drew_whole_are_shown_for_a_write
     reading.note_view(bare, None, [])
     assert reading.stamp(reading.record_of(bare)) == stamp
     assert not reading.record_of(shown)["rooms"].get(str(alpha), {}).get("spans")
-    # The other direction: a word this level drew as its address was not shown, and stays where it stood.
+    # The other direction: a word this level only counted was not shown, and stays where it stood.
     assert store.decide(told["node_id"], False, shared.MIND, "to tell it at another level").ok
-    short = focus("main0002", [("F7", ["bare:" + words[_addr(a[1])]["id"]])])
+    short = focus("main0002", [("F7", ["count:" + words[_addr(a[1])]["id"]])])
     partly = tell(short, text="What alpha said, as far as I was shown.", over=over, told=tag(*a))
     assert partly["ok"] and store.get(partly["node_id"])["over"]["rooms"] == {str(alpha): [sha(a[0]), sha(a[2])]}
     assert [(item["count"], item["from"]) for item in partly["left"]["unread"]] == [(1, _addr(a[1]))]
