@@ -479,7 +479,7 @@ def test_jsonl_tail_discloses_entry_prefix(tmp_path):
 def test_load_runtime_state_uses_validated_loopback_port(monkeypatch):
     _load_plugin()
     state = sys.modules["tg_sub_test.lib.telegram_state"]
-    seen = {}
+    seen = {"urls": []}
 
     class Response:
         status_code = 200
@@ -499,7 +499,7 @@ def test_load_runtime_state_uses_validated_loopback_port(monkeypatch):
             return None
 
         async def get(self, url):
-            seen["url"] = url
+            seen["urls"].append(url)
             return Response()
 
     class Api:
@@ -512,12 +512,14 @@ def test_load_runtime_state_uses_validated_loopback_port(monkeypatch):
     result = asyncio.run(state._load_runtime_state(Api()))
 
     assert result == {"spent_usd": 12.5, "budget_pct": 25.0}
-    assert seen["url"] == "http://127.0.0.1:9123/api/state"
+    assert seen["urls"] == ["http://127.0.0.1:9123/api/state?view=compact"]
     assert seen["kwargs"] == {
         "timeout": 2.0,
         "follow_redirects": False,
         "trust_env": False,
     }
+    assert asyncio.run(state._load_runtime_state(Api(), "/api/state")) == result
+    assert seen["urls"][1:] == ["http://127.0.0.1:9123/api/state"]
 
 
 def test_load_runtime_state_rejects_invalid_port_before_http(monkeypatch):

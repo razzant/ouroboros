@@ -192,7 +192,7 @@ def test_run_task_post_paths_follow_the_actual_connection_branch(tmp_path, monke
     monkeypatch.setattr(cli.subprocess, "Popen", spawn)
     proof = Mock(side_effect=lambda url, root: route != "foreign-running" and url == serving and root == data)
     monkeypatch.setattr(server_process, "serves_data_root", proof)
-    posts, health = [], []
+    posts, health, states = [], [], []
     unbound = route in {"foreign-running", "explicit-foreign", "cold-unverified", "cold-unverified-absolute"}
 
     def binding(root, service):
@@ -237,7 +237,8 @@ def test_run_task_post_paths_follow_the_actual_connection_branch(tmp_path, monke
             if cold and not fallback and not spawn.called:
                 raise urllib.error.URLError("synthetic server not yet listening")
             return io.BytesIO(b'{"boot":{"dialogue_ready":true}}')
-        if (method, path) == ("GET", "/api/state") and route == "packaged":
+        if (method, path) == ("GET", "/api/state?view=compact") and route == "packaged":
+            states.append(request.full_url)
             return io.BytesIO(b'{"supervisor_ready":true}')
         assert (method, path) == ("POST", "/api/tasks")
         posts.append(("ordinary", request.full_url, json.loads(request.data)))
@@ -317,6 +318,7 @@ def test_run_task_post_paths_follow_the_actual_connection_branch(tmp_path, monke
         proof.assert_not_called()
     # The packaged wrapper checks before deciding to launch and again in _wait_for_ready.
     wrapper_checks = 2 if route == "packaged" else 0
+    assert states == [request_origin + "/api/state?view=compact"] * wrapper_checks
     assert health == ([(url or (alias if route == "cold-env" else loopback)) + "/api/health"] if cold else []) + [request_origin + "/api/health"] * (
         len(invocations) + wrapper_checks)
     if cold:

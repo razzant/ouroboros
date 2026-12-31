@@ -338,7 +338,7 @@ public class ReplyTest {
     public static void main(String[] args) throws Exception {
         RuntimeClient.port = Integer.parseInt(args[0]);
         try {
-            System.out.println("OK " + (args[1].equals("GET") ? RuntimeClient.request("/api/state", "GET")
+            System.out.println("OK " + (args[1].equals("GET") ? RuntimeClient.state()
                     : args[1].equals("stood") ? RuntimeClient.stood()
                     : args[1].equals("standing") ? RuntimeClient.standingStop() : RuntimeClient.panic()));
         } catch (RuntimeClient.Unconfirmed unconfirmed) {
@@ -471,10 +471,13 @@ def test_a_sent_panic_whose_reply_never_came_whole_is_unconfirmed(runtime_reply,
     assert behaviour == "refused" or len(requests) == 1 and '"cmd":"/panic"' in requests[0], requests
 
 
-@pytest.mark.parametrize("behaviour", ["truncated", "dropped_body", "no_reply"])
+@pytest.mark.parametrize("behaviour", ["old_core", "truncated", "dropped_body", "no_reply"])
 def test_a_status_read_cut_short_stays_an_ordinary_failure(runtime_reply, behaviour):
-    printed, _ = runtime_reply(behaviour, method="GET")
-    assert printed.startswith("FAILED "), printed
+    printed, requests = runtime_reply(behaviour, method="GET")
+    expected = 'OK {"status":"ok"}' if behaviour == "old_core" else "FAILED "
+    assert printed.startswith(expected), printed
+    assert requests and set(requests) == {"GET /api/state?view=compact HTTP/1.1 "}, requests
+    assert behaviour != "old_core" or len(requests) == 1, requests
 
 
 @pytest.mark.parametrize("said,code,handed_on", [

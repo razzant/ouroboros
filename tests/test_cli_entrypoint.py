@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import io
 import json
 import pathlib
 import sys
@@ -38,6 +39,34 @@ def test_server_subcommand_sanitizes_argv(monkeypatch):
         "9000",
     ]
     assert sys.argv == ["ouroboros", "server", "--host", "127.0.0.1", "--port", "9000"]
+
+
+@pytest.mark.parametrize("raw,legacy", [(False, False), (False, True), (True, False)])
+def test_status_requests_the_full_snapshot_only_for_json(monkeypatch, capsys, raw, legacy):
+    from ouroboros import cli
+
+    health = {"version": "fixture"}
+    state = {"workers_alive": 2, "workers_total": 3, "running_count": 4, "runtime_mode": "pro"}
+    if raw or legacy:
+        state.update(project_chat_ids=[7], task_bindings={"work": {"project_id": "p", "chat_id": 7}},
+                     task_bindings_revision="r1", task_bindings_unchanged=False)
+    reads = []
+
+    def open_url(request, *, timeout):
+        assert request.get_method() == "GET"
+        if request.selector == "/api/health":
+            return io.BytesIO(json.dumps(health).encode())
+        reads.append(request.selector)
+        return io.BytesIO(json.dumps(state).encode())
+
+    monkeypatch.setattr(cli, "open_url", open_url)
+    assert cli.main(["--url", "https://fixture.invalid", "status", *(["--json"] if raw else [])]) == 0
+    assert reads == ["/api/state" if raw else "/api/state?view=compact"]
+    shown = capsys.readouterr().out
+    if raw:
+        assert json.loads(shown) == {"health": health, "state": state}
+    else:
+        assert "worker_slots=2/3" in shown and "running=4 runtime_mode=pro" in shown
 
 
 def test_settings_context_mode_posts_owner_endpoint(monkeypatch):

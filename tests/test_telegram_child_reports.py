@@ -338,8 +338,7 @@ def test_an_earlier_panels_thoughts_tap_settles_and_shows_the_current_panel(tmp_
     monkeypatch.setattr(quiz_tests.Client, "updates", [{"update_id": 60, "callback_query": {
         "id": "cb60", "data": "cmd_act:bg_thoughts", "from": {"id": 42},
         "message": {"message_id": 77, "chat": {"id": 42, "type": "private"}}}}])
-    async def current_state(_api, path):
-        assert path == "/api/state"
+    async def current_state(_api):
         return {"bg_consciousness_state": {"enabled": True, "position": "Also on its own"}}
 
     monkeypatch.setattr(plugin.telegram_mind, "_load_runtime_state", current_state)
