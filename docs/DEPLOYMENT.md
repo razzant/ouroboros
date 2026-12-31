@@ -2,6 +2,8 @@
 
 ## Roots, Ports and One Server per Data Directory
 
+Context and Memory require direct loopback to the core (CLIENT_CONTRACT §5). A Docker bridge, even with a port published on the host's localhost, does not provide that connection. A network password does not open these readers remotely.
+
 Paths: `OUROBOROS_REPO_DIR` (checkout), `OUROBOROS_DATA_DIR` (memory/state/settings/logs),
 `OUROBOROS_SETTINGS_PATH`, `OUROBOROS_PID_FILE` (launcher lock), `OUROBOROS_PORT_FILE`.
 Checkout, data root and PID file default beneath `OUROBOROS_APP_ROOT` (`~/Ouroboros`);

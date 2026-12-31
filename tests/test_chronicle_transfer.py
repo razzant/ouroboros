@@ -250,6 +250,24 @@ def test_transfers_follow_the_activation_records_in_publication_order_and_fold_b
 
 # --- the view ------------------------------------------------------------------------------------------------------
 
+@pytest.mark.parametrize('gap_kind', ['gap', 'cursor_gap'])
+def test_imported_chapter_keeps_origin_and_gap(tmp_path, monkeypatch, gap_kind):
+    from ouroboros import reader_memory, redaction
+
+    root = tmp_path
+    first, second = [_moved(root, ident, 'A chapter.') for ident in ('first', 'second')]
+    for row in (first, second):
+        row['metadata'].update(label='Same', legacy_type=gap_kind, source_gap='Missing example-marker')
+    _publish(root, first, second)
+    monkeypatch.setattr(redaction, 'configured_secret_values', lambda **kwargs: ('example-marker',))
+    rows = reader_memory.list_items(root, group='Chronicle')['items']
+    assert rows[0]['subtitle'] != rows[1]['subtitle']
+    assert all('Source gap' in row['detail'] and 'Transferred' in row['subtitle'] for row in rows)
+    notice = reader_memory.read_item(root, 'record:first')['notice']
+    assert all(s in notice for s in ('Source gap', 'Missing', BYLINE, 'transferred', 'written 2026-08-10', '2026-07-01'))
+    assert 'example-marker' not in notice
+
+
 @pytest.mark.parametrize("gap_kind", ["gap", "cursor_gap"])
 def test_transfer_gap_pointer_keeps_provenance_and_old_gap_words(tmp_path, gap_kind):
     from ouroboros.memory_view_legacy import pointer_line

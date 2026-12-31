@@ -699,7 +699,9 @@ test('Logs reads oldest to newest, gives every event one anatomy, and shows the 
     const said = () => chips.filter((chip) => !chip.hidden).map((chip) => `${label(chip)} ${chip.lastChild.textContent}`);
     assert.deepEqual(said(), ['All 2', 'System 2']);
     const strip = mount.querySelector('.logs-filters');
-    assert.equal(strip.children.at(-1), mount.querySelector('#btn-clear-logs'), 'Clear list ends the strip');
+    const actions = strip.children.at(-1);
+    assert.equal(actions, strip.querySelector('.logs-actions'));
+    assert.equal(actions.children.at(-1), mount.querySelector('#btn-clear-logs'), 'Clear list ends the strip');
     assert.equal(mount.querySelector('#btn-clear-logs').textContent, 'Clear');
     assert.equal(mount.querySelector('#log-filters').querySelectorAll('button').filter((button) => button.textContent === 'Clear').length, 0, 'no separate Clear for the filter');
     const lit = () => chips.filter((chip) => chip.classList.contains('active') && chip.getAttribute('aria-pressed') === 'true')

@@ -63,6 +63,7 @@ supervisor/loop_load.py, telemetry_events.py, ouroboros/asgi_beat.py, server_eve
 upgrade_notices.py, notice_receipts.py, host_notice.py — notices of the host to my human (§7.1)
 server_auth.py, browser_boundary.py, peer_door.py — who may reach the server: passwords, sites, linked peers (§4, §12.1)
 starlette_backport.py, multipart_backport.py — later fixes for two libraries kept for Python 3.10 (DEPLOYMENT)
+gateway/library.py — the private Dashboard library, direct loopback only (§4)
 gateway/router.py, __init__.py, endpoint_index.py, schema.py, _helpers.py — routes, endpoint list and checks of bodies (§4, §11)
 gateway/ws.py, chat_receipts.py, task_events.py — live frames to pages and a task's event stream (§3.1, §4.1)
 gateway/state.py, state_publication.py, work_projection.py, work_status.py, member_usage.py — `/api/state`, each work's status and what its helpers spent (§3.1)

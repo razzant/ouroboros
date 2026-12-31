@@ -3253,7 +3253,7 @@ test('the Dashboard lists Activity first and opens on it, and Activity and Logs 
     assert.deepEqual(tabs(fresh).slice(0, 2).map((row) => row.dataset.dashboardTab), ['activity', 'logs']);
     assert.equal(chosen(fresh), 'activity');
     const words = said(fresh);
-    assert.deepEqual([words.activity, words.logs], ['Running, queued and scheduled work', 'Recorded events and errors'],
+    assert.deepEqual([words.activity, words.logs], ['Running, queued and scheduled work', 'Events, model requests and memory'],
         'a page whose row knows no answer says what it holds');
     assert.deepEqual([words.costs, words.storage], ['', ''], 'a page with neither an answer known nor a purpose says nothing');
     assert.deepEqual(marked(fresh), ['activity', 'logs'], 'a purpose is said through tr(): the overlay leaves it alone');
