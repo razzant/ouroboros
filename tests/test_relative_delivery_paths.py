@@ -221,6 +221,24 @@ def test_a_context_without_any_workspace_fact_refuses_a_relative_path(world):
     assert world.events == []
 
 
+def test_a_protected_artifact_is_refused_by_every_delivery_verb(world):
+    """Defect 4 of #6668: a file a task may run but not read cannot leave through ``send_photo`` /
+    ``send_video`` / ``send_file`` either. ``_delivery_path`` asks ``block_reason_for_path`` once,
+    before the file is looked at, so the refusal precedes any read of the bytes."""
+    registry, workspace = _registry(world, _external_project)
+    for name, raw in TASK.items():
+        _put(workspace / name, raw)
+    contract = _protected([workspace / name for name in TASK], ["read_bytes"])
+    registry._ctx.task_contract, registry._ctx.task_metadata = contract, {"task_contract": contract}
+
+    for tool, name, _field in SENDS:
+        for given in (name, str(workspace / name)):  # the relative and absolute spellings of the same file
+            refused = registry.execute_result(tool, {"file_path": given})
+            assert (refused.status, refused.code) == ("error", "TOOL_ARG_ERROR"), refused
+            assert "RESOURCE_POLICY_BLOCKED" in refused.text, refused
+    assert world.events == []
+
+
 # --- media readers -----------------------------------------------------------------------
 
 
