@@ -607,32 +607,8 @@ class ClaudexorGateway(ClaudexorUploadGateway, ClaudexorMaintenanceGateway, Clau
         This catalog projection covers initial attempts, including thread turns.
         Missing/unknown units or framing remain unknown, never a model window.
         """
-        limits: Dict[str, Dict[str, Any]] = {}
         catalog = self.agent_capabilities() if capabilities is None else capabilities
-        for row in catalog.get("harnesses") or []:
-            if not isinstance(row, dict) or not row.get("id"):
-                continue
-            for value in row.get("inputLimits") or []:
-                if not isinstance(value, dict):
-                    continue
-                framing = value.get("askPromptBudget")
-                if (value.get("scope") != "turn_text" or value.get("unit") != "unicode_scalars"
-                        or not isinstance(framing, dict)
-                        or framing.get("shape") != "ordinary_initial_attempt"):
-                    continue
-                bound, overhead = value.get("limit"), framing.get("engineOverheadMax")
-                if (type(bound) is not int or bound <= 0 or type(overhead) is not int or overhead < 0
-                        or not isinstance(value.get("source"), str) or not value["source"]
-                        or not isinstance(value.get("verified_against"), str) or not value["verified_against"]):
-                    continue
-                candidate = {**value, "askPromptBudget": dict(framing),
-                             "prompt_budget": max(0, bound - overhead),
-                             "engine_version": self.engine_version,
-                             "engine_build_sha": self.engine_build_sha}
-                route_id = str(row["id"])
-                if route_id not in limits or candidate["prompt_budget"] < limits[route_id]["prompt_budget"]:
-                    limits[route_id] = candidate
-        return limits
+        return catalog_ask_limits(self, catalog)
 
     # Model operations use the same private control transport, not Agent runs
     # or the redacted/size-capped artifact surface. Callers own all admission,
@@ -1355,6 +1331,44 @@ class ClaudexorGateway(ClaudexorUploadGateway, ClaudexorMaintenanceGateway, Clau
             json_body={"name": str(name), "value": str(value)},
         )
         return body if isinstance(body, dict) else {}
+
+
+def catalog_ask_limits(gateway: Any, catalog: dict, *, strict_for: str = "") -> dict:
+    """Layout skips broken declarations. On a selected harness, distinguish them from withdrawal."""
+    def text(item, key):
+        field = item.get(key) if isinstance(item, dict) else None
+        if strict_for and (not isinstance(field, str) or not field.strip()):
+            raise ValueError(f"Invalid input limit {key} for {strict_for}")
+        return field if isinstance(field, str) else ""
+
+    limits = {}
+    for row in catalog.get("harnesses") or []:
+        if not isinstance(row, dict) or not row.get("id") or (strict_for and row["id"] != strict_for):
+            continue
+        route = str(row["id"])
+        values = row.get("inputLimits", [])
+        if not isinstance(values, list):
+            if strict_for:
+                raise ValueError(f"Invalid inputLimits for {route}")
+            continue
+        for value in values:
+            if (text(value, "scope") != "turn_text" or "askPromptBudget" not in value
+                    or text(value, "unit") != "unicode_scalars"):
+                continue
+            framing = value["askPromptBudget"]
+            if text(framing, "shape") != "ordinary_initial_attempt":
+                continue
+            bound, overhead = value.get("limit"), framing.get("engineOverheadMax")
+            if (type(bound) is not int or bound <= 0 or type(overhead) is not int or overhead < 0
+                    or not text(value, "source") or not text(value, "verified_against")):
+                if strict_for:
+                    raise ValueError(f"Invalid ASK text budget for {route}")
+                continue
+            budget = max(0, bound - overhead)
+            if route not in limits or budget < limits[route]["prompt_budget"]:
+                limits[route] = {**value, "askPromptBudget": dict(framing), "prompt_budget": budget,
+                                 "engine_version": gateway.engine_version, "engine_build_sha": gateway.engine_build_sha}
+    return limits
 
 
 def _trust_state(body: Any) -> Dict[str, Any]:

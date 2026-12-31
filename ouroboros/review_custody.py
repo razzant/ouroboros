@@ -273,7 +273,7 @@ def _review_exception_projection(
 
     if not dispatched and operation_state != "in_flight" and (_REVIEW_EPISODE.get() or {}).get("pause_before_launch"):
         failure_custody["owner_pause_preparing"] = True
-    price_unrequested_start(failure_custody, operation_state)
+    price_unrequested_start(failure_custody, operation_state, exc=exc)
     failure_custody["review_failure_phase"] = phase
     return failure_custody, capture_state, http_status, operation_state, failure_code
 

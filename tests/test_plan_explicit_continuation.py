@@ -1105,13 +1105,14 @@ def test_plan_continuation_negotiates_the_same_choice_again_on_its_own_turn(plan
 
 
 @pytest.mark.usefixtures("sealed")
-def test_continue_retries_the_recorded_plan_choice_after_a_catalog_failure(plan_session, engine, monkeypatch):
+@pytest.mark.parametrize("tier", ["standard", ""], ids=["standard", "blank"])
+def test_continue_retries_the_recorded_plan_choice_after_a_catalog_failure(plan_session, engine, monkeypatch, tier):
     from ouroboros import delegate_custody as custody, reviewer_slot_config as pool
     from ouroboros.gateways.claudexor import ClaudexorUnavailable
 
     h, ctx = plan_session, plan_session.make_ctx()
     monkeypatch.setattr(pool, "_last_execution_path", lambda: h.drive / "last.json")
-    original = replace(h.state["slots"][0], row_processing={"processing_preference": "standard"})
+    original = replace(h.state["slots"][0], row_processing={"processing_preference": tier})
     h.state["slots"] = [original]
     _write(ctx, ask=["s2"])
     stopped, _ = _offered(h, ctx)
@@ -1119,7 +1120,13 @@ def test_continue_retries_the_recorded_plan_choice_after_a_catalog_failure(plan_
     engine.catalog_reads.clear()  # Count only the continuation, independent of the first ask's preflight.
     selection = [{"seat_id": "s2", "operation_id": stopped["operation_id"]}]
     h.state["slots"] = [replace(original, row_processing={"processing_preference": "economy"})]
+    [rule] = engine.catalog_entry["inputLimits"]
     failures = [ClaudexorUnavailable("daemon_unreachable", "catalog timed out"), {}, {"harnesses": []}]
+    failures.extend({"harnesses": [{"id": "fake-review", "inputLimits": values}]} for values in (
+        None, [None], [rule, {**rule, "limit": True}], [{**rule, "source": ""}],
+        [{**rule, "verified_against": None}], [{**rule, "askPromptBudget": {}}],
+        [{**rule, "askPromptBudget": {**rule["askPromptBudget"], "engineOverheadMax": -1}}],
+    ))
     reads = []
 
     def unread():
@@ -1132,6 +1139,7 @@ def test_continue_retries_the_recorded_plan_choice_after_a_catalog_failure(plan_
     keys = set()
     with monkeypatch.context() as bad:
         bad.setattr(engine, "agent_capabilities", unread)
+        bad.setattr(custody, "record_start_requested", lambda *a, **kw: pytest.fail("unexpected START"))
         for index, failure in enumerate(failures):
             text, result = _call(ctx, continue_seats=selection)
             assert result.code == "TOOL_ERROR" and "PLAN_CONTINUATION_UNSENT" in text, text
@@ -1147,19 +1155,24 @@ def test_continue_retries_the_recorded_plan_choice_after_a_catalog_failure(plan_
     assert answered["operation_id"] == decision["operation_id"]
     (_, _, first), (thread, turn, key) = h.engine.turns
     assert keys == {key} and first != key and thread == "thread-1"
-    assert turn["processingPreference"] == custody.invocation_record(h.drive, key)["row_processing"] == "standard"
+    assert custody.invocation_record(h.drive, key)["row_processing"] == tier
+    assert turn.get("processingPreference") == (tier or None)
     _call(ctx, continue_seats=selection)
     assert len(h.engine.turns) == 2 and engine.catalog_reads == [True]
 
 
 @pytest.mark.usefixtures("sealed")
-def test_plan_successor_checks_the_new_ask_budget_before_start(plan_session, engine, monkeypatch):
+@pytest.mark.parametrize("tier", ["standard", "", None], ids=["standard", "blank", "legacy"])
+def test_plan_successor_checks_the_new_ask_budget_before_start(plan_session, engine, monkeypatch, tier):
     from ouroboros import delegate_custody as custody, reviewer_slot_config as pool
 
     h, ctx = plan_session, plan_session.make_ctx()
     monkeypatch.setattr(pool, "_last_execution_path", lambda: h.drive / "last.json")
     h.state["slots"] = [replace(h.state["slots"][0], session_access="readonly",
-                                row_processing={"processing_preference": "standard"})]
+                                row_processing={"processing_preference": tier} if tier is not None else None)]
+    [rule] = engine.catalog_entry["inputLimits"]
+    if tier is None:
+        monkeypatch.delitem(engine.catalog_entry, "inputLimits")
     _write(ctx, ask=["s2"])
     stopped, _ = _offered(h, ctx)
     ask, _ = _participant(h)
@@ -1169,10 +1182,14 @@ def test_plan_successor_checks_the_new_ask_budget_before_start(plan_session, eng
     prompt = "Continue 📌"
     monkeypatch.setattr("ouroboros.review_continuation.continuation_prompt", lambda *_: prompt)
     chars = len(prompt) + len(first["instructions"])
-    [rule] = engine.catalog_entry["inputLimits"]
+    if tier is None:
+        assert "input_limit" not in before
+        monkeypatch.setitem(engine.catalog_entry, "inputLimits", [rule])
     engine.catalog_reads.clear()
     monkeypatch.setitem(rule, "limit", chars + rule["askPromptBudget"]["engineOverheadMax"] - 1)
-    text, result = _call(ctx, continue_seats=selection)
+    with monkeypatch.context() as oversized:
+        oversized.setattr(custody, "record_start_requested", lambda *a, **kw: pytest.fail("unexpected START"))
+        text, result = _call(ctx, continue_seats=selection)
     assert result.code == "TOOL_ERROR" and "PLAN_CONTINUATION_UNSENT" in text and "input_too_large" in text, text
     [decision] = load_record(h.drive, ask["record_id"])["rows"][0]["continuations"]
     token = decision["invocation_id"]
@@ -1184,6 +1201,7 @@ def test_plan_successor_checks_the_new_ask_budget_before_start(plan_session, eng
     _settled(h, "answered")
     _, (continued, turn, sent) = h.engine.turns
     assert (continued, sent, turn["prompt"], turn["instructions"]) == (thread, token, prompt, first["instructions"])
+    assert ("processingPreference" in turn) == bool(tier) and turn.get("processingPreference") == (tier or None)
     limit = custody.invocation_record(h.drive, token)["work_order_source_request"]["input_limit"]
     assert limit["prompt_budget"] == limit["prompt_chars"] == chars and limit["fits"]
     assert custody.invocation_record(h.drive, key)["work_order_source_request"] == before

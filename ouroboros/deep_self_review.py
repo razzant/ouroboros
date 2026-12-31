@@ -206,20 +206,20 @@ def _session_route_reason(row: ConfiguredReviewerSlot) -> str:
             gateway, route.route_id, delegated_run_shape(False, row.access or "readonly"), route_model=route.model,
             pinned_profile=str(row.profile_id or getattr(route, "profile_id", "") or ""),
         )
+    except BudgetExceeded:
+        raise
+    except Exception as exc:
+        from ouroboros.llm_claudexor import propagate_model_error
+        propagate_model_error(exc)
+        return f"agent_service_unavailable: {type(exc).__name__} reading the session route"
     finally:
         gateway.close()
     return str(unavailable or "")
 
 
 def deep_review_route(row: Optional[ConfiguredReviewerSlot] = None) -> Tuple[str, Optional[str]]:
-    """``(unavailable_reason, identity)`` for the deep-review row (default: Main).
-
-    '' means available; ``identity`` is then what the review runs on — the api
-    row's sendable model (``_api_route_model``, the direct-OpenAI resolution
-    included) or the session row's ``harness[=model]`` target. Availability is
-    ROUTE-AWARE: an api row needs its routed model's credentials, a session row
-    a healthy delegated route.
-    """
+    """Return (reason, None) or ('', identity) for the given row or Main.
+    Identity is the API model with credentials resolved by _api_route_model or a healthy session target."""
     row = row or main_review_row()
     if row.kind not in (ROUTE_KIND_API, ROUTE_KIND_SESSION):
         return f"deep_review row has an unknown route kind {row.kind!r}", None

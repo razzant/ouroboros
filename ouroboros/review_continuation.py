@@ -949,44 +949,64 @@ def _drop_replays(ctx: Any, superseded: set) -> None:
             _NO_RESEND.pop(key, None)
 
 
+def _continuation_catalog(source, body, gateway, preparation, *, remote, preference):
+    """One read for a tier or a local ASK turn. Only that framing has a binding text budget."""
+    from ouroboros.claudexor_daemon import ensure_owned_gateway
+    from ouroboros.execution_domain import run_gateway
+    from ouroboros.gateways.claudexor import catalog_ask_limits
+    from ouroboros.review_session_preparation import checked_review_catalog
+
+    basis = (source.get("work_order_source_request") or {}).get("first_send_basis")
+    staged = remote or basis in ("remote_http_body", "remote_body_unobserved")
+    ask = ((body.get("_thread_id") or body.get("_use_thread"))
+           and body.get("mode") == "ask" and "continueFrom" not in body)
+    try:
+        if ask and not staged and gateway is None:
+            # Reading limits alone must not enable credits or claims on an older unbound start.
+            gateway = run_gateway(source, ensure_owned_gateway)
+            preparation.callback(gateway.close)
+        staged = staged or getattr(gateway, "stages_workspace", False)
+        local_ask = ask and not staged
+        if not (preference or local_ask):
+            return None, None, staged
+        harness = body["primaryHarness"]
+        catalog = checked_review_catalog(gateway.agent_capabilities(), harness)
+        limits = catalog_ask_limits(gateway, catalog, strict_for=harness) if local_ask else None
+        return catalog, limits, staged
+    except Exception as exc:
+        raise ContinuationRefused(getattr(exc, "code", "") or "review_capability_unread", str(exc)) from exc
+
+
 def _continuation_source_request(source: dict, body: dict, *, stages_workspace: bool,
-                                 gateway: Any = None, catalog: Optional[dict] = None) -> dict:
-    """Check a new local command before START. A remote POST is measured only after staging."""
+                                 ask_limits: Optional[dict] = None) -> dict:
+    """For a new local ASK turn an empty projection withdraws any earlier budget.
+    Other commands only compare with the earlier budget. Remote sizing waits for staging."""
     from ouroboros.review_session_preparation import ENGINE_POST_BODY_BYTES, _turn_chars, measure_local_start
 
     # Neither a predecessor's prompt nor its processing establishes the new command's facts.
     facts = {k: copy.deepcopy(v) for k, v in (source.get("work_order_source_request") or {}).items()
              if k not in ("original_prompt_sha256", "processing")}
     (facts.get("turn_sources") or {}).pop("prompt", None)
-    remote_measurement = facts.get("first_send_basis") in ("remote_http_body", "remote_body_unobserved")
-    if remote_measurement:
-        facts["first_send_basis"] = "remote_body_unobserved"
-    remote = stages_workspace or remote_measurement
-    thread = bool(body.get("_thread_id") or body.get("_use_thread"))
-    # Only a new ASK turn has ordinary_initial_attempt framing. For continueFrom and Agent,
-    # the earlier text budget remains a comparison only.
-    ask_turn = thread and body.get("mode") == "ask" and "continueFrom" not in body
-    if remote:
+    if stages_workspace:
+        if "first_send_basis" in facts:
+            facts["first_send_basis"] = "remote_body_unobserved"
         facts.pop("first_send_chars", None)
         facts.pop("first_send_bytes", None)
     else:
-        size = measure_local_start(body, facts, plan=thread)
+        size = measure_local_start(body, facts, plan=bool(body.get("_thread_id") or body.get("_use_thread")))
         if size > ENGINE_POST_BODY_BYTES:
             raise ContinuationRefused("input_too_large", f"Review continuation POST needs {size} bytes. "
                                       f"The limit is {ENGINE_POST_BODY_BYTES} bytes. Nothing was sent.")
-        if ask_turn and catalog is not None and hasattr(gateway, "ask_input_limits"):
-            # Reuse the tier lookup. A catalog that no longer declares the limit supersedes it too.
-            limits = gateway.ask_input_limits(capabilities=catalog) or {}
-            if current := limits.get(body["primaryHarness"]):
+        if ask_limits is not None:
+            facts.pop("input_limit", None)
+            if current := ask_limits.get(body["primaryHarness"]):
                 facts["input_limit"] = dict(current)
-            else:
-                facts.pop("input_limit", None)
     if isinstance(limit := facts.get("input_limit"), dict):
         limit.pop("prompt_chars", None)
         limit.pop("fits", None)
-        if not remote and type(budget := limit.get("prompt_budget")) is int and budget >= 0:
+        if not stages_workspace and type(budget := limit.get("prompt_budget")) is int and budget >= 0:
             chars = _turn_chars(body)
-            if ask_turn and chars > budget:
+            if ask_limits is not None and chars > budget:
                 raise ContinuationRefused("input_too_large", f"Review continuation needs {chars} Unicode scalars. "
                                           f"The ASK text budget is {budget}. Nothing was sent.")
             limit.update(prompt_chars=chars, fits=chars <= budget)
@@ -1010,7 +1030,7 @@ def _start_requested(custody: Any, task_id: str, slot_id: str, decision: Dict[st
     from ouroboros.execution_domain import is_remote_ref, recorded_ref, run_gateway
     from ouroboros.observability import read_blob_ref
     from ouroboros.review_execution import _CLAUDEXOR_MAX_SECONDS
-    from ouroboros.review_session_preparation import checked_review_catalog, prepare_review_processing
+    from ouroboros.review_session_preparation import prepare_review_processing
     from ouroboros.review_session_usage import processing_for_start
 
     token = str(decision["invocation_id"])
@@ -1070,13 +1090,8 @@ def _start_requested(custody: Any, task_id: str, slot_id: str, decision: Dict[st
             gateway = run_gateway(source, ensure_owned_gateway)
             if why := replay_store_unproven({"daemon_store_id": predecessor_store}, getattr(gateway, "store_identity", "")):
                 raise ContinuationRefused("invocation_store_unproven", why)
-        catalog = None
-        if preference:
-            try:
-                catalog = checked_review_catalog(gateway.agent_capabilities(), body["primaryHarness"])
-            except Exception as exc:
-                raise ContinuationRefused(getattr(exc, "code", "") or "review_capability_unread",
-                                          str(exc)) from exc
+        catalog, ask_limits, staged = _continuation_catalog(
+            source, body, gateway, registry_preparation, remote=remote, preference=preference)
         if uses_registration:  # the stopped one-shot's registration may be retired; a thread cannot retarget
             project_id, owned_id, persistent, _, registration_resolution = resolve_for_start(
                 custody, gateway, str(scope.get("root") or ""), "", str(body.get("access") or "readonly"),
@@ -1104,8 +1119,7 @@ def _start_requested(custody: Any, task_id: str, slot_id: str, decision: Dict[st
         if left is not None:
             now = bounded_seconds(left, default=1, maximum=_CLAUDEXOR_MAX_SECONDS)
             body["maxSeconds"] = min(int(body.get("maxSeconds") or now), now)
-        facts = _continuation_source_request(source, body, gateway=gateway, catalog=catalog,
-                                             stages_workspace=remote or getattr(gateway, "stages_workspace", False))
+        facts = _continuation_source_request(source, body, stages_workspace=staged, ask_limits=ask_limits)
         facts.update(processing_facts)
         # The successor continues its stopped run (or that run's thread) where that run was admitted: the start is for that
         # store, and its first send or exact replay goes nowhere else (``replay_store_unproven``). A predecessor bound to

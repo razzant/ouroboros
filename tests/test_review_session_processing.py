@@ -439,23 +439,39 @@ def test_new_run_uses_the_frozen_choice_but_never_infers_it_from_a_predecessor_b
     assert engine.catalog_reads == [True, True]
 
 
-def test_ask_turn_uses_the_saved_budget_until_a_new_catalog_withdraws_it(engine, monkeypatch):
-    from ouroboros.review_continuation import ContinuationRefused, _continuation_source_request
+@pytest.mark.parametrize("limits", [
+    {}, {"inputLimits": []},
+    {"inputLimits": [{"scope": "attachments"}, {"scope": "turn_text", "unit": "tokens"},
+                     {"scope": "turn_text", "unit": "unicode_scalars", "askPromptBudget": {"shape": "unknown"}}]},
+], ids=["old-engine", "withdrawn", "different-framing"])
+def test_ask_turn_clears_the_saved_budget_without_changing_model_controls(tmp_path, engine, monkeypatch, limits):
+    from ouroboros.observability import write_blob
+    from ouroboros.review_continuation import _start_requested
 
-    body = {"_thread_id": "thread", "mode": "ask", "primaryHarness": "fake-review", "prompt": "ab"}
-    previous = {"work_order_source_request": {"input_limit": {"prompt_budget": 1}}}
-    with pytest.raises(ContinuationRefused, match="input_too_large"):
-        _continuation_source_request(previous, body, stages_workspace=False, gateway=engine)
-    assert not engine.catalog_reads
-    [rule] = engine.catalog_entry["inputLimits"]
-    monkeypatch.setitem(rule["askPromptBudget"], "shape", "unknown")
-    facts = _continuation_source_request(previous, body, stages_workspace=False, gateway=engine,
-                                         catalog=engine.agent_capabilities())
-    assert "input_limit" not in facts and engine.catalog_reads == [True]
+    body = {"_thread_id": "thread", "mode": "ask", "primaryHarness": "fake-review", "model": "small",
+            "strictModel": True, "prompt": "ab"}
+    saved = {"input_limit": {"prompt_budget": 1, "prompt_chars": 1, "fits": True}}
+    assert custody.record_start_requested(tmp_path, task_id="task", invocation_id="first", idempotency_key="first",
+                                          route="fake-review", request={**body, "prompt": "a"}, work_order_source_request=saved)
+    decision = {"invocation_id": "next", "origin_invocation_id": "first", "operation_id": "op-next",
+                "surface": "plan_review", "thread_id": "thread", "request_ref": write_blob(tmp_path, body, kind="json")}
+    monkeypatch.setattr("ouroboros.execution_domain.run_gateway", lambda *_: engine)
+
+    def catalog():
+        engine.catalog_reads.append(True)
+        return {"runControlKeys": 1, "harnesses": [{"id": "other", "inputLimits": 1}, {"id": "fake-review", **limits}]}
+
+    monkeypatch.setattr(engine, "agent_capabilities", catalog)
+    assert _start_requested(tmp_path, "task", "reader", decision, {}, None)
+    start = custody.invocation_record(tmp_path, "next")
+    assert "input_limit" not in start["work_order_source_request"] and engine.catalog_reads == [True]
+    assert start["request"] == body and "row_processing" not in start
+    assert custody.invocation_record(tmp_path, "first")["work_order_source_request"] == saved
 
 
 @pytest.mark.parametrize("thread,mode,tier", [
     (False, "ask", "standard"), (True, "agent", "standard"), (True, "ask", ""),
+    (False, "ask", ""), (True, "agent", ""),
 ])
 def test_continuation_post_boundary_is_the_final_local_wire(tmp_path, engine, monkeypatch, thread, mode, tier):
     from ouroboros import review_session_preparation as prep
@@ -475,10 +491,12 @@ def test_continuation_post_boundary_is_the_final_local_wire(tmp_path, engine, mo
     else:
         body["continueFrom"] = "stopped"
     # A one-shot continuation and an Agent turn have no ordinary ASK framing.
-    monkeypatch.setitem(engine.catalog_entry["inputLimits"][0], "limit", 1)
+    ask_turn = thread and mode == "ask"
+    if not ask_turn:
+        monkeypatch.setitem(engine.catalog_entry["inputLimits"][0], "limit", 1)
     original = {**body, "prompt": "Read."}
     original.pop("continueFrom", None)
-    saved = {"input_limit": {"prompt_budget": 10}} if tier else {}
+    saved = {"input_limit": {"prompt_budget": 10}}
     assert custody.record_start_requested(tmp_path, task_id="task", invocation_id="first", idempotency_key="first",
                                           route="fake-review", request=original, row_processing=tier,
                                           work_order_source_request=saved)
@@ -498,11 +516,11 @@ def test_continuation_post_boundary_is_the_final_local_wire(tmp_path, engine, mo
     assert _start_requested(tmp_path, "task", "reader", decision, {}, None)
     start = custody.invocation_record(tmp_path, "next")
     assert start["request"] == expected
-    if tier:
-        assert start["work_order_source_request"]["input_limit"]["fits"] is False
+    limit = start["work_order_source_request"]["input_limit"]
+    assert limit["fits"] is ask_turn and limit["prompt_budget"] == (90_000 if ask_turn else 10)
     monkeypatch.setattr(prep, "ENGINE_POST_BODY_BYTES", 1)
     assert _start_requested(tmp_path, "task", "reader", decision, {}, None) is False
-    assert engine.catalog_reads == ([True, True] if tier else [])
+    assert engine.catalog_reads == ([True, True] if tier or ask_turn else [])
 
 
 @pytest.mark.parametrize(("remote", "changed"), [(False, False), (True, False), (True, True)])

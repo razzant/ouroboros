@@ -436,38 +436,57 @@ def claim_failure_details(usage: dict) -> dict:
     return {key: usage[key] for key in ("engine_claim", "claim_resolution") if usage.get(key)}
 
 
-def _session_may_have_started(usage: dict) -> bool:
-    return any(usage.get(k) for k in ("delegated_run_id", "delegated_run_started", "pending_invocation_id",
-                                      "physical_dispatch_observed", "physical_attempt_state", "start_sent"))
+def _local_non_send(usage: dict, exc: BaseException | None) -> bool:
+    # A proven non-send after START_REQUESTED prices the refusal. Recovery still needs that exact START.
+    return usage.get("delegated_start_unrequested") is True or getattr(exc, "delegated_start_unsent", None) is True
 
 
-def price_unrequested_start(usage: dict, operation_state: str) -> None:
-    """A panel's preparation failure costs zero only before any start, claim or earlier bill."""
-    if (operation_state == "not_dispatched" and usage.get("delegated_start_unrequested") is True
-            and not _session_may_have_started(usage) and not claim_failure_details(usage)
-            and not any(k in usage for k in (*_SESSION_CASH, "total_cost", "ledger_attempt_ids"))
-            and not incomplete_review_cash(usage)):
+def _session_has_run_or_bill(usage: dict) -> bool:
+    return (any(usage.get(k) for k in ("delegated_run_id", "delegated_run_started", "physical_dispatch_observed",
+                                      "physical_attempt_state", "start_sent"))
+            or any(k in usage for k in (*_SESSION_CASH, "total_cost", "ledger_attempt_ids"))
+            or incomplete_review_cash(usage))
+
+
+def price_unrequested_start(usage: dict, operation_state: str, *, exc: BaseException | None = None) -> None:
+    """Price only this seat's proven non-send, before START or after its verified closure."""
+    if (operation_state == "not_dispatched" and _local_non_send(usage, exc)
+            and not usage.get("pending_invocation_id") and not claim_failure_details(usage)
+            and not _session_has_run_or_bill(usage)):
         usage.update(cost=0.0, cost_final=True)
 
 
 def system_session_failure(exc: BaseException, usage: dict) -> dict:
     """A direct /review has no panel coordinator. Keep its own proof of non-send or its claim's diagnostic bill."""
     from ouroboros.review_execution_projection import unsent_review_usage
-    from ouroboros.review_records import reported_review_cost
 
-    if _session_may_have_started(usage):
+    if _session_has_run_or_bill(usage):
         return usage
-    if usage.get("cost_final") is False or incomplete_review_cash(usage) or reported_review_cost(usage):
-        return usage  # Never replace an existing bill or debt with a local zero.
-    usage.update(claim_exception_usage(exc))
+    receipt = claim_exception_usage(exc)
+    # A pending key can carry the engine's public decision without a run binding. It never proves a local zero.
+    if usage.get("pending_invocation_id") and not receipt.get("claim_resolution"):
+        return usage
+    usage.update(receipt)
     claim = usage.get("engine_claim")
-    local = usage.get("delegated_start_unrequested") is True or getattr(exc, "delegated_start_unsent", None) is True
+    local = _local_non_send(usage, exc)
     if not usage.get("claim_resolution") and (claim == "unsent" or (not claim and local)):
         usage = unsent_review_usage(usage)
         usage.update(operation_state="not_dispatched", cost=0.0, cost_final=True)
     if claim or local:
         usage["failure_code"] = str(getattr(exc, "code", "") or "")
     return usage
+
+
+def system_report_usage(usage: dict, status: dict, *, session: bool) -> dict:
+    """Keep a failed session's own price evidence for the ledger even without a Settings receipt.
+    The seat needs no raw attempts, account data or report contents to recognize an incomplete bill."""
+    facts = {"review_source_delivery": service_gap_fact(usage.get("review_source_delivery")),
+             **status.get("failure_details", {})}
+    if session and status.get("status") == "error":
+        facts.update({k: usage[k] for k in (*_SESSION_CASH, "total_cost", "cost_invalid", "start_sent") if k in usage})
+        if review_credit_observed(usage):
+            facts["credit_selection_observed"] = True
+    return facts
 
 
 def recorded_source_delivery(invocation: dict) -> Dict[str, Any]:
