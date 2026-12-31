@@ -20,7 +20,7 @@ import { updateReadingForDashboard, updateVerdict } from './updates.js';
 // name what it holds (`purpose`), so Activity and Logs read apart.
 const DASHBOARD_TABS = [
     { value: 'activity', label: 'Activity', purpose: 'Running, queued and scheduled work' },
-    { value: 'logs', label: 'Logs', purpose: 'Recorded events and errors' },
+    { value: 'logs', label: 'Logs', purpose: 'Events and model requests' },
     { value: 'consciousness', label: 'Consciousness' },
     { value: 'costs', label: 'Costs' },
     { value: 'updates', label: 'Updates' },

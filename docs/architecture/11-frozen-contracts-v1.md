@@ -9,6 +9,7 @@ Before each change I check how older readers, including installed skills and ope
 **Clients** rely on all gateway types, even those omitted here ([CLIENT_CONTRACT](../CLIENT_CONTRACT.md)).
 
 - tasks, helpers and cost: `TaskCreateRequest`, `TaskModelRequest`, `cancelable` and `cascade`, `POST /api/tasks/{task_id}/hurry`, `requested_executor_route`, `ChatOutbound.executor_observation`, `ChatOutbound.delegated_activity`, `execution_evidence`, `ChatOutbound.cost_presentation`, `cost_custody`, `TaskCostBreakdown`
+- private reading: `LibraryRequest`, `LibraryRow`, `LibraryPage`, `LibraryDocument`
 - rooms and messages: `StateResponse.works`, `StateResponse.active_chat_activities`, `ChatOutbound.card_row`, `project_completion_summary`, `ChatOutbound.initiator`, `project_thread`, `ProjectFolderResolveRequest`, `ProjectFolderResolveResponse`, `reply_to`, `LinkAction`, `attachment_access`, `QuizOption`, `ChatModelChoice`, `OwnerChatProcessingRequest`, `OwnerChatProcessingBatchRequest`, `ProjectPageRequest`, `ProjectPageResponse`, `ProjectSummary`, `client_surface`
 - setup, reviews and updates: `ProviderTestRequest`, `ClaudexorLoginJobResponse`, `OwnerSkillPresenceRuntimeRequest` (retired), `UpdateMergePlan`, `ChatOutbound.review_projection`, `review_gate`
 

@@ -492,7 +492,9 @@ test('Logs offers the native recent-requests action beside Clear only on a capab
     const slot = logs.mount.querySelector('[data-local-context-report]');
     const band = logs.mount.querySelector('.logs-filters');
     assert.ok(slot && band.contains(slot), 'the action stands in the band the section header carries');
-    assert.equal(slot.nextElementSibling, band.querySelector('#btn-clear-logs'), 'right before Clear, which still ends the band');
+    const actions = slot.nextElementSibling;
+    assert.equal(actions, band.querySelector('.logs-actions'));
+    assert.equal(actions.querySelector('[data-open-library]').nextElementSibling, band.querySelector('#btn-clear-logs'));
     assert.equal(logs.mount.querySelector('.logs-card').contains(slot), false, 'never at the top of the scrolled list');
     assert.equal(slot.hidden, true, 'browsers keep the native action hidden');
     assert.equal(slot.querySelector('button'), null);

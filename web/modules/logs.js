@@ -22,6 +22,7 @@ import { revealStripChoice } from './page_header.js';
 import { createLogRaw, logRawHtml } from './logs_raw.js';
 import { stopEpisode } from './cancel_presentation.js';
 import { bindLocalContextReport } from './context_report_host.js';
+import { bindLibrary } from './library_pages.js';
 import { fmt, tr, tx, withPassiveLookups } from './i18n.js';
 
 /** Dashboard › Logs (docs/ARCHITECTURE.md §3 "Dashboard"). The panel's entries are data first: every live frame and
@@ -112,7 +113,9 @@ export function initLogs({ ws, state, mount, setControls, setBeforePageLeave, st
     page.innerHTML = `
         <div class="logs-filters"><div class="logs-kinds app-tab-strip scroll-fade-x" id="log-filters" role="group" aria-label="Show" data-scroll-x>${
             Object.entries({ '': 'All', ...LOG_CATEGORIES }).map(([key, label]) => `<button type="button" class="filter-chip" data-log-kind="${key}"><span class="filter-chip-label">${label}</span><span class="filter-count"></span></button>`).join('')
-        }</div><div class="logs-local-report" data-local-context-report hidden></div><button type="button" class="btn btn-default logs-clear-list" id="btn-clear-logs">Clear</button></div>
+        }</div><div class="logs-local-report" data-local-context-report hidden></div>
+        <div class="logs-actions"><button type="button" class="btn btn-default" data-open-library aria-haspopup="dialog">Library</button>
+        <button type="button" class="btn btn-default logs-clear-list" id="btn-clear-logs">Clear</button></div></div>
         <section class="ui-card logs-card">
             <div class="ui-status logs-history-status" role="status"></div>
             <p class="logs-empty" data-log-empty data-i18n-skip hidden><span data-log-empty-words></span><button type="button" class="btn btn-ghost btn-sm" data-log-show-all hidden></button></p>
@@ -123,6 +126,7 @@ export function initLogs({ ws, state, mount, setControls, setBeforePageLeave, st
     bindScrollFade(page);  // the Logs panel is mounted after the app-wide pass; its newest end is hidden at first paint
 
     const filtersDiv = page.querySelector('#log-filters');
+    const disposeLibrary = bindLibrary(page.querySelector('[data-open-library]'));
     bindScrollFade(filtersDiv, { axis: 'x' });  // a phone's one scrolling line fades where chips hide
     const { dispose: disposeLocalReport, retry: retryLocalReport } = bindLocalContextReport(page.querySelector('[data-local-context-report]'));
     const logEntries = page.querySelector('#log-entries');
@@ -976,7 +980,7 @@ export function initLogs({ ws, state, mount, setControls, setBeforePageLeave, st
         if (!event?.persisted) {
             offLog?.(); offClose?.(); offOpen?.();
             window.removeEventListener('ouro:language-changed', languageChanged);
-            disposeLocalReport(); unwatchTaskNames?.();
+            disposeLibrary(); disposeLocalReport(); unwatchTaskNames?.();
         }
     });
     document.addEventListener('visibilitychange', show);

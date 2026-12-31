@@ -266,6 +266,12 @@ On a failed or unknown save, retain the form and read the attempt back as above;
 
 ## 5. Conversation: live events and history
 
+**Private library.** `POST /api/library` requires `Content-Type: application/json` and accepts only the listed fields. Send JSON `{kind: "context", acknowledged: true}` with either an optional `query`, `cursor` pair for a list (`LibraryPage`, `next_cursor` empty at the end; reuse the query), or `id` from that list for a document (`LibraryDocument`). Both can carry a `notice` about incomplete sources. Ask before requesting even titles. Do not persist, translate or fetch resources referenced by private content. Responses use `no-store`. Invalid selection: 400, missing document: 404, unavailable source: 503. A redacted historical request is neither a provider receipt nor a reconstruction from today's memory.
+
+List searches match masked metadata, not document bodies. A full modern call ID (with optional `#`) selects that attempt directly. A page may be empty while `next_cursor` is set. On an invalid cursor restart the list, retaining the filters. Documents open at read time. Context labels and counters describe the list snapshot. Only the reading size is saved in browser storage.
+
+The normal browser and login gates apply first. Both operations also require a direct numeric loopback peer before proxy processing, no forwarding or Mini App headers and a local Host (`localhost` or loopback IP); otherwise 403 even with a password. A local program can also call this interface. The warning prevents accidental display, not access by software on this computer. Never forward the port through a proxy that conceals the remote peer.
+
 ### State
 
 `GET /api/state` (`StateResponse`) contains:

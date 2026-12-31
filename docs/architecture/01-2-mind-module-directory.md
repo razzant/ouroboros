@@ -104,7 +104,7 @@ _usage_response.py, _usage_settlement.py, session_cost_correction.py, credit_adm
 _usage_rows.py, _usage_money.py, _usage_open_sets.py, _usage_cache_splits.py, usage_period_reads.py, usage_journal.py — sums and reads of the ledger (USAGE_STORE)
 cost_projection.py, event_usage.py, event_token_totals.py — cost and token counts that cards and events show (§6.2, §11.4)
 observability.py, redaction.py, model_send_seal.py, physical_attempt_context.py, context_assembly_trace.py — the record of each model request (MODEL_SEND_OBSERVABILITY)
-context_attempt_reader.py, context_report_archive.py — viewers of saved model requests (MODEL_SEND_OBSERVABILITY, §3)
+reader_context.py, context_attempt_reader.py, context_report_archive.py — viewers of saved model requests (MODEL_SEND_OBSERVABILITY, §3)
 context_timing.py, finalization_timing.py, checkpoint_waits.py — timing of context builds, delivery and host waits (§6.1, §6.14)
 process_logging.py — the logs `server.log` and `agent_stdout.log` (PERSISTENCE)
 task_source_store.py, task_source_views.py, task_source_export.py, source_retention.py, child_promotion_retry.py — a task's saved sources (§10 invariant 32)

@@ -1196,7 +1196,7 @@ def test_a_sections_first_card_stands_on_its_lists_first_row_and_an_answer_takes
         assert len(alone['end']) == 1 and abs(alone['end'][0]['cx'] - arrow['cx']) < 1, (alone, words['short'])
         # The Dashboard opens on Activity, first, then Logs; both say whole what they hold.
         assert [(row['tab'], row['chosen']) for row in first[:2]] == [('activity', True), ('logs', False)], first
-        assert [row['words'] for row in first[:2]] == ['Running, queued and scheduled work', 'Recorded events and errors'], first
+        assert [row['words'] for row in first[:2]] == ['Running, queued and scheduled work', 'Events and model requests'], first
         assert not any(row['cut'] for row in first), first
     finally:
         page.close()

@@ -39,6 +39,7 @@ Works, questions and cards (§3.1)
   acceptance_incident_presentation.js, project_create.js, project_pin.js — a note in old records; New Project; Pin
 Pages
   dashboard.js, live_pages.js — the Dashboard and pages shared with Settings
+  library_pages.js, library_reader.js, library_reader_text.js — private reading sheet, catalogue and document search
   logs.js, task_checkpoints.js, cancel_presentation.js, worker_sha_presentation.js — Logs
   costs*.js, cost_month.js, cost_levels.js, cost_project_days.js — Costs
   files.js, files_say.js — Files
@@ -161,6 +162,8 @@ Consciousness, Evolution, Costs, Updates and Storage also open from Settings.
 **Consciousness** shows its state and up to 50 wakes (§6.13) of the last 48 hours that called a model. A held wake offers Stop now and Resume or, after its deadline, Close instead; while a wake of my own clock is held, the clock starts no other.
 
 **Logs** joins live rows with the last 150 of each log; older rows are in the files or, for progress, in `state/dialog.sqlite`. Clear empties only the view.
+
+**Library** opens over Logs, leaving the full window available to the text instead of nesting a second sidebar. Context reads a selected saved request (§4, MODEL_SEND_OBSERVABILITY); the separate Windows window and Beautiful Context widget keep their existing sources. The reader requests titles only after confirmation. Leaving clears the view. See CLIENT_CONTRACT §5.
 
 **Activity** shows the queue, what tasks left running, and schedules. It follows the queue by itself while something of mine works. A partial answer does not mean idle.
 

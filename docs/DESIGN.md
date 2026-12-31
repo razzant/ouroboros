@@ -1646,6 +1646,15 @@ reader; composer files stay.
   display. Reads and images unfinished after 30 seconds stop with Retry;
   nothing retries by itself.
 
+**Dashboard › Logs › Library** uses the document sheet for private reading. Its
+warning comes before any catalogue. The section list and
+document share the sheet on a desk; on a phone Back returns to the list. Full
+screen hides the list and keeps Find and the reading line. On a phone Find replaces
+the format bar until closed, leaving room for the keyboard. The text size is a
+local reading choice (14–24 px, including code and tables); both views use the
+same 896 px measure at ordinary scale. Source is the server’s display text,
+not the raw request. This sheet has no download, external links or 1 MiB preview.
+
 ### History edges
 
 An initial read shows one disabled `Loading saved history…` pill at the feed edge,
@@ -4207,7 +4216,7 @@ location reveals its folder without widening the rail. Section headings follow
 Widgets cards end at its named band with crisp edges (owner 20.10), while a room's
 feed passes under its bar's frosted edge ("A room's edges"); other moving content fades by principle 9. Empty space in the title band drags the app, over a place's veil too. In stack layout the header is one row of 44px controls:
 the round Back when owed, destination name, status, then a room's consciousness chip and Panic. Tabs or filters occupy one line below;
-chip rails run to the page's edges (a desk's Logs fades its rail short of Clear), with no outer events panel on a phone. A phone's
+chip rails run to the page's edges (a desk's Logs fades its rail before its actions), with no outer events panel on a phone. A phone's
 capsule (a finger's) shows the room's name and the mark in every state, so its width holds; elsewhere, a desk's narrow
 window too, a short row drops the word whole after its start step. With no mark (`Starting…`) the word stays, cut if it
 must be; Main's title ellipsizes before its chip or Panic yields (in Telegram's fullscreen a room's row is Telegram's: "Telegram's shared row").

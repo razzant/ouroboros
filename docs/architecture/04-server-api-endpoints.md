@@ -307,8 +307,9 @@ Code: `tasks.py`, `task_events.py`, `task_reviews.py`, `task_archive.py`, `task_
 | GET | `/api/chat/archive` | Part of a room while the registry is broken |
 | GET | `/api/chat/search` | Rows that may match |
 | GET | `/api/recall` | Every room, only for programs on this computer |
+| POST | `/api/library` | List or read one private document; acknowledged, direct loopback only (CLIENT_CONTRACT §5) |
 
-Code: `projects.py`, `history.py`, `chat_receipts.py`, `chat_archive.py`, `chat_search.py`, `recall.py`.
+Code: `projects.py`, `history.py`, `chat_receipts.py`, `chat_archive.py`, `chat_search.py`, `recall.py`, `library.py`, `reader_context.py`.
 
 ### Routes: files and uploads
 
