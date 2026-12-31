@@ -457,8 +457,12 @@ def reconcile_transport_wait(
     live = live_retry_binding(_acting_binding(ctx, model))
     vendor = acting_vendor_delay(ctx, acting_kind, usage, round_idx, live, loss=bool(count), episode=episode, model=model)
     rows = usage.get("llm_call_refs") or ()
-    unsent_spare = (episode and count and walk_start is not None and len(rows) > walk_start
-                    and rows[-1].get("failure_code") == "transport_unavailable" and _unsent_call(rows[-1]))
+    # #6879: the walk's last attempt never left the host — a configured alternative that was never asked. Such a turn
+    # waits for the connection even when no wait is open yet and the round's own error was received (the primary
+    # answered with an error); an open wait's own loss clock keeps pacing it, an unsent tail opens one.
+    walk_ended_undelivered = (walk_start is not None and len(rows) > walk_start
+                              and rows[-1].get("failure_code") == "transport_unavailable" and _unsent_call(rows[-1]))
+    unsent_spare = walk_ended_undelivered and (episode is None or (episode and count))
     cause = (acting_kind if declared else "provider_outcome_unknown" if unknown else
              "provider_transient" if vendor is not None else "transport_unavailable" if unsent_spare else error_kind)
     if error_kind == HOST_DISPATCH_WITHHELD or (cause != "transport_unavailable" and not unknown and not declared and vendor is None):
