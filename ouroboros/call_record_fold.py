@@ -44,6 +44,7 @@ from datetime import datetime
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 from ouroboros import call_cards, maintenance_jobs, store, task_source_dense as dense, task_source_store as tss
+from ouroboros.queue_observation import QUEUE_ALIVE_FRESH_SEC
 from ouroboros.store_capture import capture
 from ouroboros.utils import utc_now_iso
 
@@ -63,6 +64,13 @@ _CACHE_KIB = 64 << 10  # pages the adopting transaction may hold before it must 
 _GIVEN_BACK = 4096  # empty pages one hold of the container's lock gives back to the disk
 _PAGE = 256  # task rows one look at the store takes
 _WAIT_SEC = 30  # what the command by hand waits for the job's own lock
+#: How long the walk waits for the queue's next certificate when a proof fails under an absent or old one
+#: (``_wait_for_certificate``): a publication's revoke-to-certify stretch is short and the publisher
+#: refreshes well inside the freshness bound. Twice that bound without a certificate proves no live
+#: publisher coming (``queue_observation``'s reading of an old stamp), so the walk keeps by name.
+_CERTIFICATE_WAIT_SEC = 2 * QUEUE_ALIVE_FRESH_SEC
+#: One wait poll: the publisher's next certificate is noticed soon after it lands.
+_CERTIFICATE_POLL_SEC = 0.1
 
 
 # ---- one task --------------------------------------------------------------------------------
@@ -345,11 +353,29 @@ def due(root: Any, row: Dict[str, Any], facts: Dict[str, Any], child: bool) -> b
                                           and time.time() >= float(row.get("resting") or 0) + _term_sec())
 
 
+def _wait_for_certificate(root: pathlib.Path, should_stop: Callable[[], bool]) -> bool:
+    """Wait for the queue's next certificate while the walk's proof failed under an absent or old one
+    (#6988), asking ``should_stop``: True once a fresh one stands -- the publisher's next certification,
+    which ends its revoke-to-certify stretch (``queue_publication._revoke_alive`` and ``_certify``) or
+    answers the first publication after a start. False when ``should_stop`` says, or none came within
+    ``_CERTIFICATE_WAIT_SEC``: a publisher that has not certified within twice the freshness bound
+    proves no live publisher coming (``queue_observation``'s reading of an old stamp)."""
+    from ouroboros.task_status import queue_certificate_is_fresh
+
+    deadline = time.monotonic() + _CERTIFICATE_WAIT_SEC
+    while not queue_certificate_is_fresh(root):
+        if should_stop() or time.monotonic() >= deadline:
+            return False
+        time.sleep(_CERTIFICATE_POLL_SEC)
+    return True
+
+
 def run(root: Any, should_stop: Callable[[], bool]) -> Dict[str, Any]:
     """Look again at what waited, then walk the rows written terminal in their order until one is still inside the owner's
     term or the child is stopped."""
     from ouroboros.record_compression import _queue_live
     from ouroboros.subagent_worktrees import _task_proven_over
+    from ouroboros.task_status import queue_certificate_is_fresh
 
     root = pathlib.Path(root)
     with store.name_lock(root, LOCK_NAME, timeout_sec=0):
@@ -367,10 +393,30 @@ def run(root: Any, should_stop: Callable[[], bool]) -> Dict[str, Any]:
         holds = maintenance_jobs.Holds(row.get("holds") or ())
         total, items = {"compressed": 0, "saved_bytes": 0, **((row.get("totals") or {}).get("calls") or {})}, 0
         term, live, state, resting = _term_sec(), _queue_live(root), "pending", 0.0
+        uncertified = False  # a wait for the queue's next certificate ended without one: no more waiting this walk
 
         def note() -> None:
             maintenance_jobs.record(root, NAME, state=state, covered=covered, waiting=sorted(waiting), resting=resting,
                                     holds=holds.rows(), totals={"calls": total})
+
+        def proven(task_id: str) -> bool:
+            """Whether this task is proven over now. The proof fails on the snapshot's fail-open side too:
+            while the queue's certificate is absent or old -- while the publisher is between revoking and
+            certifying (``queue_publication._revoke_alive`` and ``_certify``), or after a start -- every task
+            reads as live (``task_status.task_has_live_queue_ownership``, GR7-1a), which is no fact about
+            this one (#6988). Then the walk waits for the next certificate (asking ``should_stop``) and asks
+            the proof once more under it; a task the fresh certificate still names live is kept by name as
+            ever. Once a wait ends without a certificate -- stopped, or none within ``_CERTIFICATE_WAIT_SEC``,
+            which proves no live publisher coming -- the rest of the walk keeps by name without waiting."""
+            nonlocal uncertified
+            if _task_proven_over(task_id, root, live):
+                return True
+            if not live(task_id) or queue_certificate_is_fresh(root):
+                return False  # the proof failed on its own merits, or the fresh certificate answered it
+            if uncertified or not _wait_for_certificate(root, should_stop):
+                uncertified = True
+                return False
+            return _task_proven_over(task_id, root, live)
 
         def look(task_id: str) -> None:
             """Fold one task, or keep it waiting by name; what its row says is asked now, not when its page was read."""
@@ -385,7 +431,7 @@ def run(root: Any, should_stop: Callable[[], bool]) -> Dict[str, Any]:
                     answer = "young"  # its last record's time where the row names no end; also a time the clock has not reached
                 elif shutil.disk_usage(place.parent).free < 2 * facts.st_size:
                     answer = "no_room"  # the prepared form and the transaction's journal lie beside the old one
-                elif not _task_proven_over(task_id, root, live):
+                elif not proven(task_id):
                     answer = "task_live"
                 else:
                     if "began" not in row:  # before the first container changes: Restore and Replace ask it (``update_impact``)
