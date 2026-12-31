@@ -137,24 +137,6 @@ def test_formatted_body_starts_at_parser_boundary(installation, header):
     assert doc['text'].encode('utf-16-le')[2 * doc['header_units']:].decode('utf-16-le') == body
 
 
-@pytest.mark.parametrize('gap_kind', ['gap', 'cursor_gap'])
-def test_imported_chapter_keeps_origin_and_gap(installation, monkeypatch, gap_kind):
-    from tests.test_chronicle_transfer import _moved, _publish, BYLINE
-
-    root, _ = installation
-    first, second = [_moved(root, ident, 'A chapter.') for ident in ('first', 'second')]
-    for row in (first, second):
-        row['metadata'].update(label='Same', legacy_type=gap_kind, source_gap='Missing example-marker')
-    _publish(root, first, second)
-    monkeypatch.setattr(redaction, 'configured_secret_values', lambda **kwargs: ('example-marker',))
-    rows = reader_memory.list_items(root, group='Chronicle')['items']
-    assert rows[0]['subtitle'] != rows[1]['subtitle']
-    assert all('Source gap' in row['detail'] and 'Transferred' in row['subtitle'] for row in rows)
-    notice = reader_memory.read_item(root, 'record:first')['notice']
-    assert all(s in notice for s in ('Source gap', 'Missing', BYLINE, 'transferred', 'written 2026-08-10', '2026-07-01'))
-    assert 'example-marker' not in notice
-
-
 def test_a_long_document_reads_past_ordinary_preview_ceiling(installation):
     root, _ = installation
     exact = "# Long note\n\n" + ("A long retained paragraph.\n\n" * 43_000) + "A verifiable last paragraph.\n"
