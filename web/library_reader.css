@@ -142,9 +142,9 @@
 html[data-pointer="coarse"] .library-sheet { --control-h: var(--touch-target-min); }
 /* One native sheet over Logs. Expansion hides the list but never remounts the article. */
 .library-sheet { --document-reader-size: 84rem; }
-@media (max-width: 620px) {
-    .library-sheet[open] { height: var(--vvh); }
-    .library-tools:has(.library-find:not([hidden])) .library-bar { display: none; }
+html[data-layout="stack"] .library-sheet[open] { height: var(--vvh); }
+@container library (max-width: 30rem) {
+    .library-bar:has(+ .library-find:not([hidden])) { display: none; }
     .library-find { margin-top: 0; }
 }
 .library-head {
