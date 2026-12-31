@@ -654,6 +654,8 @@ def fit_memory_view(snapshot: mv.MemoryViewSnapshot, allowances: Mapping[str, Op
     physical = None if floor is not None and floor_bound is None else allowances.get("physical")
     if entered and limit > target:  # what my human's own target took stays short where only the window cut below it
         added = [entry for entry in added if entry[0] in forced]
+    elif forced and limit > target and not saving:  # this room gave way before that target's own cuts: what the window holds comes back
+        current = by_turns(snapshot, table, taken, [entry for entry in added if entry[0] in forced], limit, current, level, measure, view_tokens)
     if target is not None:
         current = by_turns(snapshot, table, taken, added, limit if entered else target, current, level, measure, view_tokens,
                            None if saving or budget and floor is None else physical, missing, laid)
