@@ -95,6 +95,39 @@ def test_preview_and_confirm_say_the_engine_and_bind_the_commit_the_preview_name
     assert "Claudexor on this computer" not in _rollback_to_target(ctx, target="v1", confirm=False)
 
 
+def test_a_check_that_failed_says_it_could_not_check_instead_of_staying_silent(ctx, monkeypatch):
+    """Defect 10 of #6668: when an impact helper's check itself fails, the tool says one line that it
+    could not check, in the preview and in the confirmed answer — never the empty text that reads as
+    "nothing changes". A check that succeeds and finds nothing changes stays silent."""
+    from ouroboros import remote_engines, update_impact
+    from ouroboros.tools.git_rollback import _rollback_to_target
+
+    def boom(*_args, **_kwargs):
+        raise RuntimeError("check unavailable")
+
+    monkeypatch.setattr(update_impact, "engine_impact", boom)
+    monkeypatch.setattr(update_impact, "records_impact", boom)
+    monkeypatch.setattr(remote_engines, "target_kinds", boom)
+    preview = _rollback_to_target(ctx, target="HEAD", confirm=False)
+    assert "The effect on this computer's engine could not be checked." in preview
+    assert "Whether the saved model calls can be read could not be checked." in preview
+    assert "The effect on connected computers could not be checked." in preview
+    assert "ROLLBACK_ERROR" not in preview and "confirm=true" in preview
+    ctx.event_queue, ctx.task_id = queue.Queue(), "task-1"
+    answer = _rollback_to_target(ctx, target="HEAD", confirm=True)
+    assert "could not be checked" in answer and "requested" in answer and "ROLLBACK_ERROR" not in answer
+    assert ctx.event_queue.get_nowait()["type"] == "rollback_request"
+    # the empty case is still silent: nothing changes says nothing
+    monkeypatch.setattr(update_impact, "engine_impact", lambda repo_dir, sha: {"lines": []})
+    monkeypatch.setattr(update_impact, "records_impact", lambda repo_dir, sha: {"lines": []})
+    monkeypatch.setattr(remote_engines, "target_kinds", lambda repo_dir, sha: [])
+    monkeypatch.setattr(remote_engines, "downgrade_report", lambda kinds: {"lines": []})
+    quiet = _rollback_to_target(ctx, target="HEAD", confirm=False)
+    assert "could not be checked" not in quiet
+    assert "Claudexor on this computer" not in quiet
+    assert "Saved model calls" not in quiet and "Connected computers" not in quiet
+
+
 def test_a_retag_between_preview_and_confirm_cannot_change_what_runs(ctx):
     """Item 28 (Astra C5): the preview names the full commit and the confirmation to send, ``target=<that commit>``,
     so a tag moved after the person or the mind read the warning executes nothing else; the request is named by what
