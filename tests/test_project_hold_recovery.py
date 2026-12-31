@@ -497,10 +497,11 @@ def test_a_named_schedule_born_project_continuation_returns_through_its_project_
     """#3192 on its Project shape: a scheduled Project work that ran and saved a step, named by an acknowledged
     restart, comes back with a Project verification hold but no "saved when the app stopped" hold; that hold is
     released by the same unlaunched-step proof, and the same task is sent again from its saved step."""
-    from ouroboros import delegate_recovery, working_checkpoint as wc
+    from ouroboros import working_checkpoint as wc
     from supervisor.events_budget import budget_hold_fact
     from supervisor.restart_retention import prepare_restart_returns
     from tests._budget_pause_exact_helpers import _loop_ctx
+    from tests._restart_saved_work_helpers import restore_ready_queue
 
     task = accepted(host, tmp_path)
     task["metadata"] = {"schedule_occurrence": {"schedule_id": "daily-review", "token": "occ-1"}}
@@ -509,20 +510,20 @@ def test_a_named_schedule_born_project_continuation_returns_through_its_project_
     sent = worker(host, monkeypatch)
     workers.assign_tasks()
     assert [row["id"] for row in sent] == ["held"]
-    assert load_task_result(host.root, "held")["schedule_admission"]["dispatch"] == "possible"
+    started = load_task_result(host.root, "held", strict=True)
+    assert (started["status"], started["task_attempt"]) == ("running", 1)
+    assert started["schedule_admission"]["dispatch"] == "possible"
     _ctx, limit = _loop_ctx(host.root, "held")
     wc.save_round(limit, "pre_effect")
     assert prepare_restart_returns(host.root, workers.RUNNING, workers.PENDING, transaction_id="tx-update") == {"held"}
-    row = delegate_recovery._read_restart_transaction(host.root, "tx-update")
-    delegate_recovery._write_restart_transaction(host.root, {**row, "status": "normal_exit_acknowledged", "exit_code": 42})
-
     monkeypatch.setattr(workers, "WORKERS", {})  # the fixture's slot is no process: nothing to tear down
-    workers.kill_workers(force=True, terminal_status="cancelled", result_reason="Server shutdown.",
-                         stop_source="server_shutdown", retain_saved_work=True, preserve_pending=True)
+    assert workers.kill_workers(force=True, terminal_status="cancelled", result_reason="Server shutdown.",
+                                stop_source="server_shutdown", retain_saved_work=True, preserve_pending=True)
     host.pending.clear()
     workers.RUNNING.clear()
-    queue.restore_pending_from_snapshot()
+    assert restore_ready_queue(queue, restart_id="tx-update") == 1
     [returned] = host.pending
+    assert returned["_project_admission_restore_hold"]["reason"] == "project_routing_fence_lookup_failed"
     assert budget_hold_fact(returned) is None, "no 'saved when the app stopped' hold on a named return"
     sent = worker(host, monkeypatch)
     workers.assign_tasks()

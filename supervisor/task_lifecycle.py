@@ -31,6 +31,7 @@ from supervisor.cancel_publication import (  # noqa: F401 -- intentional public 
     _cascade_result_guard,
     _custody_disclosure_fields,
     _deliver_on_miss,
+    _deliver_settled_stop,
     _finalize_cancel_intent_on_miss,
     _intent_outcome_fields,
     _is_workspace_task_record,
@@ -40,8 +41,10 @@ from supervisor.cancel_publication import (  # noqa: F401 -- intentional public 
     _reconcile_delegated_runs_on_kill,
     _reconstructed_cost_fields,
     _register_owed_terminal_delivery,
+    _retry_split_stop,
     _salvage_cancelled_output,
     _settle_or_reopen_intent,
+    _single_split_stop,
     _stop_open_tree_runs,
     CascadeObservation,
     report_unsettled_cascade,
@@ -425,33 +428,56 @@ def cancel_task_by_id(task_id: str, *, observation: Optional[CascadeObservation]
             _ACTIVE_CASCADE_FENCES.pop(cascade_token, None)
 
 
-def drive_cancel_intent_scope(task_id: str, *, deliver: bool = True, observation: Optional[CascadeObservation] = None) -> str:
+def early_split_stop(root, intent, target):
+    """Return this boot's pool until it publishes the handoff, even during file recovery after exit."""
+    q = _queue_module()
+    if q.INITIALIZED or not target or not _single_split_stop(intent):
+        return None
+    from ouroboros.headless import _startup_child_drive
+    from ouroboros.store import open_store
+    from ouroboros.task_results import task_result_ended
+    from ouroboros.terminal_time import _assignment_drive
+    from supervisor.cancel_publication import live_presence_row
+
+    pool = q.prior_pool(root)
+    tid = intent.get("task_id")
+    if (pool is None or not pool.owned_here() or pool.providerless_hold is not None
+            or target.get("task_id") != tid or target.get("superseded_by")
+            or task_result_ended(target) or live_presence_row(target)):
+        return None
+    drive = target.get("child_drive_root")
+    if not drive:
+        # A missed start mirror can leave only the physical task's handoff.
+        with open_store(root, write=False) as txn:
+            debt = txn.get_row("pending_drives", tid)
+        if debt is not None and (not isinstance(debt, dict) or debt.get("task_id") != tid
+                or debt.get("discovery_only") or debt.get("capture_only")
+                or bool(debt.get("execution_drive_root")) != bool(debt.get("handoff"))):
+            return None
+        drive = _startup_child_drive(root, target, debt)
+    return pool if _assignment_drive(drive, root, recovering=True) is False else None
+
+
+def drive_cancel_intent_scope(task_id: str, *, deliver: bool = True,
+                              observation: Optional[CascadeObservation] = None, first_split: Optional[dict] = None) -> str:
     """Execute the CURRENT durable cancel scope through its existing owner.
 
-    Ingress may widen a previously-single request to ``cascade`` and Stop-now
-    may harden an already-graceful cascade.  Every in-band consumer therefore
-    reads the durable row immediately before teardown instead of replaying the
-    raw request shape.  No open intent is a typed no-op that touches nothing
-    (``already_settled`` for a settled result, else ``not_found``: invariant
-    14 gives a stale wake no authority); unreadable authority fails closed.
+    A second press can widen scope or harden a graceful cascade. Read the row again before teardown.
+    Without an intent, report ``already_settled`` or ``not_found`` and touch nothing (invariant 14).
+    A read error gives no authority; even the first split handoff must claim its exact saved generation.
     """
     q = _queue_module()
     task_id = str(task_id or "").strip()
     if not task_id:
         return CANCEL_NOT_FOUND
     try:
-        from ouroboros.cancel_intents import (
-            SCOPE_CASCADE,
-            active_intent,
-        )
+        from ouroboros.cancel_intents import INTENT_REQUESTED, SCOPE_CASCADE, SPLIT_EXIT_WAIT, active_intent
 
         intent = active_intent(q.DRIVE_ROOT, task_id, strict=True, include_close=True)
     except Exception:
-        log.error(
-            "Cancellation scope authority is unreadable for %s",
-            task_id,
-            exc_info=True,
-        )
+        log.error("Cancellation scope authority is unreadable for %s", task_id, exc_info=True)
+        if deliver and first_split:
+            return _retry_split_stop(q, first_split["split_wait_pool"], task_id, first_split)
         return CANCEL_FAILED
     if not isinstance(intent, dict):
         return CANCEL_ALREADY_SETTLED if _settled_status(q.DRIVE_ROOT, task_id) else CANCEL_NOT_FOUND
@@ -463,23 +489,36 @@ def drive_cancel_intent_scope(task_id: str, *, deliver: bool = True, observation
 
         revoke_hardened_owner_stop_control(q, task_id, intent)
     except Exception:
-        log.debug(
-            "Hardened owner-stop cleanup failed for %s",
-            task_id,
-            exc_info=True,
-        )
+        log.debug("Hardened owner-stop cleanup failed for %s", task_id, exc_info=True)
     if str(intent.get("scope") or "") == SCOPE_CASCADE:
         return (
             CANCEL_CANCELLED
             if q.cancel_task_by_id(task_id, **({"observation": observation} if observation is not None else {}))
             else CANCEL_FAILED
         )
+    if deliver and first_split:
+        pool = first_split["split_wait_pool"]
+
+        def first(row):
+            return (row.get("task_id") == task_id and row.get("request_id") == first_split["request_id"]
+                    and row.get("state") == INTENT_REQUESTED and _single_split_stop(row)
+                    and type(row.get("generation")) is int and row["generation"] == first_split["generation"]
+                    and not q.INITIALIZED and q.prior_pool() is pool and not pool.ended.is_set())
+
+        outcome = q.cancel_task_custody(task_id, split_retry=first)
+        # Boot may have read the old projection before our rename. Only the
+        # untouched admission generation can still use that same boot's handoff.
+        if outcome == CANCEL_FAILED and pool.providerless_hold is not None:
+            return _retry_split_stop(q, pool, task_id, first_split)
+        return outcome
+    if deliver and not q.INITIALIZED and SPLIT_EXIT_WAIT in intent:
+        return _retry_split_stop(q, q.prior_pool(), task_id, intent)
     return q.cancel_task_custody(task_id, deliver=deliver)
 
 
 def cancel_task_custody(
     task_id: str, *, deliver: bool = True, cascade_claim: Optional[Dict[str, Any]] = None,
-    observation: Optional[CascadeObservation] = None, only_if: Optional[Callable[[dict], bool]] = None,
+    observation: Optional[CascadeObservation] = None, split_retry: Optional[Callable[[dict], bool]] = None,
 ) -> str:
     """Cancel one task and return a TYPED outcome, never a bare boolean.
 
@@ -516,7 +555,7 @@ def cancel_task_custody(
     from supervisor.expired_park_close import conditional, drive
 
     # A parked Close never enters the retry, process, inline-turn or missing-row lanes.
-    if only_if is None and conditional(_active_intent(q, task_id, include_close=True)):
+    if split_retry is None and conditional(_active_intent(q, task_id, include_close=True)):
         exact = _claim_intent(q, task_id)
         if exact.get("claim_refused") or not exact:
             return CANCEL_FAILED
@@ -525,10 +564,10 @@ def cancel_task_custody(
         _release_intent_claim(q, task_id, error="An ordinary Stop joined Close", intent=exact)
         return CANCEL_FAILED
 
-    from ouroboros.cancel_intents import SCOPE_SINGLE, _LATCH_SOURCE
+    from ouroboros.cancel_intents import SCOPE_SINGLE, SPLIT_EXIT_WAIT, _LATCH_SOURCE
     from supervisor.task_ownership import TaskOwnershipRead, observe_cancel_retry
     intent_before = _active_intent(q, task_id)
-    if only_if is not None and not only_if(intent_before):
+    if split_retry is not None and (not deliver or cascade_claim or not _single_split_stop(intent_before)):
         return CANCEL_FAILED  # the providerless handoff owns only its original single Stop
     # A proven physical latch can have a successor; its debt stays on the physical id.
     exact_latch = intent_before.get("source") == _LATCH_SOURCE and intent_before.get("scope") == SCOPE_SINGLE
@@ -536,16 +575,12 @@ def cancel_task_custody(
     if retry is None:
         return CANCEL_FAILED
     reads, retry_target, settled_retry_status = retry
-    if only_if is not None and (retry_target != task_id or settled_retry_status):
+    if split_retry is not None and (retry_target != task_id or settled_retry_status or not split_retry(intent_before)):
         return CANCEL_FAILED
     if settled_retry_status:
-        return _settle_retry_lineage_completion(
-            q, task_id, retry_target, settled_retry_status,
-        )
+        return _settle_retry_lineage_completion(q, task_id, retry_target, settled_retry_status)
     if retry_target != task_id:
-        return _cancel_live_retry_successor(
-            q, task_id, retry_target, deliver=deliver,
-        )
+        return _cancel_live_retry_successor(q, task_id, retry_target, deliver=deliver)
     # The capture judges the row prepared outside the lock (A3): a full parse
     # under the queue lock makes every admission wait on SQLite, and a result
     # landing meanwhile is re-read after the kill (completion wins) or on miss.
@@ -563,8 +598,13 @@ def cancel_task_custody(
     # Claim before capture so the loser cannot put a row back or settle a miss.
     # Keep the previous claim for takeover below. A crash can strand a reaping
     # slot that assignment, health checks and crash detection all skip.
-    intent = _claim_intent(q, task_id) if only_if is None else _claim_intent(q, task_id, only_if=only_if)
-    if intent.get("claim_refused") or (only_if is not None and not intent):
+    if split_retry is not None:
+        intent = _claim_intent(q, task_id, split_retry=split_retry)
+    elif not deliver and SPLIT_EXIT_WAIT in intent_before:
+        intent = _claim_intent(q, task_id, quiet=True)
+    else:
+        intent = _claim_intent(q, task_id)
+    if intent.get("claim_refused") or (split_retry is not None and not intent):
         return CANCEL_FAILED
     if conditional(intent):
         return drive(q, task_id, intent)
@@ -699,33 +739,11 @@ def cancel_task_custody(
         # already-settled path audits custody exactly like the kill path and
         # threads the disclosure into the miss-lane delivery.
         unreconciled = _reconcile_delegated_runs_on_kill(q, task_id)
-        # D1b: this lane performs no terminal write of its own, so a stale
-        # non-empty stored disclosure would survive the kill forever. The
-        # guarded refresh clears it only when the settled row already carries a
-        # non-empty list AND the fresh audit differs — an ordinary fast-lane
-        # kill (nothing stored, or already current) performs no extra write,
-        # and a task with no stored row can never be minted here.
         try:
-            from ouroboros.delegate_terminal import refresh_terminal_reconciliation
-
-            refresh_terminal_reconciliation(
-                pathlib.Path(q.DRIVE_ROOT), task_id, trigger="kill_path_clear",
-            )
-        except Exception:
-            log.debug("Kill-path custody-disclosure refresh failed for %s",
-                      task_id, exc_info=True)
-        owed_ok = True
-        if intent and deliver:
-            # GR2-4 (fast already-settled re-entry): the settled answer is
-            # delivered idempotently BEFORE the fenced settle removes the
-            # intent — a crash between the two replays through the watchdog
-            # and the durable-outbox dedupe suppresses any double. GR4-1: an
-            # unowed answer reopens the intent instead of being settled over.
-            owed_ok = _deliver_on_miss(
-                q, task_id,
-                _load_result_row(q, task_id), settled,
-                unreconciled_runs=unreconciled,
-            )
+            owed_ok = _deliver_settled_stop(q, task_id, settled, unreconciled, deliver=bool(intent) and deliver)
+        except Exception as exc:
+            _release_intent_claim(q, task_id, error=f"settled result unavailable: {type(exc).__name__}", intent=intent)
+            return CANCEL_FAILED
         _settle_or_reopen_intent(q, task_id, owed_ok=owed_ok, intent=intent,
                                  outcome=SETTLED_ALREADY, detail=settled)
         return CANCEL_ALREADY_SETTLED
@@ -804,12 +822,9 @@ def _active_intent(q: Any, task_id: str, *, include_close: bool = False) -> Dict
 def _reaping_owner_abandoned(intent: Dict[str, Any]) -> bool:
     """Whether a ``reaping`` slot's custody owner is provably gone.
 
-    The ONLY takeover signal. A slot marked by the REAPER carries no claim, and a
-    live custody's claim is fresh — neither is taken. An abandoned CLAIM (dead
-    process or aged past ``CLAIM_STALE_SEC``) names a custody attempt that will
-    never come back, and leaving its marker in place skips that worker slot for
-    the rest of the process's life while the watchdog re-feeds the same intent
-    into a permanent ``failed``.
+    Only claim_is_abandoned authorizes takeover. A reaper's marker carries no claim,
+    and a live claimant keeps its slot regardless of age. An abandoned marker would
+    keep assignment skipping this slot and every watchdog retry failing.
     """
     try:
         from ouroboros.cancel_intents import claim_is_abandoned
@@ -866,7 +881,7 @@ def _recover_stranded_reaping_slot(q: Any, task_id: str, intent: Dict[str, Any])
     return True
 
 
-def _claim_intent(q: Any, task_id: str, *, only_if=None) -> Dict[str, Any]:
+def _claim_intent(q: Any, task_id: str, *, split_retry=None, quiet=False) -> Dict[str, Any]:
     """Claim before capture so a miss cannot settle alongside a live owner.
 
     A live claim or failed read refuses custody. An empty result means no
@@ -876,7 +891,10 @@ def _claim_intent(q: Any, task_id: str, *, only_if=None) -> Dict[str, Any]:
     try:
         from ouroboros.cancel_intents import claim_intent
 
-        return claim_intent(q.DRIVE_ROOT, task_id, owner="cancel_task_custody", only_if=only_if) or {}
+        # A late ordinary driver cannot consume a wait released since its scope read.
+        defer = not q.INITIALIZED and not quiet and split_retry is None
+        return claim_intent(q.DRIVE_ROOT, task_id, owner="cancel_task_custody",
+                            split_retry=split_retry, defer_split=defer) or {}
     except Exception:
         log.warning("cancel-intent claim failed for %s; refusing custody", task_id, exc_info=True)
         return {"claim_refused": True, "claim_error": "claim_read_failed"}

@@ -1145,6 +1145,7 @@ def _record_stop(task_id: str, *, cascade: bool, stop_action_id: str, source: st
     Returns the intent, or None when there is nothing to stop.
     """
     from supervisor.queue import DRIVE_ROOT, task_has_live_ownership, task_subtree_is_live
+    from supervisor.task_lifecycle import early_split_stop
 
     from ouroboros.cancel_intents import SCOPE_CASCADE, STOP_POLICY_IMMEDIATE, request_cancel
 
@@ -1176,7 +1177,7 @@ def _record_stop(task_id: str, *, cascade: bool, stop_action_id: str, source: st
         # immediate policy — it monotonically HARDENS a pending graceful
         # intent (Stop-now during the wait) and mints a legacy row otherwise.
         requested_stop_policy=STOP_POLICY_IMMEDIATE,
-        **({"scope": SCOPE_CASCADE} if cascade else {}),
+        **({"scope": SCOPE_CASCADE} if cascade else {"split_wait": functools.partial(early_split_stop, DRIVE_ROOT)}),
     )
     intent = record(allow_settled_target=False)
     if intent.get("already_settled") and still_owned():
@@ -1211,7 +1212,8 @@ def _drive_stop(task_id: str, intent: Dict[str, Any], *, cascade: bool) -> JSONR
     echo = {"cascade": True} if cascade else {}
     observed = CascadeObservation()
     try:
-        outcome = drive_cancel_intent_scope(target, observation=observed)
+        first = {"first_split": intent} if intent.get("split_wait_pool") is not None else {}
+        outcome = drive_cancel_intent_scope(target, observation=observed, **first)
     except Exception as exc:
         log.warning("Stop teardown for %s raised; its intent stays open", target, exc_info=True)
         if cascade:

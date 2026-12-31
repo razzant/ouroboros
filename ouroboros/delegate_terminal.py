@@ -445,13 +445,14 @@ def refresh_terminal_reconciliation(
     trigger: str = "sweep_refresh",
     snapshot: Optional[Mapping[str, Any]] = None,
     unchanged: Optional[List[str]] = None,
+    confirmed: Optional[List[str]] = None,
     report_store_failure: bool = False,
+    addressed_snapshot: bool = False,
 ) -> bool:
     """Heal stored custody without reconciling (stopping) runs or rewriting chat.
-
-    Terminal disclosure, substrate and cost use their own writers. A replaced attempt can publish staged output
-    receipts without rewriting substrate or cost. Evidence follows the landed change; only a complete audit counts as
-    ``unchanged``. Reasons, prior refs and a cost not paid here stay. The sweep reports store errors as such.
+    A complete audit sets ``confirmed`` for matching or written debt; ``unchanged`` only for a match with no writes.
+    True includes evidence-only edits. A replaced attempt may publish receipts without changing substrate or cost.
+    The sweep sees store faults. A Stop reads its task's custody after the result and yields to changes in its debt.
     """
     mine = str(task_id or "")
     if not mine:
@@ -471,7 +472,9 @@ def refresh_terminal_reconciliation(
             return False
         result = {"task_id": mine, "trigger": str(trigger or "sweep_refresh"),
                   "outcomes": [], "unreconciled": [], "audit_status": "ok"}
-        snapshot = custody_audit_snapshot(drive_root) if snapshot is None else snapshot
+        if snapshot is None:
+            snapshot = (custody_audit_snapshot(drive_root, task_id=mine) if addressed_snapshot
+                        else custody_audit_snapshot(drive_root))
         # The sweep's current snapshot already answered. A redundant fail-soft probe would mask its own StoreError.
         _audit_task_custody(drive_root, mine, result, snapshot=snapshot, emit_evidence=False,
                             check_store=not (report_store_failure and snapshot.get("current") is True))
@@ -481,14 +484,19 @@ def refresh_terminal_reconciliation(
             return False
         # Historical receipts are merged for comparison only; the recorder merges with CURRENT under the write.
         matched = _stored_disclosure_matches(existing, _merge_current_receipts(existing, result, addressed=True))
+        confirmed_current = [] if confirmed is not None else None
         disclosure_written = not matched and record_terminal_reconciliation(
-            drive_root, mine, result, addressed=True, replaced=replaced, report_store_failure=report_store_failure)
+            drive_root, mine, result, addressed=True, replaced=replaced, report_store_failure=report_store_failure,
+            confirmed_current=confirmed_current, basis=existing if addressed_snapshot else None)
         if disclosure_written and not replaced:
             _emit_audit_evidence(drive_root, result)
         evidence_stale = bool(live and _stored_evidence_stale(existing, live))
         if evidence_stale:
             _rewrite_execution_evidence(drive_root, mine, existing, live, project)
         refreshed = disclosure_written or evidence_stale
+        # A confirmed audit lets the caller read the row's debt; ACK and rest stay with the audit that matched or wrote.
+        if acknowledge and (matched or disclosure_written or confirmed_current) and confirmed is not None:
+            confirmed.append(mine)
         if acknowledge and (matched or disclosure_written):  # a failed evidence write leaves ACK owed as well
             _ack_current_receipts(drive_root, mine, snapshot)
             if not refreshed and unchanged is not None:
@@ -534,10 +542,8 @@ def backfill_terminal_reconciliations(drive_root: Any) -> List[str]:
     return refreshed
 
 
-# The envelope fields whose values change WHAT a reader can conclude about the
-# task's delegated custody — compared by the no-churn gate below. Provenance
-# (trigger/outcomes/audit_status) is deliberately excluded: it differs between
-# otherwise identical audits and would defeat the gate.
+# The envelope fields whose values change WHAT a reader can conclude about the task's delegated custody.
+# Provenance (trigger/outcomes/audit_status) differs between identical audits and would defeat the gate.
 _ENVELOPE_DISCLOSURE_FIELDS = (
     "open_run_ids",
     "pending_invocation_ids",
@@ -552,14 +558,10 @@ def _stored_disclosure_matches(
 ) -> bool:
     """Whether the stored row already carries exactly this audit's disclosure.
 
-    Compared on the behavior-bearing surfaces (R2): the flat unreconciled list
-    AND every ``_ENVELOPE_DISCLOSURE_FIELDS`` entry of the stored envelope,
-    plus envelope PRESENCE — a kill-written row carrying only the flat list
-    must NOT match, so the next boot adds the envelope once and then becomes a
-    byte-level no-op. The one exception is a row with nothing to disclose at
-    all (no list, no envelope fields): rewriting such a row — or minting one
-    for a task that never delegated — just to attach an empty envelope would
-    be churn, so an absent envelope over an all-empty audit still matches.
+    Compared on the behavior-bearing surfaces (R2): the flat unreconciled list AND every
+    ``_ENVELOPE_DISCLOSURE_FIELDS`` entry of the stored envelope, plus envelope PRESENCE — a kill-written row
+    carrying only the flat list must NOT match, so the next boot adds the envelope once and becomes a byte-level
+    no-op. The one exception: an audit that discloses nothing matches a row without an envelope, so none is minted.
     """
     stored_envelope = existing.get("delegate_terminal_reconciliation")
     has_envelope = isinstance(stored_envelope, dict) and bool(stored_envelope)
@@ -775,40 +777,38 @@ def _task_is_terminal(drive_root: Any, task_id: str) -> bool:
 def record_terminal_reconciliation(
     drive_root: Any, task_id: str, result: Mapping[str, Any], *, addressed: bool = False,
     emit_evidence: bool = False, replaced: bool = False, report_store_failure: bool = False,
+    confirmed_current: Optional[List[str]] = None,
+    basis: Optional[Mapping[str, Any]] = None,
 ) -> bool:
     """Attach the audit to the task record without choosing lifecycle policy.
-
-    Returns True only when the row was actually persisted AND now carries this
-    audit's disclosure (R3). Refused writes report False, and typed store faults
-    rise only for the diagnostic sweep.
-
-    The audit is merged with CURRENT inside the write transaction
-    (``_merge_current_receipts``; ``addressed`` as there): an audit read before a
-    concurrent writer published a receipt locator cannot erase it, and an audit
-    that then matches is not written at all.
+    True only for a persisted disclosure. A matching read sets ``confirmed_current`` without a write.
+    Only the diagnostic sweep propagates store errors. CURRENT holds the receipt locators to keep and the
+    debt to compare with a Stop's pre-audit ``basis`` before overwriting it.
     """
 
     try:
         from ouroboros.task_results import STATUS_RUNNING, load_task_result, write_task_result
 
         existing = load_task_result(drive_root, str(task_id or "")) or {}
-        # Write only when the disclosure MOVES. Subsumes the old empty-over-empty
-        # guard: a task that never delegated still gets no row minted here (the
-        # STATUS_RUNNING fallback below exists for a legitimately mid-flight
-        # loop-exit row, never for inventing one), and an already-current
-        # disclosure is not rewritten on every kill or boot.
+        # Write only when the disclosure MOVES: an already-current disclosure is not rewritten on every kill or
+        # boot, and no row is minted here for a task that never delegated (STATUS_RUNNING is for a mid-flight row).
         if _stored_disclosure_matches(
                 existing, _merge_current_receipts(existing, result, addressed=addressed)):
+            if confirmed_current is not None and existing:
+                confirmed_current.append(str(task_id or ""))
             return False
         landed: Dict[str, Any] = {}
 
         def project(current, incoming):
-            # The read above chose the status and the fast no-op; CURRENT decides the merge.
             landed.clear()
             merged = _merge_current_receipts(
                 current, incoming["delegate_terminal_reconciliation"], addressed=addressed)
             if _stored_disclosure_matches(current, merged):
+                if confirmed_current is not None and current:
+                    confirmed_current.append(str(task_id or ""))
                 return None
+            if basis is not None and current.get("delegated_runs_unreconciled") != basis.get("delegated_runs_unreconciled"):
+                return None  # another writer moved the debt since this audit's basis: the row is its own
             landed.update(merged)
             return {**incoming, "delegate_terminal_reconciliation": merged,
                     "delegated_runs_unreconciled": list(merged.get("unreconciled") or [])}
@@ -927,8 +927,7 @@ def _ack_current_receipts(root, tid, snapshot):
     from ouroboros.delegate_resume import retain_start_receipt
     from ouroboros.session_cost_correction import awaits_cost_reading
     from ouroboros.task_results import require_writable_task_result_schema
-    # One transaction over the result row and its closing receipts: a new debt cannot be
-    # removed while the result still shows the old row.
+    # Read the result and retire its exact closing receipts in one transaction.
     state = (snapshot or {}).get("state", {})
     with store.open_store(root, write=True) as txn:
         row = txn.load(tid)

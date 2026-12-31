@@ -329,6 +329,21 @@ def test_prior_body_selected_files_keep_the_planned_handoff_fingerprint(
     assert not stub_delegate_engines
 
 
+def _restore_saved_delegate(case, source, *, pre_adopted=False):
+    from ouroboros import delegate_recovery as recovery
+    from supervisor import queue
+    from tests._restart_saved_work_helpers import saved_work_boot
+
+    root = case.host.root
+    # The fixture changed process identity. The successor must own its queue.
+    queue.init(root, restore_owed=True)
+    with saved_work_boot(root):
+        restore(case)
+        assert case.host.pending[0]["_working_recovery"] == source
+        if not pre_adopted:
+            assert recovery.pre_adopt_planned_handoffs(root, case.host.pending) == {"child1"}
+
+
 @pytest.mark.parametrize("prepared", [(False, False, "saved"), (True, False, "saved")],
                          indirect=True, ids=["unscoped", "project"])
 @pytest.mark.parametrize("adopt_before_restore", [False, True], ids=["startup-order", "pre-adopted-snapshot"])
@@ -360,10 +375,7 @@ def test_planned_saved_task_crosses_startup_admission_bootstrap_and_real_loop(
         recovery.receive_restart_return(root)
         assert recovery.pre_adopt_planned_handoffs(root, case.host.pending) == {"child1"}
         assert queue.persist_queue_snapshot()
-    restore(case)
-    assert case.host.pending[0]["_working_recovery"] == source
-    if not adopt_before_restore:
-        assert recovery.pre_adopt_planned_handoffs(root, case.host.pending) == {"child1"}
+    _restore_saved_delegate(case, source, pre_adopted=adopt_before_restore)
     assert recovery._read(root, "child1")["status"] == "pre_adopted"
     sent = worker(case.host, monkeypatch)
     workers.assign_tasks()
@@ -402,21 +414,25 @@ def test_planned_saved_task_crosses_startup_admission_bootstrap_and_real_loop(
                          indirect=True, ids=["unscoped", "project"])
 def test_planned_failed_cognition_freeze_keeps_source_gap_without_engine_admission(
         prepared, monkeypatch, stub_delegate_engines):
-    from ouroboros import claudexor_daemon, delegate_recovery as recovery
-    from ouroboros.working_checkpoint import recovery_source_for_task
+    from unittest.mock import patch
+
+    from ouroboros import claudexor_daemon, delegate_recovery as recovery, working_checkpoint
     from supervisor import workers
     from tests.test_project_hold_recovery import worker
 
     case = prepared
     source = case.host.pending[0]["_working_recovery"]
     assert source == {"source_task_id": "child1", "from_attempt": case.handoff["old_attempt"], "cause": "restart"}
-    assert not recovery_source_for_task(case.host.root, case.host.pending[0])
+    assert not working_checkpoint.recovery_source_for_task(case.host.root, case.host.pending[0])
     monkeypatch.setattr(claudexor_daemon, "ensure_owned_gateway",
                         lambda: pytest.fail("an unreadable source cannot become a fresh leaf start"))
-    restore(case)
-    assert recovery.pre_adopt_planned_handoffs(case.host.root, case.host.pending) == {"child1"}
+    _restore_saved_delegate(case, source)
     sent = worker(case.host, monkeypatch)
-    workers.assign_tasks()
+    # A refusal before admission ever reads this broken source would pass "not sent" too.
+    with patch.object(working_checkpoint, "recovery_source_for_task",
+                      wraps=working_checkpoint.recovery_source_for_task) as read:
+        workers.assign_tasks()
+    read.assert_any_call(case.host.root, case.host.pending[0])
     assert not sent and case.host.pending[0]["_working_recovery"] == source
     assert recovery._read(case.host.root, "child1")["status"] == "pre_adopted"
     assert not stub_delegate_engines

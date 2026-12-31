@@ -283,8 +283,12 @@ def register_pending_delivery(drive_root: Any, event: Dict[str, Any], *, publica
         return True
     event = {**event, "ts": event.get("ts") or utc_now_iso()}
     evicted, replaced = [], []
+    deferred_runs = event.pop("_stop_runs_on_registration", None)
+    first_stop = False
 
     def _mutate(current: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        nonlocal first_stop
+        first_stop = False
         evicted.clear()
         replaced.clear()
         rows: List[str] = _delivered_rows(current, strict=True)
@@ -360,6 +364,7 @@ def register_pending_delivery(drive_root: Any, event: Dict[str, Any], *, publica
             observed["state"] = "withdrawn"
             return None  # completion may have won since the volatile claimant read absence
         pending[did] = owed_row(event)
+        first_stop = deferred_runs is not None and event.get("system_type") == "cancel_receipt"
         if observed is not None and not event.get("emitted") and event.get("terminal_origin") == TERMINAL_ORIGIN_HOST_NOTICE:
             # Keep the original owing time without moving this registry write or its replay clock backward.
             pending[did]["notice_owed_at"] = event["ts"]
@@ -390,6 +395,8 @@ def register_pending_delivery(drive_root: Any, event: Dict[str, Any], *, publica
             # Failed crash insurance is disclosed; the caller still tries the live send (GR3-4).
             _log_unregistered_delivery(drive_root, event, did)
         return False
+    if first_stop:
+        _confirm_stop_build(drive_root, event, deferred_runs)
     disclose(drive_root, replaced, evicted, may_send=may_send)
     return True
 
@@ -855,13 +862,8 @@ def _instant(value: Any) -> Optional[float]:
 def salvage_cancelled_output(
     drive_root: Any, task_drive: Any, task_id: str,
 ) -> tuple[str, str, str]:
-    """(result-suffix note, full salvaged text, preserved-copy path) — fail-soft.
-
-    The kill-path salvage: the note rides the terminal result, the FULL text is
-    preserved on the drive that OUTLIVES the child drive publication deletes
-    (BIBLE P1 — a bounded preview alone is not a rescue when it is about to
-    become the only copy), and the path feeds this seam's delivery receipt.
-    """
+    """Return note, full salvaged text and receipt path. Preserve on the surviving drive before removing
+    the child drive: the bounded preview cannot be the only copy."""
     try:
         from ouroboros.observability import (
             latest_llm_response_text, preserve_salvaged_output, salvaged_output_note,
@@ -885,14 +887,7 @@ def salvage_cancelled_output(
 
 
 def unreconciled_runs_note(unreconciled_runs: Optional[List[str]]) -> str:
-    """GR6-5a: the ONE outcome-independent disclosure line for open delegated runs.
-
-    Carried on the owner's custody row (never inside the model's answer)
-    whenever the list is non-empty, REGARDLESS of the outcome (completed,
-    failed, cancelled, reaped): a task whose teardown left delegated runs open
-    must never read as cleanly finished.
-    Returns "" for an empty list.
-    """
+    """A nonempty list warrants a separate custody row, whatever the outcome. Keep it out of the answer."""
     runs = [str(rid) for rid in (unreconciled_runs or []) if str(rid)]
     return f"\n\n⚠️ {len(runs)} delegated run(s) may still be live: {', '.join(runs)}" if runs else ""
 
@@ -1041,17 +1036,9 @@ ENQUEUE_OUTCOMES = (
 def enqueue_terminal_delivery_outcome(
     drive_root: Any, event: Dict[str, Any], *, event_queue: Any = None,
 ) -> str:
-    """Dedupe, register as owed (idempotent), enqueue; answer one typed word.
-
-    Safe after owed-before-settle: registration is keyed by ``delivery_id``
-    and repeat-safe. Four facts a caller may branch on:
-    ``queued`` (owed row written, live send queued), ``already_delivered``
-    (this id already went out — nothing is owed, nothing failed),
-    ``queued_unregistered`` (the live send is queued but the owed row could not
-    be written: a crash before the send loses it — the ``register`` seam already
-    emitted its typed event), ``unavailable`` (no event, or the queue refused).
-    A boolean collapsed the first two with the last two; a receipt consumer read
-    an idempotent repeat as a failure and a lost owed row as durable.
+    """Dedupe and register by delivery_id before enqueue. Distinguish queued (durable), already_delivered
+    (repeat, no debt), queued_unregistered (live but a crash can lose it; registration logged the fault),
+    and unavailable (no event or queue refusal). A boolean confuses repeat with failure and loses durability.
     """
     did = str((event or {}).get("delivery_id") or "")
     tid = str((event or {}).get("task_id") or "")
@@ -1061,7 +1048,10 @@ def enqueue_terminal_delivery_outcome(
                          publication_token=event.get("terminal_projection_token")):
         return ENQUEUE_ALREADY_DELIVERED
     registered = register_pending_delivery(pathlib.Path(drive_root), event)
-    event = stop_as_owed(drive_root, event)  # what is sent now is what a replay would send
+    event = stop_as_owed(drive_root, event) or event  # a live send still gets its chance during a read fault
+    if "_stop_runs_on_registration" in event:
+        event = dict(event)
+        event.pop("_stop_runs_on_registration")
     try:
         if event_queue is None:
             from supervisor import workers
@@ -1093,16 +1083,8 @@ def deliver_completed_result(
     stored: Optional[Dict[str, Any]], *, event_queue: Any = None,
     unreconciled_runs: Optional[List[str]] = None,
 ) -> bool:
-    """Completion-wins delivery (owner 4=A + 5=A): ship a KEPT completed result.
-
-    The worker died (or was already gone) before its own final delivery could be
-    confirmed, so the completed answer goes out through this seam: owed BEFORE
-    enqueued, deduped by the same ``final:<tid>:<digest>`` identity the natural
-    path mints — a copy the worker already delivered is suppressed durably.
-    Returns whether a send was enqueued. ``unreconciled_runs`` rides the custody
-    row, never the answer text or the delivery id, so the owed registration and
-    the publish half mint the same ids.
-    """
+    """Deliver a preserved completion before a Stop can settle. Owe the same final ID as ordinary delivery,
+    suppress sent copies, keep run disclosure outside the answer and report whether a send was enqueued."""
     event = build_completed_result_event(
         pathlib.Path(drive_root), task, task_id, stored,
         unreconciled_runs=unreconciled_runs,
@@ -1116,25 +1098,10 @@ def deliver_miss_lane_outcome(
     drive_root: Any, task_drive: Any, row: Dict[str, Any], task_id: str, status: str,
     *, event_queue: Any = None, unreconciled_runs: Optional[List[str]] = None,
 ) -> bool:
-    """Owner 5=A on the finalize-on-miss lane: a task that was neither queued
-    nor running when custody caught up still gets its answer delivered — a
-    completed result as itself (completion wins, normal delivery), a cancelled
-    outcome as an UNREVIEWED salvage. Other settled statuses (failed /
-    rejected) keep their own paths' delivery. Fail-soft; the durable dedupe
-    suppresses a copy an earlier path already sent. Subagent results flow to
-    their parent through the ordinary handoff instead of chat.
-
-    ``unreconciled_runs`` (GR5-3) rides the cancelled salvage message exactly
-    like the kill path's disclosure — a miss-lane cancel that left delegated
-    runs open must not read as a clean completion.
-
-    Returns whether the answer is DURABLY accounted for (GR4-1, mirroring
-    ``_register_owed_terminal_delivery``): owed in the outbox, already
-    delivered/owed, or legitimately not deliverable here (subagent /
-    non-delivering status / no lineage chat, which records the typed handoff
-    row). ``False`` means a real durability gap — the owed registration
-    failed — and the caller must leave the cancel intent OPEN (claim
-    released) instead of settling over an unowed answer.
+    """On a miss, owe the completed answer or unreviewed salvage with the same run disclosure as a kill.
+    Helpers return to their parents; other statuses keep their own delivery. Durable IDs suppress repeats.
+    As in _register_owed_terminal_delivery, False means a registration or chatless handoff failed:
+    release the claim and keep the Stop open.
     """
     row = row if isinstance(row, dict) else {}
     if str(row.get("delegation_role") or "") == "subagent":
@@ -1152,15 +1119,15 @@ def deliver_miss_lane_outcome(
                     text = pathlib.Path(path).read_text(encoding="utf-8")
                 except Exception:
                     text = ""
-            # GR4-1: the owed registration happens FIRST so its result is
-            # observable; the shared seam below sends that owed row (and
-            # records the typed handoff row when there is no lineage chat).
+            # Account for exactly the row built here, even if the room changes before enqueue.
             salvage = {"outcome": stop_notice_outcome(row.get("cancel_origin")), "salvaged_text": text,
                        "preserved_path": path, "settled_status": "cancelled",
                        "unreconciled_runs": list(unreconciled_runs or [])}
             event = build_unreviewed_salvage_event(root, row, task_id, **salvage)
-            owed = True if event is None else register_pending_delivery(root, event)
-            deliver_unreviewed_salvage(root, row, task_id, event_queue=event_queue, **salvage)
+            if event is None:
+                return record_chatless_handoff(root, task_id, outcome=salvage["outcome"], settled_status=status)
+            owed = register_pending_delivery(root, event)
+            deliver_unreviewed_salvage(root, row, task_id, event_queue=event_queue, prepared_event=event, **salvage)
             return owed
         if status == "completed":
             # The completed answer's custody row carries the outcome-independent
@@ -1287,16 +1254,18 @@ def lineage_chat_id(drive_root: Any, task: Dict[str, Any], task_id: str) -> int:
     return 0 if isinstance(chat := task.get("chat_id"), bool) else int(admitted_chat(chat) or 0)  # text, a JSON real
 
 
-def send_address(drive_root: Any, task: Dict[str, Any], task_id: str) -> int:
-    """The address of an owed row the send seam delivers: the lineage chat, else (bindings unreadable now) the task's
-    own chat as its unbound address, which the seam's strict room rule corrects, or holds the row owed while the
-    bindings still cannot be read (``message_bus.send_with_budget``)."""
+def send_address(drive_root: Any, task: Dict[str, Any], task_id: str, *, require_fallback: bool = False) -> int:
+    """On a binding failure the send seam can hold or correct an own-chat address. A Stop with no such address
+    must retain the error: only a readable lineage can justify a chatless handoff."""
     from ouroboros.store import StoreError
 
     try:
         return lineage_chat_id(drive_root, task, task_id)
     except StoreError:
-        return lineage_chat_id(drive_root, {"chat_id": task.get("chat_id")}, "")  # its own chat alone, no bindings read
+        fallback = lineage_chat_id(drive_root, {"chat_id": task.get("chat_id")}, "")  # no binding read
+        if require_fallback and not fallback:
+            raise
+        return fallback
 
 
 def _persist_cancel_receipt(
@@ -1306,17 +1275,13 @@ def _persist_cancel_receipt(
     children: Optional[List[Dict[str, Any]]] = None, membership_gap: str = "",
     unreconciled_runs: Optional[List[str]] = None,
     reason_code: str = "", files_rescued: Optional[Dict[str, Any]] = None, presentation: Optional[dict] = None,
+    projection_known: bool = True,
 ) -> None:
     """Q5=A: the technical stop facts live in the task DETAILS panel.
 
-    Merges ONE typed ``cancel_receipt`` block into the EXISTING durable task
-    result (``TaskDetailResponse`` is an open shape, so the panel gets it with
-    no contract change): full-copy path + size + full sha256 (or an honest
-    unreadable/unpreserved marker), exact preview-omitted count, the stop
-    reason when the intent is still readable, and the historical children digest
-    for a cascade root with its ``membership_gap`` when that census was partial. Never
-    creates the result record (a later full write would clobber a block-only row) and
-    never clobbers previously persisted non-empty facts with an emptier rebuild. Fail-soft.
+    Merge one typed block into an existing result: copy path, size and digest or gap, omitted count,
+    Stop cause, cascade children and any membership gap. Preserve a saved copy across an empty rebuild.
+    The run list goes with the notice: only a replacement before registration can retire its warning.
     ``files_rescued`` (TZ-2 C2) is the typed stat-only store count the receipt text speaks.
     """
     tid = str(task_id or "")
@@ -1346,8 +1311,6 @@ def _persist_cancel_receipt(
             if len(rows) > 40:
                 block["children_omitted"] = len(rows) - 40
         runs = [str(rid) for rid in (unreconciled_runs or []) if str(rid)]
-        if runs:
-            block["unreconciled_runs"] = runs
         try:
             from ouroboros.cancel_intents import active_intent
             from ouroboros.task_results import load_task_result
@@ -1373,13 +1336,20 @@ def _persist_cancel_receipt(
                 current.get("cancel_receipt"), dict) else {}
             if block["delivery_id"] != merged.get("delivery_id"):
                 merged.pop("delivered_chat_id", None)
+            keep_notice = "delivered_chat_id" in merged or (
+                not projection_known and merged.get("delivery_id") == block["delivery_id"] and "presentation" in merged)
+            if not keep_notice and unreconciled_runs is not None:
+                if runs:
+                    merged["unreconciled_runs"] = runs
+                elif presentation:
+                    merged.pop("unreconciled_runs", None)
             if settled_status == "completed":
                 # Completion wins over provisional salvage, including a previously kept receipt.
                 merged.update(salvage=block["salvage"], preview_omitted_chars=preview_omitted)
             for key, value in block.items():
                 if key in merged and (
                     key == "salvage" and not (isinstance(value, dict) and value.get("preserved"))
-                    or key == "presentation" and "delivered_chat_id" in merged
+                    or key == "presentation" and keep_notice
                 ):
                     # An empty cancellation rebuild does not erase a kept copy, nor any rebuild a sent row's notice.
                     continue
@@ -1392,6 +1362,29 @@ def _persist_cancel_receipt(
         patch_document(pathlib.Path(drive_root), tid, _mutate)
     except Exception:
         log.debug("cancel-receipt persistence failed for %s", tid, exc_info=True)
+
+
+def _confirm_stop_build(root, event, runs):
+    """An unreadable outbox left the previous notice untouched. First registration now proves this build won."""
+    from ouroboros.store import acquisition_budget
+
+    def confirm(current):
+        old = current.get("cancel_receipt")
+        if not isinstance(old, dict) or old.get("delivery_id") != event["delivery_id"] or "delivered_chat_id" in old:
+            return None
+        notice = {"delivery_id": event["delivery_id"], "chat_id": event["chat_id"], **event["progress_meta"]}
+        updated = {**old, "presentation": notice}
+        if runs:
+            updated["unreconciled_runs"] = runs
+        else:
+            updated.pop("unreconciled_runs", None)
+        return {**current, "cancel_receipt": updated} if old != updated else None
+
+    try:
+        with acquisition_budget(0):  # outside the outbox lock; the live send never waits on this repair
+            patch_document(pathlib.Path(root), event["task_id"], confirm)
+    except Exception:
+        log.debug("Stop notice update failed for %s", event.get("task_id"), exc_info=True)
 
 
 def record_cancel_receipt_delivery(
@@ -1456,7 +1449,7 @@ def build_unreviewed_salvage_event(
         root_row = load_task_result(pathlib.Path(drive_root), tid, strict=True)
     except Exception:
         root_row = None
-    chat_id = send_address(pathlib.Path(drive_root), {**task_row, **(root_row or {})}, tid)
+    chat_id = send_address(pathlib.Path(drive_root), {**task_row, **(root_row or {})}, tid, require_fallback=True)
     if not chat_id:
         log.debug("terminal-delivery skipped for %s: no lineage chat", tid)
         return None
@@ -1518,13 +1511,16 @@ def build_unreviewed_salvage_event(
     event = {"type": "send_message", "chat_id": chat_id, "task_id": tid, "text": text, "role": "system",
              "system_type": "cancel_receipt", "delivery_id": did, "progress_meta": lines_fields("cancel_receipt", lines)}
     event.update(ts=utc_now_iso(), **({"reason_code": code} if code else {}), **terminal_event_fields(drive_root, tid))
-    event = stop_as_owed(drive_root, event)  # built again it is the row its id owes, and so is its saved notice
+    projection = stop_as_owed(drive_root, event)
+    event = projection or event
+    if projection is None:
+        event["_stop_runs_on_registration"] = runs  # in-process only; not in the registry or the live send
     _persist_cancel_receipt(
         pathlib.Path(drive_root), tid,
         settled_status=str(settled_status or ""), outcome=outcome_text,
-        delivery_id=did, preserved_path=str(preserved_path or ""),
+        delivery_id=did, preserved_path=str(preserved_path or ""), projection_known=projection is not None,
         preview_omitted=omitted, children=children, membership_gap=membership_gap,
-        unreconciled_runs=unreconciled_runs, reason_code=code, files_rescued=rescued,
+        unreconciled_runs=runs if event["text"] == text else None, reason_code=code, files_rescued=rescued,
         presentation={"delivery_id": did, "chat_id": event["chat_id"], **meta} if (meta := event.get("progress_meta")) else None,
     )
     return event
@@ -1562,20 +1558,18 @@ def deliver_unreviewed_salvage(
     settled_status: str = "",
     delivery_id: str = "",
     reason_code: str = "", completed_result: Optional[Dict[str, Any]] = None,
-    event_queue: Any = None,
+    event_queue: Any = None, prepared_event: Optional[Dict[str, Any]] = None,
 ) -> bool:
     """Enqueue ONE unreviewed-salvage chat message for a cancelled/reaped task.
 
-    Fail-soft and idempotent (durable ``delivery_id`` dedupe). Returns whether a
-    message was actually enqueued. ``event_queue`` defaults to the live worker
-    event queue; the supervisor's ``send_message`` handler performs the actual
-    chat send with its ordinary formatting and transport behavior.
+    Return whether the message was enqueued. The miss lane passes the receipt it already built.
+    Building can raise when no address is known; a confirmed absence gets a handoff instead.
 
     ``unreconciled_runs`` names what the teardown left open (an open run, a start
     no run answered, a patch awaiting its decision): the owner is being told the
     task is stopped, so what may still change the tree belongs in the same message.
     """
-    event = build_unreviewed_salvage_event(
+    event = prepared_event if prepared_event is not None else build_unreviewed_salvage_event(
         pathlib.Path(drive_root), task, task_id,
         outcome=outcome, salvaged_text=salvaged_text, preserved_path=preserved_path,
         children=children, membership_gap=membership_gap, unreconciled_runs=unreconciled_runs,

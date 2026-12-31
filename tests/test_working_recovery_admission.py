@@ -14,9 +14,9 @@ from ouroboros.task_results import load_task_result, write_task_result
 from supervisor import queue, workers
 from supervisor.events_budget import budget_hold_fact
 from tests._budget_pause_exact_helpers import _fast_hold, _loop_ctx, _mock_pause_observation
+from tests._restart_saved_work_helpers import _start_record, _stop_and_boot, restore_ready_queue
 from tests.test_main_project_consistency import admit_main
 from tests.test_project_hold_recovery import accepted, worker
-from tests.test_restart_saved_work import _ack, _stop_and_boot
 from tests.test_swarm_host_admission import host  # noqa: F401
 from tests._source_store_helpers import delete_source
 
@@ -28,7 +28,8 @@ def _running(host, tmp_path, monkeypatch, scope):  # noqa: F811
     sent = worker(host, monkeypatch)
     workers.assign_tasks()
     assert [row["id"] for row in sent] == ["held"]
-    write_task_result(host.root, "held", "running", task_attempt=1, started_at="2026-10-08T00:00:00Z")
+    started = write_task_result(host.root, "held", "running", task_attempt=1, started_at="2026-10-08T00:00:00Z")
+    assert (started["status"], started["task_attempt"]) == ("running", 1)
     _, limit = _loop_ctx(host.root, "held", attempt=1)
     wc.save_round(limit, "post_batch")
     # Physical worker termination is doubled; queue handoff and its durable
@@ -45,8 +46,7 @@ def test_saved_accepted_work_returns_through_real_assignment(host, tmp_path, mon
     if stop == "restart":
         assert prepare_restart_returns(host.root, workers.RUNNING, workers.PENDING,
                                        transaction_id="working-return") == {"held"}
-        _ack(host.root, "working-return")
-    assert _stop_and_boot(queue, workers) == 1
+    assert _stop_and_boot(queue, workers, ready=True, restart_id="working-return" if stop == "restart" else None) == 1
     [restored] = host.pending
     assert restored["_attempt"] == 2
     sent = worker(host, monkeypatch)
@@ -68,10 +68,10 @@ def test_saved_accepted_work_returns_through_real_assignment(host, tmp_path, mon
 def test_old_saved_pending_snapshot_cannot_replay_after_handoff_when_running_mirror_fails(
     host, tmp_path, monkeypatch, scope,  # noqa: F811
 ):
-    from supervisor import worker_assignment
+    from supervisor import task_admission, worker_assignment
 
     _running(host, tmp_path, monkeypatch, scope)
-    assert _stop_and_boot(queue, workers) == 1
+    assert _stop_and_boot(queue, workers, ready=True) == 1
     assert queue.resume_budget_paused_task("held")["ok"]
     assert queue.persist_queue_snapshot()
     old_pending = queue.QUEUE_SNAPSHOT_PATH.read_bytes()
@@ -85,7 +85,8 @@ def test_old_saved_pending_snapshot_cannot_replay_after_handoff_when_running_mir
     workers.RUNNING.clear()
     workers.WORKERS[0].busy_task_id = None
     queue.QUEUE_SNAPSHOT_PATH.write_bytes(old_pending)
-    assert queue.restore_pending_from_snapshot() == 1
+    assert restore_ready_queue(queue) == 1
+    assert task_admission.working_resume_refusal(host.pending[0], host.root) == "dispatch_unconfirmed"
     assert queue.resume_budget_paused_task("held")["ok"] is False
     workers.assign_tasks()
     assert len(sent) == 1
@@ -139,8 +140,9 @@ def test_real_resume_keeps_saved_work_held_when_its_source_is_not_exact(
     from supervisor import task_admission
 
     _running(host, tmp_path, monkeypatch, "project")
-    assert _stop_and_boot(queue, workers) == 1
+    assert _stop_and_boot(queue, workers, ready=True) == 1
     [restored] = host.pending
+    assert task_admission.working_resume_refusal(restored, host.root) == "", "valid before damage"
     original_checkpoint = wc.checkpoint_path(host.root, "held", 1).read_bytes()
     if damage == "source_digest":
         restored["_working_recovery"]["source_ref"]["sha256"] = "0" * 64
@@ -213,17 +215,15 @@ def test_a_stored_new_id_timeout_retry_keeps_its_attempt_and_reaches_assignment(
 def _recovered_attempt_running(host, tmp_path, monkeypatch, scope):  # noqa: F811
     """Real return, Resume and first handoff; the attempt's own start consumes its source."""
     from ouroboros import loop
-    from ouroboros.agent import OuroborosAgent
 
     _running(host, tmp_path, monkeypatch, scope)
-    assert _stop_and_boot(queue, workers) == 1
+    assert _stop_and_boot(queue, workers, ready=True) == 1
     assert queue.resume_budget_paused_task("held")["ok"]
     sent = worker(host, monkeypatch)
     workers.assign_tasks()
     [first] = sent
     assert first["_attempt"] == 2 and first["_working_recovery"]["from_attempt"] == 1
-    OuroborosAgent._persist_running_record(SimpleNamespace(
-        env=SimpleNamespace(drive_root=host.root), _task_started_ts=time.time()), first)
+    _start_record(host.root, first)
     ctx, _limit = _loop_ctx(host.root, "held", attempt=2)
     ctx.working_recovery = first["_working_recovery"]
     assert loop._load_working_recovery(ctx, [])["task_attempt"] == 1
@@ -341,9 +341,8 @@ def test_owner_wait_restart_of_a_recovered_attempt_governs_its_dispatch(
     assert workers.kill_workers(terminal_status="cancelled", result_reason="Planned self-restart",
                                 preserve_pending=True, preserve_running_task_ids=selected,
                                 reconcile_delegate_custody=False, archive_service_logs=False, retain_saved_work=True)
-    _ack(host.root, "tx-wait")
     host.pending.clear()
-    assert queue.restore_pending_from_snapshot() == 1
+    assert restore_ready_queue(queue, restart_id="tx-wait") == 1
     [restored] = host.pending
     assert restored["_attempt"] == 2 and restored["_owner_wait_resume"]["wait_id"] == wait["wait_id"]
     assert restored["_working_recovery"]["from_attempt"] == 1
@@ -427,7 +426,7 @@ def test_dead_exact_handoff_never_falls_back_to_an_unstarted_saved_source(
     from supervisor import task_admission
 
     _running(host, tmp_path, monkeypatch, scope)
-    assert _stop_and_boot(queue, workers) == 1
+    assert _stop_and_boot(queue, workers, ready=True) == 1
     assert queue.resume_budget_paused_task("held")["ok"]
     [restored] = host.pending
     restored["_budget_pause_resume"] = {"grant_id": "dead-grant", "pause_id": "dead-pause"}
@@ -455,7 +454,7 @@ def test_restart_revokes_the_undispatched_grant_and_a_fresh_resume_dispatches_on
     _owner_pause_at(host, monkeypatch, 29)
     stale = _granted(host)["_budget_pause_resume"]["grant_id"]
     monkeypatch.setattr(workers, "WORKERS", {})
-    assert _stop_and_boot(queue, workers) == 1
+    assert _stop_and_boot(queue, workers, ready=True) == 1
     [restored] = host.pending
     assert restored["_budget_pause"] and not restored.get("_budget_pause_resume")
     assert budget_pause.budget_pause_row(host.root, "held")["grant"]["revoked_at"]
@@ -475,7 +474,7 @@ def test_saved_work_paused_before_its_first_handoff_keeps_its_source(
     from supervisor.owner_pause_control import request_owner_pause
 
     _running(host, tmp_path, monkeypatch, scope)
-    assert _stop_and_boot(queue, workers) == 1
+    assert _stop_and_boot(queue, workers, ready=True) == 1
     assert queue.resume_budget_paused_task("held")["ok"]
     assert request_owner_pause("held", request_id="queued-pause")["ok"]
     sent = worker(host, monkeypatch)

@@ -506,7 +506,8 @@ def _project_member(host, tmp_path, monkeypatch, *, cut="after_cas", resume=True
     from tests._budget_pause_exact_helpers import _fast_hold, _mock_pause_observation
     from tests.test_budget_pause_lineage import _member_ctx, _park, _sup
     from tests.test_project_hold_recovery import accepted, worker
-    from tests.test_resume_handover import ProcessLost, _start_record
+    from tests._restart_saved_work_helpers import _start_record
+    from tests.test_resume_handover import ProcessLost
 
     _member_owner(host.root, monkeypatch)
     accepted(host, tmp_path, tid=ROOT)
