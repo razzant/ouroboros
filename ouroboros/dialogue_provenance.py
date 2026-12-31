@@ -830,17 +830,18 @@ def private_contact(row: Mapping[str, Any]) -> Mapping[str, Any]:
     return _mapping(row.get("presence_contact") or _mapping(row.get("quiz")).get("presence_contact"))
 
 
-def private_contact_text(row: Mapping[str, Any], *, dumps: Callable[..., str] = recorded_json) -> str:
+def private_contact_text(row: Mapping[str, Any], *, dumps: Callable[..., str] = recorded_json, whole: bool = True) -> str:
     """The audience and exact source of a private contact row, as a labelled line after its words: it went
     to the owner alone and was never said in the conversation that occasioned it, whose words stay external
     context. The owner's own answer keeps their authority; the source conversation never gains any. Its
-    label and source facts come from that conversation's provider: each is quoted as data (JSON), whole,
-    so no line break or bracket in them can read as another row or as the host's words."""
+    label and source facts come from that conversation's provider: each is quoted as data (JSON), so no line break or
+    bracket in them can read as another row or as the host's words. Not ``whole``: the label and the link alone."""
     contact = private_contact(row)
     if not contact:
         return ""
     quoted = {key: dumps(str(contact[key])) for key in (
-        "label", "conversation_id", "provider", "source_event_id", "thread_id", "url") if _text(contact.get(key))}
+        "label", "conversation_id", "provider", "source_event_id", "thread_id", "url")
+        if (whole or key in ("label", "url")) and _text(contact.get(key))}
     facts = "; ".join(f"{key} {value}" for key, value in quoted.items() if key != "label")
     label = quoted.get("label", "its source conversation")
     return (f"\n[Private to the owner, from work {_text(contact.get('task_id'))} about {label}"
@@ -1242,7 +1243,7 @@ def render_row_text(row: Mapping[str, Any], *, model_reply: bool = False, reacti
         from ouroboros.tools.plan_dialogue import _quiz_text  # D15->D06 is allowed only as a lazy import
 
         if text := _quiz_text(row, addressed=addressed):
-            return text + private_contact_text(row)
+            return text + private_contact_text(row, whole=addressed or kind != "quiz_answer")  # its exact read has them all
     if kind == "card" and isinstance(row.get("card"), Mapping):  # its id lets a later turn replace it
         return f"[card {_text(row['card'].get('card_id'))}] " + dialogue_text(row, model_reply=model_reply, root=root)
     return dialogue_text(row, model_reply=model_reply, reaction_excerpt=reaction_excerpt,
