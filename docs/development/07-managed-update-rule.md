@@ -52,7 +52,7 @@ Code: `supervisor/update_merge_policy.py`, `supervisor/update_merge_plan.py`, `s
 
 ### After a crash
 
-**Unknown is not absent.** If boot cannot read HEAD, the branch, the merge marker, the status, the conflicts, or whether the resolver was stopped or paused, it holds: it rolls nothing back, stages nothing and spends no attempt. An interrupted Replace is as a rule still rolled back. A resolver the owner has paused stays paused (ARCHITECTURE §2 "An update that is still open at boot").
+**Unknown is not absent.** If boot cannot read HEAD, the branch, the merge marker, the status, the conflicts, or whether the resolver was stopped or paused, it holds: it rolls nothing back, stages nothing and spends no attempt. An interrupted Replace is as a rule still rolled back. A resolver the owner has paused stays paused (ARCHITECTURE §2 "An update that is still open at boot"). `rollback_handoff` only permits verification of an already restored checkout. A pre-link observation is diagnostic: never bind an older Update to the first profile that happens to open the checkout.
 
 **Before you destroy, prove that Git acts on this very checkout, and save what is there.** Ask `boot_checkout_refusal` before a rollback or a clean-up, and take a fresh rescue copy before a rollback or a new staging, because the first copy is older than the resolver's edits. If the copy fails, go on and log it, because broken code must stay removable (BIBLE P9).
 

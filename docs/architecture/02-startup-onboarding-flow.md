@@ -40,6 +40,14 @@ Before an emergency rollback the resolver's edits are rescued once more. Neither
 
 Code: `server_boot.py`, `gateway/update_progress.py`, `supervisor/update_merge.py`.
 
+**Interrupted rollback.** This revision can read `rollback_handoff` in `.git/ouroboros-update-tx.json` but does not write that phase. Only for that marker, quit the app and launcher and keep every profile using the checkout stopped. Use Python 3.10+ and a separate clean copy of a trusted revision containing the command. Offline, a local clone of the preserved `failed-update-…` branch can supply it if you verify the revision first. Preview with the installation’s five absolute launch paths:
+
+```sh
+python -I -B /clone/scripts/finish_rollback.py --app-root /app --repo /app/repo --profile /app/data --settings-path /app/data/settings.json --pid-file /app/ouroboros.pid
+```
+
+Review `local_work` and `export_gaps` (counts of unavailable copies or failed best-effort transfers), then repeat with `--apply <preview_sha256>`. A checkout shared by two profiles can have the same branch and commit in both. An Update from before durable progress links, including 7.7.1, cannot authorize completion from those facts alone. Under launcher, server, Update and bootstrap locks, the command verifies the profile, attempt, export or compatible readers, any stash pin and a clean tree and index on the original branch and commit. It archives evidence, removes only that marker and never moves Git, applies a stash or starts work. On refusal or interruption keep the files and check `archive/rollback/<first 40 hex digits of preview_sha256>/README.txt` under the data root if present. Retry the preview only after resolving the reported problem. Retrying `rolling_back` can erase later edits.
+
 ### Onboarding wizard and completion
 
 Setup is the page `/onboarding` (CLIENT_CONTRACT §2 and §4), one sheet of four steps: how I begin to think, my first skills, my limits, a review. The way my human pressed last is my Main; what a subscription added for helpers proposes never replaces it. Where Setup ran before, only what was changed in it is sent. The **preview** proposes models, helpers and reviewers for the draft and saves nothing.
