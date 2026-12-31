@@ -558,6 +558,46 @@ def test_detached_room_only_blocks_sleep_for_a_direct_writer_in_that_room(tmp_pa
     assert wait()["reason"] == "sleep_armed"
 
 
+def test_sleep_on_a_detached_turn_with_an_unknown_folder_requires_waiting_for_own_writers(tmp_path):
+    from ouroboros.projects_registry import bind_task_to_project, create_project, project_admission_view
+    from ouroboros.tools.control_task_results import _await_messages
+    from tests._budget_pause_exact_helpers import IN_PLACE, _delegated
+
+    shared = str(tmp_path / "shared")
+    _child(tmp_path, "sleeper", parent="")
+    _child(tmp_path, "chat", "scheduled", parent="")
+    turn = _queued_root("chat", "", _is_direct_chat=True, detached_at=1, _conversation_prepare={})
+    _queue(tmp_path, turn)
+
+    def wait(**selected):
+        ctx = _folder_sleeper(tmp_path, "sleeper", shared)
+        return _await_messages(ctx, mode="warm", tasks=["chat"], **selected)
+
+    assert json.loads(wait())["reason"] == "sleep_armed", "a native holder alone cannot block this turn"
+    _delegated(tmp_path, "sleeper", shared, IN_PLACE)
+    for mode in ("warm", "cold"):
+        ctx = _ctx(tmp_path, "sleeper")  # only the run holds a folder
+        refusal = _await_messages(ctx, mode=mode, tasks=["chat"])
+        assert "TOOL_ARG_ERROR" in refusal and "chat" in refusal and "runs" in refusal
+        assert not getattr(ctx, "_model_sleep", None)
+    assert json.loads(wait(runs=["run-1"]))["reason"] == "sleep_armed"
+
+    empty = {"project_id": "room-b", "project": {"working_dir": ""}}
+    _queue(tmp_path, {**turn, "_conversation_prepare": {"project": empty}})
+    assert json.loads(wait())["reason"] == "sleep_armed", "the opening chose No folder"
+    _queue(tmp_path, {**turn, "_project_admission": empty, "_conversation_prepare": {
+        "project": {"project_id": "room-b", "project": {"working_dir": shared}}}})
+    assert json.loads(wait())["reason"] == "sleep_armed", "the bound choice wins"
+    _queue(tmp_path, {**turn, "detached_at": None})
+    assert json.loads(wait())["reason"] == "sleep_armed"
+
+    _queue(tmp_path, turn)
+    create_project(tmp_path, "destination")
+    bind_task_to_project(tmp_path, "chat", "destination", origin={"absent": "mid_task_no_origin"},
+                         admission_basis=project_admission_view(tmp_path, "destination"), execution_readmission=True)
+    assert json.loads(wait())["reason"] == "sleep_armed", "a pending move supersedes the missing opening"
+
+
 @pytest.mark.parametrize("root_asleep", [False, True])
 def test_a_helper_never_sleeps_on_another_rooms_work_queued_for_its_roots_folder(tmp_path, root_asleep):
     """The tree holds its root's folder whatever copy a helper works in: the helper reads it from its root's queue row,

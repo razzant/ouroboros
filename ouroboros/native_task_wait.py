@@ -250,6 +250,10 @@ def tree_folder_waits(ctx: Any, tree_id: str, own: Optional[str], task_ids: Any,
         else:
             bindings = projection(root) if bindings is None else bindings
             waits[task_id], room = queued_lane_folders(root, row, bindings_snapshot=bindings)
+            if writes and room is None:
+                raise ValueError(f"the Project folder for queued task {task_id} is unknown. Your delegated runs "
+                                 "may be writing there. Wait for them to end or include their IDs in "
+                                 "await_messages(runs=...) alongside the task.")
             if writes and room:
                 rooms[task_id] = room
     selected = {folder for folders in waits.values() for folder in folders}

@@ -454,7 +454,12 @@ def needs_turn_project(task: dict) -> bool:
 
 
 def moved_turn_room(task: Any) -> str:
-    """A detached turn's room folder. A bound choice, even No folder, precedes the opening choice."""
+    """The folder to compare now. The chooser prepares a missing choice before launch."""
+    return detached_room_choice(task) or ""
+
+
+def detached_room_choice(task: Any) -> str | None:
+    """None only for an unresolved detached Project turn. A bound choice, even No folder, precedes the opening."""
     from ouroboros.project_admission import admitted_folder
     from supervisor.conversation_lane import PREPARE_KEY
 
@@ -464,7 +469,7 @@ def moved_turn_room(task: Any) -> str:
     folder = admitted_folder(task.get("_project_admission"), pid)
     if folder is None and isinstance(seed := task.get(PREPARE_KEY), dict):
         folder = admitted_folder(seed.get("project"), pid)
-    return folder or ""
+    return folder
 
 
 def _at_work(item: Any) -> bool:

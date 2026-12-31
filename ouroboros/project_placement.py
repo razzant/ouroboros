@@ -747,11 +747,11 @@ def settle_resource(task: dict, basis: dict, own: bool, body: bool) -> bool:
     return True
 
 
-def queued_lane_folders(drive_root: Any, task: dict, *, bindings_snapshot: dict | None = None) -> tuple[tuple, str]:
-    """Off Q: a queued row's ordinary lanes and, separately, a detached turn's room.
+def queued_lane_folders(drive_root: Any, task: dict, *, bindings_snapshot: dict | None = None) -> tuple[tuple, str | None]:
+    """Off Q: a queued row's ordinary lanes and, separately, a detached turn's room (None if unresolved).
     Only the latter may run beside a native sleeper in that folder. A pending move
     selects an ordinary workspace at readmission, unless execution stays pinned."""
-    from ouroboros.project_lease import moved_turn_room, wait_folders
+    from ouroboros.project_lease import detached_room_choice, wait_folders
     from ouroboros.projects_registry import get_project
     from ouroboros.sleep_custody import carrier_keeps_custody, returns_warm
 
@@ -761,7 +761,7 @@ def queued_lane_folders(drive_root: Any, task: dict, *, bindings_snapshot: dict 
             moved = {**task, "project_id": binding["project_id"]}
             room = get_project(drive_root, binding["project_id"], strict=True)
             return wait_folders({**moved, "_placement_folder": placement_folder(drive_root, moved, room)}), ""
-    return wait_folders(task), moved_turn_room(task)
+    return wait_folders(task), detached_room_choice(task)
 
 
 def refresh_pending_placement(drive_root: Any, task: dict, *, binding: dict | None = None,

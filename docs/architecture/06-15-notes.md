@@ -21,7 +21,7 @@ Strict batches and addressed summaries need valid, unique ids and chats througho
 
 **Sleep and Pause.** Warm roots keep worker and folder. Cold sleep and pauses ending the process release both (§6.8). Through cold sleep a Project root's engine run or a writing helper can keep the folder. Running or queued helpers count even on restart hold. A parked helper counts only if it can wake itself.
 
-Sleep is refused if a selected task needs a folder the sleeper or its unawaited run keeps. A helper alone can still cause mutual waits until wake or Stop. Stop usually saves text and changes (possibly another tree's) or says why it couldn't.
+I cannot sleep if my folder blocks a selected task or my unawaited run might. A helper alone can still cause mutual waits until wake or Stop. Stop usually saves text and changes (possibly another tree's) or says why it couldn't.
 
 **Deleting** through the app (`POST /api/projects/{project_id}/delete`, unavailable to my tools) bars new work, ends even waiting and sleeping work and leaves a tombstone. Until all work ends the host retries, with the reason in `delete_error` while `deleting`. History, folder and memory stay. Reusing the name inherits no notes.
 
