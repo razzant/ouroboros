@@ -168,13 +168,23 @@
             "client": {
               "scope": "GIGACHAT_API_PERS",
               "verify_ssl_certs": true,
+              "ssl_context": {
+                "verify_mode": "CERT_REQUIRED",
+                "check_hostname": true
+              },
               "credentials": "gigachat-fixture-key",
               "user": "",
               "password": "",
               "base_url": "https://api.giga.chat/v1",
-              "timeout": 30.0,
+              "timeout": 2700.0,
               "max_retries": 0,
               "access_token": ""
+            },
+            "timeout": {
+              "connect": 30.0,
+              "read": 30.0,
+              "write": 30.0,
+              "pool": 30.0
             },
             "payload": {
               "model": "GigaChat-3-Pro",
@@ -330,6 +340,10 @@
             "client": {
               "scope": "GIGACHAT_API_PERS",
               "verify_ssl_certs": true,
+              "ssl_context": {
+                "verify_mode": "CERT_REQUIRED",
+                "check_hostname": true
+              },
               "user": "fixture-user",
               "password": "fixture-password",
               "base_url": "https://api.giga.chat/v1",
@@ -337,6 +351,12 @@
               "max_retries": 0,
               "credentials": "",
               "access_token": ""
+            },
+            "timeout": {
+              "connect": 2700.0,
+              "read": 2700.0,
+              "write": 2700.0,
+              "pool": 2700.0
             },
             "payload": {
               "model": "GigaChat-3-Pro",

@@ -6,6 +6,7 @@ an in-memory fake (or, once, a loopback socket). The clock is controlled.
 """
 from __future__ import annotations
 
+import contextvars
 import errno
 import json
 import threading
@@ -21,6 +22,7 @@ from ouroboros import deadline_utils, model_wait, observability
 from ouroboros import usage_accounting as ua
 from ouroboros.llm import LLMClient
 from ouroboros.llm_attempt import PhysicalDispatchInterrupted
+from tests._proxies import behind_a_proxy
 from tests._usage_store_testing import ledger_rows
 
 MESSAGES = [{"role": "user", "content": "hello"}]
@@ -42,8 +44,12 @@ def completion(content="ok"):
 
 @pytest.fixture
 def env(tmp_path, monkeypatch):
+    import os
     import ouroboros.request_wire_contract as wire
 
+    for name in list(os.environ):
+        if name.upper().startswith("GIGACHAT_"):
+            monkeypatch.delenv(name)
     now = [100.0]
     monkeypatch.setattr(deadline_utils, "utc_now", lambda: datetime.fromtimestamp(now[0], timezone.utc))
     monkeypatch.setattr(deadline_utils, "time", SimpleNamespace(time=lambda: now[0]))  # epoch deadlines
@@ -68,7 +74,7 @@ def spend_preparation(monkeypatch, env, seconds):
     monkeypatch.setattr(observability, "persist_physical_candidate", persist)
 
 
-def gigachat_network(monkeypatch, env, chat_statuses=(), latency=None, on_chat=None, content="ok"):
+def gigachat_network(monkeypatch, env, chat_statuses=(), latency=None, on_chat=None, content="ok", on_auth=None):
     """Swap only the library's network transport; record every request it starts.
 
     ``env.now`` is the controlled clock; ``latency`` is simulated server time per
@@ -83,6 +89,8 @@ def gigachat_network(monkeypatch, env, chat_statuses=(), latency=None, on_chat=N
         seen.append(SimpleNamespace(kind=kind, timeout=request.extensions["timeout"], body=request.content))
         env.now[0] += (latency or {}).get(kind, 0)
         if kind == "auth":
+            if on_auth is not None:
+                on_auth()
             return httpx.Response(200, json={"access_token": "fresh", "expires_at": 4_102_444_800_000})
         if on_chat is not None:
             on_chat(request.extensions["timeout"]["read"])
@@ -199,49 +207,71 @@ def test_gigachat_one_send_keeps_a_first_401_and_the_symbol_of_the_reset_that_cu
     assert row["network_error"] == "ECONNRESET" and "fixture words" not in json.dumps(row, default=str)
 
 
-def test_a_caller_without_its_own_time_waits_as_on_every_other_route_not_the_librarys_thirty_seconds(env, monkeypatch):
-    """The helper's draft of a memory page names no time of its own: after the library's own 30 s nobody read the answer,
-    which was paid for, and the page stayed unfolded. The caller's timeout replaces the default, as before."""
+def test_gigachat_reuses_one_cached_client_across_varying_timeouts(env, monkeypatch):
+    """One client and token serve shrinking timeouts and then the route default (the SDK alone gives only 30 s)."""
+    # A hash directory gives each new client a fresh context. Its identity must still allow client reuse.
+    monkeypatch.delenv("OUROBOROS_EXTRA_CA_BUNDLE", raising=False)
+    monkeypatch.delenv("SSL_CERT_FILE", raising=False)
+    monkeypatch.setenv("SSL_CERT_DIR", str(env.root))
     seen = gigachat_network(monkeypatch, env)
     client = gigachat_client(monkeypatch)
-    for timeout in (45.0, None):
+    for timeout in (120.0, 60.0, 15.0, None):
         call(client, timeout=timeout)
 
+    assert len(client._gigachat_clients) == 1
     assert [(item.kind, item.timeout) for item in seen] == [
-        ("auth", phases(45.0)), ("chat", phases(45.0)), ("auth", phases(DEFAULT)), ("chat", phases(DEFAULT))]
-    assert [row["state"] for row in ledger_rows(env.root)] == ["settled"] * 2
+        ("auth", phases(120.0)),
+        ("chat", phases(120.0)),
+        ("chat", phases(60.0)),
+        ("chat", phases(15.0)),
+        ("chat", phases(DEFAULT)),
+    ]
+    assert [row["state"] for row in ledger_rows(env.root)] == ["settled"] * 4
 
 
 def test_library_requests_outside_an_accounted_send_keep_their_timeout(env, monkeypatch):
-    seen = gigachat_network(monkeypatch, env)
-    library = gigachat_client(monkeypatch)._get_gigachat_client(
-        {"api_key": CREDENTIALS, "base_url": "https://giga.test/api/v1"})
+    def lost(_timeout):
+        raise httpx.ReadTimeout("no answer")
+
+    seen = gigachat_network(monkeypatch, env, on_chat=lost)
+    client = gigachat_client(monkeypatch)
+    with pytest.raises(httpx.ReadTimeout):
+        call(client, timeout=15.0)
+    library = client._get_gigachat_client(client._resolve_remote_target(GIGA))
+    library._access_token = None
     with model_wait.calendar_scope(datetime.fromtimestamp(102, timezone.utc).isoformat()):
-        library.get_token()
-    assert [(item.kind, item.timeout) for item in seen] == [("auth", phases(DEFAULT))]
+        library.get_token()  # after the failed send: its own 15 s ended with it
+    assert [(item.kind, item.timeout) for item in seen] == [
+        ("auth", phases(15.0)), ("chat", phases(15.0)), ("auth", phases(DEFAULT))]
 
 
-def test_concurrent_calls_through_one_cached_client_keep_their_own_bounds(env, monkeypatch):
-    """A bounded call (its 401, re-authentication and re-send) and an unbounded sibling run at once through one
-    cached library client and token: each request keeps its own caller's bound and no client is added."""
-    import contextvars
-
+@pytest.mark.parametrize("late_401", [False, True])
+def test_concurrent_calls_through_one_cached_client_keep_their_own_bounds(env, monkeypatch, late_401):
+    """Two socket timeouts overlap. A deadline further narrows the first call's resend after its 401."""
     import gigachat.client as library
 
     barrier, seen, first = threading.Barrier(2, timeout=10), [], set()
+    retried = threading.Event()
 
     def respond(request):
         if request.url.path.endswith("/oauth"):
             seen.append(("auth", request.extensions["timeout"]))
             env.now[0] += 2 if first else 0  # the bounded call's re-authentication takes 2 s
-            return httpx.Response(200, json={"access_token": "fresh", "expires_at": 4_102_444_800_000})
+            generation = "fresh" if first else "initial"
+            return httpx.Response(200, json={"access_token": generation, "expires_at": 4_102_444_800_000})
         who = json.loads(request.content)["messages"][-1]["content"]
         seen.append((who, request.extensions["timeout"]))
         if who != "warm-up" and who not in first:
             first.add(who)
+            assert request.headers["Authorization"] == "Bearer initial"
             barrier.wait()  # both calls' first requests are in flight on the shared client together
-            if who == "bounded":
+            if who == "bounded" or late_401:
+                if who != "bounded":
+                    assert retried.wait(10)  # the first call already refreshed the rejected token
                 return httpx.Response(401, json={"status": 401, "message": "token expired"})
+        elif who != "warm-up":
+            assert request.headers["Authorization"] == "Bearer fresh"
+            retried.set()
         return httpx.Response(200, json=completion())
 
     for name in ("_get_kwargs", "_get_auth_kwargs"):
@@ -255,19 +285,65 @@ def test_concurrent_calls_through_one_cached_client_keep_their_own_bounds(env, m
         answers[text] = client.chat([{"role": "user", "content": text}], GIGA, max_tokens=64, **bounds)[0]["content"]
 
     threads = [threading.Thread(target=contextvars.copy_context().run, args=(ask, "bounded"),
-                                kwargs={"caller_deadline_ts": 110}),
-               threading.Thread(target=contextvars.copy_context().run, args=(ask, "unbounded"))]
+                                kwargs={"timeout": 9, "caller_deadline_ts": 110}),
+               threading.Thread(target=contextvars.copy_context().run, args=(ask, "socket-only"),
+                                kwargs={"timeout": 27})]
     for thread in threads:
         thread.start()
     for thread in threads:
         thread.join(30)
 
-    assert answers == {"bounded": "ok", "unbounded": "ok"}
+    assert answers == {"bounded": "ok", "socket-only": "ok"}
     assert seen[:2] == [("auth", phases(DEFAULT)), ("warm-up", phases(DEFAULT))]
-    assert sorted(seen[2:4], key=lambda item: item[0]) == [("bounded", phases(10)), ("unbounded", phases(DEFAULT))]
-    assert seen[4:] == [("auth", phases(10)), ("bounded", phases(8))]  # re-auth and re-send see what is left
+    assert sorted(seen[2:4], key=lambda item: item[0]) == [("bounded", phases(9)), ("socket-only", phases(27))]
+    retries = [("auth", phases(9)), ("bounded", phases(8))]
+    assert seen[4:] == retries + ([("socket-only", phases(27))] if late_401 else [])
     assert len(client._gigachat_clients) == 1
     assert [row["state"] for row in ledger_rows(env.root)] == ["settled"] * 3
+
+
+@pytest.mark.parametrize("reason", ["deadline", "cancelled"])
+def test_a_sender_can_leave_while_another_is_refreshing_the_token(env, monkeypatch, reason):
+    """Hold the SDK's OAuth request after a 401 until its sibling has left the token lock queue."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from ouroboros.llm_gigachat import _ACCOUNTED_TIMEOUT
+
+    refreshing, resume = threading.Event(), threading.Event()
+
+    def stall():
+        refreshing.set()
+        assert resume.wait(10)
+
+    seen = gigachat_network(monkeypatch, env, chat_statuses=[401, 200], on_auth=stall)
+    client = gigachat_client(monkeypatch, stale_token=True)
+    control = model_wait.dispatch_control_reason
+    polls = 0
+
+    def check(*args, **kwargs):
+        nonlocal polls
+        if refreshing.is_set() and _ACCOUNTED_TIMEOUT.get() is not None:  # inside the second SDK call
+            polls += 1
+            if polls == 2:
+                if reason == "cancelled":
+                    return reason
+                env.now[0] = 101  # send cutoff, with nine seconds left on the read clock
+        return control(*args, **kwargs)
+
+    monkeypatch.setattr(model_wait, "dispatch_control_reason", check)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        first = pool.submit(contextvars.copy_context().run, call, client, timeout=45)
+        try:
+            assert refreshing.wait(10)
+            with pytest.raises(PhysicalDispatchInterrupted) as refused:
+                call(client, timeout=3, caller_dispatch_deadline_ts=101, caller_deadline_ts=110)
+            assert refused.value.control_reason == reason and not first.done()
+        finally:
+            resume.set()
+        assert first.result(timeout=10)[0]["content"] == "ok"
+    assert [(item.kind, item.timeout) for item in seen] == [
+        ("chat", phases(45)), ("auth", phases(45)), ("chat", phases(45))]
+    assert sorted(row["state"] for row in ledger_rows(env.root)) == ["released", "settled"]
 
 
 def test_the_pinned_library_exposes_both_http_clients_to_the_hook(env, monkeypatch):
@@ -426,7 +502,25 @@ class _SlowChat(BaseHTTPRequestHandler):
 
 
 def test_a_real_loopback_socket_wait_ends_at_the_callers_deadline(tmp_path, monkeypatch):
-    """The route's own long wait would sit out the slow answer; the caller's bound does not."""
+    """Start the short window at dispatch, so slow ledger setup cannot pass without exercising a socket."""
+    from ouroboros import llm_gigachat
+
+    execute = llm_gigachat._execute_candidate
+    waits = []
+
+    def at_dispatch(request, send, prepare):
+        def timed_send():
+            with deadline_utils.caller_calendar_scope(time.time() + 3, dispatch_only=False):
+                started = time.monotonic()
+                try:
+                    return send()
+                finally:
+                    waits.append(time.monotonic() - started)
+
+        return execute(request, timed_send, prepare)
+
+    monkeypatch.setattr(llm_gigachat, "_execute_candidate", at_dispatch)
+    behind_a_proxy(monkeypatch, schemes=(), exceptions="127.0.0.1")
     monkeypatch.setenv("OUROBOROS_DATA_DIR", str(tmp_path))
     monkeypatch.setenv("TOTAL_BUDGET", "100")
     monkeypatch.setattr(ua, "estimate_cost_optional", lambda *a, **k: 0.0)
@@ -438,20 +532,15 @@ def test_a_real_loopback_socket_wait_ends_at_the_callers_deadline(tmp_path, monk
               "base_url": f"http://127.0.0.1:{server.server_port}/api/v1", "verify_ssl_certs": False}
     client = LLMClient(api_key="unused")
     monkeypatch.setattr(client, "_resolve_remote_target", lambda model: dict(target))
-    started = time.monotonic()
     try:
         with ua.usage_scope(ua.UsageScope(drive_root=tmp_path, task_id="loopback", root_task_id="loopback")):
-            with pytest.raises((httpx.TimeoutException, PhysicalDispatchInterrupted)) as ended:
-                client.chat(MESSAGES, GIGA, max_tokens=64, caller_deadline_ts=time.time() + 3.0)
-        elapsed = time.monotonic() - started
+            with pytest.raises(httpx.ReadTimeout):
+                client.chat(MESSAGES, GIGA, max_tokens=64)
     finally:
         _SlowChat.release.set()
         server.shutdown()
         server.server_close()
         thread.join(5)
-    assert elapsed < 6.0  # the old path answered only after the server's 8 s
-    states = [row["state"] for row in ledger_rows(tmp_path)]
-    if _SlowChat.received:  # dispatched: the cut socket leaves the outcome honestly unknown
-        assert isinstance(ended.value, httpx.TimeoutException) and states == ["unresolved"]
-    else:  # a heavily loaded machine spent the window before the bytes
-        assert states == ["released"]
+    assert len(_SlowChat.received) == 1
+    assert len(waits) == 1 and waits[0] < 6.0  # the server waits 8 s
+    assert [row["state"] for row in ledger_rows(tmp_path)] == ["unresolved"]

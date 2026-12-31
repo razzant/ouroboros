@@ -109,8 +109,6 @@ Other sections own the requests after a refusal for size (§6.6), for pictures a
 
 TCP keepalive notices a dropped line within about six minutes, so a model that reasons in silence is not taken for dead. It works on Linux and macOS for OpenAI's and compatible APIs reached without a proxy. Elsewhere a dropped line hangs until `OUROBOROS_LLM_TRANSPORT_READ_TIMEOUT_SEC`, the longest silence allowed on a socket unless a call sets its own (not at Anthropic's own API). A shorter value also cuts a model that reasons in silence, and the new request may be charged again.
 
-`OUROBOROS_EXTRA_CA_BUNDLE` adds certificates to the standard ones; model clients then ignore those of `SSL_CERT_FILE` (§6.16 "Proxies and certificates"). A file that cannot be used raises `ExtraCaBundleError`, because a silent fallback would repeat the failure it was set to cure.
-
 Code: `net_transport.py`.
 
 ### Small calls beside my work
