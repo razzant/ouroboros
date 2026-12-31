@@ -320,6 +320,39 @@ def test_replacement_receipt_belongs_only_to_the_linked_edit(tmp_path, timed):
     assert ("own_delivery" in edit) is timed and ("authorship_gap" in edit) is not timed
 
 
+def test_a_masked_wakes_whole_text_pointer_opens_its_row(tmp_path):
+    """#6736: a wake line whose description runs past the preview names the whole text by an address. The line is
+    rendered from the stored row itself, so that address opens the row even where the Safety capture masks the
+    words; the masked capture keeps its own content masked and never gains an address of its own."""
+    from ouroboros.presence_message_facts import DESCRIPTION_CHARS
+
+    secret = "top-secret-token"
+    row = _place(tmp_path, "long", {"message_id": "one",
+                                    "non_text": [{"kind": "checklist",
+                                                  "description": "step one. " * (DESCRIPTION_CHARS // 10 + 1)}]},
+                 text=f"Text with {secret} inside.")
+
+    def mask(text):
+        return text.replace(secret, "***")
+
+    observation = consciousness_wake.observe_wake(tmp_path, boundary=None, since=0, now=NOW, safety_mask=mask)
+    texts = [observation.full_text()]
+    for raw in observation.source_bytes().decode("utf-8").splitlines():
+        if isinstance(line := json.loads(raw).get("line"), str):
+            texts.append(line)
+    parts = [part for text in texts for part in text.split("memory_read(source_ref=")[1:]]
+    assert parts, "the cut description left no whole-text pointer"
+    decoder = json.JSONDecoder()
+    for part in parts:
+        address, _end = decoder.raw_decode(part)
+        found_row, found = chat_chain.resolve_row(tmp_path, address)
+        assert found_row is not None, found
+        assert found_row["text"] == row["text"]
+    captured = [data for _kind, data in observation.safety_rows if data.get("route")]
+    assert captured and captured[0]["text"] == "Text with *** inside."
+    assert all(secret not in str(data) for _kind, data in observation.safety_rows)
+
+
 def test_report_keeps_transport_identity_only():
     row = {"type": "task_summary", "task_id": "writer"}
     route = {"provider": "slack", "account_id": "team", "conversation_id": "room", "thread_id": "topic"}
