@@ -1354,7 +1354,7 @@ def _resume_disclosure(ctx: Any, row: Dict[str, Any], state: Dict[str, Any], gra
             messages.append({"role": "user", "content": returned})
         model_sleep.append_question_notice(
             ctx, str(ready.get("reason") or ""), messages, shown=external if receipt else (),
-            granted=external_observation if returned and not receipt else None)
+            granted=external_observation if returned and not receipt else None, sleep=row.get("sleep"))
         if owner_runs:  # the owner's Pause stopped or observed these runs while it slept
             messages.append({"role": "user", "content": "[SYSTEM NOTICE]\nWhile you slept the Pause stopped or observed "
                              "these delegated runs (current custody; engine facts are evidence, never a grant):\n" + owner_runs})

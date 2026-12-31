@@ -86,15 +86,20 @@ def apply_handoff(q, task, handoff, grant, prior_pause, lift, *, actor, observed
     return held, rebound, released_hold, undo
 
 
-def restore_released_hold(task, handoff, result_root):
-    """A revoked, unused Resume of a saved warm sleep returns to the exact stop it lifted: nothing may wake it alone."""
-    from supervisor.events_budget import project_hold_result
-    from supervisor.restart_retention import HOLD_SAVED_SLEEP_RECOVERY, hold_after_stop
+def restore_released_hold(task, handoff, grant, result_root, door=""):
+    """An unused Resume of a saved warm sleep, taken back, returns to the exact stop it lifted: nothing wakes it alone.
 
-    if handoff.get("authority") != "explicit_resume" or not saved_warm_sleep(handoff.get("pause") or {}):
+    The saved ``grant`` says which Resume that was, the queue's ``handoff`` only the stop. A Panic (``door``, or one
+    already pressed) lands its own newer hold instead, which the older stop would refuse."""
+    from supervisor import queue as q
+    from supervisor.events_budget import HOLD_PANIC, project_hold_result
+    from supervisor.restart_retention import HOLD_SAVED_SLEEP_RECOVERY, hold_after_stop, panic_recorded, pause_ids
+
+    if (grant.get("authority") != "explicit_resume" or not saved_warm_sleep(task.get("_budget_pause") or {})
+            or door == HOLD_PANIC or panic_recorded(q.DRIVE_ROOT)):
         return
-    stop = handoff.get("released_hold")
-    if not isinstance(stop, dict):  # a grant of an older build names none
+    stop = handoff.get("released_hold") if handoff.get("pause_id") == pause_ids(task)[0] else None
+    if not isinstance(stop, dict):  # an older build's grant names none, nor does one of another pause
         hold_after_stop(task, result_root, HOLD_SAVED_SLEEP_RECOVERY, existing_result_only=True)
     elif declare_stop(task, stop) is stop:
         project_hold_result(result_root, str(task["id"]), stop, existing_result_only=True)

@@ -1211,7 +1211,7 @@ def _reconcile_one(drive_root: Any, gateway: Any, custody: RunCustody, *,
             result = {"run_id": custody.run_id, "task_id": custody.task_id, "action": "cancelled",
                       "outcome": cancelled["outcome"], **_run_stop_facts(cancelled), **c.output_disposition(custody)}
         else:
-            c.record_containment_fault(drive_root, custody, "reconcile_unreadable", f"{exc.code}: {exc}")
+            c.record_containment_fault(drive_root, custody, "reconcile_unreadable", f"{exc.code}: {exc}", yields=True)
             result = {"run_id": custody.run_id, "task_id": custody.task_id, "action": "unreadable"}
         # NO capture of a run's own copy here (C1-R2): across the D30 boundary an absent run may
         # still be WRITING its snapshot; an eager capture would freeze an

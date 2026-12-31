@@ -787,7 +787,12 @@ def refresh_pending_placement(drive_root: Any, task: dict, *, binding: dict | No
             task.pop(_OWN, None)
             if not (move and returns_warm(task)):
                 return True
-            binding, lane = move, False  # a granted warm return joins its room now and keeps its folder until it ends
+            # A granted warm return joins its room now and keeps its folder until it ends. Unbound work that recorded
+            # neither a folder nor an intent was in the body: name it, or the room's folder or a scratch replaces it.
+            binding, lane = move, False
+            metadata = task["metadata"] = task.get("metadata") or {}
+            if not (task.get("workspace_root") or (metadata.get("resource_intent") or {}).get("kind")):
+                metadata["resource_intent"] = {"kind": "system_repo"}
         with project_admission_guard(drive_root, {**binding["placement_admission"], "frozen": True}) as project:
             task["project_id"] = binding["project_id"]
             task["_project_admission"] = project_admission_basis(binding["project_id"], project, frozen=True)

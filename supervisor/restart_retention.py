@@ -294,6 +294,7 @@ def park_saved_pause(task: Dict[str, Any], attempt: int, result_root: Any, *, pa
         STATE_PAUSED, STATE_PAUSING, STATE_RESUME_GRANTED, exact_pause_marker, set_budget_pause,
     )
     from supervisor.events_budget import HOLD_RESTART_REVOCATION_UNWRITTEN, hold_budget_row
+    from supervisor.exact_resume_publication import restore_released_hold
 
     task_id = str(task.get("id") or "")
     result_root = pathlib.Path(result_root)
@@ -339,7 +340,7 @@ def park_saved_pause(task: Dict[str, Any], attempt: int, result_root: Any, *, pa
         # recorded later never becomes this park's identity (an older source-only ticket still reads the row's).
         parked["_park_confirmation_grant"] = str(grant.get("grant_id") or "")
     parked["_attempt"] = int(attempt)
-    parked.pop("_budget_pause_resume", None)
+    handoff = parked.pop("_budget_pause_resume", None) or {}
     parked.pop("_owner_wait_resume", None)
     parked["_budget_pause"] = exact_pause_marker(pause, default_root=str(task.get("root_task_id") or task_id))
     from ouroboros.model_detach import detached_fields
@@ -349,12 +350,12 @@ def park_saved_pause(task: Dict[str, Any], attempt: int, result_root: Any, *, pa
     if retention == RETAIN_SLEEP or (pause.get("reason") == "authority" and reason_policy(sleep_hold_reason).get("replaces_door", True)):
         hold_after_stop(parked, result_root, sleep_hold_reason)
     if held_reason:
-        hold_budget_row(
-            parked, reason=held_reason,
-            detail="a stop found an unconsumed Resume grant whose revocation could not be written",
-            extra={"pause_id": pause_id, "grant_id": str(grant.get("grant_id") or ""),
-                   "root_task_id": str(task.get("root_task_id") or task_id)},
-            result_root=result_root)
+        hold_budget_row(parked, reason=held_reason, result_root=result_root,
+                        detail="a stop found an unconsumed Resume grant whose revocation could not be written",
+                        extra={"pause_id": pause_id, "grant_id": str(grant.get("grant_id") or ""),
+                               "root_task_id": str(task.get("root_task_id") or task_id)})
+    else:  # an unused Resume, taken back here, returns to the stop it lifted
+        restore_released_hold(parked, handoff, grant, result_root, sleep_hold_reason)
     return parked
 
 
@@ -833,7 +834,7 @@ def retained_pending(task: Dict[str, Any], *, sleep_hold_reason: str = "", revok
         from supervisor.budget_resume import revoke_exact_budget_resume
 
         before = pause_ids(task)
-        revoke_exact_budget_resume(task, "restart_before_dispatch")
+        revoke_exact_budget_resume(task, "restart_before_dispatch", door=sleep_hold_reason)
         if unseen_pause(task, before):
             _latch_unseen_pause(task, revoked)
     pause = task.get("_budget_pause")
@@ -859,7 +860,6 @@ def retained_pending(task: Dict[str, Any], *, sleep_hold_reason: str = "", revok
         return newer_continuation_basis(task, q.DRIVE_ROOT)
     except (OSError, ValueError, TypeError, RuntimeError):
         return True  # boot/tick must re-read unknown custody before deciding
-
 
 
 def child_of_interrupted(task: Dict[str, Any], running_ids: Iterable[str], interrupted_roots: Iterable[str]) -> bool:

@@ -192,7 +192,8 @@ FORWARD = f"[Forwarded; its text is the next line]\n{WORDS}"
 
 
 def _opened_row(root, opening):
-    """The queue's row of a root opened so, as its admission leaves it: what only its worker prepares is absent."""
+    """The queue's row of a root opened so, or of a helper, before its worker starts: what only that worker prepares is
+    absent."""
     from ouroboros.consciousness_authority import apply_consciousness_authority
     from ouroboros.contracts.task_contract import attach_task_contract
     from supervisor.continuation_admission import _successor_drive_fields
@@ -215,6 +216,21 @@ def _opened_row(root, opening):
             "kind": "task_result", "task_id": "earlier-work", "tool": "get_task_result",
             "arguments": {"task_id": "earlier-work", "include_authority": True}})
         type(root)(row["drive_root"]).mkdir(parents=True)
+    elif opening == "helper":
+        from ouroboros.headless import prepare_task_drive
+        from supervisor.task_dispatch import build_scheduled_task_payload
+        from supervisor.worker_assignment import _mirror_assigned_running_status
+
+        row = build_scheduled_task_payload({
+            "tid": "saved-warm", "parent_id": "asker", "root_task_id": "asker", "delegation_role": "subagent",
+            "depth": 1, "text": WORDS, "desc": WORDS, "memory_mode": "empty", "budget_drive_root": str(root),
+            "drive_root": str(prepare_task_drive(root, "saved-warm", "empty")), "configured_subagent": {
+                "schema": 1, "selected_subagent_id": "scout", "config_fingerprint": "c" * 64,
+                "route": {"kind": "api_model", "target_id": "openai/gpt-5.6-sol"}},
+            "task_contract": {"delegation_budget": {"depth_provenance": {"attempted_depth": 1, "permitted_depth": 4}}}})
+        _mirror_assigned_running_status(row)  # its dispatch writes the depth it reached into the contract
+        assert row["task_contract"]["delegation_budget"]["depth_provenance"]["achieved_depth"] == 1
+        return attach_task_contract({**row, "_attempt": 1})
     elif opening == "own_initiative":
         opened = {"initiator": "consciousness", "consciousness_autonomy": "act"}
     elif opening == "folder_in_metadata":
@@ -225,7 +241,7 @@ def _opened_row(root, opening):
 
 
 @pytest.mark.parametrize("opening", ["typed", "forwarded", "answer_with_a_file", "continued_on_its_own_drive",
-                                     "own_initiative", "folder_in_metadata"])
+                                     "own_initiative", "folder_in_metadata", "helper"])
 def test_explicit_resume_returns_a_saved_sleep_to_its_own_sessions_question_once(tmp_path, monkeypatch, opening):
     """A session asked its author while a stop ended the author's worker. The binding taken from that worker's real
     context proves the session against the queue's own row, so one Resume lets the author read the question it has not
@@ -260,7 +276,7 @@ def test_explicit_resume_returns_a_saved_sleep_to_its_own_sessions_question_once
 
     author = started(admitted)
     alone = attach_task_contract(copy.deepcopy(admitted))["task_contract"]
-    assert (alone == author.task_contract) is (opening in {"typed", "own_initiative", "folder_in_metadata"})
+    assert (alone == author.task_contract) is (opening in {"typed", "own_initiative", "folder_in_metadata", "helper"})
     order, authority = start_binding_fingerprints(author, "the order")
     ctx, limit, _wait, task = _park(tmp_path, workers, "sleep", answered=True, direct=direct)
     task.update(admitted)

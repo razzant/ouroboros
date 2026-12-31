@@ -447,7 +447,7 @@ def _retain_snapshot_pending(snapshot_pending: list, running_rows: list, *, stal
     for task in snapshot_pending:
         if isinstance(task.get("_budget_pause_resume"), dict):
             before = pause_ids(task)
-            revoke_exact_budget_resume(task, "restart_before_dispatch")
+            revoke_exact_budget_resume(task, "restart_before_dispatch", door=sleep_hold_reason)
             if unseen_pause(task, before):
                 unseen.add(str(task.get("id") or ""))
     direct_rows, direct_saved, direct_wait_handoffs, warm_waits = caught_restore_rows(

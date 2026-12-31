@@ -380,8 +380,10 @@ def observe_warm_return(root: Any, task: dict, external: dict, open_runs: Any) -
     for item in held:
         run = bound.get((item["run_id"], item["invocation_id"]))
         # A sweep that could not read its engine once says nothing about the run, and no later read clears that note.
+        # It yields to a standing fault. An older build's note has no such mark: it may have replaced one.
+        fault = {} if run is None else run.containment_fault
         if (run is None or run.review_owned or item["state"] == EXTERNAL_STOP_UNKNOWN
-                or run.containment_fault.get("reason") not in (None, "reconcile_unreadable")
+                or fault and (fault.get("reason"), fault.get("yields")) != ("reconcile_unreadable", True)
                 or run.authority_fingerprint != authority
                 or not (run.selected_subagent_id and run.config_fingerprint and run.work_order_fingerprint)
                 or (int(run.request_event.get("task_attempt") or 1) != attempt
@@ -401,9 +403,10 @@ def return_allowed(task_id: str, row: dict, external: dict) -> bool:
     receipt, observed = accepted_receipt(task_id, row), external.get("body_custody") or {}
     if not row.get("external_custody") and saved_warm_sleep(row):  # only this Resume's own observation answers
         receipt = {"binding": _warm_binding(task_id, row), "runs": observed.get("runs") or []}
+    proved = {tuple(pair) for pair in receipt.get("runs") or []}
     return bool(receipt and observed.get("active") and observed.get("binding") == receipt["binding"]
                 and observed.get("runs") == receipt.get("runs") and external.get("custody_read") == "ok"
-                and all([str(run.get("run_id") or ""), str(run.get("invocation_id") or "")] in receipt["runs"]
+                and all((str(run.get("run_id") or ""), str(run.get("invocation_id") or "")) in proved
                         for run in external.get("runs") or []))
 
 

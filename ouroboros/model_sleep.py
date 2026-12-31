@@ -308,7 +308,8 @@ def question_sources(ctx: Any, runs: Any = None) -> list:
             if _pending_question(run) and set(run.pending_interaction_ids) - set(seen.get(rid) or ())]
 
 
-def append_question_notice(ctx: Any, reason: str, messages: list, shown: Any = (), granted: Any = None) -> None:
+def append_question_notice(ctx: Any, reason: str, messages: list, shown: Any = (), granted: Any = None,
+                           sleep: Any = None) -> None:
     """Expose the retained source on every return path, then remember notification only.
 
     ``shown`` rows already reached this transcript (the cold custody census): their refs
@@ -317,6 +318,9 @@ def append_question_notice(ctx: Any, reason: str, messages: list, shown: Any = (
     show it pending. A failed fresh read marks nothing it did not show. ``granted`` is
     the observation an explicit Resume returned its own runs on: when a control took this
     turn or that read failed, its questions are said as of then, never as current ones.
+    ``sleep`` is the saved sleep a new process returns from. An unknown-provider hold's own
+    (``delegate_hold``) leaves its question unseen: that process knows of no park, so only an
+    unseen question makes the hold send the round that can answer it.
     """
     import json
     from types import SimpleNamespace
@@ -337,8 +341,11 @@ def append_question_notice(ctx: Any, reason: str, messages: list, shown: Any = (
     if questions:
         messages.append({"role": "user", "content": f"[SYSTEM NOTICE]\nDelegated question observation{as_of}: "
                          + json.dumps(questions, ensure_ascii=False)
-                         + "\nRead the retained source or use delegate_wait; nothing answered the question."})
-        record_question_notice(ctx, questions)
+                         + "\nNothing answered a question shown here. Its interaction_source holds it whole, "
+                         "delegate_answer settles it, escalate passes it up, and delegate_wait may sleep past it until "
+                         "something new."})
+        if not ((sleep or {}).get("run_wait") or {}).get("hold"):
+            record_question_notice(ctx, questions)
     elif waking and waking not in delivered and not _pending_question(runs.get(waking)):
         messages.append({"role": "user", "content": "[SYSTEM NOTICE]\nThe question that woke you could not "
                          "be re-read now. Nothing was acknowledged; inspect " + waking + "."})

@@ -1146,11 +1146,13 @@ def test_running_root_selects_only_its_app_stop_helper(tmp_path, monkeypatch, al
     ("parent", "woken", ""), ("parent", "resumed", ""), ("owner", "woken", ""),
     pytest.param("parent", "woken", "external_runs_unsettled", id="session-of-another-authority"),
     pytest.param("parent", "asleep", "selection_authority_changed", id="sleeping-root-resumed-during-the-read"),
+    pytest.param("parent", "held", "selection_authority_changed", id="held-root-resumed-during-the-read"),
 ])
 def test_either_explicit_door_returns_a_helper_once_to_its_own_open_session(tmp_path, monkeypatch, door, root, refused):
     """The application stop saved the helper's warm sleep and its session went on. Its running parent's selection and my
     human's press each return that helper with that session. A session bound to another authority returns nothing, nor
-    does a selection made while the root slept without a grant, once my human resumes that root during its read."""
+    does a selection made while the root slept without a grant, once my human resumes that root during its read. The
+    Resume of a root held by that stop changes only the grant it lends, and refuses such a selection just as well."""
     from ouroboros import sleep_custody
     from ouroboros.tools import join_ledger
     from supervisor import events_budget as eb, owner_pause_resume
@@ -1158,8 +1160,9 @@ def test_either_explicit_door_returns_a_helper_once_to_its_own_open_session(tmp_
     from tests._run_wait_shared import held_run
     from tests._work_stop_helpers import act_at
 
-    own, asleep = refused != "external_runs_unsettled", root == "asleep"
-    tree = _app_stop_tree(tmp_path, monkeypatch, already_asleep=True, warm_child=True, nested=asleep)
+    own, asleep = refused != "external_runs_unsettled", root in {"asleep", "held"}
+    tree = _app_stop_tree(tmp_path, monkeypatch, already_asleep=root != "held", keep_root_held=root == "held",
+                          warm_child=True, nested=asleep)
     if asleep:  # my human resumed the helper's own parent alone
         assert _press_resume(tree.queue, "helper-b")["ok"]
         tree.workers.assign_tasks()

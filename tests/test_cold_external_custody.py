@@ -136,6 +136,19 @@ def _adopted_first_session(root, *, by):
         "holders": [{"run_id": "run-one", "pending_invocation_id": "", "status": "adopted"}]})
 
 
+def _sweep_cannot_read(root):
+    """The fault ``run-one`` keeps once the real sweep asked for it and its engine did not answer."""
+    from ouroboros.delegate_custody_current import run
+    from ouroboros.delegate_custody_reconcile import _reconcile_one
+    from ouroboros.gateways.claudexor import ClaudexorUnavailable
+
+    def unanswered(_run_id):
+        raise ClaudexorUnavailable("daemon_not_answering", "the engine did not answer this read")
+
+    assert _reconcile_one(root, SimpleNamespace(get_run=unanswered), run(root, "run-one"))["action"] == "unreadable"
+    return run(root, "run-one").containment_fault
+
+
 def _resume_transport(monkeypatch):
     """Log real observer transport calls without a daemon. A requested stop does not settle either run."""
     from ouroboros.gateways import claudexor
@@ -540,7 +553,7 @@ def test_explicit_resume_returns_a_saved_warm_sleep_to_every_own_open_run(tmp_pa
     """Its worker's stop saved this sleep, so no receipt names its runs: the binding each start recorded proves them,
     for this one Resume. The runs go on untouched and stay this work's own until it runs again; a review that cannot
     change the work stays with its controller."""
-    from ouroboros import budget_pause as bp, delegate_custody as custody, sleep_custody as sc
+    from ouroboros import budget_pause as bp, sleep_custody as sc
     from ouroboros.delegate_custody_current import run
     from supervisor.sleep_wake import wake_ready_sleepers
 
@@ -551,8 +564,8 @@ def test_explicit_resume_returns_a_saved_warm_sleep_to_every_own_open_run(tmp_pa
         _own_session(env, tmp_path, "run-two", ended="succeeded" if beside == "ended_uncollected_run" else "")
     if retry:
         _adopted_first_session(tmp_path, by=2)
-    elif beside == "engine_unread_once":  # a passing sweep's note: no later read of the run clears it
-        assert custody.record_containment_fault(tmp_path, run(tmp_path, "run-one"), "reconcile_unreadable")
+    elif beside == "engine_unread_once":  # no later read of the run clears this passing sweep's note
+        assert _sweep_cannot_read(tmp_path)["reason"] == "reconcile_unreadable"
     elif beside == "independent_review":
         held_run(tmp_path, "panel-run", "sleeper", source="review_substrate", authority_source="readonly")
     task, transport = _park_warm(env, tmp_path), _resume_transport(monkeypatch)
@@ -578,11 +591,13 @@ def test_explicit_resume_returns_a_saved_warm_sleep_to_every_own_open_run(tmp_pa
 
 @pytest.mark.parametrize("case", ["other_authority", "part_of_a_binding", "unknown_start", "accepted_unknown_start",
                                   "writing_panel", "earlier_attempt", "unconfirmed_stop", "stop_owed_by_panic",
-                                  "another_wait", "owner_restart", "panic", "panic_not_received", "owner_pause"])
+                                  "unread_by_an_older_build", "another_wait", "owner_restart", "panic",
+                                  "panic_not_received", "owner_pause"])
 def test_a_saved_warm_sleep_gets_no_live_run_without_proof_or_over_a_stop(tmp_path, monkeypatch, case):
     """One open run without the proof returns none, the task's own included: an earlier attempt's, or one whose stop
-    nobody confirmed, too. My human's Restart and a Panic end delegated runs, and a closed Pause waits for those it
-    stopped."""
+    nobody confirmed, too. A later sweep that cannot read the engine leaves such a stop standing; an older build's
+    note of one may have replaced it. My human's Restart and a Panic end delegated runs, and a closed Pause waits for
+    those it stopped."""
     from ouroboros import delegate_custody as custody, owner_pause, owner_wait
     from ouroboros.control_actor import owner_door
     from ouroboros.delegate_custody_current import run
@@ -597,17 +612,17 @@ def test_a_saved_warm_sleep_gets_no_live_run_without_proof_or_over_a_stop(tmp_pa
               "part_of_a_binding": {"authority_fingerprint": proof["authority_fingerprint"]},
               "accepted_unknown_start": {**proof, "resume_start_state": "unknown"},
               "writing_panel": {**proof, "source": "review_substrate"}}
+    standing = {"unconfirmed_stop": "cancel_unverified", "stop_owed_by_panic": PANIC_STOP_UNCONFIRMED,
+                "unread_by_an_older_build": "reconcile_unreadable"}
     if case in second:
         held_run(tmp_path, "run-two", "sleeper", access="workspace_write", **second[case])
     elif case == "unknown_start":
         _pending(tmp_path, "sleeper", "invoke-lost", tree="sleeper")
     elif case == "earlier_attempt":
         _adopted_first_session(tmp_path, by=2)  # the retry before this one had it
-    elif case == "unconfirmed_stop":
-        assert custody.record_containment_fault(tmp_path, run(tmp_path, "run-one"), "cancel_unreachable")
-    elif case == "stop_owed_by_panic":  # a later unread engine does not discharge it
-        for reason in (PANIC_STOP_UNCONFIRMED, "reconcile_unreadable"):
-            assert custody.record_containment_fault(tmp_path, run(tmp_path, "run-one"), reason)
+    elif case in standing:
+        assert custody.record_containment_fault(tmp_path, run(tmp_path, "run-one"), standing[case])
+        assert _sweep_cannot_read(tmp_path)["reason"] == standing[case]
     door = {"owner_restart": HOLD_OWNER_RESTART, "panic": HOLD_PANIC}.get(case)
     task = _park_warm(env, tmp_path, **({"sleep_hold_reason": door} if door else {}))
     if case == "another_wait":
@@ -669,15 +684,17 @@ def test_a_move_beside_a_granted_warm_return_leaves_its_folder_until_this_execut
 @pytest.mark.parametrize(("door", "lost"), [
     ("saved_sleep_recovery", "before_dispatch"), ("owner_restart_hold", "before_dispatch"),
     ("panic_hold", "before_dispatch"), ("owner_restart_hold", "with_its_worker"),
-    ("saved_sleep_recovery", "granted_by_an_older_build")])
+    ("owner_restart_hold", "with_the_server"), ("owner_restart_hold", "beside_a_newer_grant"),
+    ("saved_sleep_recovery", "granted_by_an_older_build"), ("saved_sleep_recovery", "without_its_handoff")])
 def test_an_unused_resume_of_a_saved_warm_sleep_returns_to_the_stop_it_lifted(tmp_path, monkeypatch, door, lost):
     """The Resume was taken back before the work ran, so a message that would wake a free sleeper must not wake this
-    one, and my human's Restart or a Panic stays what stopped it. No worker is sent the queue's own rollback."""
+    one, and my human's Restart or a Panic stays what stopped it. No worker is sent the queue's own rollback. A queue
+    row that names no stop, or an older grant than the saved one, still returns under a hold."""
     from ouroboros import delegate_custody as custody
     from ouroboros.control_actor import owner_door
     from ouroboros.owner_mailbox import write_owner_message
     from ouroboros.task_results import load_task_result
-    from supervisor import worker_health
+    from supervisor import restart_retention, worker_health
     from supervisor.budget_resume import revoke_exact_budget_resume
     from supervisor.events_budget import budget_hold_fact
     from supervisor.sleep_wake import wake_ready_sleepers
@@ -687,31 +704,100 @@ def test_an_unused_resume_of_a_saved_warm_sleep_returns_to_the_stop_it_lifted(tm
     task = _park_warm(env, tmp_path, sleep_hold_reason=door)
     assert custody.emit(tmp_path, custody.SETTLED, {"run_id": "run-one", "task_id": "sleeper", "state": "succeeded"})
     stop, card = copy.deepcopy(budget_hold_fact(task)), load_task_result(tmp_path, "sleeper")["resource_limit"]
-    with owner_door("api_task_resume"):
-        resumed = env.q.resume_budget_paused_task("sleeper")
-    assert stop["reason"] == door and resumed["ok"] and budget_hold_fact(task) is None, resumed
-    if lost != "with_its_worker":
-        if lost == "granted_by_an_older_build":  # its grant names no stop
-            del task["_budget_pause_resume"]["released_hold"]
-        assert revoke_exact_budget_resume(task, "budget_exhausted_before_dispatch")
-    else:
+
+    def resume():
+        with owner_door("api_task_resume"):
+            resumed = env.q.resume_budget_paused_task("sleeper")
+        assert resumed["ok"] and budget_hold_fact(task) is None, resumed
+
+    resume()
+    assert stop["reason"] == door
+    if lost in {"with_its_worker", "with_the_server", "without_its_handoff"}:
         inbox = []
         _idle_worker(env.workers, inbox)
         env.workers.assign_tasks()
         assert "released_hold" not in inbox[0]["_budget_pause_resume"]
-        monkeypatch.setattr(worker_health, "_dead_job_is_current", lambda _job: True)
         meta = env.workers.RUNNING["sleeper"]
+    if lost == "with_the_server":  # an ordinary stop finds the row at its worker, the grant unused
+        assert restart_retention.park_saved_running_rows(
+            env.workers.RUNNING, env.workers.PENDING, (), tmp_path) == ["sleeper"]
+    elif lost in {"with_its_worker", "without_its_handoff"}:
+        monkeypatch.setattr(worker_health, "_dead_job_is_current", lambda _job: True)
+        if lost == "without_its_handoff":  # the reaper then rebuilds it from the saved grant
+            del meta["task"]["_budget_pause_resume"]
         job = {"worker": env.workers.WORKERS[0], "worker_id": 0, "task_id": "sleeper", "meta": meta, "exitcode": 1,
                "task": copy.deepcopy(meta["task"]), "drive_root": str(tmp_path)}  # the reaper works on its own copy
         assert worker_health._complete_exact_budget_pause_after_death(
             job, tmp_path, job["task"], "sleeper", meta["attempt"]) == (True, True)
+    elif lost == "beside_a_newer_grant":  # the saved queue still holds the first of two Resumes
+        first = copy.deepcopy(task)
+        assert revoke_exact_budget_resume(task, "budget_exhausted_before_dispatch")
+        resume()
+        env.workers.PENDING[:] = [first]
+        assert not revoke_exact_budget_resume(first, "restart_before_dispatch"), "its own grant was already revoked"
+    else:
+        if lost == "granted_by_an_older_build":  # its grant names no stop
+            del task["_budget_pause_resume"]["released_hold"]
+        assert revoke_exact_budget_resume(task, "budget_exhausted_before_dispatch")
     [parked] = env.workers.PENDING
-    if lost == "granted_by_an_older_build":
+    if lost in {"granted_by_an_older_build", "without_its_handoff"}:
         assert budget_hold_fact(parked)["reason"] == door
     else:
         assert budget_hold_fact(parked) == stop and load_task_result(tmp_path, "sleeper")["resource_limit"] == card
     assert write_owner_message(tmp_path, "come back", "sleeper", msg_id="owner-wake")
     assert not any(woken["ok"] for woken in wake_ready_sleepers(env.q)) and "_budget_pause_resume" not in parked
+
+
+@pytest.mark.parametrize(("lifted", "found"), [
+    ("owner_restart_hold", "queued"), ("panic_hold", "queued"), ("owner_restart_hold", "at_its_worker"),
+    ("panic_hold", "at_boot")])
+def test_a_panic_over_an_unused_resume_holds_the_work_under_its_own_press(tmp_path, monkeypatch, lifted, found):
+    """The Resume had lifted an older stop, and a Panic came before the work ran. Restoring the old stop would refuse
+    the new hold, and an answer to the old one could then release the work. So the Panic writes only its own, whether
+    it finds the grant queued, at a worker that has not used it, or first at the next boot."""
+    from ouroboros import delegate_custody as custody, server_control
+    from ouroboros.control_actor import owner_door
+    from ouroboros.task_results import load_task_result
+    from ouroboros.work_stop import panic_hold_id
+    from supervisor import events_budget, queue
+    from tests._budget_pause_exact_helpers import _idle_worker
+    from tests._work_stop_helpers import live_panic
+    from tests._worker_recovery_helpers import _pool_events
+
+    persist = queue.persist_queue_snapshot
+    env = _setup(tmp_path, monkeypatch, own=True)
+    monkeypatch.setattr(queue, "persist_queue_snapshot", persist)  # the boot below reads what the stop saved
+    _pool_events(env.workers, monkeypatch)
+    task = _park_warm(env, tmp_path, sleep_hold_reason=lifted)
+    assert custody.emit(tmp_path, custody.SETTLED, {"run_id": "run-one", "task_id": "sleeper", "state": "succeeded"})
+    old, old_press = copy.deepcopy(events_budget.budget_hold_fact(task)), panic_hold_id(task)
+    project, written = events_budget.project_hold_result, []
+    with owner_door("api_task_resume"):
+        assert env.q.resume_budget_paused_task("sleeper")["ok"] and old["reason"] == lifted
+    if found == "at_its_worker":
+        _idle_worker(env.workers, [])
+        env.workers.assign_tasks()
+        assert "sleeper" in env.workers.RUNNING
+    monkeypatch.setattr(events_budget, "project_hold_result",
+                        lambda root, task_id, hold, **kw: written.append(hold) or project(root, task_id, hold, **kw))
+    (tmp_path / "state" / "panic_stop.flag").write_text("panic")
+    if found != "at_boot":
+        live_panic(tmp_path, monkeypatch)
+        env.workers.WORKERS[0] = SimpleNamespace(wid=0, proc=SimpleNamespace(
+            pid=None, is_alive=lambda: False, terminate=lambda: None, join=lambda **_kw: None))
+        assert env.workers.kill_workers(force=True, archive_service_logs=False, reconcile_delegate_custody=False,
+                                        reconcile_review_custody=False)
+        press = panic_hold_id(env.workers.PENDING[0])
+        monkeypatch.setattr(server_control, "_restart_stop_requested", False)  # the next process has not stopped
+    env.workers.PENDING.clear()
+    env.workers.RUNNING.clear()
+    assert env.q.restore_pending_from_snapshot() == 1
+    [parked] = env.workers.PENDING
+    current = events_budget.budget_hold_fact(parked)
+    assert current["reason"] == "panic_hold" and not parked.get("_budget_pause_resume"), current
+    assert panic_hold_id(parked) not in {"", old_press} and old not in written
+    assert found == "at_boot" or panic_hold_id(parked) == press, "the boot keeps the stop's own hold"
+    assert load_task_result(tmp_path, "sleeper")["resource_limit"]["held_at"] == current["held_at"] != old["held_at"]
 
 
 def _terminal(run):
