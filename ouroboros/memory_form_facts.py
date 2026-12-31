@@ -423,13 +423,13 @@ def forms_text(forms, kinds=("sent", "retold", "host", "emergency")):
 
 def talk_since(room, gone):
     """Since when every untold row of this conversation stands whole, by the rule that credits a reading
-    (``memory_reading.whole_positions``): the time of the first row after the newest one drawn otherwise, "" when that is
-    the last row of all, None when all of them stand."""
+    (``memory_reading.whole_positions``), and the message a wake answers, whose words its frame carries: the time of the
+    first row after the newest one drawn otherwise, "" when that is the last row of all, None when all of them stand."""
     from ouroboros.memory_reading import whole_positions
 
     whole, since = set(whole_positions(room, gone)), ""
     for row in reversed(room.get("lane1") or ()):
-        if row.get("pos") not in whole:
+        if row.get("pos") not in whole and not row.get("answered"):
             return since
         since = mv._minute(row.get("ts") or "?")
     return None

@@ -759,7 +759,8 @@ def mark_reply_protection(lane1, task, replied=-1, told=()):
     """Mark this room's rows a view keeps whole by identity, never by position alone: my human's words that govern this
     work (their ref, or without one their exact text), the message that opened it, and their words after my last reply
     are ``immune``; my last reply and every reply of mine those words answer is a ``protected_reply`` (its own stage),
-    so a later row of mine never takes that mark off a row of mine my human answered by a Reply."""
+    so a later row of mine never takes that mark off a row of mine my human answered by a Reply. The message a wake
+    answers is ``answered``: whatever the view does to its row, the wake's frame carries its words whole."""
     from ouroboros.chat_chain import format_address
     from ouroboros.owner_words import REPLY_TARGET, task_governing_words
     from ouroboros.task_carrier import ADMITTED_OPENING_REF
@@ -778,10 +779,13 @@ def mark_reply_protection(lane1, task, replied=-1, told=()):
             if ref.get("row_sha256") and ref.get("ts") and ref.get("chat_id") is not None:
                 owner_ids.add(format_address(ref))
     last = max((r["pos"] for r in lane1 if r["kind"] == "ouroboros" and r.get("via") != "own_account"), default=-1)
+    answered = f"chat {task.get('chat_id')} / {meta['client_message_id']}" if meta.get("client_message_id") else None
     for r in lane1:
         keys = {k for k in (r.get("ref"), r.get("address"), r.get("text_sha256")) if k}
         r["immune"] = r.get("owner_side", False) and (r["pos"] > max(last, replied) or bool(keys & owner_ids))
         r["carried"] = False  # open rows have no page coverage; a reply alone is not proof of carried commitments
+        if answered and r.get("ref") == answered:
+            r["answered"] = True
     for r in told:  # a Project's words I told: those that govern this work never stand by count (``last_forms``)
         r.update({"immune": True} if {r.get("ref"), r.get("address")} & owner_ids else {})
     targets |= {r["reply_to"] for r in lane1 if r["immune"] and r.get("reply_to")}

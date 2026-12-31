@@ -932,6 +932,7 @@ def test_the_mode_says_since_when_this_conversation_stands_whole_and_never_calls
     """The line called a Low of many weeks temporary and said nothing of what it left standing. In any mode it now gives
     the time after which every untold row of this conversation is whole, and only where one of them is not."""
     from ouroboros.context_view_facts import mode_words
+    from ouroboros.memory_forms import mark_reply_protection
     lane = [syn.spoken(n, "ouroboros", 900) for n in range(6)]
     snapshot = syn.snapshot(room_facts=syn.room(lane1=lane))
 
@@ -944,6 +945,12 @@ def test_the_mode_says_since_when_this_conversation_stands_whole_and_never_calls
     assert said(0, 2) == said() + after.format(3)
     assert said(1, preferred="low") == "low" + after.format(2) and said(preferred="low") == "low"
     assert said(5) == said() + "; the newest row I have not told of this conversation does not stand whole"
+    # The message a wake answers is whole in its own frame, whatever the room does to its row; another one there is not.
+    lane[5]["ref"], (event, other) = "chat 7 / Ev1", ({"chat_id": 7, "metadata": {"client_message_id": f"Ev{n}"}} for n in (1, 2))
+    mark_reply_protection(lane, other)
+    assert said(5).endswith("does not stand whole")
+    mark_reply_protection(lane, event)
+    assert said(5) == said() and said(4, 5) == said() + after.format(5) and said(2, 5) == said(2)
     # A program's late result stands by its address in every view: what came after it is whole, it is not.
     lane[3].update(kind="program", program_source="late_result")
     assert said() == said(0) and said().endswith(after.format(4))
