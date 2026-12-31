@@ -261,13 +261,14 @@ def test_terminal_enter_does_not_resend_a_withdrawn_retry_but_can_recover_it(mon
                 else:
                     marker = await shown("Nothing was resent.", after=marker)
                 # A fresh /answer can prove ownership from detail and offer the same request again.
-                reads = gateway.requests.count(("GET", task_path, None))
+                read = ("GET", task_path + "?quiz_id=q", None)
+                reads = gateway.requests.count(read)
                 send("/answer\r")
                 again = await shown("Retry this exact answer?", after=marker)
-                assert gateway.requests.count(("GET", task_path, None)) == reads + 1
+                assert gateway.requests.count(read) == reads + 1
                 send("y\r")
                 await shown("Answer recorded: Use two columns", after=again)
-                assert gateway.requests.count(("GET", task_path, None)) == reads + 2
+                assert gateway.requests.count(read) == reads + 2
 
         asyncio.run(run())
         [first, again] = [body for _, body in _posts(gateway)]

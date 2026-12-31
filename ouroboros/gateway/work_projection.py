@@ -27,6 +27,7 @@ from ouroboros.gateway.member_usage import member_usage
 from ouroboros.owner_pause import fence_closed, owner_stopped
 from ouroboros.project_naming import without_continue, work_shown_name
 from ouroboros.task_results import _TRULY_TERMINAL_STATUSES
+from ouroboros.task_store import TaskDocumentDecodeError
 
 log = logging.getLogger(__name__)
 
@@ -129,10 +130,11 @@ class _Observations:
                     from ouroboros.task_results import load_task_result
 
                     row, stamp = load_task_result(self.drive_root, task_id, signed=True)
-                except Exception:
+                except Exception as exc:
                     log.debug("Work projection could not read %s", task_id, exc_info=True)
                     stamp, row = None, None
                     self.unreadable.add(task_id)
+                    self.read_failed |= not isinstance(exc, TaskDocumentDecodeError)
             self.results[task_id] = row
             if signature is not None and stamp == signature and row is not None:
                 self.signatures[task_id] = signature
@@ -234,7 +236,7 @@ class _Observations:
         facts = _task_activity_facts(drive_root or self.drive_root, task_id)
         if facts.get("unavailable"):
             self.gaps.append({"reason": "resume_attempt_unavailable", "task_id": task_id})
-            self.read_failed = True
+            self.read_failed |= not facts.get("invalid")
         attempt = facts.get("resume_attempt")
         return attempt if isinstance(attempt, dict) else {}
 
@@ -729,9 +731,17 @@ def _snapshot(drive_root: Any, owners: List[Mapping[str, Any]], raw: Dict[str, M
 
     obs = _Observations(drive_root)
     custody = _work_custody(drive_root, obs)
-    # The signatures of every result this projection may read, in one short transaction (the hot rows only).
+    # One hot read per store. A parked member's Resume attempt and its root's fence live on the payer.
+    # Only a row captured here lets read_invalid distinguish stored damage from a failed read.
     known = {str(row.get("activity_id") or "") for row in owners} | set(raw) | set(obs.previous)
-    with snapshot([(drive_root, task_id) for task_id in known if task_id]):
+    requests = [(drive_root, task_id) for task_id in known if task_id]
+    for row in owners:
+        if row.get("phase") in {"budget_paused", "budget_pausing"}:
+            task_id = str(row.get("activity_id") or "")
+            facts = raw.get(task_id) or {}
+            payer = facts.get("budget_drive_root") or drive_root
+            requests.extend(((payer, task_id), (payer, _root_of(row, facts))))
+    with snapshot(requests):
         projected = _project(drive_root, owners, raw, complete, obs, bindings, questions, verdicts, custody=custody)
     helpers = {str(row.get("activity_id") or ""): row for row in owners
                if row.get("parent_task_id") or (raw.get(str(row.get("activity_id") or "")) or {}).get("parent_task_id")}
@@ -745,7 +755,7 @@ def _snapshot(drive_root: Any, owners: List[Mapping[str, Any]], raw: Dict[str, M
     obs.keep()
     if publication is not None:
         publication.update(roots=list(obs.dependency_roots), runs=obs.member_run_activity,
-                           reusable=not (obs.read_failed or obs.unreadable) and obs.task_reads.effective_read_complete)
+                           reusable=not obs.read_failed and obs.task_reads.effective_read_complete)
     return projected
 
 

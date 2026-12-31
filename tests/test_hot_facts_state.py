@@ -32,7 +32,7 @@ def _census(root, monkeypatch, availability=None):
     # This contract measures D3/D4's typed facts. D5's card/question materializer
     # remains a separate reader, owned by WU5b; it must not hide control-body reads.
     monkeypatch.setattr(state, "_task_activity_facts", lambda *_: {})
-    monkeypatch.setattr("ouroboros.projects_registry.list_reserved_projects", lambda _root: [])
+    monkeypatch.setattr("ouroboros.project_admission.reserved_rooms", lambda _root: [])
     monkeypatch.setattr("ouroboros.post_task_checkpoint.post_task_model_waits", lambda _root: [])
     return lambda: state._chat_activities_snapshot_safe(
         root, direct_turns=direct, availability=availability if availability is not None else {"complete": True})
@@ -99,6 +99,42 @@ def test_snapshot_keeps_unknown_unknown_and_does_not_retry_each_member(tmp_path,
     rows = call()
     assert availability["complete"] is True
     assert next(row for row in rows if row["activity_id"] == "working")["phase"] == "working"
+
+
+@pytest.mark.parametrize("busy", [False, True], ids=["damaged-row", "failed-read"])
+def test_parked_members_share_the_payers_hot_snapshot(tmp_path, monkeypatch, busy):
+    """The controls were copied before the payer's read failed or its first row became invalid."""
+    from ouroboros import usage_store
+    from ouroboros.gateway.work_projection import works_snapshot
+
+    payer = tmp_path / "payer"
+    tasks = ("first", "second")
+    for root in (tmp_path, payer):
+        with store.open_store(root, write=True) as txn:
+            for tid in tasks:
+                _task(txn, tid, status="" if root == payer and tid == "first" else "scheduled", chat_id=1)
+    usage_store.migrate_from_journal(payer)
+    owners = [{"activity_id": tid, "chat_id": 1, "phase": "budget_paused", "pause_cause": "budget",
+               "kind": "managed_task", "can_resume": True} for tid in tasks]
+    raw = {tid: {"budget_drive_root": str(payer)} for tid in tasks}
+    reads, read = [], hot._read_rows
+
+    def capture(txn, ids):
+        if txn.root == payer:
+            reads.append(set(ids))
+            if busy:
+                raise store.StoreBusy("payer unavailable")
+        return read(txn, ids)
+
+    monkeypatch.setattr(hot, "_read_rows", capture)
+    publication = {}
+    body = works_snapshot(tmp_path, owners, raw, publication=publication)
+    assert {work["work_id"] for work in body["works"]} == set(tasks)
+    assert body["works_gaps"] == [{"reason": "resume_attempt_unavailable", "task_id": tid}
+                                  for tid in (tasks if busy else tasks[:1])]
+    assert str(payer) in publication["roots"]
+    assert publication["reusable"] is (not busy)
+    assert reads == [set(tasks)]
 
 
 def test_request_snapshot_is_coherent_and_never_leaks_into_the_next_read(tmp_path):
@@ -233,3 +269,40 @@ def test_wake_run_title_uses_the_captured_attempt_and_the_record_that_named_it(t
     assert rows["wake-title"]["run_title"] == {"text": "Own time", "task_attempt": 1}
     assert rows["named-neighbour"]["suggested_name"] == "Own time"
     assert "run_title" not in rows["named-neighbour"]
+
+
+def test_historical_numeric_task_id_aligns_across_import_result_and_census_readers(tmp_path, monkeypatch):
+    import json
+    from ouroboros.consciousness_authority import CONSCIOUSNESS_INITIATOR, WAKE_CAUSE_OWN_CLOCK
+    from ouroboros.store_import import ensure_current_store
+    from ouroboros.task_results import load_task_result, task_results_dir
+
+    metadata = {"initiator": CONSCIOUSNESS_INITIATOR, "wake_cause": WAKE_CAUSE_OWN_CLOCK}
+    (task_results_dir(tmp_path) / "12345.json").write_text(json.dumps({
+        "_schema_version": 1, "task_id": 12345, "status": "running", "task_attempt": 0,
+        "title": "Own time", "own_time_title": True, "metadata": metadata, "chat_id": 1,
+    }), encoding="utf-8")
+    report = ensure_current_store(tmp_path, with_children=False)
+    assert (report["results"], report["quarantined"], report["refused"]) == (1, 0, 0)
+    assert load_task_result(tmp_path, "12345", strict=True)["task_id"] == 12345
+
+    _install_queue(tmp_path, monkeypatch)
+    wake = {"id": "12345", "_is_direct_chat": True, "metadata": metadata,
+            "_execution_owner": {"task_id": "12345", "task_attempt": 0}, "_attempt": 1}
+    copied = ([], [wake], {}, [], [], [])
+    reads = {}
+    [first] = state._chat_activities_snapshot_safe(tmp_path, copied=copied, question_reads=reads)
+    assert "unread" not in reads and "required_question_unavailable" not in first
+    assert first["status"] == "running" and first["outcome_axes"]["lifecycle"]["status"] == "running"
+    assert first["run_title"] == {"text": "Own time", "task_attempt": 1}
+
+    with store.open_store(tmp_path, write=True) as txn:
+        txn.conn.execute("UPDATE task_bodies SET body=? WHERE task_id='12345'",
+                         (json.dumps({"_schema_version": 1, "task_id": 12345, "status": ""}),))
+        txn.touch("12345")
+    with pytest.raises(ValueError):
+        load_task_result(tmp_path, "12345", strict=True)
+    damaged_reads = {}
+    [damaged] = state._chat_activities_snapshot_safe(tmp_path, copied=copied, question_reads=damaged_reads)
+    assert damaged["required_question_unavailable"] is True and "unread" not in damaged_reads
+    assert not ({"status", "outcome_axes", "run_title", "required_question"} & damaged.keys())

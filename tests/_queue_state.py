@@ -16,7 +16,7 @@ def gateway(tmp_path, monkeypatch):
     from ouroboros import config, usage_store
     from ouroboros.gateway.history import make_chat_history_endpoint
     from ouroboros.gateway.state import api_state
-    from ouroboros.gateway.tasks import api_task_resume
+    from ouroboros.gateway.tasks import api_task_get, api_task_resume
     from supervisor import active_activity, queue, state, workers
 
     monkeypatch.setenv("OUROBOROS_DATA_DIR", str(tmp_path))
@@ -40,6 +40,7 @@ def gateway(tmp_path, monkeypatch):
     monkeypatch.setattr(workers, "WORKERS", {})
     monkeypatch.setattr(active_activity, "_DIRECT_ACTIVITY_REGISTRY", active_activity.DirectActivityRegistry())
     app = Starlette(routes=[Route("/api/state", api_state),
+                            Route("/api/tasks/{task_id}", api_task_get),
                             Route("/api/chat/history", make_chat_history_endpoint(tmp_path)),
                             Route("/api/tasks/{task_id}/resume", api_task_resume, methods=["POST"])])
     app.state.drive_root = tmp_path
@@ -52,6 +53,25 @@ def read_state(gateway):
     response = gateway.client.get("/api/state")
     assert response.status_code == 200, response.text
     return response.json()
+
+
+def add_panic_hold(world, task_id, *, parent=None, chat_id=1, legacy=False):
+    from ouroboros.task_results import write_task_result
+    from supervisor import events_budget as eb
+
+    root_id = parent or task_id
+    row = {"id": task_id, "root_task_id": root_id, "chat_id": chat_id, "type": "task", "_attempt": 1,
+           "admitted_dispatch": "none", "title": f"Work {task_id}"}
+    if parent:
+        row["parent_task_id"] = parent
+        row["delegation_role"] = "subagent"
+    write_task_result(world.root, task_id, "scheduled", root_task_id=root_id, chat_id=chat_id,
+                      **({"parent_task_id": parent, "delegation_role": "subagent"} if parent else {}))
+    eb.hold_budget_row(row, reason=eb.HOLD_PANIC)
+    if legacy:
+        row[eb.BUDGET_HOLD_KEY].update(reason=eb.HOLD_SAVED_WORK, door="panic", release="resume")
+    world.pending.append(row)
+    return row
 
 
 def make_queue_ready(gateway, monkeypatch):

@@ -75,7 +75,7 @@ def test_a_damaged_member_stays_a_repair_gap_and_hides_no_other(tmp_path):
     rows = list(obligations.result_rows(tmp_path, "nonterminal"))
     assert [row["task_id"] for row in rows] == ["good"]
     gaps = obligations.members(tmp_path, "unknowns")
-    assert gaps["result-read:bad"]["reason"] in {"ValueError", "JSONDecodeError"}
+    assert gaps["result-read:bad"]["reason"] == "TaskDocumentDecodeError"
     assert obligations.recover_result_gaps(tmp_path, gaps) == 0
     with store.open_store(tmp_path, write=True) as txn:
         txn.conn.execute("UPDATE task_bodies SET body=? WHERE task_id='bad'", (saved,))

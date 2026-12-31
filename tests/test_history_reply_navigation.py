@@ -1319,3 +1319,122 @@ def test_a_questions_own_row_is_the_one_card_in_its_publication_chat_whatever_ro
     assert published_question_addresses(tmp_path, [("asker", "qz-elsewhere", other)]) == {("asker", "qz-elsewhere"): elsewhere}
     monkeypatch.setattr(ds, "range_coverage", lambda *_a, **_k: {"imported": False, "gaps": 0, "pending": 1})
     assert published_question_addresses(tmp_path, asked, legacy=legacy_keys) == {("asker", "qz-moved"): moved}
+
+
+def test_conflicting_question_witnesses_are_never_probed_and_unwitnessed_copies_never_borrow(tmp_path, monkeypatch):
+    """Conflicting publication chats for one ``(task, quiz)`` drop that key before any named or legacy probe.
+    A copy without an ``int`` witness (None, bool, str) never borrows another copy's address, and a stored bool
+    ``chat_id`` never matches an int witness."""
+    from ouroboros import dialogue_import
+    from ouroboros.chat_references import name_question_copies, published_question_addresses
+
+    other = create_project(tmp_path, "other-room")["chat_id"]
+    named = _asked(tmp_path, "qz-named", chat_id=1, at=0)
+    _asked(tmp_path, "qz-legacy", chat_id=1, named=False, at=1)
+    ds.append(tmp_path, "chat", {"ts": _ts(2), "direction": "out", "chat_id": True, "task_id": "asker", "type": "quiz",
+                                 "text": "Bool chat?", "quiz": {**QUESTION, "quiz_id": "qz-bool"},
+                                 "client_message_id": "quiz_publication:asker:qz-bool"})
+    probes, completeness = [], []
+    real_probes, real_replan, real_cov = ds.iter_probes, dialogue_import.legacy_replan_owed, ds.range_coverage
+    monkeypatch.setattr(ds, "iter_probes", lambda root, stream, keys, **kw: probes.append(list(keys))
+                        or real_probes(root, stream, probes[-1], **kw))
+    monkeypatch.setattr(dialogue_import, "legacy_replan_owed",
+                        lambda *a, **kw: completeness.append("replan") or real_replan(*a, **kw))
+    monkeypatch.setattr(ds, "range_coverage",
+                        lambda *a, **kw: completeness.append("coverage") or real_cov(*a, **kw))
+
+    conflict = [("asker", "qz-legacy", 1), ("asker", "qz-legacy", other), ("asker", "qz-legacy", 1)]
+    assert published_question_addresses(tmp_path, conflict, legacy={("asker", "qz-legacy")}) == {}
+    assert probes == [] and completeness == []
+
+    assert published_question_addresses(
+        tmp_path, [("asker", "qz-named", 1), *conflict], legacy={("asker", "qz-named"), ("asker", "qz-legacy")},
+    ) == {("asker", "qz-named"): named}
+    assert probes == [[("client_message_id", "quiz_publication:asker:qz-named")]] and completeness == []
+
+    probes.clear()
+    witnessed_a = {"task_id": "asker", "quiz_id": "qz-named"}
+    witnessed_b = {"task_id": "asker", "quiz_id": "qz-named"}
+    no_witness = {"task_id": "asker", "quiz_id": "qz-named"}
+    bool_witness = {"task_id": "asker", "quiz_id": "qz-named"}
+    str_witness = {"task_id": "asker", "quiz_id": "qz-named"}
+    conflict_a = {"task_id": "asker", "quiz_id": "qz-legacy"}
+    conflict_b = {"task_id": "asker", "quiz_id": "qz-legacy"}
+    missing = {"task_id": "asker", "quiz_id": "qz-missing"}
+    name_question_copies(tmp_path, [
+        (witnessed_a, 1), (witnessed_b, 1), (no_witness, None), (bool_witness, True),
+        (str_witness, "1"), (conflict_a, 1), (conflict_b, other), (missing, 1),
+    ])
+    assert witnessed_a["row_address"] == named and witnessed_b["row_address"] == named
+    assert all("row_address" not in row for row in (no_witness, bool_witness, str_witness,
+                                                    conflict_a, conflict_b, missing))
+    assert probes == [[("client_message_id", "quiz_publication:asker:qz-missing"),
+                       ("client_message_id", "quiz_publication:asker:qz-named")]]
+    assert completeness == []
+    assert published_question_addresses(tmp_path, [("asker", "qz-bool", 1)]) == {}
+
+
+@pytest.mark.parametrize("rotated", [False, True], ids=["live-tail", "rotated-archive"])
+def test_legacy_question_address_waits_for_unimported_chat_tail_and_archive(tmp_path, monkeypatch, rotated):
+    """An unimported live chat tail or rotated archive from an older writer may hold a second copy of an
+    unnamed legacy card even while ``range_coverage`` is complete; named and census lookups add no reads."""
+    from ouroboros import dialogue_import
+    from ouroboros.chat_references import published_question, published_question_addresses
+
+    other = create_project(tmp_path, "other-room")["chat_id"]
+    named = _asked(tmp_path, "qz-named", chat_id=1, at=0)
+    _asked(tmp_path, "qz-dup", chat_id=1, named=False, at=1)
+    legacy_one = _asked(tmp_path, "qz-one", chat_id=1, named=False, at=2)
+    second = {"ts": _ts(3), "direction": "out", "chat_id": other, "task_id": "asker", "type": "quiz",
+              "text": "Which format for the weekly report?", "quiz": {**QUESTION, "quiz_id": "qz-dup"}}
+    if rotated:
+        dialogue_test.seed(tmp_path, archives={"chat_20261120T000000.jsonl": [second]})
+    else:
+        dialogue_test.seed(tmp_path, live={"chat": [second]})
+    assert ds.range_coverage(tmp_path, "chat") == {"imported": True, "pending": 0, "mismatch": 0, "gaps": 0}
+
+    asked = [("asker", "qz-named", 1), ("asker", "qz-dup", 1), ("asker", "qz-one", 1)]
+    legacy_keys = {key[:2] for key in asked}
+    with monkeypatch.context() as fast:
+        fast.setattr(dialogue_import, "legacy_replan_owed", lambda *a, **kw: pytest.fail("named/census checked replan"))
+        fast.setattr(ds, "range_coverage", lambda *a, **kw: pytest.fail("named/census checked coverage"))
+        assert published_question_addresses(tmp_path, [("asker", "qz-named", 1)], legacy={("asker", "qz-named")}) == {
+            ("asker", "qz-named"): named}
+        assert published_question_addresses(tmp_path, asked) == {("asker", "qz-named"): named}
+        assert published_question(tmp_path, "asker", "qz-named", cache={}) is not None
+
+    probes, real_probes = [], ds.iter_probes
+    with monkeypatch.context() as reading:
+        reading.setattr(dialogue_import, "cutover", lambda *a, **kw: pytest.fail("lookup started cutover"))
+        reading.setattr(ds, "iter_probes", lambda root, stream, keys, **kw: probes.append(list(keys))
+                        or real_probes(root, stream, probes[-1], **kw))
+        assert published_question_addresses(tmp_path, asked, legacy=legacy_keys) == {("asker", "qz-named"): named}
+        assert all(column == "client_message_id" for batch in probes for column, _ in batch), probes
+        cache = {}
+        assert published_question(tmp_path, "asker", "qz-dup", cache=cache) is None
+        assert published_question(tmp_path, "asker", "qz-one", cache=cache) is None
+        assert cache[("chat_whole",)] is False
+    assert dialogue_import.legacy_replan_owed(tmp_path), "lookup must leave the chat tail/archive for boot"
+
+    dialogue_import.run_dialogue_import(tmp_path)
+    expected = {("asker", "qz-named"): named, ("asker", "qz-one"): legacy_one}
+    assert published_question_addresses(tmp_path, asked, legacy=legacy_keys) == expected
+    assert published_question_addresses(str(tmp_path), asked, legacy=legacy_keys) == expected
+    assert published_question(tmp_path, "asker", "qz-dup", cache={}) is None
+    assert format_address(row_address(published_question(tmp_path, "asker", "qz-one", cache={}).row)) == legacy_one
+
+
+def test_legacy_question_address_ignores_unimported_progress_only_files(tmp_path):
+    """Progress files hold no question cards, so they never block legacy chat lookup or lose their boot replan."""
+    from ouroboros import dialogue_import
+    from ouroboros.chat_references import published_question_addresses
+
+    legacy = _asked(tmp_path, "qz-legacy", chat_id=1, named=False, at=1)
+    dialogue_test.seed(
+        tmp_path,
+        live={"progress": [{"task_id": "asker", "type": "send_message", "text": "Working"}]},
+        archives={"progress_20261120T000000.jsonl": [{"task_id": "asker", "type": "send_message", "text": "Earlier"}]},
+    )
+    assert published_question_addresses(tmp_path, [("asker", "qz-legacy", 1)], legacy={("asker", "qz-legacy")}) == {
+        ("asker", "qz-legacy"): legacy}
+    assert dialogue_import.legacy_replan_owed(tmp_path), "chat lookup must leave progress replan for boot"

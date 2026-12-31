@@ -60,6 +60,18 @@ QUESTION_STATUS = {
 _QUIZ_LIFECYCLE = {"open", "answered", "expired_terminal", "superseded", "closed"}
 
 
+def question_for_display(block: Any) -> dict | None:
+    """Only a missing lifecycle field means a legacy open question. A damaged one proves no state."""
+    from ouroboros.owner_quiz import STATE_OPEN
+
+    if not isinstance(block, dict):
+        return None
+    if "state" not in block:
+        return {**block, "state": STATE_OPEN}
+    state = block["state"]
+    return block if isinstance(state, str) and state in _QUIZ_LIFECYCLE else None
+
+
 def owner_wait_projection(quiz_id: str, owner_wait: Any, block: Any) -> Dict[str, Any]:
     """Wait facts for one quiz, from evidence only: the task's ``owner_wait`` record when
     it names this quiz (``waiting`` / ``resumed`` plus the timeout reason), a record that
@@ -109,15 +121,16 @@ def project_question_pointer(row: Dict[str, Any], block: Any, project: Any,
     project = project if isinstance(project, dict) else {}
     if not task_id or not quiz_id or not project.get("id") or not project.get("chat_id"):
         return None
-    state = str(block.get("state") or "")
-    known = block.get("quiz_id") == quiz_id and state in _QUIZ_LIFECYCLE
+    # The published row alone cannot reopen a question whose current block is gone.
+    current = question_for_display(block) if block.get("quiz_id") == quiz_id else None
+    state = current["state"] if current else "unknown"
     facts = owner_wait_projection(quiz_id, owner_wait, block or quiz)
     # The block drops its required flag when its bound closes; the durable row keeps it.
     still_required = bool(block.get("wait_for_answer")) if block else bool(quiz.get("wait_for_answer"))
     name = str(project.get("name") or "Project")
-    lead = question_status(state if known else "unknown", facts, still_required)
+    lead = question_status(state, facts, still_required)
     delivery = question_delivery_projection(block)
-    if known and state in {"answered", "closed"} and delivery.get("state") == "owed":
+    if state in {"answered", "closed"} and delivery.get("state") == "owed":
         # An accepted late answer whose dispatch witness ended with its process: no retry knows more.
         reason = delivery.get("reason_code")
         lead = QUESTION_STATUS["closure_pending" if state == "closed" else "answer_unknown"
@@ -139,7 +152,7 @@ def project_question_pointer(row: Dict[str, Any], block: Any, project: Any,
                             if isinstance(option, dict) and option.get("recommended") is True), None)
     pointer: Dict[str, Any] = {
         "role": "system", "system_type": "project_question_pointer", "task_id": task_id,
-        "quiz_id": quiz_id, "quiz_state": state if known else "unknown",
+        "quiz_id": quiz_id, "quiz_state": state,
         "project_id": str(project["id"]), "project_name": name,
         "project_chat_id": int(project["chat_id"]), "chat_id": WEB_UI_CHAT_ID,
         "ts": str(block.get("asked_at") or row.get("ts") or ""),
@@ -154,7 +167,7 @@ def project_question_pointer(row: Dict[str, Any], block: Any, project: Any,
         **({"recommended_index": recommended} if recommended is not None else {}),
         **secret_facts(quiz, block),  # a secret request's copy keeps its form
         **facts,
-        **({"source_status": "unavailable"} if not known else {}),
+        **({"source_status": "unavailable"} if current is None else {}),
     }
     if still_required:
         pointer["wait_for_answer"] = True

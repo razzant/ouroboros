@@ -629,7 +629,7 @@ class RoomResolver:
                 project = routed_reservation(self.root, project["chat_id"], rows=[project])
             registered = store_bindings.room_address(project.get("chat_id") if project else None)
             if not registered:
-                raise ValueError("project_source_unknown")
+                raise (InvalidBinding if self._selected is not None else ValueError)("project_source_unknown")
             return registered
         return chat
 

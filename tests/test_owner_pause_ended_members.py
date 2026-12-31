@@ -933,3 +933,119 @@ def test_the_http_door_accepts_an_ended_roots_tail_and_keeps_its_404_for_a_finis
     assert _tick(queue) == [] and _fence(tmp_path)["state"] == "released"
     assert [run.run_id for run in dc.open_runs(tmp_path)] == []
     assert client.post("/api/tasks/root-1/pause", json={"request_id": "later"}).status_code == 404
+
+
+@pytest.mark.parametrize("fault", ["transient_read", "invalid_authority"])
+def test_an_unbound_pauses_unreadable_hot_row_marks_state_incomplete_and_rereads_same_revision(
+    tmp_path, monkeypatch, fault,
+):
+    """A one-shot ``store_hot_facts._read_rows`` failure after a healthy ``state_publication.probe`` on an ended
+    root's unbound-start Pause must never publish an empty complete ``/api/state`` or freeze that publication across
+    later GETs of the same revision: GET #1 reports incomplete state and stays non-reusable, GET #2 at the same
+    revision re-reads and restores the paused activity, work, unbound tail and tied question, and GET #3 reuses the
+    recovered generation. A stored invalid row (``control_valid=0``) still reports incomplete state while reusing."""
+    import asyncio
+    import json
+    from starlette.requests import Request
+
+    from ouroboros import (
+        config, dialogue_store, projects_registry, room_messages, store, store_hot_facts as hot, usage_store, utils,
+    )
+    from ouroboros.gateway import state as gateway_state, state_publication as publication
+    from ouroboros.owner_quiz import record_asked, record_publication, reconcile_terminal
+    from ouroboros.task_store import patch_document
+    from supervisor.active_activity import get_direct_activity_registry
+    from supervisor.owner_pause_control import request_owner_pause
+
+    (tmp_path / "state").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "logs").mkdir(parents=True, exist_ok=True)
+    usage_store.migrate_from_journal(tmp_path)
+    project = projects_registry.create_project(tmp_path, "proj", name="Proj")
+    queue, _workers, _engine = _tail_tree(tmp_path, monkeypatch, root_status="completed", owner_status="failed",
+                                          tail=_start, chat_id=project["chat_id"])
+    monkeypatch.setattr(config, "REPO_DIR", tmp_path / "no-checkout")
+    monkeypatch.setattr(queue, "get_evolution_status_snapshot", lambda **_kw: {})
+    monkeypatch.setattr(utils, "_RACY_NS", 0)
+    projects_registry.bind_task_to_project(tmp_path, "root-1", project["id"], origin={"absent": "system"})
+    record_asked(tmp_path, "root-1", quiz_id="q-1", question="Proceed?", options=["Yes", "No"],
+                 chat_id=project["chat_id"])
+    record_publication(tmp_path, "root-1", "q-1", project["chat_id"])
+    reconcile_terminal(tmp_path, "root-1")
+    patch_document(tmp_path, "root-1",
+                   lambda row: {**row, "owner_wait": {"quiz_id": "q-1", "state": "expired_terminal"}})
+    assert request_owner_pause("root-1", request_id="press", by={"actor": "owner", "text": "", "at": "t"})["ok"]
+    assert _tick(queue) == [] and _fence(tmp_path)["state"] == "requested"
+    if fault == "invalid_authority":
+        with store.open_store(tmp_path, write=True) as txn:
+            txn.store_task({**txn.load("root-1"), "status": ""})
+    dialogue_store.ensure(tmp_path)
+    room_messages.run(tmp_path, lambda: False)
+
+    registry = get_direct_activity_registry()
+    registry.clear()
+    app = SimpleNamespace(state=SimpleNamespace(drive_root=tmp_path, app_start=0.0))
+    probed, fail_once = [], []
+    real_probe, real_read_rows = publication.probe, hot._read_rows
+
+    def after_probe(*args, **kwargs):
+        key = real_probe(*args, **kwargs)
+        assert all((source, None) not in key for source in ("stores", "usage", "dialogue"))
+        if fault == "transient_read" and not probed:
+            fail_once.append(True)
+        probed.append(key)
+        return key
+
+    def flaky_read_rows(txn, ids):
+        if fail_once and "root-1" in set(map(str, ids)):
+            fail_once.pop()
+            raise OSError("transient hot-facts read failure")
+        return real_read_rows(txn, ids)
+
+    monkeypatch.setattr(publication, "probe", after_probe)
+    monkeypatch.setattr(hot, "_read_rows", flaky_read_rows)
+
+    def get_state():
+        req = Request({"type": "http", "method": "GET", "path": "/api/state", "headers": [], "query_string": b"",
+                       "scheme": "http", "server": ("test", 80), "client": ("test", 1), "app": app})
+        resp = asyncio.run(gateway_state.api_state(req))
+        assert resp.status_code == 200, resp.body
+        return resp.headers[publication.GENERATION_HEADER], json.loads(resp.body)
+
+    try:
+        gen1, first = get_state()
+        pub = app.state.state_publication
+        assert gen1 == "1" and pub.productions == 1 and not fail_once
+        assert first["active_chat_activities"] == [] and first["works"] == []
+        assert first["active_chat_activities_complete"] is False and first["works_complete"] is False
+        assert first["main_attention_complete"] is False
+        if fault == "invalid_authority":
+            assert pub.held.census_reusable is True
+            gen2, second = get_state()
+            gen3, third = get_state()
+            assert (gen2, gen3, pub.productions) == ("1", "1", 1)
+            assert second["active_chat_activities_complete"] is False and third["works_complete"] is False
+            assert probed == [probed[0]] * 3
+            return
+
+        assert [q["quiz_id"] for q in first["current_questions"]] == ["q-1"]
+        assert pub.held.census_reusable is False
+        gen2, second = get_state()
+        assert gen2 == "2" and pub.productions == 2 and pub.held.census_reusable is True
+        assert second["active_chat_activities_complete"] is True and second["works_complete"] is True
+        [row], [work] = second["active_chat_activities"], second["works"]
+        assert (row["activity_id"], row["chat_id"], row["phase"], row["live"]) == (
+            "root-1", project["chat_id"], "budget_paused", False)
+        assert row["required_question"]["quiz_id"] == "q-1"
+        assert (work["work_id"], work["room"], work["activity"], work["because"][0]["code"], work["controls"]) == (
+            "root-1", project["chat_id"], "unknown", "paused_by_owner", [])
+        assert [(item["code"], item["state"], item["ids"]) for item in work["tails"]] == [
+            ("external_runs_unconfirmed", "unknown", ["inv-1"])]
+        assert work["turn"] == [{"kind": "open_question", "task_id": "root-1", "quiz_id": "q-1"}]
+
+        gen3, third = get_state()
+        assert gen3 == "2" and pub.productions == 2
+        assert third["active_chat_activities"] == second["active_chat_activities"]
+        assert third["works"] == second["works"]
+        assert probed == [probed[0]] * 3
+    finally:
+        registry.clear()
