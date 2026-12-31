@@ -643,7 +643,7 @@ def _read_rows(root: Path, room: str, bounds: Dict[str, Any], start: int, limit:
     gaps: set = set()  # what a Project's rows read so may lack (``chat_chain.room_rows``): never "complete" unsaid
     source = chat_chain.iter_room_rows(root, room, from_addr=bounds.get("from") or None,
                                        to_addr=bounds.get("to") or None, task_ids=[task_id] if task_id else None,
-                                       period=bounds.get("period") or None, gaps=gaps)
+                                       period=bounds.get("period") or None, gaps=gaps, pin_exact=True)
     if bounds.get("untold"):  # ``memory_inventory.open_room_rows``' rule, before the page is filled: what is told takes no room of it
         store = ChronicleStore(root)
         told, since = store.sealed_row_refs(room), legacy_frontier(store).get("pos")

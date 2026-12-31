@@ -662,21 +662,24 @@ def select_in(txn, *, task_ids=(), source_keys=(), project_chats=(), project_ids
     return _capture(txn, BindingRequest.of(task_ids, source_keys, project_chats, project_ids, placement_chats))
 
 
-def scoped_projection(root: Any) -> Optional[Dict[str, Any]]:
-    """Use the operation's map or failure. None means the caller owns an independent read."""
+def scoped_projection(root: Any, *, require_imported: bool = False) -> Optional[Dict[str, Any]]:
+    """Use the operation's map, including its import proof when needed to infer absence.
+    None means the caller owns an independent read."""
     scope = _ONE_READ.get()
     if scope is None:
         return None
-    if None in scope and str(pathlib.Path(root)) not in scope:
+    key = str(pathlib.Path(root))
+    if None in scope and key not in scope:
         raise store.StoreError("Task bindings were not read for this root before the lock")
-    return projection(root)
+    rows = projection(root)
+    if require_imported and not scope.get(("activity", key)):
+        raise store.StoreMigrating("Project bindings await import")
+    return rows
 
 
 def _selection(root, request):
     try:
-        if (rows := scoped_projection(root)) is not None:
-            if request.activity and not _ONE_READ.get().get(("activity", str(pathlib.Path(root)))):
-                raise store.StoreMigrating("Project bindings await import")
+        if (rows := scoped_projection(root, require_imported=request.activity)) is not None:
             return _index.BindingCapture(request, rows.stamp, pinned=rows)
         legacy = request.activity and legacy_present(root)
         with store.open_store(root, write=False) as txn:

@@ -29,7 +29,7 @@ from typing import Any, Callable, Dict, Iterable, Iterator, Optional, Tuple
 from ouroboros import dialogue_store as ds, dialogue_positions as dp, store
 from ouroboros.contracts.chat_id_policy import is_a2a_chat_id
 from ouroboros.deadline_utils import parse_deadline_ts
-from ouroboros.recorded_text import recorded_json
+from ouroboros.recorded_text import has_surrogate, recorded_json
 
 _TEXT_ADDRESS = re.compile(r"row:(-?\d+)@(.*)#([0-9a-f]{12,64})")
 _DIGEST = re.compile(r"[0-9a-f]{12,64}")
@@ -72,6 +72,10 @@ def retain_memory_source(context: Any, source_id: str, data: bytes, extension: s
     path = task_artifact_dir_path(root, task_id, create=False) / ref["path"]
     return {**ref, "task_id": task_id, "canonical_root": str(root), "read": {"tool": "read_file",
             "arguments": {"root": "runtime_data", "path": path.relative_to(root).as_posix(), "start_line": 1}}}
+
+
+class MalformedRowAddress(ValueError):
+    """The saved text is not a row address. No lookup was possible."""
 
 
 class RowAddressError(LookupError):
@@ -189,9 +193,14 @@ def written_out(ctx: Any, text: Any) -> Any:
 def parse_address(text: str) -> Dict[str, Any]:
     match = _TEXT_ADDRESS.fullmatch(str(text or "").strip())
     if match is None:
-        raise ValueError("a chat row address reads row:<chat_id>@<ts>#<first 12 hex of row_sha256>, copied whole as "
-                         "memory_read or owner_quote_handles prints it, or r<number>#<4 hex> alone, as my memory view does")
-    return {"kind": "chat_row", "chat_id": int(match[1]), "ts": match[2], "row_sha256": match[3], "hint": {}}
+        raise MalformedRowAddress(
+            "a chat row address reads row:<chat_id>@<ts>#<first 12 hex of row_sha256>, copied whole as "
+            "memory_read or owner_quote_handles prints it, or r<number>#<4 hex> alone, as my memory view does")
+    try:
+        chat = int(match[1])
+    except ValueError as exc:  # the interpreter's decimal digit limit
+        raise MalformedRowAddress(str(exc)) from exc
+    return {"kind": "chat_row", "chat_id": chat, "ts": match[2], "row_sha256": match[3], "hint": {}}
 
 
 def row_slot(row: Dict[str, Any]) -> Tuple[Optional[int], str]:
@@ -304,6 +313,9 @@ def resolve_row(root: Any, address: Any, *, stream: str = "chat") -> Tuple[Optio
     for entry in hinted:
         if _hint_answers(entry.row, wanted):
             return entry.row, _resolved(root, entry)
+    # The room/time index binds a signed SQLite integer and UTF-8 text. The stamp is otherwise opaque.
+    if not -(1 << 63) <= wanted["chat_id"] < 1 << 63 or has_surrogate(wanted["ts"]):
+        raise MalformedRowAddress("A row address needs a signed 64-bit chat id and a UTF-8 timestamp")
     candidates = sorted((entry for room in _slot_rooms(wanted) for key in indexed_stamps(wanted["ts"])
                          for entry in ds.rows_by_identity(root, room, key, stream=stream)
                          if _same_row(entry.row, wanted)), key=lambda entry: entry.seq)
@@ -631,6 +643,10 @@ ROOM_RULE_GAPS = {
     "rooms_unreadable_bindings": "One or more task bindings could not be placed",
     "rooms_unreadable_lineage": "Some room membership could not be checked against task lineage",
     "rooms_unreadable_opening": "A saved room opening could not be resolved",
+    "rooms_unreadable_reply": "A Reply's saved target could not be placed",
+    "rooms_importing": "history is still importing",
+    "rooms_import_failed": "a segment could not be imported",
+    "rooms_unreadable_registry": "Project reservations unavailable; recent dialogue rooms unknown",
     "lineage_positions_unknown": "Some positions needed to identify chat authors could not be read",
 }
 
@@ -1252,22 +1268,38 @@ def _dated_range(root: Any, after: Optional[_dt.datetime], before: Optional[_dt.
     return (lower, lower) if least is None else (max(lower, least), min(upper, most + 1))
 
 
+def _pinned_member(root: Any, chat: int, entry: ds.Row, gaps: Optional[set]) -> bool:
+    """One physical row supplies the candidate, even after a later admission without a binding."""
+    from ouroboros import project_routing_reads, room_appearances
+
+    row = entry.row
+    unknown = set()
+    index, (shown,) = project_routing_reads.dialogue_rooms(root, [(_row_chat_id(row), row)], unknown, requested=chat)
+    if index.room(chat) is not None and gaps is not None:
+        # Derivation is independent of proof that this particular row belongs here.
+        gaps.update(room_appearances.read_gaps(root, chat, (), entry.seq, entry.seq + 1))
+    if chat not in shown and gaps is not None:
+        gaps.update(unknown)
+    return chat in shown
+
+
 def iter_room_rows(root: Any, room_id: Any, *, from_addr: Any = None, to_addr: Any = None,
                    task_ids: Optional[Iterable[str]] = None, period: Any = None,
                    lower: int = 0, upper: Optional[int] = None, gaps: Optional[set] = None,
+                   pin_exact: bool = False,
                    ) -> Iterator[Tuple[Dict[str, Any], Dict[str, Any], int]]:
     """One room's rows with inclusive content-address bounds and original stream positions (``gaps``: ``room_rows``).
-    A task filter reads only the tasks' lineage candidates and a period the candidates' stored stamps before their bodies
-    (``room_rows``); both keep the same rows, order and positions."""
-    first, last = _bound(root, from_addr), _bound(root, to_addr)
+    For ``memory_read``, ``pin_exact`` takes a single repeated address as a candidate. For ranges, a task filter reads
+    only the tasks' lineage candidates and a period the candidates' stored stamps before their bodies (``room_rows``)."""
+    first = _bound(root, from_addr)
+    pinned = pin_exact and first is not None and from_addr == to_addr
+    last = first if pinned else _bound(root, to_addr)
     lower = lower if first is None else first
     upper = (ds.stream_end(root, "chat") if upper is None else upper) if last is None else last + 1
     ds.require_imported(root, "chat", lower=lower, upper=upper)
     tasks = None if task_ids is None else {str(task) for task in task_ids}
     after, before = _period_bounds(period)
     dated = after is not None or before is not None
-    if dated and tasks is None and str(room_id) == "1":  # tasks are read by their own indexes
-        lower, upper = _dated_range(root, after, before, lower, upper)
 
     def in_period(stamp: Any) -> bool:
         moment = parse_deadline_ts(stamp)
@@ -1279,6 +1311,14 @@ def iter_room_rows(root: Any, room_id: Any, *, from_addr: Any = None, to_addr: A
             return False
         return not dated or in_period(row.get("ts"))
 
+    if pinned:
+        entry = ds.row_at(root, "chat", first)
+        if entry is None or not _hint_answers(entry.row, _normalized(from_addr)):
+            raise RowAddressError({"status": "row_missing" if entry is None else "row_mismatch"})
+        return _addressed(root, [entry], lambda item: selected(item) and _pinned_member(root, int(room_id), item, gaps))
+
+    if dated and tasks is None and str(room_id) == "1":  # tasks are read by their own indexes
+        lower, upper = _dated_range(root, after, before, lower, upper)
     return _addressed(root, room_rows(root, room_id, lower=lower, upper=upper, gaps=gaps, only_tasks=tasks,
                                       stamp_matches=in_period if dated else None),
                       selected if tasks is not None or dated else None)

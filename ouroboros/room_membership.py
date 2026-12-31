@@ -13,7 +13,9 @@ from __future__ import annotations
 from contextvars import ContextVar
 from typing import Any, Callable, FrozenSet, List, Mapping, Optional
 
+from ouroboros import store_bindings
 from ouroboros.binding_keys import lens_chat as opening_address
+from ouroboros.store import StoreBusy, StoreError, StoreMigrating
 from ouroboros.store_binding_rows import binding_address, room_address
 
 # ``chat_references.reference_from_row`` stamps what decides a Reply target's room, read at
@@ -86,8 +88,6 @@ class HistoryReservations:
         return index
 
     def room(self, chat):
-        from ouroboros.store import StoreError
-
         row = self.by_chat.get(chat)
         if chat in self.by_chat and (row is None or self.by_id.get(row["id"]) is not row):
             raise StoreError("Ambiguous Project reservation")
@@ -95,8 +95,6 @@ class HistoryReservations:
 
     def select(self, bindings, chat, *, destinations=None, gaps=None, subset=False):
         """One pass for the room's probes, references and copies. A new map invalidates the selection."""
-        from ouroboros.store import StoreError
-
         self.room(chat)
         selected = self._selection
         if destinations is not None or selected is None or selected.snapshot is not bindings or selected.chat != chat:
@@ -112,18 +110,15 @@ class HistoryReservations:
     def openings(self, root, chat):
         """A physical read can stop at a gap. Join only the rows it selected, even
         if the store can now supply a newer binding map than the display had."""
-        from ouroboros.store_bindings import projection
-
         if self._selection is not None and self._selection.chat == chat:
             return self._selection
-        return self.select(projection(root) if self.room(chat) else {}, chat)
+        return self.select(store_bindings.projection(root) if self.room(chat) else {}, chat)
 
 
 def history_reservations(root, reserved=None, strict=False):
     """Borrow a reader's verified reservations, or take its one identity snapshot."""
     from ouroboros.project_admission import _registry_snapshot
     from ouroboros.projects_registry import reserved_rooms
-    from ouroboros.store_bindings import history_index
 
     if isinstance(reserved, HistoryReservations):
         return reserved
@@ -131,7 +126,8 @@ def history_reservations(root, reserved=None, strict=False):
         return HistoryReservations(row if "id" in row else {"id": pid, **row} for pid, row in reserved.items())
     if strict:
         return HistoryReservations(reserved_rooms(root))
-    return history_index(root, lambda: HistoryReservations.display(_registry_snapshot(root, allow_missing=True)[0]["projects"]))
+    return store_bindings.history_index(
+        root, lambda: HistoryReservations.display(_registry_snapshot(root, allow_missing=True)[0]["projects"]))
 
 
 def history_address(row, reserved, *, opening=False, direct_only=False):
@@ -152,7 +148,6 @@ def history_address(row, reserved, *, opening=False, direct_only=False):
         # readable moves and refuse competing claims, never use a binding's old number.
         if direct_only and pid not in reserved:
             return 0
-        from ouroboros.store import StoreError
         raise StoreError("Project binding has no unique reservation")
     return chat
 
@@ -163,8 +158,6 @@ class HistoryBindings:
     """
 
     def __init__(self, bindings, reserved, chat, *, destinations=None, direct_only=False):
-        from ouroboros.store import StoreError
-
         self.snapshot, self.chat = bindings, chat
         self.unavailable = self.malformed = False
         self.tasks, self.openings = {}, {}
@@ -335,7 +328,10 @@ def _target_facts(rooms: Any, ref: Mapping[str, Any]) -> tuple:
     for _look in range(2):
         target, statuses = None, set()
         for stream in ("chat", "progress"):
-            target, found = resolve_row(root, address, stream=stream)
+            try:
+                target, found = resolve_row(root, address, stream=stream)
+            except StoreMigrating as exc:
+                raise OpeningImport(str(exc)) from exc
             if target:
                 break
             status = found.get("status")
@@ -420,6 +416,22 @@ def reply_chat(record) -> int | None:
     return None
 
 
+class OpeningImport(StoreMigrating):
+    """The dialogue containing the Reply target or its opener is not ready. Strict readers still retry."""
+
+
+class InvalidOpeningRecord(ValueError):
+    """A strict read rejected the saved task id or body in a Reply's opening chain."""
+
+
+def _opening_record(root, task_id):
+    from ouroboros.task_results import load_task_result
+    try:
+        return load_task_result(root, task_id, strict=True, body_only=True)
+    except ValueError as exc:
+        raise InvalidOpeningRecord(str(exc)) from exc
+
+
 class OpeningUnavailable(ValueError):
     """The work names an opener we cannot verify. Its room is not a negative fact."""
 
@@ -488,7 +500,10 @@ def _opening_message(root, record, meta, chat):
     if ref["chat_id"] != chat or (ref["client_message_id"] and not telegram_chat_row(
             TELEGRAM_SOURCE, chat, ref["client_message_id"])):
         return False  # a valid direct opening outside that physical conversation
-    row = resolve_owner_message_source(root, ref)
+    try:
+        row = resolve_owner_message_source(root, ref)
+    except StoreMigrating as exc:
+        raise OpeningImport(str(exc)) from exc
     if not row or reply_chat(row) is None:
         raise OpeningUnavailable("Cannot establish the work's opening message")
     return (reply_chat(row) == chat and telegram_chat_row(row.get("source"), chat, row.get("client_message_id"))
@@ -531,7 +546,6 @@ def _followup_room_proven(root, meta, author, pid, chat):
     attest a room independently of the opening conversation."""
     from datetime import datetime
     from ouroboros.store_binding_rows import binding_in, binding_chat
-    from ouroboros.store_bindings import reply_snapshot, slim_rows
 
     occurrence = meta.get("schedule_occurrence")
     if isinstance(occurrence, Mapping) and "room_proven" in occurrence:
@@ -542,8 +556,8 @@ def _followup_room_proven(root, meta, author, pid, chat):
     ids = [author]
     if isinstance(top := meta.get("origin_root_task_id"), str) and top:
         ids.append(top)
-    reply_snapshot()
-    rows = slim_rows(root, ids, strict=True)
+    store_bindings.reply_snapshot()
+    rows = store_bindings.slim_rows(root, ids, strict=True)
     for key in ids:
         if not (bound := binding_in(rows, key, strict=True)):
             continue
@@ -564,12 +578,11 @@ def private_owner_turn(root, tid, chat, record, lineage, *, reserved_project_id=
     from ouroboros.project_admission import host_unscoped
     from ouroboros.schedule_contract import scheduled_run
     from ouroboros.schedule_continuation import admission_basis
-    from ouroboros.task_results import load_task_result
 
     seen = set()
     while isinstance(tid, str) and tid and tid not in seen:
         if record is None:
-            record = load_task_result(root, tid, strict=True, body_only=True)
+            record = _opening_record(root, tid)
         if not isinstance(record, Mapping) or not record:
             break
         meta = record.get("metadata")
@@ -640,8 +653,6 @@ def reply_rooms(root, task_ids, *, reserved=None, indexed=False, main_only=False
     """One strict Reply read. Live intake may precede the first task record, so even an empty
     lineage needs the room reservations. A history reader lends its own binding revision."""
     from ouroboros.projects_registry import RoomResolver
-    from ouroboros.store import StoreError
-    from ouroboros.store_bindings import reply_snapshot
 
     def reservations(path):
         try:
@@ -655,7 +666,7 @@ def reply_rooms(root, task_ids, *, reserved=None, indexed=False, main_only=False
 
     if main_only:  # observer classification asks for binding ids alone
         reserved = {}
-    if reply_snapshot():
+    if store_bindings.reply_snapshot():
         return RoomResolver(root, strict=True, indexed=True, reserved=reservations(root) if reserved is None else reserved)
     rooms = RoomResolver.for_tasks(root, task_ids, reserved=reserved, read_reserved=reservations)
     if indexed:  # Exact progress lookup, like the page, uses the table key rather than any legacy copy.
@@ -670,12 +681,9 @@ def reply_project(rooms, task_id, *, record=None, parent="", top=""):
     from ouroboros.dialogue_store import OWNER_ROOMS
     from ouroboros.project_admission import host_unscoped
     from ouroboros.schedule_continuation import admission_basis
-    from ouroboros.store import StoreError
-    from ouroboros.store_bindings import reply_snapshot
-    from ouroboros.task_results import load_task_result
 
     try:
-        reply_snapshot()
+        store_bindings.reply_snapshot()
         if moved := rooms(task_id, parent, top, admitted=False):
             return moved
         chat = rooms.lineage(task_id).get("chat_id") if record is None else reply_chat(record)
@@ -688,7 +696,7 @@ def reply_project(rooms, task_id, *, record=None, parent="", top=""):
         elif not (home := next((row for row in homes if row and row.get("chat_id") == chat), None)):
             return 0
         if record is None:
-            record = load_task_result(rooms.root, task_id, strict=True, body_only=True)
+            record = _opening_record(rooms.root, task_id)
             if not record or reply_chat(record) != chat:
                 raise OpeningUnavailable("Missing or changed opening address")
         if host_unscoped(record) or (admission_basis(record, task_id)
@@ -717,7 +725,6 @@ def reply_project(rooms, task_id, *, record=None, parent="", top=""):
 def progress_home(root, row, chat, *, strict_transient):
     """An outgoing progress row cannot be a binding's owner-message origin."""
     from ouroboros.chat_references import history_row_destination
-    from ouroboros.store import StoreBusy, StoreError, StoreMigrating
 
     try:
         keys = (row.get(key) for key in ("task_id", "parent_task_id", "root_task_id"))
@@ -732,9 +739,8 @@ def progress_home(root, row, chat, *, strict_transient):
 def reply_keys(root, row):
     """The row, any explicit lineage and the single target the membership rule can ask about."""
     from types import SimpleNamespace
-    from ouroboros.store_bindings import reply_snapshot
 
-    reply_snapshot()
+    store_bindings.reply_snapshot()
     ids = [row.get(key) for key in ("task_id", "parent_task_id", "root_task_id")]
     ref = row.get("reply_to")
     if isinstance(ref, dict) and not ref.get("unresolved") and "telegram_room_chat_id" not in ref:
@@ -747,11 +753,10 @@ def reply_keys(root, row):
 def _saved_reply_project(rooms, task):
     """One answer per work in this read only. Mailbox effects always supply fresh records."""
     from ouroboros.projects_registry import RoomResolver, _TASK_LINEAGE_LIMIT
-    from ouroboros.store_bindings import reply_snapshot
 
     if not isinstance(rooms, RoomResolver):
         return int(rooms(task) or 0)
-    reply_snapshot()
+    store_bindings.reply_snapshot()
     if task in rooms.reply_projects:
         return rooms.reply_projects[task]
     project = reply_project(rooms, task)
@@ -817,8 +822,6 @@ def read_room_fact(read, *args, on_unreadable=None):
     """A checked projection may name one unavailable fact without treating it as a negative answer."""
     if on_unreadable is None:
         return read(*args)
-    from ouroboros.store import StoreError
-
     try:
         return read(*args)
     except (OSError, StoreError, ValueError) as exc:
