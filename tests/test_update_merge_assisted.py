@@ -5,6 +5,7 @@ classification, non-destructive boot recovery, and the rescue-before-rollback ho
 import json
 import os
 import subprocess
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -1190,9 +1191,11 @@ def test_rollback_disarms_replay_before_touching_dirty_tree(tmp_path, monkeypatc
     assert update_merge.read_update_tx()["phase"] == update_merge.MARKER_CLEANUP_RETRY_PHASE
 
 
-def test_restart_smoke_syncs_dependencies_before_code_checks(monkeypatch):
+def test_restart_smoke_syncs_dependencies_before_code_checks(monkeypatch, tmp_path):
     calls = []
     monkeypatch.setattr(update_merge, "managed_update_constitution_present", lambda _ref: True)
+    # An empty data root holds no update marker: no local work to prove, no real start owed (#6015).
+    monkeypatch.setattr(git_ops, "DRIVE_ROOT", tmp_path)
     monkeypatch.setattr(git_ops, "git_capture", lambda _cmd: (0, "", ""))
     monkeypatch.setattr(
         git_ops, "sync_runtime_dependencies",
@@ -1247,6 +1250,133 @@ def test_restart_smoke_timeout_kills_process_tree(monkeypatch):
     assert killed == [proc]
     assert proc.calls == 2
     assert proc not in shell_process._active_subprocesses
+
+
+def _smoke_scene(tmp_path, monkeypatch):
+    """The static half of the pre-restart smoke, stubbed; the tx marker is real."""
+    repo, head = _init_repo(tmp_path)
+    _point_at(monkeypatch, tmp_path, repo, head)
+    monkeypatch.setattr(update_merge, "managed_update_constitution_present", lambda _ref: True)
+    monkeypatch.setattr(git_ops, "git_capture", lambda _cmd: (0, "", ""))
+    monkeypatch.setattr(git_ops, "sync_runtime_dependencies", lambda reason: (True, "ok"))
+    monkeypatch.setattr(
+        update_merge, "_run_update_smoke",
+        lambda cmd, timeout_sec=120.0: {"ok": True, "stdout": "", "stderr": "", "returncode": 0},
+    )
+
+
+def test_restart_smoke_real_start_when_the_merge_holds_local_edits(tmp_path, monkeypatch):
+    _smoke_scene(tmp_path, monkeypatch)
+    update_merge.write_update_tx({
+        "phase": "pending_boot_smoke", "stash_sha": "a" * 40, "local_work_carrier": "stash",
+    })
+    started = []
+    monkeypatch.setattr(update_merge, "_merged_server_start_check",
+                        lambda: started.append("check") or {"ok": True})
+
+    result = update_merge.update_restart_smoke()
+
+    assert result["ok"] is True
+    assert started == ["check"], "a merge over local edits must really start the merged server once (#6015)"
+
+
+def test_restart_smoke_real_start_refuses_when_the_merged_server_crashes(tmp_path, monkeypatch):
+    _smoke_scene(tmp_path, monkeypatch)
+    update_merge.write_update_tx({
+        "phase": "pending_boot_smoke", "stash_sha": "a" * 40, "local_work_carrier": "stash",
+    })
+    monkeypatch.setattr(update_merge, "_merged_server_start_check",
+                        lambda: {"ok": False, "stderr": "the merged server exited before serving (exit 1)",
+                                 "returncode": 1})
+
+    result = update_merge.update_restart_smoke()
+
+    assert result["ok"] is False
+    assert "exited before serving" in result["stderr"]
+
+
+def test_restart_smoke_real_start_never_refuses_an_uncheckable_start(tmp_path, monkeypatch):
+    _smoke_scene(tmp_path, monkeypatch)
+    update_merge.write_update_tx({
+        "phase": "pending_boot_smoke", "stash_sha": "a" * 40, "local_work_carrier": "stash",
+    })
+    monkeypatch.setattr(update_merge, "_merged_server_start_check",
+                        lambda: {"ok": True, "skipped": "merged start could not be checked: busy computer"})
+
+    result = update_merge.update_restart_smoke()
+
+    assert result["ok"] is True
+    assert result["skipped"] == "merged start could not be checked: busy computer"
+
+
+def test_restart_smoke_owes_no_real_start_without_local_edits(tmp_path, monkeypatch):
+    _smoke_scene(tmp_path, monkeypatch)
+    monkeypatch.setattr(update_merge, "_merged_server_start_check",
+                        lambda: pytest.fail("a merge without local edits owes no real start"))
+
+    assert update_merge.update_restart_smoke()["ok"] is True  # no marker at all
+
+    update_merge.write_update_tx({
+        "phase": "pending_boot_smoke", "stash_sha": "", "local_work_carrier": "none",
+    })
+    assert update_merge.update_restart_smoke()["ok"] is True  # the prologue found no dirty work
+
+
+def _start_stand_in(tmp_path, name, body):
+    script = tmp_path / name
+    script.write_text("\n".join(body) + "\n", encoding="utf-8")
+    return [sys.executable, str(script)]
+
+
+def test_merged_start_check_refuses_a_server_that_dies_before_serving(tmp_path, monkeypatch):
+    command = _start_stand_in(tmp_path, "crash.py", [
+        "import sys, time",
+        "time.sleep(0.2)",
+        "sys.stderr.write('Traceback: boom in main()\\n')",
+        "sys.exit(1)",
+    ])
+
+    result = update_merge._merged_server_start_check(server_command=command)
+
+    assert result["ok"] is False
+    assert result["returncode"] == 1
+    assert "exited before serving" in result["stderr"] and "boom in main()" in result["stderr"]
+
+
+def test_merged_start_check_passes_a_server_that_serves_health(tmp_path, monkeypatch):
+    command = _start_stand_in(tmp_path, "healthy.py", [
+        "import http.server, os",
+        "class Handler(http.server.BaseHTTPRequestHandler):",
+        "    def do_GET(self):",
+        "        self.send_response(200)",
+        "        self.send_header('Content-Length', '2')",
+        "        self.end_headers()",
+        "        self.wfile.write(b'ok')",
+        "    def log_message(self, *_args):",
+        "        pass",
+        "port = int(os.environ['OUROBOROS_SERVER_PORT'])",
+        "http.server.ThreadingHTTPServer(('127.0.0.1', port), Handler).serve_forever()",
+    ])
+
+    result = update_merge._merged_server_start_check(server_command=command)
+
+    assert result["ok"] is True
+
+
+def test_merged_start_check_does_not_refuse_a_start_that_could_not_finish(tmp_path, monkeypatch):
+    monkeypatch.setattr(update_merge, "_MERGED_START_WAIT_SEC", 1.0)
+    hanging = _start_stand_in(tmp_path, "hang.py", ["import time", "time.sleep(300)"])
+
+    result = update_merge._merged_server_start_check(server_command=hanging)
+
+    assert result["ok"] is True
+    assert result.get("skipped")
+    exited_clean = _start_stand_in(tmp_path, "quiet.py", ["import sys", "sys.exit(0)"])
+    result = update_merge._merged_server_start_check(server_command=exited_clean)
+    assert result["ok"] is True and result.get("skipped")
+    refused_spawn = [str(tmp_path / "no-such-executable"), "x"]
+    result = update_merge._merged_server_start_check(server_command=refused_spawn)
+    assert result["ok"] is True and "could not be checked" in result["skipped"]
 
 
 def test_boot_recovery_diverged_keeps_worker_commit(tmp_path, monkeypatch):

@@ -20,9 +20,13 @@ from __future__ import annotations
 import json
 import os
 import pathlib
+import shutil
+import socket
 import subprocess
 import sys
+import tempfile
 import time
+import urllib.request
 from contextlib import ExitStack, contextmanager
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -843,10 +847,171 @@ def _run_update_smoke(cmd: List[str], timeout_sec: float = 120.0) -> Dict[str, A
     return {"ok": proc.returncode == 0, "stdout": stdout or "", "stderr": stderr or "", "returncode": proc.returncode}
 
 
+# The real start of #6015 budgets about half a minute; the budget has headroom but stays
+# bounded: a busy computer may legitimately outrun it, and a start that could not be
+# completed never refuses an update.
+_MERGED_START_WAIT_SEC = 45.0
+_MERGED_START_POLL_SEC = 0.5
+_MERGED_START_KILL_GRACE_SEC = 10.0
+
+
+def _update_tx_holds_local_work() -> bool:
+    """Whether the live update tx carries the owner's local work.
+
+    The stash-first prologue records ``stash_sha`` / ``local_work_carrier`` only when dirty
+    work was actually found, so this is exactly the "merged cleanly over local edits" case
+    that no other start witnesses (#6015). An absent or unreadable marker holds nothing for
+    the smoke's purposes: the real start is one more witness, never a new gate."""
+    try:
+        status, tx = read_update_tx_strict()
+    except Exception:
+        return False
+    if status != "valid":
+        return False
+    return bool(str(tx.get("stash_sha") or "")) or str(tx.get("local_work_carrier") or "") == "stash"
+
+
+def _free_loopback_port() -> int:
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def _merged_start_healthy(port: int) -> bool:
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/health", timeout=2) as response:  # noqa: S310
+            return response.status == 200
+    except Exception:
+        return False
+
+
+def _merged_server_start_check(server_command: Optional[List[str]] = None) -> Dict[str, Any]:
+    """Start the merged server for real, once, before the restart (#6015): an isolated
+    data root, a free loopback port, and a wait for ``/api/health``.
+
+    This is the only check that actually runs the merged tree's ``main()`` and early
+    lifespan: an update that merged cleanly over local edits has no other boot witness,
+    and nothing after the restart rolls back a server that dies there. Only a start that
+    began and exited before serving (an exception in ``main()`` or early lifespan)
+    refuses the update. A start that could not be checked — no free port, a spawn this
+    machine refused, a busy computer that cannot serve within the budget — keeps ``ok``
+    True and records the fact under ``skipped``. ``server_command`` replaces the started
+    target (tests stand in with their own script); the default is this checkout's
+    ``server.py``."""
+    from ouroboros.platform_layer import subprocess_new_group_kwargs
+    from ouroboros.process_containment import seconds_left
+    from ouroboros.tools.shell_process import _kill_process_group, contained_popen, retire_tracked, tracked_start
+
+    try:
+        port = _free_loopback_port()
+        service_port = _free_loopback_port()
+    except OSError as exc:
+        return {"ok": True, "skipped": f"merged start could not be checked: no free port ({exc})"}
+    root = pathlib.Path(tempfile.mkdtemp(prefix="ouroboros-merged-start-"))
+    data_dir = root / "data"
+    (data_dir / "state").mkdir(parents=True)
+    (root / "home").mkdir()
+    log_path = root / "merged-start.log"
+    # The check server is an isolated probe. It must not inherit the live installation's
+    # OUROBOROS_PORT_FILE (the launcher sets it for the hosted root, and the probe would then
+    # write its ephemeral port into the real state/server_port and leave a dead port there), nor
+    # the launcher's stop-stdin watch (stdin is DEVNULL here, so an inherited
+    # OUROBOROS_LAUNCHER_STOP_STDIN=1 reads an immediate EOF as "launcher gone" and stops the
+    # probe for an environmental reason). OUROBOROS_REPO_DIR is pinned because server.py reads it
+    # by subscript; the probe runs from this checkout's repo.
+    env = {key: value for key, value in os.environ.items() if key != "OUROBOROS_LAUNCHER_STOP_STDIN"}
+    env.update({
+        "HOME": str(root / "home"),
+        "OUROBOROS_APP_ROOT": str(root / "app"),
+        "OUROBOROS_DATA_DIR": str(data_dir),
+        "OUROBOROS_SETTINGS_PATH": str(data_dir / "settings.json"),
+        "OUROBOROS_PID_FILE": str(root / "merged-start.pid"),
+        "OUROBOROS_PORT_FILE": str(root / "merged-start.port"),
+        "OUROBOROS_REPO_DIR": str(_g.REPO_DIR),
+        "OUROBOROS_SERVER_HOST": "127.0.0.1",
+        "OUROBOROS_SERVER_PORT": str(port),
+        "OUROBOROS_HOST_SERVICE_PORT": str(service_port),
+    })
+    if server_command is not None:
+        command = list(server_command)
+    else:
+        executable = getattr(sys, "_base_executable", None) or sys.executable
+        command = [executable, "server.py"]
+        if sys.platform == "win32" and executable != sys.executable:
+            # A Windows venv redirector has a different PID from the interpreter holding the lock.
+            env["__PYVENV_LAUNCHER__"] = sys.executable
+    proc = None
+    outcome = "deadline"
+    spawn_error = ""
+    tail = ""
+    try:
+        try:
+            with log_path.open("w", encoding="utf-8", errors="replace") as log_file:
+                with tracked_start() as publish:
+                    proc = publish(contained_popen(
+                        subprocess.Popen, command,
+                        cwd=str(_g.REPO_DIR),
+                        env=env,
+                        stdin=subprocess.DEVNULL,
+                        stdout=log_file,
+                        stderr=subprocess.STDOUT,
+                        **subprocess_new_group_kwargs(),
+                    ))
+            deadline = time.monotonic() + _MERGED_START_WAIT_SEC
+            while True:
+                if _merged_start_healthy(port):
+                    outcome = "healthy"
+                    break
+                if proc.poll() is not None:
+                    outcome = "exited"
+                    break
+                if time.monotonic() >= deadline:
+                    break
+                time.sleep(_MERGED_START_POLL_SEC)
+            try:
+                tail = log_path.read_text(encoding="utf-8", errors="replace")[-4000:]
+            except OSError:
+                tail = ""
+        except OSError as exc:  # a spawn this machine refused is no evidence against the merged code
+            spawn_error = str(exc)
+        except Exception as exc:  # the check harness itself failing is no evidence either: never refuse
+            _g.log.warning("merged start check could not run", exc_info=True)
+            spawn_error = f"{type(exc).__name__}: {exc}"
+    finally:
+        stop_by = None
+        if proc is not None:
+            if proc.poll() is None:
+                stop_by = time.monotonic() + _MERGED_START_KILL_GRACE_SEC
+                _kill_process_group(proc, deadline=stop_by)
+                try:
+                    proc.wait(timeout=seconds_left(stop_by))
+                except Exception:
+                    pass
+            retire_tracked(proc, deadline=stop_by)
+        shutil.rmtree(root, ignore_errors=True)
+    if spawn_error:
+        return {"ok": True, "skipped": f"merged start could not be checked: {spawn_error}"}
+    if outcome == "healthy":
+        return {"ok": True, "stdout": "", "stderr": "", "returncode": 0}
+    if outcome == "exited":
+        returncode = proc.returncode if proc is not None else 1
+        if returncode != 0:
+            return {"ok": False, "stdout": "",
+                    "stderr": f"the merged server exited before serving (exit {returncode}): {tail}",
+                    "returncode": returncode}
+        return {"ok": True, "skipped": f"the merged server exited before serving (exit {returncode}); not refused"}
+    return {"ok": True, "skipped": "the merged start did not finish within its budget; not refused"}
+
+
 def update_restart_smoke() -> Dict[str, Any]:
     """Stronger pre-restart smoke than ``import_test`` for gating an update apply: no
     unmerged index, ``py_compile server.py``, and an import of the core boot surface.
-    pytest is intentionally NOT in this blocking gate (bloat/risk in a live self-updater)."""
+    pytest is intentionally NOT in this blocking gate (bloat/risk in a live self-updater).
+
+    When the merge holds local edits (#6015), the smoke also makes one real start of the
+    merged server before the restart: compile and import alone never run ``main()`` or the
+    early lifespan, and nothing after the restart rolls back a server that dies there. A
+    start that could not be checked never refuses the update."""
     if not managed_update_constitution_present("HEAD"):
         return {
             "ok": False,
@@ -866,11 +1031,19 @@ def update_restart_smoke() -> Dict[str, Any]:
     compiled = _run_update_smoke([sys.executable, "-m", "py_compile", "server.py"])
     if not compiled["ok"]:
         return compiled
-    return _run_update_smoke(
+    result = _run_update_smoke(
         [sys.executable, "-c",
          "import server, ouroboros.gateway.router, supervisor.queue, "
          "supervisor.events, ouroboros.tools.registry; print('smoke_ok')"]
     )
+    if not result.get("ok") or not _update_tx_holds_local_work():
+        return result
+    started = _merged_server_start_check()
+    if not started.get("ok"):
+        return started
+    if started.get("skipped"):
+        result = {**result, "skipped": started["skipped"]}
+    return result
 
 
 _ASSISTED_BOOT_ATTEMPT_CAP = 3
