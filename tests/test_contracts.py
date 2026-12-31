@@ -52,6 +52,7 @@ from ouroboros.contracts import (
     with_schema_version,
 )
 from tests._source_scan import parse
+from tests._state_publication import _get, _payload, serving_gateway  # noqa: F401
 
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -783,16 +784,9 @@ def _find_async_fn(tree: ast.AST, name: str) -> ast.AsyncFunctionDef | None:
     return None
 
 
-def test_state_response_matches_server_payload():
-    """StateResponse declared keys must equal the ``/api/state`` success payload's keys.
-
-    The payload is the state publication's produced fields (``state_publication.produced_fields``),
-    the per-request process facts (``state_publication.live_fields``) and the request's bindings pair
-    (``task_bindings``/``task_bindings_unchanged``, joined by ``state_publication.response_body``).
-    The error path returns ``{"error": str}`` with HTTP 500 — outside the frozen contract.
-    ``StateResponse`` is total=True, so a missing declared key fails as loudly as a leaked one.
-    """
-    from ouroboros.gateway.contracts import StateResponse
+def test_state_response_matches_server_payload(serving):
+    """Check the disjoint common producers and the actual bytes of each successful response."""
+    from ouroboros.gateway.contracts import CompactStateResponse, StateResponse
 
     def returned_keys(path, name):
         tree = ast.parse(path.read_text(encoding="utf-8"))
@@ -807,12 +801,19 @@ def test_state_response_matches_server_payload():
     gateway = REPO_ROOT / "ouroboros" / "gateway"
     produced = returned_keys(gateway / "state_publication.py", "produced_fields")
     live = returned_keys(gateway / "state_publication.py", "live_fields")
-    bindings = {"task_bindings", "task_bindings_unchanged"}
-    assert not produced & live and not (produced | live) & bindings, "a key would be written twice"
-    declared = set(StateResponse.__annotations__.keys())
-    keys = produced | live | bindings
-    assert not keys - declared, f"/api/state happy-path emits keys not declared in StateResponse: {keys - declared}"
-    assert not declared - keys, f"/api/state happy-path is missing declared StateResponse keys: {declared - keys}"
+    assert not produced & live, "a key would be written twice"
+    assert (produced | live).isdisjoint({"task_bindings", "task_bindings_unchanged", "task_bindings_revision",
+                                         "project_chat_ids", "project_listable_count", "project_messages_revision",
+                                         "view", "placement_revision"})
+    full = _payload(_get(serving.app))
+    assert full["task_bindings_revision"] and full["task_bindings_unchanged"] is False
+    held = _payload(_get(serving.app, f"bindings_since={full['task_bindings_revision']}".encode()))
+    assert held["task_bindings"] is None and held["task_bindings_unchanged"] is True
+    compact = _payload(_get(serving.app, b"view=compact"))
+    assert compact["view"] == "compact"
+    for body, contract in ((full, StateResponse), (held, StateResponse), (compact, CompactStateResponse)):
+        assert set(body) == set(contract.__annotations__), contract.__name__
+        assert produced | live <= body.keys()
 
 
 def test_health_response_matches_server_payload():
@@ -1489,9 +1490,8 @@ def test_task_create_request_declares_executor_ref_contract():
 # v6.80.0 frozen-ABI extensions: assert the shape that CROSSES THE WIRE.
 #
 # ARCHITECTURE.md §11.3 requires every ABI extension to update this suite. The
-# declared-vs-emitted key comparison above is static (AST over dict literals);
-# these two drive the real handlers so the browser-visible VALUE and its type
-# are covered too, not just the presence of an annotation.
+# key comparison above also reads the state wire. Here we check the value
+# and type of individual compatibility fields.
 # ---------------------------------------------------------------------------
 
 

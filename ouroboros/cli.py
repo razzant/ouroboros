@@ -24,6 +24,7 @@ from ouroboros.utils import json_dumps_utf8
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8765
+_COMPACT_STATE = "/api/state?view=compact"
 
 
 class CLIError(RuntimeError):
@@ -224,7 +225,7 @@ def _server_command(args: argparse.Namespace) -> int:
 def _status_command(args: argparse.Namespace) -> int:
     client = _client(args)
     health = client.request("GET", "/api/health")
-    state = client.request("GET", "/api/state")
+    state = client.request("GET", "/api/state" if args.json else _COMPACT_STATE)
     if args.json:
         _print_json({"health": health, "state": state})
         return 0
@@ -680,10 +681,10 @@ def _logs_follow_command(args: argparse.Namespace) -> int:
 def _evolve_command(args: argparse.Namespace) -> int:
     client = _client(args)
     if args.evolve_command == "status":
-        _print_json(client.request("GET", "/api/state").get("evolution_state", {}))
+        _print_json(client.request("GET", _COMPACT_STATE).get("evolution_state", {}))
     elif args.evolve_command == "start":
         # What the target server would refuse is refused here: its command answers before the refusal is known.
-        state = client.request("GET", "/api/state")
+        state = client.request("GET", _COMPACT_STATE)
         runtime_mode, evolution = str(state.get("runtime_mode", "") or ""), state.get("evolution_state") or {}
         packaged = evolution.get("status") == "packaged_installation"
         if packaged or runtime_mode == "light":
@@ -697,7 +698,7 @@ def _evolve_command(args: argparse.Namespace) -> int:
         _print_json(client.request("POST", "/api/command", {"cmd": "/evolve off"}))
     else:
         while True:
-            _print_json(client.request("GET", "/api/state").get("evolution_state", {}))
+            _print_json(client.request("GET", _COMPACT_STATE).get("evolution_state", {}))
             time.sleep(max(1.0, float(args.interval)))
     return 0
 

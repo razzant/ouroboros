@@ -17,66 +17,11 @@ from starlette.requests import Request
 from ouroboros import store, task_store, usage_store
 from ouroboros.gateway import state as gateway_state, state_publication as publication
 from tests._bindings import save_bindings
-from tests._budget_pause_exact_helpers import _install_queue
 from tests._queue_state import add_panic_hold as _held, gateway as _gateway
+from tests._state_publication import STATE_FIELDS, _get, _payload, _request, serving_gateway  # noqa: F401
 from tests.test_hot_facts import _task
 
 gateway = _gateway
-
-# The StateResponse fields /api/state answered before the publication (gateway/state.py at 1d88f843b).
-STATE_FIELDS = {
-    "uptime", "workers_alive", "workers_total", "pending_count", "running_count", "spent_usd", "budget_limit",
-    "budget_pct", "branch", "sha", "evolution_enabled", "bg_consciousness_enabled", "state_quality",
-    "evolution_cycle", "evolution_state", "bg_consciousness_state", "spent_calls", "supervisor_ready",
-    "supervisor_error", "boot", "runtime_mode", "context_mode", "subagents_mode", "subagents_availability",
-    "context_mode_auto_low", "effort_range", "safety_mode", "skills_repo_configured", "github_token_configured",
-    "computers",
-    "accounting", "projects", "project_messages_revision", "project_listable_count", "project_chat_ids",
-    "main_visible_revision", "task_bindings", "task_bindings_revision", "task_bindings_unchanged", "active_direct_turns", "active_chat_activities",
-    "active_chat_activities_complete", "current_questions", "current_questions_complete", "current_questions_gaps",
-    "main_attention", "main_attention_complete", "main_attention_gaps", "works", "rooms", "work_summary",
-    "works_complete", "works_gaps", "served_ui",
-} | {"main_route", "processing_tiers", "main_chat", "model_routing", "media_recipients", "main_account", "panic_recovery", "panic_recovery_complete", "panic_recovery_reason"}
-
-
-@pytest.fixture
-def serving(tmp_path, monkeypatch):
-    from ouroboros import config, utils
-    from supervisor import queue as queue_mod
-    from supervisor.active_activity import get_direct_activity_registry
-
-    root = tmp_path / "data"
-    (root / "state").mkdir(parents=True)
-    (root / "logs").mkdir(parents=True)
-    usage_store.migrate_from_journal(root)
-    queue, _state, workers = _install_queue(root, monkeypatch)
-    monkeypatch.setattr(config, "REPO_DIR", tmp_path / "no-checkout")
-    monkeypatch.setattr(queue_mod, "get_evolution_status_snapshot", lambda **_kwargs: {})
-    # The files this test writes are seconds old; the racy-stamp guard is about coarse clocks, not APFS.
-    monkeypatch.setattr(utils, "_RACY_NS", 0)
-    get_direct_activity_registry().clear()
-    app = types.SimpleNamespace(state=types.SimpleNamespace(drive_root=root, app_start=0.0))
-    yield types.SimpleNamespace(root=root, app=app, queue=queue, workers=workers)
-    get_direct_activity_registry().clear()
-
-
-def _request(app, query=b""):
-    return Request({"type": "http", "method": "GET", "path": "/api/state", "headers": [], "query_string": query,
-                    "scheme": "http", "server": ("test", 80), "client": ("test", 1), "app": app})
-
-
-def _get(app, query=b""):
-    return asyncio.run(gateway_state.api_state(_request(app, query)))
-
-
-def _payload(response):
-    def no_duplicates(pairs):
-        keys = [key for key, _ in pairs]
-        assert len(keys) == len(set(keys)), f"duplicate keys: {keys}"
-        return dict(pairs)
-
-    assert response.status_code == 200, response.body
-    return json.loads(response.body, object_pairs_hook=no_duplicates)
 
 
 def _counting(monkeypatch, target, name):
@@ -410,9 +355,23 @@ def _failed_work_observation(serving, monkeypatch, failure):
                                   lambda attempt, *_: attempt["attempt_id"] == "lost-send")
     if failure == "telegram-collision":
         return heal_collision
+    if failure == "conversion-address":
+        return _fails_until_healed(monkeypatch, projects_registry, "by_chats", lambda _root, chats: affected_chat in chats)
+    if failure == "unconfirmed-recipient":
+        from ouroboros import project_placement
+
+        resolve = project_placement.is_main_room_record
+
+        def uncertain(record, **kwargs):
+            if record.get("chat_id") == affected_chat:
+                return None
+            return resolve(record, **kwargs)
+
+        monkeypatch.setattr(project_placement, "is_main_room_record", uncertain)
+        return lambda: monkeypatch.setattr(project_placement, "is_main_room_record", resolve)
     # Conversion and owner actions have different readers but depend on this same strict source.
-    return _fails_until_healed(monkeypatch, project_admission, "_registry_snapshot",
-                              lambda _root, **kwargs: kwargs.get("require_known_absence"))
+    return _fails_until_healed(monkeypatch, project_admission, "_strict_admission_snapshot",
+                              lambda _root, **kwargs: kwargs.get("identity_only"))
 
 
 def _assert_paused_controls(work, task_id):
@@ -421,7 +380,8 @@ def _assert_paused_controls(work, task_id):
     assert {c["action"] for c in work["controls"] if c["target"] == task_id} >= {"resume", "stop"}
 
 
-@pytest.mark.parametrize("failure", ["attempt_custody_unreadable", "conversion_rooms_unavailable", "telegram-collision"])
+@pytest.mark.parametrize("failure", ["attempt_custody_unreadable", "conversion_rooms_unavailable", "telegram-collision",
+                                     "conversion-address", "unconfirmed-recipient"])
 def test_failed_work_observation_retries_at_the_same_revision(serving, monkeypatch, failure):
     """A good revision probe does not certify a later work read. Keep unaffected works and known controls."""
     custody = failure == "attempt_custody_unreadable"
@@ -551,8 +511,8 @@ def test_a_json_error_before_document_decode_cannot_hide_a_wait_at_the_same_revi
 
 @pytest.mark.parametrize("later", [False, True], ids=["single-episode", "earlier-episode"])
 def test_a_failed_conversion_binding_read_is_a_gap_beside_intact_controls(serving, monkeypatch, later):
-    """An addressed binding read can fail after the census: retain controls and retry at the same revision."""
-    from ouroboros import projects_registry
+    """The conversion check on the selected family can fail after the census. Keep the known controls."""
+    from ouroboros.gateway.work_projection import WorkBindings
     from ouroboros.task_results import write_task_result
     from tests._budget_pause_exact_helpers import _parked
 
@@ -565,8 +525,7 @@ def test_a_failed_conversion_binding_read_is_a_gap_beside_intact_controls(servin
         identity["original_task_id"] = work_id
     _parked(serving.root, monkeypatch, task_id=current, extra=identity)
     write_task_result(serving.root, current, "scheduled", root_task_id=current, **identity)
-    heal = _fails_until_healed(monkeypatch, projects_registry, "project_binding_for_task",
-                              lambda _root, task_id, **kwargs: task_id == current and kwargs.get("strict") is True)
+    heal = _fails_until_healed(monkeypatch, WorkBindings, "family_bound", lambda _bindings, ids: current in ids)
 
     def read():
         response = _get(serving.app)
@@ -1418,18 +1377,25 @@ def test_state_keeps_the_sidebar_feed_capped_and_reports_the_full_listable_count
 
     for index in range(60):
         registry.create_project(serving.root, f"project-{index:03d}", name=f"Project {index:03d}", origin="owner_ui")
-    reads, real = [], registry.list_sidebar_projects
+    reads, real = [], registry.display_registry_snapshot
 
-    def spliced(drive_root, *, require_readable=False):
-        rows = real(drive_root, require_readable=require_readable)
+    def spliced(drive_root, **kwargs):
+        snapshot = real(drive_root, **kwargs)
+        if not kwargs.get("sidebar"):
+            return snapshot
+        rows = snapshot["projects"]
         reads.append(len(rows))
-        return rows if len(reads) == 1 else [*rows, {**rows[0], "id": "created-between-reads", "chat_id": 99_999}]
+        if len(reads) > 1:
+            rows.append({**rows[0], "id": "created-between-reads", "chat_id": 99_999})
+        return snapshot
 
-    monkeypatch.setattr(registry, "list_sidebar_projects", spliced)
+    monkeypatch.setattr(registry, "display_registry_snapshot", spliced)
     payload = _payload(_get(serving.app))
+    compact = _payload(_get(serving.app, b"view=compact"))
     assert reads == [60], "the state production read the registry's listable rows more than once"
     assert len(payload["projects"]) == 50
     assert payload["project_listable_count"] == 60
+    assert compact["projects"] == payload["projects"] and compact["project_listable_count"] == 60
 
 
 def test_a_room_that_is_the_owners_turn_always_has_its_row_in_the_feed(serving, monkeypatch):
@@ -1984,17 +1950,24 @@ def test_passive_state_reports_a_dangling_dialogue_store_as_unavailable(serving)
     assert link.is_symlink() and not link.exists()
 
 
-@pytest.mark.parametrize("failed", ["main", "feed", "sidebar", "rooms"])
+@pytest.mark.parametrize("failed", ["main", "feed", "sidebar", "rooms", "legacy-dates", "legacy-sidebar"])
 def test_dialogue_body_read_retries_under_the_same_stamp(serving, monkeypatch, failed):
     from ouroboros import dialogue_store as ds, projects_registry as registry, room_messages
 
     ds.ensure(serving.root)
+    if failed.startswith("legacy-"):
+        room_messages.run(serving.root, lambda: False)
     if failed == "main":
         heal = _fails_until_healed(monkeypatch, ds, "room")
-    elif failed == "feed":
+    elif failed == "legacy-dates":
         heal = _fails_until_healed(monkeypatch, room_messages, "read")
-    elif failed == "sidebar":
+    elif failed == "legacy-sidebar":
         heal = _fails_until_healed(monkeypatch, registry, "list_sidebar_projects")
+    elif failed == "feed":
+        heal = _fails_until_healed(monkeypatch, room_messages, "project_snapshot")
+    elif failed == "sidebar":
+        heal = _fails_until_healed(monkeypatch, registry, "display_registry_snapshot",
+                                   lambda *args, **kwargs: kwargs.get("sidebar"))
     else:  # readable_rooms catches the read error and returns None
         heal = _fails_until_healed(monkeypatch, registry, "display_registry_snapshot",
                                    lambda *args, **kwargs: kwargs.get("require_known_absence"))
@@ -2007,7 +1980,8 @@ def test_dialogue_body_read_retries_under_the_same_stamp(serving, monkeypatch, f
     heal()
     after = _payload(_get(serving.app))
     assert after["main_visible_revision"] == after["project_listable_count"] == 0
-    assert after["project_messages_revision"] is None and after["project_chat_ids"] == []
+    expected = room_messages.project_revision(serving.root, []) if failed.startswith("legacy-") else None
+    assert after["project_messages_revision"] == expected and after["project_chat_ids"] == []
     assert before["task_bindings_revision"] and after["task_bindings_revision"] == before["task_bindings_revision"]
     recovered = publisher.held
     assert recovered.key == first.key and recovered.census_reusable

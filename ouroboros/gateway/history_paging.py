@@ -190,13 +190,13 @@ class RegistryUnavailable(StoreError):
 
 def history_quotes(rooms, chat, refs):
     """Lend the identities checked for this page to the two quote readers. Source
-    previews still recheck the file identity after reading (RoomResolver.read_source_reply).
+    previews still recheck the registry identity after reading (RoomResolver.read_source_reply).
     A partial registry or stale bindings can never prove visibility.
     """
-    from ouroboros.projects_registry import RoomResolver
+    from ouroboros.projects_registry import RoomResolver, registry_reusable
 
     index = getattr(rooms, "index", None)
-    if not index or not index.stamp or not index.stamp[0] or not rooms.complete:
+    if not index or not registry_reusable(index.stamp) or not rooms.complete:
         return {}
     strict = RoomResolver(rooms.root, strict=True, indexed=True, reserved=index)
     return {("strict_room", chat): (index.by_chat.keys(), refs, strict),

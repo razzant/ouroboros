@@ -692,6 +692,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md", "docs/arc
 "ouroboros/gateway/skill_mcp_contracts.py" = "D11"
 "ouroboros/gateway/skill_sources.py" = "D11"
 "ouroboros/gateway/state.py" = "D11"
+"ouroboros/gateway/state_addresses.py" = "D11"
 "ouroboros/gateway/state_publication.py" = "D11"  # the /api/state display publication: one producer per revision
 "ouroboros/gateway/reply_preparation.py" = "D11"
 "ouroboros/gateway/storage.py" = "D11"

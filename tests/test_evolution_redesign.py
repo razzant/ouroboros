@@ -1121,6 +1121,27 @@ def test_runtime_context_includes_schedule_digest(tmp_path):
     assert "0 * * * *" in section
 
 
+@pytest.mark.parametrize("command", ["status", "watch"])
+def test_cli_evolve_reads_the_whole_campaign_from_compact_state(monkeypatch, capsys, command):
+    from ouroboros import cli
+
+    evolution = {"enabled": True, "campaign": {"history": [{"cycle": 3}]}}
+    reads = []
+
+    def request(method, path):
+        reads.append((method, path))
+        return {"evolution_state": evolution}
+
+    def interrupt(_interval):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(cli, "_client", lambda args: SimpleNamespace(request=request))
+    monkeypatch.setattr(cli, "time", SimpleNamespace(sleep=interrupt))
+    assert cli.main(["evolve", command]) == (130 if command == "watch" else 0)
+    assert reads == [("GET", "/api/state?view=compact")]
+    assert json.loads(capsys.readouterr().out) == evolution
+
+
 def test_cli_evolve_start_refused_in_light_mode(monkeypatch):
     from ouroboros import cli
 
@@ -1129,7 +1150,7 @@ def test_cli_evolve_start_refused_in_light_mode(monkeypatch):
             self.posts = []
 
         def request(self, method, path, body=None):
-            if method == "GET" and path == "/api/state":
+            if method == "GET" and path == "/api/state?view=compact":
                 return {"runtime_mode": "light"}
             self.posts.append((method, path, body))
             return {"status": "ok"}
@@ -1158,7 +1179,7 @@ def test_cli_evolve_start_reads_the_target_servers_installation(monkeypatch, tar
 
     def request(method, path, body=None):
         if method == "GET":
-            assert path == "/api/state"
+            assert path == "/api/state?view=compact"
             return {"runtime_mode": "pro", "evolution_state": evolution}
         posts.append((path, body))
         return {"status": "ok"}

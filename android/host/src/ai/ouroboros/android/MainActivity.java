@@ -420,7 +420,7 @@ public final class MainActivity extends Activity {
             String stop = unconfirmed ? RuntimeClient.standingStop() : "", text = stop;
             boolean stands = stop != null && !stop.isEmpty(), answers = false;
             if (!stands) try {
-                JSONObject state = RuntimeClient.request("/api/state", "GET");
+                JSONObject state = RuntimeClient.state();
                 text = "Core: " + RuntimeClient.baseUrl() + "\nWorkers: "
                         + state.optInt("workers_alive") + "/" + state.optInt("workers_total")
                         + "\nMode: " + state.optString("runtime_mode")

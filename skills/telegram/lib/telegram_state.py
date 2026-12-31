@@ -505,7 +505,7 @@ def _jsonl_tail(
     return rows, omitted_prefix
 
 
-async def _load_runtime_state(api, path: str = "/api/state", *, params=None) -> dict[str, Any]:
+async def _load_runtime_state(api, path: str = "/api/state?view=compact", *, params=None) -> dict[str, Any]:
     """Read a runtime projection from the local gateway, never through a proxy."""
     try:
         info = api.get_runtime_info()

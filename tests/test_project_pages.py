@@ -83,6 +83,22 @@ def test_pins_and_keep_do_not_spend_the_page_or_move_the_boundary(client, tmp_pa
     assert _ids(_page(client, mode="cli", after=cli["next_key"])) == [2, 1]
 
 
+def test_browse_uses_the_same_main_route_for_ordinary_and_kept_rooms(tmp_path):
+    from unittest.mock import call
+
+    from ouroboros import room_choices, route_choice
+
+    _write(tmp_path, _room(1), _room(2), _room(3))
+    main = ("local-model", True)
+    with patch.object(route_choice, "following_route", wraps=route_choice.following_route) as follow:
+        page = project_pages.project_page(tmp_path, mode="browse", limit=1, keep=[1001], main_route=main)
+    assert call("main") not in follow.call_args_list
+    assert _ids(page) == [3, 1]
+    expected = room_choices.processing_target({"kind": "main"}, main).token
+    assert expected and all(row["processing_target"] == expected for row in page["projects"])
+    assert all("processing_main_route" not in row for row in page["projects"])
+
+
 def test_find_uses_the_display_name_and_cli_uses_whole_casefolded_substrings(client, tmp_path):
     _write(tmp_path, _room(1, name="Café\u20dd\u2003Ａlpha", pinned=True), _room(2, name="alpha CAFe\u0301"),
            _room(3, name="other", pinned=True), _room(4, name="Straße"), _room(5, name=""))
@@ -251,6 +267,15 @@ def test_reading_before_cutover_leaves_the_legacy_sources_alone(client, tmp_path
     _write(tmp_path, _room(1))
     _page(client, 503)  # the room needs a clock that is not available yet
     assert not ds.present(tmp_path) and legacy.read_bytes() == before
+
+
+def test_unprepared_history_needs_a_reusable_registry_to_prove_an_empty_page(client, tmp_path):
+    seed(tmp_path, live={"chat": [{"chat_id": 1001, "text": "Old"}]})
+    _write(tmp_path)
+    with patch.object(registry, "_reply_registry_identity", return_value=17), \
+            patch.object(registry, "registry_reusable", return_value=False):
+        page = _page(client)
+    assert not page["complete"] and page["total"] is page["remaining"] is None
 
 
 def test_cutover_publishing_during_the_legacy_scan_does_not_certify_an_empty_clock(client, tmp_path):
@@ -486,7 +511,7 @@ def test_bad_imported_binding_beside_a_quiet_pin_keeps_the_older_search_target(c
     store_bindings.prepare(tmp_path)
     assert not legacy.exists()
     ds.mark_room_read(tmp_path, 1002, 0)
-    with patch.object(project_pages, "_binding_activity", wraps=project_pages._binding_activity) as bindings, \
+    with patch.object(store_bindings, "display_activity", wraps=store_bindings.display_activity) as bindings, \
             patch.object(store_bindings, "projection", side_effect=AssertionError("no whole binding map")), \
             _activity_probes() as probes:
         match = _page(client, mode="find", query="older", keep=[1001, 1004])
@@ -598,7 +623,7 @@ def test_one_read_per_source_and_only_selected_summaries_off_the_loop(client, tm
     with patch.object(project_admission, "_registry_snapshot", wraps=project_admission._registry_snapshot) as source, \
             patch.object(room_messages, "project_snapshot", wraps=room_messages.project_snapshot) as rooms, \
             patch.object(room_messages, "read", side_effect=AssertionError("no separate clock read")), \
-            patch.object(project_pages, "_binding_activity", side_effect=AssertionError("activity already known")), \
+            patch.object(store_bindings, "display_activity", side_effect=AssertionError("activity already known")), \
             patch.object(store_bindings, "projection", wraps=store_bindings.projection) as bindings:
         page = _page(client, keep=[1001, 1001])
         for read in (source, rooms):
