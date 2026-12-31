@@ -61,8 +61,8 @@ from typing import Any, Callable, Dict, List, Optional
 from ouroboros import (body_git_store, call_record_fold, delegate_capture_job, delegate_pending, delegate_result_taken,
                        dialogue_conversation_index, dialogue_word_index, drive_pass, evidence_index_retry,
                        historical_retirement, maintenance_jobs, maintenance_retirement, plan_collection_job,
-                       record_compression, room_appearances, room_messages, store, store_checkpoint, subagent_metrics,
-                       store_bindings, task_store)
+                       place_arrivals, record_compression, room_appearances, room_messages, store, store_checkpoint,
+                       subagent_metrics, store_bindings, task_store)
 from ouroboros.held_launches import end_held_launches, settle_held_launch, still_ending
 from ouroboros.startup_historical_audit import _REPORT_BYTES, finish_maintenance_job, read_job_report, spawn_maintenance_job
 
@@ -387,6 +387,10 @@ JOBS: Dict[str, tuple] = {
     "dialogue_words": (dialogue_word_index.due, _resumable("dialogue_words", "ouroboros.dialogue_word_index")),
     "dialogue_conversations": (dialogue_conversation_index.due,
                                _resumable("dialogue_conversations", "ouroboros.dialogue_conversation_index")),
+    # The addressed citations' two indexes: a large store builds them here, never inside its first citation's write
+    # lock (#6221); a small store already built them inside its citation, so this rests there.
+    "dialogue_place_indexes": (place_arrivals.address_indexes_due,
+                               _resumable("dialogue_place_indexes", "ouroboros.place_arrivals", "build_address_indexes_job")),
     "hot_facts": (_hot_facts_due, _hot_facts_run),
     "binding_keys": (store_bindings.index_due, _resumable("binding_keys", "ouroboros.store_bindings", "fill_index")),
     "list_order": (task_store.list_order_due, _resumable("list_order", "ouroboros.task_store", "settle_list_order")),

@@ -217,16 +217,94 @@ def _about(events, by_name, names):
 
 
 def _address_indexes(root):
-    """Only addressed evidence prepares these indexes; neither ordinary room reads nor intake builds them."""
+    """Whether a citation may read the index of messages now, building it only where the build is cheap. Only addressed
+    evidence prepares these indexes; neither ordinary room reads nor intake builds them. A large store's first citation
+    must not hold the store's write lock across CREATE INDEX's whole-table read (#6221): it answers from the chat read
+    instead (``place_message_recent``), until maintenance has built the indexes."""
     with dialogue_store.transaction(root, write=False) as conn:
-        found = conn.execute("SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name IN "
-                             "('dialogue_place_message','dialogue_place_previous')").fetchone()[0]
-    if found != 2:
-        with dialogue_store.transaction(root, write=True) as conn:
-            conn.execute(f"CREATE INDEX IF NOT EXISTS dialogue_place_message ON dialogue({_PROVIDER},{_CHAT},"
-                         f"direction,({_MESSAGE_KEY})) WHERE {_BY_MESSAGE}")
-            conn.execute(f"CREATE INDEX IF NOT EXISTS dialogue_place_previous ON dialogue({_PROVIDER},{_CHAT},"
-                         f"{_ACCOUNT},({_PREVIOUS})) WHERE {_BY_PREVIOUS}")
+        found = _address_indexes_built(conn)
+    if found:
+        return True
+    try:
+        large = dialogue_store.path(root).stat().st_size > SMALL_STORE_BYTES
+    except OSError:
+        large = False  # a missing file is small: the build's own cutover would start it
+    if large:
+        return False
+    build_address_indexes(root)
+    return True
+
+
+SMALL_STORE_BYTES = 64 * 1024 * 1024  # a dialogue file up to this size builds the two indexes inside its first citation,
+# where the build costs a blink and no writer waits past its usual wait; a larger one leaves the build to maintenance
+# (``build_address_indexes``, the job ``maintenance.JOBS`` runs): CREATE INDEX reads the whole dialogue table, and no
+# chat row can be written while it runs (#6221).
+
+
+class AddressIndexesPending(store.StoreError):
+    """The store's index of messages is not built (a large store leaves its build to maintenance, #6221) and this
+    message's chat read could not tell its standing words: they are unverified until the index is built."""
+
+
+def _address_indexes_built(conn):
+    """Whether both indexes exist on this connection, without building them."""
+    return conn.execute("SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name IN "
+                        "('dialogue_place_message','dialogue_place_previous')").fetchone()[0] == 2
+
+
+def _address_indexes_ready(root):
+    """Whether both indexes exist, without building them: one read of ``sqlite_master``."""
+    with dialogue_store.transaction(root, write=False) as conn:
+        return _address_indexes_built(conn)
+
+
+def build_address_indexes(root):
+    """The build itself: both indexes in one write transaction. The maintenance job runs it on a large store, at a
+    moment no citation waits; a small store's first citation runs it too, where the table is still small enough."""
+    with dialogue_store.transaction(root, write=True) as conn:
+        conn.execute(f"CREATE INDEX IF NOT EXISTS dialogue_place_message ON dialogue({_PROVIDER},{_CHAT},"
+                     f"direction,({_MESSAGE_KEY})) WHERE {_BY_MESSAGE}")
+        conn.execute(f"CREATE INDEX IF NOT EXISTS dialogue_place_previous ON dialogue({_PROVIDER},{_CHAT},"
+                     f"{_ACCOUNT},({_PREVIOUS})) WHERE {_BY_PREVIOUS}")
+
+
+def address_indexes_due(root, row, facts, child):
+    """Whether the two indexes are owed: a dialogue store exists without them. One read, never a build; the child's
+    pass builds them (``build_address_indexes_job``), so a large store's first citation is never the build (#6221)."""
+    if (row.get("state") or "") == "failed":
+        return child
+    try:
+        if not dialogue_store.present(root):
+            return False
+        with dialogue_store.transaction(root, write=False, wait_sec=0) as conn:
+            return not _address_indexes_built(conn)
+    except Exception:
+        logging.getLogger(__name__).debug("Address index facts unreadable; the next look asks again", exc_info=True)
+        return False
+
+
+def build_address_indexes_job(root, should_stop):
+    """The maintenance job's run: the build once, ``done``; a contention or a fault keeps its retry (``_resumable``)."""
+    build_address_indexes(root)
+    return {"state": "done", "items": 0}
+
+
+def _dialogue_indexes_present(root):
+    """Whether the room readers' four indexes exist, without building them: their build is the room readers', never
+    an addressed citation's (#6221 keeps every build of a first citation off the store's write lock)."""
+    with dialogue_store.transaction(root, write=False) as conn:
+        return len({row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='index' AND name IN "
+                                                   "('dialogue_place_rooms','dialogue_place_recent',"
+                                                   "'dialogue_place_imported','dialogue_room_reading')")}) == 4
+
+
+def _recent_versions(root, row, seq):
+    """This message's versions as its own chat tells them since it was sent (``place_message_recent.since_it_was_sent``),
+    or None where the chat cannot tell them. It never builds: on a large store the build belongs to maintenance (#6221)."""
+    from ouroboros import place_message_recent
+    if not _dialogue_indexes_present(root):
+        return None
+    return place_message_recent.since_it_was_sent(root, row, seq)
 
 
 def _indexed_versions(conn, here, key):
@@ -394,7 +472,12 @@ def message_now(root, row, seq, cache=None, linked=None):
     if not _told(row)[0]:
         return None
     if linked is None:
-        _address_indexes(root)
+        if not _address_indexes(root):
+            recent = _recent_versions(root, row, seq)
+            if recent is None:
+                raise AddressIndexesPending("The message's standing words are unverified until maintenance builds "
+                                            "the store's index of messages")
+            linked = recent[0]
     with dialogue_store.transaction(root, write=False) as conn:
         events, names, whole = linked or _linked_versions(conn, row, seq, {} if cache is None else cache)
     if not whole:
@@ -495,6 +578,8 @@ def later_in_chat(root, row, cache=None):
             order, = orders
     cache, remaining, later = {} if cache is None else cache, _LINK_LIMIT, {}
     originals, keys, positions = {}, {}, {}
+    indexed = _address_indexes_ready(root)  # the linked read seeks the store's index of messages; where it is not
+    # built (a large store's first citation, #6221), a change's versions stay unread rather than build under the lock
     with dialogue_store.transaction(root, write=False) as conn:
         for at, (event, message, tied) in events.items():
             if not (version := _version(event, at, message)):
@@ -507,7 +592,8 @@ def later_in_chat(root, row, cache=None):
                 continue
             if changed:
                 existing = (here, at) in cache
-                revisions, tied, linked = _linked_versions(conn, event, at, cache) if existing or remaining else ({}, tied, False)
+                revisions, tied, linked = (_linked_versions(conn, event, at, cache) if indexed and (existing or remaining)
+                                           else ({}, tied, False))
                 remaining -= int(not existing and remaining > 0)
                 if not linked:
                     loaded, tied = _about(events, by_name, tied)
@@ -592,8 +678,11 @@ def another_hand(root, events, posts=None):
     from ouroboros.presence_message_facts import posted_via_app
     if not events:
         return []
-    if posts is None:
-        _address_indexes(root)
+    gap = ""
+    if posts is None and not _address_indexes(root):
+        posts, gap = _my_receipts_since(root, events)
+        if posts is None:
+            posts = []  # the chat cannot tell: no receipt read at all; ``gap`` marks every event unverified
     provider, account, room = (str(events[0][0]['transport'].get(key) or '') for key in ('provider', 'account_id', 'conversation_id'))
     provider = provider.lower()
     names = [_receipt_names(event, linked) for event, linked in events]
@@ -605,8 +694,8 @@ def another_hand(root, events, posts=None):
         found = conn.execute(_MY_POSTS, (provider, room, json.dumps(lookup), CHAT_SCAN_CAP + 1)).fetchall() if posts is None else posts
         # As in require_imported: a permanently skipped line never becomes a row; pending segments can.
         incomplete = dialogue_store._unimported(conn, root, 'chat', 0, dialogue_store._bound(None))
-        gap = ('retained chat history is incomplete; absence of a send receipt is unverified' if incomplete else
-               'the delivery receipt lookup reached its bound' if len(found) > CHAT_SCAN_CAP else '')
+        gap = (gap or ('retained chat history is incomplete; absence of a send receipt is unverified' if incomplete else
+                       'the delivery receipt lookup reached its bound' if len(found) > CHAT_SCAN_CAP else ''))
         for ident, sender, receipt, speech in found[:CHAT_SCAN_CAP]:
             receipts.setdefault(ident, []).append((sender, json.loads(receipt), speech))
         bots = {identity for identity, in conn.execute(_BOT_HEARD, (json.dumps(older),))} if older else set()
@@ -616,6 +705,26 @@ def another_hand(root, events, posts=None):
     return [True if (identity := event.get('presence_event_identity')) and identity in bots and not posted_via_app(event)
             else receipt_authorship(provider, account, room, event, keys, receipts) or gap or False
             for (event, _), keys in zip(events, names)]
+
+
+def _my_receipts_since(root, events):
+    """My receipts for these events' message ids, read from the chat itself in windows while the store's index of
+    messages is unbuilt (``place_message_recent._my_posts``); ``(None, reason)`` where the chat cannot tell: no event
+    tells when it was sent, or more receipts of mine lie between then and now than one read reaches."""
+    from ouroboros import place_message_recent
+    from ouroboros.presence_history import instant
+    provider, account, room = (str(events[0][0]['transport'].get(key) or '')
+                               for key in ('provider', 'account_id', 'conversation_id'))
+    lookup = sorted(set().union(*(_receipt_names(event, linked)[1] for event, linked in events)))
+    sent = min((when for when in (instant(writing_key(event)[0] or event.get('ts')) for event, _ in events) if when),
+               default=None)
+    if sent is None:
+        return None, "no event of this message tells when it was sent, so the chat cannot place my receipts"
+    with dialogue_store.transaction(root, write=False) as conn:
+        posts = place_message_recent._my_posts(conn, (provider.lower(), account, room),
+                                              (sent - place_message_recent._CLOCKS).isoformat(), lookup)
+    return ((posts, "") if posts is not None else
+            (None, "more receipts of mine lie between the message and now than one read reaches"))
 
 
 def heard_attention(root, seqs):

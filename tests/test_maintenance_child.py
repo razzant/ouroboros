@@ -427,6 +427,10 @@ def _setup_job(name, data, monkeypatch):
         monkeypatch.setattr(dialogue_conversation_index, "CHUNK_ROWS", 1)  # one uncovered row is a chunk
         dialogue_store.append(data, "chat", {"chat_id": 1, "direction": "in", "text": "a place's message",
                                              "transport": {"conversation_id": "C1"}})
+    elif name == "dialogue_place_indexes":
+        from ouroboros import dialogue_store
+
+        dialogue_store.append(data, "chat", {"chat_id": 1, "direction": "in", "text": "a message of a place"})
     elif name == "wal_checkpoint":
         from ouroboros import store, store_checkpoint
 
@@ -577,7 +581,8 @@ def test_the_real_child_process_runs_the_due_jobs_and_reports(data):
 
     words = ["dialogue_words"] if fts5_available() else []  # the postings job rests on a SQLite without FTS5
     assert maintenance.due(data) == ["subagent_metrics", "pending_invocations", "dialogue_import", *words,
-                                     "ended_plan_asks", "custody_trash", "runtime_retirement", "record_compression"]
+                                     "dialogue_place_indexes", "ended_plan_asks", "custody_trash", "runtime_retirement",
+                                     "record_compression"]
     unit = maintenance.MaintenanceChildren()
     for lane in (unit.ordinary, unit.trash, unit.ordinary):  # deterministic order, including the retirement wake
         assert lane.tick(data, REPO, owed_only=True)
