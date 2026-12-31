@@ -190,25 +190,15 @@ def _routing_receipt_fields(
     reasoning_effort: str = "",
     unnamed_label: str = "Task",
     bound_room: Optional[str] = None,
+    work_reply: Any = None,
     **supplied: Any,
 ) -> Dict[str, Any]:
-    """The fields one routing receipt states, read once (#968).
-
-    The supervisor's token-bound receipts and the server's direct one write
-    their durable row and send their live frame from this one dict, so a second
-    read can no longer make the two disagree. Words passed on to a running work
-    name that work and its room (the relay's facts): a relay names the room as it
-    always did, any other act only an ACTIVE Project it landed in. Another landed
-    act carries the Project address of its registered binding. A supervisor relay
-    whose work cannot be read fails as it always did; for any other act the work's
-    facts are added enrichment, so the receipt falls back to that address rather
-    than being lost. ``supplied`` is the caller's own presentation, forwarded as
-    given and never chosen here; only ``ROUTING_RECEIPT_FIELDS`` reach the durable row. ``unnamed_label``: a nameless
-    work's label ("" for a Main turn's saved words: no placeholder name).
-    """
+    """One read for the durable row and live frame (#968). Only relays require readable work facts
+    and may link inactive rooms. WorkReply's Project, even empty, overrides later bindings and
+    private chat numbers. A nameless Main turn uses ``unnamed_label=""``."""
     from ouroboros.project_dialogue import routing_refusal_cause, routing_target_label
 
-    if target and not str(target_label or "").strip():
+    if work_reply is None and target and not str(target_label or "").strip():
         target_label = routing_target_label(ctx.DRIVE_ROOT, action, target, task=evt, project_id=str(evt.get("project_id") or ""),
                                             fallback=unnamed_label)
     fields: Dict[str, Any] = {**supplied, "action": action, "target": target, "target_label": target_label, "status": status}
@@ -227,6 +217,29 @@ def _routing_receipt_fields(
         fields["options"] = options
     if attachment_manifest is not None:
         fields["attachment_manifest"] = attachment_manifest
+    if work_reply is not None:
+        from ouroboros.owner_relay import work_display_name
+        from ouroboros.projects_registry import task_presentation_snapshot
+        from ouroboros.task_results import load_task_result
+
+        task = {**work_reply.task, "project_id": work_reply.project_id}
+        name = work_display_name(task)
+        if not name:  # The turn namer writes only to the result. Borrow no placement or request text.
+            try:
+                name = work_display_name(load_task_result(ctx.DRIVE_ROOT, target, strict=True, body_only=True))
+                task["suggested_name"] = name
+            except Exception:
+                log.debug("Reply name unavailable for %s", target, exc_info=True)
+        fields.update(target_task_ids=[target], target_titles=[name] if name else [])
+        try:
+            view = task_presentation_snapshot(ctx.DRIVE_ROOT, "", task=task, strict=True, fallback=unnamed_label)
+            fields.update(target_label=view["target_label"], project_name=view["project_name"] or "Main")
+            if status == "delivered" and view["project_routable"]:
+                fields.update(project_id=work_reply.project_id, project_chat_id=work_reply.room)
+        except Exception:
+            log.debug("Reply label unavailable for %s", target, exc_info=True)
+            fields.update(target_label=unnamed_label, project_name="Project" if work_reply.project_id else "Main")
+        return fields
     if not (target and action in _PASSED_ON_ACTS):
         fields.update(_routing_project_address(ctx, target, status, bound_room=bound_room))
         return fields
@@ -240,24 +253,11 @@ def _routing_receipt_fields(
         log.debug("Routing work facts unavailable for %s", target, exc_info=True)
         fields.update(_routing_project_address(ctx, target, status))
         return fields
-    if not evt.get("relay_id") and not _routing_room_open(ctx, str(facts.get("project_id") or ""), status):
+    if not evt.get("relay_id") and not _routing_project_address(ctx, target, status, bound_room=facts.get("project_id") or ""):
         # The work keeps its name; a deleting or tombstoned room is no address to open.
         facts = {key: value for key, value in facts.items() if key not in ("project_id", "project_chat_id")}
     fields.update(facts)
     return fields
-
-
-def _routing_room_open(ctx: Any, project_id: str, status: str) -> bool:
-    """Whether a landed act's receipt may open this Project's room: an ACTIVE one only (``_routing_project_address``)."""
-    if not project_id or status not in {"scheduled", "delivered"}:
-        return False
-    try:
-        from ouroboros.projects_registry import get_project
-
-        return get_project(ctx.DRIVE_ROOT, project_id, dialogue_facts=False) is not None
-    except Exception:
-        log.debug("Routing room lifecycle unavailable for %s", project_id, exc_info=True)
-        return False
 
 
 def _emit_routing_receipt(

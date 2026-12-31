@@ -150,6 +150,44 @@ def test_readmitted_direct_actor_keeps_its_resource_in_every_default_consumer(bo
     assert not list(destination.iterdir())
 
 
+@pytest.mark.parametrize("direct", [True, False], ids=["direct", "pooled"])
+def test_a_granted_warm_return_moved_into_a_room_still_writes_in_its_body(body, tmp_path, monkeypatch, direct):
+    """Main work that recorded neither a folder nor an intent was in the body, and an explicit Resume proved its open
+    session against that. Moved before it starts, it joins the room. Its relative files keep landing in its candidate:
+    a direct turn's would otherwise go to the room's folder, a pooled one's to an empty scratch."""
+    from ouroboros import body_candidate, budget_pause, owner_wait, sleep_custody
+    from ouroboros.task_results import write_task_result
+    from supervisor.restart_retention import park_saved_pause
+    from tests._budget_pause_exact_helpers import _install_queue, _own_start, _save_warm_sleep
+    from tests._run_wait_shared import held_run
+    serving, data = body
+    destination = _room(data, tmp_path)
+    queue, _state, pool = _install_queue(data, monkeypatch)
+    monkeypatch.setattr(queue, "persist_queue_snapshot", lambda **_kw: True)
+    monkeypatch.setattr("supervisor.message_bus.get_bridge", lambda: SimpleNamespace(broadcast=lambda event: None))
+    monkeypatch.setattr(sleep_custody, "_runtime", lambda _root: SimpleNamespace(ensure_runs=lambda *_a, **_kw: True))
+    task = {"id": "one", "type": "task", "text": "Keep authoring", "chat_id": 1, "root_task_id": "one", "_attempt": 1,
+            "_is_direct_chat": direct, "metadata": {}}
+    write_task_result(data, "one", "running", chat_id=1, root_task_id="one", task_attempt=1)
+    candidate = Path(body_candidate.prepare(make_ctx(serving, data, "one", is_direct_chat=direct))["path"])
+    held_run(data, "own-session", "one", access="workspace_write", **_own_start(data, task))
+    _save_warm_sleep(data, "one")
+    pool.PENDING.append(park_saved_pause(task, 1, data, pause_source="test_kept_sleep"))
+    resumed = queue.resume_budget_paused_task("one")
+    [task] = pool.PENDING
+    assert resumed["ok"] and sleep_custody.returns_warm(task), resumed
+    move_task_to_project(data, "one", "room", origin=ORIGIN, basis=placement_basis(data, "one", "room"),
+                         running=pool.RUNNING, pending=pool.PENDING)
+    assert refresh_pending_placement(data, task, lane=True) and task["project_id"] == "room"
+    agent, ctx = _started(serving, data, task, monkeypatch)
+    monkeypatch.setattr(owner_wait, "rebind_restored_route", lambda *_a: (None, "max"))
+    budget_pause.resume_paused_loop(agent.tools, budget_pause.load_budget_pause(ctx), [], {}, {}, set(),
+                                    budget_remaining_usd=5.0)
+    assert ctx.project_id == "room" and body_candidate.is_bound(ctx) and Path(ctx.system_repo_dir) == candidate
+    _assert_defaults(agent, ctx, task, candidate, "system_repo", monkeypatch)
+    assert not list(destination.iterdir())
+
+
 def test_ordinary_room_author_keeps_the_room_default_beside_its_candidate(body, tmp_path, monkeypatch):
     """Preparing a body in a folder room adds root=system_repo; the room stays every default."""
     from ouroboros import body_candidate

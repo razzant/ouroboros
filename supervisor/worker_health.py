@@ -638,8 +638,9 @@ def _complete_exact_budget_pause_after_death(job: dict, root: pathlib.Path, task
             if grant.get("consumed_at"):
                 return False, fenced  # the loop consumed it and ran on: ordinary custody
             from supervisor.budget_resume import revoke_exact_budget_resume
-            from ouroboros.work_stop import continuation_refusal
+            from ouroboros.work_stop import continuation_refusal, hold_fact
             from ouroboros.budget_pause import exact_pause_marker
+            from supervisor.events_budget import BUDGET_HOLD_KEY
 
             task.setdefault("_budget_pause_resume", {
                 "pause_id": row.get("pause_id"), "grant_id": grant.get("grant_id"),
@@ -677,6 +678,8 @@ def _complete_exact_budget_pause_after_death(job: dict, root: pathlib.Path, task
             running = _pool().RUNNING.get(task_id)
             if isinstance(running, dict) and isinstance(running.get("task"), dict):
                 running["task"].pop("_budget_pause_resume", None)
+                if hold := hold_fact(task):  # the stop its unused grant had lifted returns with the pause
+                    running["task"][BUDGET_HOLD_KEY] = hold
             source = "worker_death_before_grant_consumed"
         # install_exact_budget_pause takes its copy from RUNNING.
         carry_note_binding(job["meta"], attempt, job["meta"]["task"], task)

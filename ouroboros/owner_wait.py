@@ -1550,7 +1550,7 @@ def resume_native_loop(tools: Any, state: dict, messages: list, trace: dict,
     if (cold_checkpoint or {}).get("reason") == "sleep":
         messages.append(model_sleep.wake_notice(cold_checkpoint.get("sleep") or {}, str(outcome or ""),
                                                 max(0.0, time.time() - started) if started is not None else None, ctx=ctx))
-        model_sleep.append_question_notice(ctx, str(outcome or ""), messages)
+        model_sleep.append_question_notice(ctx, str(outcome or ""), messages, sleep=cold_checkpoint.get("sleep"))
     else:
         append_wake_notice(ctx, cold_checkpoint or {}, outcome, messages)
     return (ctx.active_model, ctx.active_effort, ctx.active_use_local,

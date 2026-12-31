@@ -2,10 +2,11 @@
 
 Used for Project registry commits when a concurrently returned original must win,
 for ownership of the compatible POSIX writer name, for Reset's set-aside of projects,
-for publishing a cloned Project and for a task file placed under a name no entry has
-(``publish_exclusive``). A missing primitive is reported here (``UNAVAILABLE_ERRNOS``),
-never emulated; each caller owns what it may do instead on such a volume. A person's own
-file must land on any volume they chose: ``publish_new`` is that decision, once.
+for publishing a cloned Project, for a task file placed under a name no entry has
+(``publish_exclusive``) and for a call body named by its content (``place_content``).
+A missing primitive is reported here (``UNAVAILABLE_ERRNOS``), never emulated; each
+caller owns what it may do instead on such a volume. A person's own file must land on
+any volume they chose: ``publish_new`` is that decision, once.
 """
 from __future__ import annotations
 
@@ -14,8 +15,11 @@ import functools
 import os
 import pathlib
 import sys
+from contextlib import contextmanager, suppress
+from typing import Callable, Iterator
 
-from ouroboros.utils import assert_test_data_path
+from ouroboros.temp_sweep import atomic_temp_path
+from ouroboros.utils import assert_test_data_path, replace_atomic
 
 # What ``rename_exclusive`` raises where the system or volume has no native no-replace rename
 # (an unsupported flag reads as EINVAL on Linux); a caller decides what it may do instead.
@@ -125,3 +129,39 @@ def publish_new(staged: pathlib.Path, target: pathlib.Path, *, link: bool = True
     if os.path.lexists(target):
         raise FileExistsError(errno.EEXIST, "taken", str(target))
     os.rename(staged, target)
+
+
+@contextmanager
+def staged_beneath(target: pathlib.Path) -> Iterator[pathlib.Path]:
+    """A fresh short name in ``.staged/`` of ``target``'s own folder, for writing the bytes ``place_content`` then
+    names. Removed afterwards; ``temp_sweep`` reaps what a hard kill leaves.
+
+    For a folder that can hold millions of names. While any program lists it (a search index, for seconds at a time),
+    creating, linking, renaming or removing a name there waits, and every look-up of a new name waits behind that
+    writer. Written beneath, a body enters the big folder once, and stays on its volume even where that folder is a
+    symlink."""
+    folder = target.parent / ".staged"
+    if not folder.is_dir():
+        folder.mkdir(mode=0o700, exist_ok=True)
+    staged = atomic_temp_path(folder / "body")
+    try:
+        yield staged
+    finally:
+        with suppress(OSError):
+            staged.unlink()
+
+
+def place_content(staged: pathlib.Path, target: pathlib.Path, held: Callable[[], bool]) -> bool:
+    """Name the finished bytes of a content-addressed file; False when ``held()`` finds them under that name already.
+
+    A hard link first: on APFS a rename that waits for the folder stalls every rename of the volume meanwhile, a link
+    only itself. Where the link is refused (a volume without links, bytes under the name that do not verify) the
+    replacement still places them."""
+    try:
+        os.link(staged, target)
+        return True
+    except OSError:
+        if held():
+            return False
+    replace_atomic(staged, target)
+    return True

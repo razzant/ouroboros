@@ -23,6 +23,7 @@ class WorkReply:
     quote: dict = field(default_factory=dict)
     logical: str = ""  # its logical root: the key of its Stop, Pause and acceptance fence, its descendants' root
     observer_exclusions: tuple[str, ...] = ()  # known card, root and attempt IDs; exclusion only, never routing proof
+    project_id: str = ""  # the Project proved at delivery, never inferred from a transport's physical room number
 
 
 def answered_elsewhere(text, reply) -> bool:
@@ -103,27 +104,52 @@ def _host_quote(ctx, source_ref, accepted, reply):
     return owner_quote(ctx.DRIVE_ROOT, row)
 
 
-def _room(resolver, tid, task):
-    """The room a work answers in now: its nearest Project binding (a move included), else the chat it was born in."""
-    return int(resolver(tid) or task.get("chat_id") or 0)
+def _task_lineage(tid, task):
+    from ouroboros.task_results import resolve_task_lineage
+
+    return resolve_task_lineage(tid, **{key: task.get(key) for key in _LINEAGE})
 
 
-def _admissible(ctx, room, task, reply):
+def _reply_lineage(tid, task, logical=""):
+    links = _task_lineage(tid, task)
+    # A missing or sparse body must not hide a retry's indexed root with a synthetic self-root.
+    top = logical or links["root_task_id"]
+    return links["parent_task_id"], ("" if top == tid else top)
+
+
+def _room(root, tid, task, *, logical=""):
+    """Keep the Project proof beside the room. A private letter can reach a non-Project address."""
+    from ouroboros.project_admission import routed_reservation
+    from ouroboros.room_membership import reply_chat, reply_project, reply_rooms
+
+    chat = reply_chat(task)
+    parent, top = _reply_lineage(tid, task, logical)
+    rooms = reply_rooms(root, (tid, parent, top), allow_missing_main=chat == 1)
+    room = reply_project(rooms, tid, record=task, parent=parent, top=top)
+    if type(room) is not int or room < 0:
+        raise ValueError("Invalid Reply room")
+    if room == 0:
+        return (chat if chat is not None else 0), {}
+    project = routed_reservation(root, room, rows=rooms.home_reservations(room))
+    if not project:
+        raise ValueError("Missing Reply Project reservation")
+    return room, project
+
+
+def _admissible(room, task, reply, *, project):
     """Main and an active Project hold my human's works, whoever began them. The work's own owner door (``run_origin``'s
     ``owner_ingress``: never an intake key, a transport or a number) is required when following an ordinary letter to
     its author, and when delivering a letter Reply outside Main or an active Project (e.g. to a Telegram-opened work)."""
     from ouroboros.dialogue_provenance import run_origin
     from ouroboros.peer_letter_reply import captured
-    from ouroboros.project_admission import reserved_project_for_chat
 
     letter = bool(captured(reply))
     opened = run_origin(task)["owner_ingress"]
-    if room <= 0 or (letter and reply.get("ordinary") is True and not opened):
+    if type(room) is not int or room <= 0 or (letter and reply.get("ordinary") is True and not opened):
         return False
-    if room == 1:
-        return True
-    project = reserved_project_for_chat(ctx.DRIVE_ROOT, room)
-    return project.get("lifecycle") == "active" if project else letter and opened
+    if project:
+        return project.get("lifecycle") == "active"
+    return room == 1 or (letter and opened)
 
 
 def recorded_reply_place(binding: dict) -> list | None:
@@ -139,21 +165,26 @@ def recorded_reply_place(binding: dict) -> list | None:
 
 def received_place(root, task_id) -> list | None:
     """The active Project's ``[room, project]`` or Main's ``["1", ""]`` at Reply intake; ``None`` if unproved."""
-    from ouroboros.project_admission import reserved_project_for_chat
-    from ouroboros.projects_registry import RoomResolver
+    from ouroboros import store_bindings
+    from ouroboros.task_results import load_task_result
 
     try:
-        resolver = RoomResolver(root, strict=True)
-        room = resolver(task_id)
-        if room == 0:  # no resolved Project does not make this work Main
-            return ["1", ""] if resolver.lineage(task_id).get("chat_id") == 1 else None
-        project = reserved_project_for_chat(root, room)
+        store_bindings.reply_snapshot(effect=False)
+        # The historical lineage column also spells a boolean True as 1.
+        try:
+            task = load_task_result(root, task_id, strict=True, body_only=True) or {}
+        except (OSError, StoreError, ValueError):
+            log.debug("Reply recipient %s has only its binding to prove a room", task_id, exc_info=True)
+            task = {}
+        room, project = _room(root, task_id, task)
+        if not project:
+            return ["1", ""] if room == 1 else None
+        if project.get("lifecycle") == "active":
+            return recorded_reply_place({"chat_id": room, "project_id": project["id"]})
     except Exception:  # an unread binding proves no place; it never fails the caller
         log.debug("Room of %s unreadable for a Reply's place", task_id, exc_info=True)
         return None
-    pid = project.get("id")
-    active = project.get("lifecycle") == "active" and project.get("chat_id") == room
-    return [str(room), pid] if active and isinstance(pid, str) and pid else None
+    return None
 
 
 _ANCESTOR_HOPS = 64  # integrity bound: a corrupted parent chain never makes one Reply read without limit
@@ -161,10 +192,8 @@ _ANCESTOR_HOPS = 64  # integrity bound: a corrupted parent chain never makes one
 
 def _lineage_of(read, tid):
     """TID's typed lineage from the caller's row reader, None when nothing records it."""
-    from ouroboros.task_results import resolve_task_lineage
-
     task = read(tid)
-    return resolve_task_lineage(tid, **{key: task.get(key) for key in _LINEAGE}) if task else None
+    return _task_lineage(tid, task) if task else None
 
 
 def _logical_root(read, lineage):
@@ -214,8 +243,8 @@ def accepted_reply_attachment_route(root, quoted, attachments, *, reply=None):
     """Pin a Reply's original to its actual work at row acceptance, never during mail delivery."""
     from types import SimpleNamespace
 
+    from ouroboros import store_bindings
     from ouroboros.cancel_intents import CancelIntentLineageIndeterminate
-    from ouroboros.projects_registry import RoomResolver
     from ouroboros.route_choice import route_settings_view
     from ouroboros.tools.vision_media_recipient import addressed_media_route
     from supervisor import queue
@@ -224,9 +253,12 @@ def accepted_reply_attachment_route(root, quoted, attachments, *, reply=None):
         return None
     ctx = SimpleNamespace(DRIVE_ROOT=root, RUNNING=queue.RUNNING, PENDING=queue.PENDING)
     try:
-        _, tid, task, carrier, _ = _recipient(ctx, quoted)
-        if carrier is not None and owner_visible_reader(task) and _admissible(
-                ctx, _room(RoomResolver(root, strict=True), tid, task), task, reply):
+        store_bindings.reply_snapshot(effect=True)
+        logical, tid, task, carrier, _ = _recipient(ctx, quoted)
+        if carrier is None or not owner_visible_reader(task):
+            return None
+        room, project = _room(root, tid, task, logical=logical)
+        if _admissible(room, task, reply, project=project):
             return addressed_media_route(task, tid, attachments, root)
     except (OSError, StoreError, ValueError, CancelIntentLineageIndeterminate):
         log.debug("Reply attachment recipient could not be confirmed", exc_info=True)
@@ -377,12 +409,14 @@ def route_work_reply(ctx, reply, source_ref, accepted):
     room's readers still hear them. A letter's ordinary Reply names its author the
     same way (``letter_author``), behind that turn's own owner door (``_admissible``).
     """
+    from ouroboros import store_bindings
     from ouroboros.cancel_intents import CancelIntentLineageIndeterminate, _validated_single_cancel_target
     from ouroboros.owner_relay import ROUTED_BY_HEAD, RelayWriteUnconfirmed, write_relay
-    from ouroboros.projects_registry import RoomResolver
+    from ouroboros.room_membership import reply_chat
     from supervisor.queue_timeouts import _task_drive_for_task
 
     try:
+        store_bindings.reply_snapshot(effect=False)
         quote = _host_quote(ctx, source_ref, accepted, reply)
     except (OSError, StoreError, ValueError):
         log.debug("Accepted Reply could not be quoted", exc_info=True)
@@ -391,9 +425,10 @@ def route_work_reply(ctx, reply, source_ref, accepted):
     quoted = str(reply.get("work_task_id") or author)
     unresolved = WorkReply("fallback", reason="unresolved", quote=quote,
                            observer_exclusions=(quoted,) if quoted else ())
-    if not quoted:
+    if not quoted or (source_room := reply_chat(source_ref or {})) is None or source_room <= 0:
         return unresolved
     try:
+        store_bindings.reply_snapshot(effect=True)
         logical, start = _recipient_lineage(ctx, quoted)
         if not logical:
             return unresolved
@@ -403,33 +438,36 @@ def route_work_reply(ctx, reply, source_ref, accepted):
         task, live, running = _task(ctx, tid)
         if not owner_visible_reader(task):
             return unresolved
-        room = _room(RoomResolver(ctx.DRIVE_ROOT, strict=True), tid, task)
-        if not _admissible(ctx, room, task, reply):
+        room, project = _room(ctx.DRIVE_ROOT, tid, task, logical=logical)
+        if not _admissible(room, task, reply, project=project):
             return unresolved
         drive = _task_drive_for_task(task, tid, canonical=ctx.DRIVE_ROOT)
         state = _recipient_state(ctx, tid, logical, task, drive, live, running)
     except (OSError, StoreError, ValueError, CancelIntentLineageIndeterminate):
         log.debug("Exact Reply destination could not be proved", exc_info=True)
         return unresolved
-    result = WorkReply("fallback", tid, task, room, state, quote, logical, observer_exclusions=(quoted,))
+    result = WorkReply("fallback", tid, task, room, state, quote, logical, observer_exclusions=(quoted,),
+                       project_id=project.get("id", ""))
     if not quote or state == "not_reading":
         return result
 
     def still_reading():
         """The row as it stands under the mail lock, on the same mailbox: a running work parked meanwhile (a cold
         sleep, a Pause) or dispatched again is judged as it is now, never refused for having moved."""
-        nonlocal state, room, live
+        nonlocal state, live
+        store_bindings.reply_snapshot(effect=True)
         current, carrier, current_running = _task(ctx, tid)
         if (carrier is None or not owner_visible_reader(current)
                 or _task_drive_for_task(current, tid, canonical=ctx.DRIVE_ROOT) != drive):
             state = "not_reading"
             return False
-        live, room = carrier, _room(RoomResolver(ctx.DRIVE_ROOT, strict=True), tid, current)  # a move while it waited
+        room, project = _room(ctx.DRIVE_ROOT, tid, current, logical=logical)  # a move while it waited
+        live, result.task, result.room, result.project_id = carrier, current, room, project.get("id", "")
         state = (_recipient_state(ctx, tid, logical, current, drive, carrier, current_running)
-                 if _admissible(ctx, room, current, reply) else "not_reading")
+                 if _admissible(room, current, reply, project=project) else "not_reading")
         return state == "reading"
 
-    args = dict(note="", quotes=[quote], chat_id=int(source_ref["chat_id"]), teller_task_id="",
+    args = dict(note="", quotes=[quote], chat_id=source_room, teller_task_id="",
                 canonical_root=ctx.DRIVE_ROOT, client_surface=accepted.get("client_surface") if accepted else None)
     relay_id = f"work-reply:{source_ref['row_sha256']}"
     pin = reply_media_route(ctx.DRIVE_ROOT, task, tid, None, reply, quote.get("owner_row"))
@@ -438,13 +476,12 @@ def route_work_reply(ctx, reply, source_ref, accepted):
                                    attachment_route=pin, **args)
     except RelayWriteUnconfirmed:
         log.warning("Addressed Reply mailbox outcome unconfirmed for %s", tid, exc_info=True)
-        result.outcome, result.room = "unconfirmed", room
+        result.outcome = "unconfirmed"
         return result
     except (OSError, StoreError, ValueError):
         log.warning("Could not admit addressed Reply to %s", tid, exc_info=True)
-        result.room, result.reason = room, "unresolved"
+        result.reason = "unresolved"
         return result
-    result.room = room
     if entry:
         result.outcome = "delivered"
         if fresh:
@@ -487,50 +524,83 @@ def _note_owner_mail(logical, carrier):
         log.warning("Addressed Reply was saved; queue generation publication failed", exc_info=True)
 
 
-def _reader_project(resolver, tid, logical, task, *, admitted_on_gap=False):
-    """Current binding wins over admission. Only observers of an already proved room may use admission on a gap."""
-    from ouroboros.projects_registry import project_binding_for_task
+def _reader_project(root, resolver, tid, logical, task, projects):
+    """A binding wins. A workspace alone never makes a reader a Project observer."""
+    from ouroboros.dialogue_store import OWNER_ROOMS
+    from ouroboros.room_membership import private_owner_turn, reply_chat
 
     admitted = str(task.get("project_id") or "")
-    try:
-        bindings = resolver.bindings
-        for key in dict.fromkeys((tid, logical)):
-            if bound := project_binding_for_task(resolver.root, key, strict=True, bindings_snapshot=bindings):
-                return bound["project_id"]
-    except (OSError, StoreError, ValueError) as exc:
-        if not admitted_on_gap or not admitted:
-            raise
-        log.warning("Reply observer %s: %s reading binding; checking admitted Project %s", tid, type(exc).__name__, admitted)
+    if resolver is not None:
+        try:
+            for key in dict.fromkeys((tid, logical)):
+                if bound := resolver.recorded_binding(key):
+                    return bound["project_id"]
+        except (OSError, StoreError, ValueError) as exc:
+            if admitted not in projects:
+                raise
+            log.warning("Reply observer %s: %s reading binding; checking admission", tid, type(exc).__name__)
+            resolver = None
+    chat = reply_chat(task)
+    if admitted not in projects or projects[admitted] != chat:
+        return "" if resolver is not None and chat == 1 else None  # a gap never proves Main
+    if 1 < chat <= OWNER_ROOMS[1] and private_owner_turn(
+            root, tid, chat, task, _task_lineage(tid, task), reserved_project_id=admitted):
+        return None
     return admitted
 
 
-def _observer_projects(root, source_room, source_project, delivery):
-    """Read only the two possible Project appearances, keeping the source proof if a mirror read fails."""
+def _observer_projects(root, source_room, source_project, delivery, keys, *, only=None):
+    """One selection for the readers and the row they would see. At append check just one reader's audience."""
     from ouroboros.project_admission import reserved_project_for_chat, reserved_rooms
-    from ouroboros.projects_registry import RoomResolver
-    from ouroboros.room_membership import read_room_fact, row_rooms
-
-    resolver = RoomResolver(root, strict=True)
-    if not source_project and delivery.room in (0, 1):
-        return resolver, {}, set()
+    from ouroboros.room_membership import read_room_fact, reply_keys, reply_project, reply_rooms, row_rooms
 
     def unavailable(exc):
         log.warning("Reply Project appearance partly unavailable", exc_info=exc)
 
-    if not (rows := read_room_fact(reserved_rooms, root, on_unreadable=unavailable)):
+    def placement(tid, *hints):
+        if tid:
+            raise StoreError("Reply bindings unavailable")
+        return 0  # an unaddressed owner row still has its written room
+
+    placement.root = root
+    here = source_project and only in (None, source_project)
+    mirror = (delivery.project_id and only in (None, delivery.project_id)
+              and (delivery.room, delivery.project_id) != (source_room, source_project))
+    if not (here or mirror):
+        resolver = read_room_fact(lambda: reply_rooms(root, keys, main_only=True), on_unreadable=unavailable)
         return resolver, {}, set()
-    resolver = RoomResolver(root, strict=True, reserved={row["id"]: row for row in rows})
-    requested = {source_room: source_project} if source_project else {}
-    if delivery.room not in (0, 1, source_room):
-        pid = read_room_fact(_reader_project, resolver, delivery.target, delivery.logical, delivery.task,
-                             on_unreadable=unavailable)
-        if pid:
-            requested[delivery.room] = pid
-    seen = row_rooms(source_room, delivery.quote["owner_row"], {row["chat_id"] for row in rows}, resolver,
+    row = delivery.quote["owner_row"]
+    ids = list(keys)
+    if mirror:
+        parent, top = _reply_lineage(delivery.target, delivery.task, delivery.logical)
+        ids.extend((delivery.target, parent, top))
+    ids.extend(read_room_fact(reply_keys, root, row, on_unreadable=unavailable) or ())
+    resolver = read_room_fact(reply_rooms, root, ids, on_unreadable=unavailable)
+    if resolver is None:
+        # An independent reservation still proves the written Project on a binding outage.
+        if not here or not (rows := read_room_fact(reserved_rooms, root, on_unreadable=unavailable)):
+            return None, {}, set()
+        reserved = {p["id"]: p for p in rows}
+    else:
+        reserved = resolver.reserved
+    if not reserved:
+        return resolver, {}, set()
+    requested = {source_room: source_project} if here else {}
+    if mirror and resolver is not None:
+        room = read_room_fact(
+            lambda: reply_project(resolver, delivery.target, record=delivery.task, parent=parent, top=top),
+            on_unreadable=unavailable,
+        )
+        if type(room) is int and room > 0 and room == delivery.room:
+            requested[room] = delivery.project_id
+    seen = row_rooms(source_room, row, {p["chat_id"] for p in reserved.values()}, resolver or placement,
                      on_unreadable=unavailable)
     projects = {}
     for room in requested.keys() & seen:
-        project = read_room_fact(lambda: reserved_project_for_chat(root, room, rows=rows), on_unreadable=unavailable)
+        if requested[room] not in reserved:
+            continue
+        candidate = reserved[requested[room]]
+        project = read_room_fact(lambda: reserved_project_for_chat(root, room, rows=[candidate]), on_unreadable=unavailable)
         if (project and project.get("id") == requested[room]
                 and project.get("lifecycle") == "active" and "closed" not in project):
             projects[project["id"]] = room
@@ -539,29 +609,49 @@ def _observer_projects(root, source_room, source_project, delivery):
     return resolver, projects, trees
 
 
-def _reads_in(ctx, tid, audience, *, main, recipient_ids, pending=None):
-    """The current reader's Project/room, tree, drive and carriage class, or none. Only an unheld cold Project
-    observer can share while pending. Reuse the addressed Reply's controls, not its need for a return tool."""
-    from ouroboros.install_identity import require_owned_root, require_task_roots
-    from ouroboros.task_results import resolve_task_lineage
-    from supervisor.queue_timeouts import _task_drive_for_task
-
+def _observer(ctx, tid, pending=None):
+    """The physical reader and the logical root whose binding and controls we need."""
     task, carrier, running = _live_task(ctx, tid, pending)
     if carrier is None or not owner_visible_reader(task):
         return None
-    lineage = resolve_task_lineage(tid, **{key: task.get(key) for key in _LINEAGE})
-    if not lineage["is_root_task"]:
-        return None
-    logical, root = lineage["root_task_id"], ctx.DRIVE_ROOT
+    lineage = _task_lineage(tid, task)
+    if lineage["is_root_task"]:
+        return task, carrier, running, lineage["root_task_id"]
+    return None
+
+
+def _excluded_root(root, resolver, quoted):
+    """A failed full card read can still leave indexed lineage. An outage of bindings alone need not hide it."""
+    from ouroboros.store import open_store
+    from ouroboros.store_binding_rows import lineage_in
+
+    if resolver is None:
+        with open_store(root, write=False) as txn:
+            read = lineage_in(txn, [quoted]).get
+    else:
+        read = resolver.lineage
+    lineage = _lineage_of(read, quoted)
+    return _logical_root(read, lineage) if lineage else ""
+
+
+def _reads_in(ctx, tid, live, audience, *, main, recipient_ids):
+    """The current reader's Project/room, tree, drive and carriage class, or none. Only an unheld cold Project
+    observer can share while pending. Reuse the addressed Reply's controls, not its need for a return tool."""
+    from ouroboros.install_identity import require_owned_root, require_task_roots
+    from ouroboros.room_membership import reply_chat
+    from supervisor.queue_timeouts import _task_drive_for_task
+
+    task, carrier, running, logical = live
+    root = ctx.DRIVE_ROOT
     if logical in recipient_ids:
         return None  # an alternate physical attempt is not an independent observer
     resolver, projects, trees = audience
-    pid = _reader_project(resolver, tid, logical, task, admitted_on_gap=bool(projects))
+    pid = _reader_project(root, resolver, tid, logical, task, projects)
     if pid:
         if pid not in projects:
             return None
         room = projects[pid]
-    elif main and int(task.get("chat_id") or 0) == 1:
+    elif pid == "" and main and reply_chat(task) == 1:
         room = 1
     else:
         return None
@@ -620,57 +710,78 @@ def append_fallback_context(messages, fallback, *, reply_target=None, reply_refe
 def carry_reply_context(ctx, roots, source_room, delivery, *, source_project="", exclude=()):
     """One quiet copy per observer: Project trees hear confirmed delivery or the source Project's accepted fallback.
     Recheck the same audience and reader under the append lock. Only a fresh append carries outside the lock."""
+    from ouroboros import store_bindings
     from ouroboros.owner_mailbox import PROJECT_REPLY_CONTEXT
     from ouroboros.owner_relay import ROUTED_BY_HEAD, carry_at_receipt, write_relay
-    from ouroboros.projects_registry import RoomResolver
     from ouroboros.server_routing_context import admitted_project_roots
 
-    if not delivery.quote or delivery.quote["source"]["chat_id"] != source_room:
+    if (not delivery.quote or type(source_room) is not int or type(delivery.quote["source"]["chat_id"]) is not int
+            or delivery.quote["source"]["chat_id"] != source_room):
         return
     quote, root = delivery.quote, ctx.DRIVE_ROOT
-    source, main = quote["source"], 1 in (source_room, delivery.room)
+    source = quote["source"]
+    main = (source_room == 1 and not source_project) or (delivery.room == 1 and not delivery.project_id)
+    try:
+        store_bindings.reply_snapshot(effect=True)
+    except StoreError:
+        log.warning("Reply %s: cannot deliver context from a pinned read", source["address"], exc_info=True)
+        return
     if delivery.outcome == "fallback":
         host_carried = {"went_to": ROUTED_BY_HEAD, "handled_by_source_room": True, "context_only": True}
     else:
         host_carried = {"went_to": delivery.target, "context_only": True,
                         **({"delivery_unconfirmed": True} if delivery.outcome == "unconfirmed" else {})}
 
-    audience = _observer_projects(root, source_room, source_project, delivery)
-    resolver, projects, trees = audience
-    if roots.gap and projects:
-        rows = admitted_project_roots(ctx, set(projects))
+    possible = {source_project, delivery.project_id} - {""}
+    if roots.gap and possible:
+        rows = admitted_project_roots(ctx, possible)
         log.warning("Reply %s: live roots unreadable (%s); checking %d admitted Project candidates",
                     source["address"], roots.gap, len(rows))
     else:
         rows = roots.rows()
     pending = {task.get("id"): task for task in getattr(ctx, "PENDING", ()) if isinstance(task, dict)}
     recipient_ids = {delivery.target, delivery.logical, *delivery.observer_exclusions} - {""}
-    if trees and not delivery.logical and len(delivery.observer_exclusions) == 1:
-        # The full recipient read failed before it could prove the root. Read the card's indexed lineage once
-        # for exclusion only; it neither chooses an answerer nor adds an appearance of the Reply.
-        try:
-            lineage = _lineage_of(resolver.lineage, delivery.observer_exclusions[0])
-            if lineage and (addressed_root := _logical_root(resolver.lineage, lineage)):
-                recipient_ids.add(addressed_root)
-        except (OSError, StoreError, ValueError):
-            log.debug("Could not prove the addressed tree for Reply %s", source["address"], exc_info=True)
     seen = recipient_ids | {str(tid) for tid in (exclude or ()) if tid}
+    candidates, keys = {}, list(recipient_ids)
     for row in rows:
         tid = row["task_id"]
         might_read = (row.get("status") == "running" and (roots.gap or row.get("room_reader"))
-                      or trees and row.get("status") == "pending")
+                      or possible and row.get("status") == "pending")
         if tid in seen or not might_read or row.get("inline_presence"):
             continue
         seen.add(tid)
         try:
-            if not (reader := _reads_in(ctx, tid, audience, main=main, recipient_ids=recipient_ids, pending=pending)):
+            if live := _observer(ctx, tid, pending):
+                candidates[tid] = live
+                keys.extend((tid, live[3]))
+        except Exception:
+            log.warning("Could not identify Reply observer %s", tid, exc_info=True)
+    if not candidates:
+        return
+    audience = _observer_projects(root, source_room, source_project, delivery, keys)
+    resolver, projects, trees = audience
+    if trees and not delivery.logical and len(delivery.observer_exclusions) == 1:
+        # For exclusion only: this neither chooses an answerer nor adds an appearance of the Reply.
+        try:
+            if addressed_root := _excluded_root(root, resolver, delivery.observer_exclusions[0]):
+                recipient_ids.add(addressed_root)
+        except (OSError, StoreError, ValueError, KeyError):
+            log.debug("Could not prove the addressed tree for Reply %s", source["address"], exc_info=True)
+    for tid, live in candidates.items():
+        if tid in recipient_ids or (roots.gap and str(live[0].get("project_id") or "") not in projects):
+            continue
+        try:
+            if not (reader := _reads_in(ctx, tid, live, audience, main=main, recipient_ids=recipient_ids)):
                 continue
             pid, _, logical, drive, project_copy = reader
 
             def admit():
-                current = (_observer_projects(root, source_room, source_project, delivery) if pid else
-                           (RoomResolver(root, strict=True), {}, set()))
-                return _reads_in(ctx, tid, current, main=main, recipient_ids=recipient_ids) == reader
+                store_bindings.reply_snapshot(effect=True)
+                now = _observer(ctx, tid)
+                if not now or now[3] != logical:
+                    return False
+                current = _observer_projects(root, source_room, source_project, delivery, (tid, logical), only=pid)
+                return _reads_in(ctx, tid, now, current, main=main, recipient_ids=recipient_ids) == reader
 
             _, fresh = write_relay(drive, tid, relay_id=f"context:{source['address']}", note="", quotes=[quote],
                                    chat_id=source_room, teller_task_id="", canonical_root=root, admit=admit,

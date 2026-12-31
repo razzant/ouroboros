@@ -384,18 +384,19 @@ def test_a_manifest_write_that_failed_is_written_by_the_same_contexts_next_save(
     A part write fails only when the call container and its loose fallback both refuse it."""
     import sqlite3
 
+    from ouroboros import platform_file_rename
     from ouroboros import task_source_store as tss
 
     _ctx, limit_ctx = _state_fixture(tmp_path, rounds=4)
     real, calls = obs.write_call_manifest, []
-    publish, put = obs.replace_atomic, tss.put_sources
+    place, put = platform_file_rename.place_content, tss.put_sources
     part_attempts = []
 
-    def part_fails_once(source, target):
+    def part_fails_once(source, target, held):
         part_attempts.append(target)
         if failure == "part" and len(part_attempts) == 1:
             raise OSError("the disk refused a part")
-        return publish(source, target)
+        return place(source, target, held)
 
     def container_refuses_first(*args, **kwargs):
         if failure == "part" and not part_attempts:
@@ -409,7 +410,7 @@ def test_a_manifest_write_that_failed_is_written_by_the_same_contexts_next_save(
         return real(*args, **kwargs)
 
     monkeypatch.setattr(obs, "write_call_manifest", fails_once)
-    monkeypatch.setattr(obs, "replace_atomic", part_fails_once)
+    monkeypatch.setattr(platform_file_rename, "place_content", part_fails_once)
     monkeypatch.setattr(tss, "put_sources", container_refuses_first)
     with pytest.raises(OSError):
         wc.save_round(limit_ctx, "post_batch")

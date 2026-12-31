@@ -113,10 +113,10 @@ def _published(ctx):
     return result.text
 
 
-def _root_ctx(tmp_path):
+def _root_ctx(tmp_path, task_id="root-1"):
     from ouroboros.tools.tool_result import _TOOL_RESULT_ATTR
 
-    ctx = _ctx(tmp_path, "root-1", root="root-1")
+    ctx = _ctx(tmp_path, task_id, root="root-1")
     setattr(ctx, _TOOL_RESULT_ATTR, None)  # the registry's sidecar slot for published results
     return _drain(ctx, tmp_path)
 
@@ -1140,6 +1140,66 @@ def test_running_root_selects_only_its_app_stop_helper(tmp_path, monkeypatch, al
                 budget_pause.load_budget_pause(child, granted)
         else:
             assert bool(sent[0].get("_working_recovery")) == (target == "helper-a")
+
+
+@pytest.mark.parametrize(("door", "root", "refused"), [
+    ("parent", "woken", ""), ("parent", "resumed", ""), ("owner", "woken", ""),
+    pytest.param("parent", "woken", "external_runs_unsettled", id="session-of-another-authority"),
+    pytest.param("parent", "asleep", "selection_authority_changed", id="sleeping-root-resumed-during-the-read"),
+    pytest.param("parent", "held", "selection_authority_changed", id="held-root-resumed-during-the-read"),
+])
+def test_either_explicit_door_returns_a_helper_once_to_its_own_open_session(tmp_path, monkeypatch, door, root, refused):
+    """The application stop saved the helper's warm sleep and its session went on. Its running parent's selection and my
+    human's press each return that helper with that session. A session bound to another authority returns nothing, nor
+    does a selection made while the root slept without a grant, once my human resumes that root during its read. The
+    Resume of a root held by that stop changes only the grant it lends, and refuses such a selection just as well."""
+    from ouroboros import sleep_custody
+    from ouroboros.tools import join_ledger
+    from supervisor import events_budget as eb, owner_pause_resume
+    from tests._budget_pause_exact_helpers import _own_start
+    from tests._run_wait_shared import held_run
+    from tests._work_stop_helpers import act_at
+
+    own, asleep = refused != "external_runs_unsettled", root in {"asleep", "held"}
+    tree = _app_stop_tree(tmp_path, monkeypatch, already_asleep=root != "held", keep_root_held=root == "held",
+                          warm_child=True, nested=asleep)
+    if asleep:  # my human resumed the helper's own parent alone
+        assert _press_resume(tree.queue, "helper-b")["ok"]
+        tree.workers.assign_tasks()
+    dispatched = (tree.sent[-1] if asleep else
+                  _wake_app_stop_root(tree, tmp_path, monkeypatch, explicit=root == "resumed"))
+    assert dispatched["id"] == ("helper-b" if asleep else "root-1")
+    [helper] = [row for row in tree.workers.PENDING if row["id"] == "helper-a"]
+    held_run(tmp_path, "helper-session", "helper-a", root_task_id="root-1", access="workspace_write", **{
+        **_own_start(tmp_path, helper), **({} if own else {"authority_fingerprint": "f" * 64})})
+    session, asked, outcomes = [["helper-session", "invoke-helper-session"]], [], []
+    monkeypatch.setattr(sleep_custody, "_runtime", lambda _root: SimpleNamespace(
+        ensure_runs=lambda pairs, *, task_id="": asked.append((pairs, task_id)) or True))
+
+    def resume_root():
+        assert _press_resume(tree.queue, "root-1")["ok"]
+
+    if asleep:
+        act_at(monkeypatch, owner_pause_resume, "observe_resume_task_runs", resume_root)
+    if door == "owner":
+        outcomes.append(_press_resume(tree.queue, "helper-a"))
+    else:
+        parent, events = _root_ctx(tmp_path, dispatched["id"]), []
+        parent.model_wait_context.task, parent.event_queue = dispatched, SimpleNamespace(put_nowait=events.append)
+        monkeypatch.setattr(join_ledger, "_record_child_decision_beacon", lambda *_a, **_k: None)
+        join_ledger._resume_child_task(parent, "helper-a", reason="its session is still open")
+        eb._handle_budget_resume_child(events.pop(), _bridge(tree, outcomes))
+    [outcome], before = outcomes, len(tree.sent)
+    assert outcome["ok"] is (not refused) and asked == ([(session, "helper-a")] if own else []), outcome
+    _worker(tree, 1)
+    tree.workers.assign_tasks()
+    tree.workers.assign_tasks()  # another tick must not repeat an accepted launch
+    sent = tree.sent[before:]
+    assert [row["id"] for row in sent] == (["root-1"] if asleep else [] if refused else ["helper-a"])
+    if refused:
+        assert outcome["error"] == refused and eb.budget_hold_fact(helper), outcome
+    else:
+        assert sent[0]["_budget_pause_resume"]["external_runs"]["body_custody"]["runs"] == session
 
 
 @pytest.mark.parametrize("limit,expected,explicit_grant", [

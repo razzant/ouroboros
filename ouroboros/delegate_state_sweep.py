@@ -5,9 +5,10 @@
 task forever — nothing ever unlinked them. This startup sweep, run beside
 the existing custody sweep, removes only what is PROVEN dead and old:
 
-- a terminal recovery row past GC retention; adopted pending rows keep their
-  wait sources until run binding or task settlement. Reserved/pre-adopted rows
-  are never touched, whatever their age;
+- a terminal recovery row past GC retention. An adopted one stays while its task
+  has not settled: a later return of that attempt proves the runs it took over
+  by it, and a pending one still holds its wait sources. Reserved/pre-adopted
+  rows are never touched, whatever their age;
 - a restart transaction not referenced by any surviving recovery row, past
   GC retention (``active.json`` never; and if ANY recovery row was
   unreadable, the transaction pass is skipped — references are unknowable);
@@ -47,6 +48,16 @@ def _task_settled(root: pathlib.Path, task_id: str) -> bool:
         return str(result.get("status") or "") in SETTLED_STATUSES
     except Exception:
         return False
+
+
+def _task_open(root: pathlib.Path, task_id: str) -> bool:
+    """A recorded task that has not settled, or whose record cannot be read; one with no record has no return."""
+    from ouroboros.task_results import load_task_result
+
+    try:
+        return load_task_result(root, task_id, strict=True) is not None and not _task_settled(root, task_id)
+    except Exception:
+        return True
 
 
 def sweep_settled_delegate_state(
@@ -100,7 +111,9 @@ def sweep_settled_delegate_state(
         pending_wait = any(holder.get("status") in {"adopted", "deferred", "reserved", "pre_adopted"}
                            and holder.get("pending_invocation_id") and not holder.get("run_id")
                            for holder in row.get("holders", [row])) and not _task_settled(root, path.stem)
-        if str(row.get("status") or "") in _TERMINAL_RECOVERY_STATUSES and not pending_wait and _aged(path):
+        status = str(row.get("status") or "")
+        if (status in _TERMINAL_RECOVERY_STATUSES and not pending_wait and _aged(path)
+                and not (status == "adopted" and _task_open(root, path.stem))):
             _remove(path, "delegate_recovery")
             continue
         transaction_id = str(row.get("restart_transaction_id") or "")

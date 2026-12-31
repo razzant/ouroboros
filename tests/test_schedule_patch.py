@@ -496,6 +496,37 @@ def test_retiming_followup_with_known_resource_never_credits_an_unknown_task(q, 
         assert meta["billing_group"]["billing_group_id"] == admitted["id"]
 
 
+@pytest.mark.parametrize("kind", ["system_repo", "explicit_none", "explicit_resource"])
+def test_editing_a_followup_with_no_launcher_does_not_attest_a_room(q, tmp_path, monkeypatch, kind):
+    from ouroboros.room_membership import OpeningUnavailable, reply_project, reply_rooms
+    from ouroboros.work_reply import received_place
+
+    clock = _clock(monkeypatch)
+    row, folder = _seed_followup(q, tmp_path, clock.instant, shape="legacy-unbound")
+    intent = {"kind": kind}
+    if kind == "explicit_resource":
+        intent["root"] = str(folder)
+    row["task"]["metadata"]["resource_intent"] = intent
+    _write(q.root, [row])
+    write_task_result(q.root, "editor", "running", chat_id=1)
+    edit = q.queue.patch_scheduled_task(row["id"], {"objective": "Review the notes"},
+                                        reason="revise", actor="agent:schedule_update", task_id="editor")
+    assert edit["status"] == "updated"
+    assert edit["task"]["metadata"]["objective_author"]["task_id"] == "editor"
+    clock.instant += datetime.timedelta(days=1)
+    task, result = _admit(q)
+    tid = task["id"]
+    rooms = reply_rooms(q.root, [tid])
+    for record in (task, result["schedule_admission"]["task"]):
+        assert record["project_id"] == "notes" and record["chat_id"] == row["task"]["chat_id"]
+        assert record["metadata"]["schedule_occurrence"]["room_proven"] is False
+        with pytest.raises(OpeningUnavailable):
+            reply_project(rooms, tid, record=record)
+    with pytest.raises(OpeningUnavailable):
+        reply_project(rooms, tid)
+    assert received_place(q.root, tid) is None
+
+
 def test_same_cron_does_not_rewrite_legacy_followup(q, tmp_path, monkeypatch):
     clock = _clock(monkeypatch)
     row, _folder = _seed_followup(q, tmp_path, clock.instant)
@@ -812,7 +843,8 @@ def test_retime_keeps_the_stored_modern_origin_without_a_root(q, tmp_path, monke
 @pytest.mark.parametrize(("destination", "recover"), [
     *(pytest.param(case, False, id=case) for case in (
         "same-room", "same-room-null-address", "project-only-same-room", "chat-only", "hidden",
-        "other-room", "explicit-other-room",
+        "other-room", "explicit-other-room", "other-room-pinned", "other-room-no-folder", "other-room-system",
+        "other-room-padded",
         "main-from-room-default", "main-with-null-ceiling", "main-without-workspace", "intent-only-same-room", "intent-only-main",
     )),
     *(pytest.param(case, True, id=f"recovered-{case}") for case in (
@@ -846,8 +878,9 @@ def test_full_post_admits_the_selected_schedule_address_and_resource(q, tmp_path
             chat, project, workspace, expected_kind = 1, "", "", "system_repo"
         address = {"project_id": project}  # the comparison uses the stored intent, not the posted copy
     elif destination != "same-room":
-        pinned = destination == "other-room-pinned"
-        intent_kind = "explicit_none" if destination == "main-without-workspace" else "room_default"
+        pinned = destination in ("other-room-pinned", "other-room-padded")
+        no_folder = destination in ("main-without-workspace", "other-room-no-folder")
+        intent_kind = "explicit_none" if no_folder else "room_default"
         if not pinned:
             intent = {"kind": intent_kind, "project_id": old_project}
         if destination.startswith("main-"):
@@ -868,6 +901,15 @@ def test_full_post_admits_the_selected_schedule_address_and_resource(q, tmp_path
                 chat = room["chat_id"]
                 address["chat_id"] = chat
             expected_kind, workspace = ("explicit_resource", str(folder)) if pinned else ("room_default", workspace)
+            if no_folder:
+                expected_kind, workspace = "explicit_none", ""
+            if pinned and not recover:
+                intent = {"kind": "explicit_resource", "root": str(folder)}
+            if destination == "other-room-padded":
+                address["project_id"] = f" {project} "
+            if destination == "other-room-system":
+                intent = {"kind": "system_repo"}
+                expected_kind, workspace = "system_repo", ""
         assert chat != old_chat
     if recover:
         # A scheduled Project root can name its intent in the result without its own task-to-room binding.
@@ -889,7 +931,13 @@ def test_full_post_admits_the_selected_schedule_address_and_resource(q, tmp_path
     saved = _retime_by_door(ctx, "post", row, address=address)["schedule"]["task"]
     clock.instant += datetime.timedelta(minutes=15)
     admitted, result = _admit(q)
-    assert saved.get("project_id", "") == project
+    assert saved.get("project_id", "") == (address["project_id"] if destination == "other-room-padded" else project)
+    if destination in ("other-room-pinned", "other-room-no-folder", "other-room-system", "other-room-padded"):
+        from ouroboros.room_membership import reply_project, reply_rooms
+
+        tid = admitted["id"]
+        rooms = reply_rooms(q.root, [tid])
+        assert reply_project(rooms, tid, record=admitted) == reply_project(rooms, tid) == chat
     if destination in {"other-room", "intent-only-main"}:
         assert saved.get("chat_id") != old_chat
     else:
@@ -903,6 +951,8 @@ def test_full_post_admits_the_selected_schedule_address_and_resource(q, tmp_path
         assert intent["kind"] == expected_kind
         if expected_kind == "explicit_resource":
             assert intent["root"] == workspace
+        elif destination == "other-room-system":
+            assert intent == {"kind": "system_repo"}
         else:
             assert (intent.get("project_id") or "") == project
 

@@ -817,7 +817,6 @@ def preserve_replaced_template_facts(current, incoming, *, recovered=None):
         keys += ("initiator", "usage_category", "consciousness_autonomy")
     ignored = []
     followup = current is not None and followup_definition(current)
-    intent = kept.get("resource_intent")
     retain_contracts = False
     if followup:
         acts_for_place = _acts_for_place(current)
@@ -854,10 +853,8 @@ def preserve_replaced_template_facts(current, incoming, *, recovered=None):
                 if key in saved and (key == "project_id" or not project_changed):
                     template[key] = saved[key]
         if project_changed and not acts_for_place and current.get("kind") not in {"note", "notify"}:
-            kind = intent.get("kind") if isinstance(intent, dict) else None
-            if kind in ("room_default", "explicit_none") or (not kind and _resource_origin_id(current)):
-                # Keep the producer intent across moves through Main; apply it to the chosen room at firing.
-                incoming["retarget_recovered_resource"] = True
+            # The room choice survives even when retarget_room_intent keeps a fixed resource.
+            incoming["retarget_recovered_resource"] = True
     for target, source, fields in ((template, saved, ("task_contract",) if retain_contracts else ()),
                                    (metadata, kept, keys)):
         for key in fields:

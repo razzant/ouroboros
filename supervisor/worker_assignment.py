@@ -841,6 +841,8 @@ def _launch_attempt(queue, candidate, worker, token: str, *, lane: bool, generat
                     packet = without_folder_observations(launched)
                     packet.pop(_LAUNCH_CLAIM, None)
                     packet.pop("_placement_workspace_check", None)
+                    if "released_hold" in (grant := packet.get("_budget_pause_resume") or {}):  # the queue's rollback
+                        packet["_budget_pause_resume"] = {k: v for k, v in grant.items() if k != "released_hold"}
                     if selector and panic_termination_requested():
                         return False
                     if app_stop_hold is not None:

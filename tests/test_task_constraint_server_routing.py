@@ -43,8 +43,7 @@ def test_constrained_repair_promotes_managed_task_before_busy_direct_lane(monkey
         ),
     )
     monkeypatch.setattr(
-        server,
-        "_reserved_project_for_chat",
+        "ouroboros.server_owner_routing._reserved_project_for_chat",
         lambda *_: (_ for _ in ()).throw(AssertionError("repair must route before project lookup")),
     )
     class ImmediateThread:
@@ -136,7 +135,7 @@ def test_constrained_repair_outer_failure_sends_one_typed_not_started_row(monkey
     assert kwargs["task_id"]
 
 
-def test_ordinary_busy_message_uses_native_lane(monkeypatch):
+def test_ordinary_message_without_a_reader_uses_native_lane(tmp_path):
     calls = {"direct": []}
     bridge = FakeBridge()
     bridge.get_updates = lambda offset, timeout=1: [{
@@ -149,24 +148,13 @@ def test_ordinary_busy_message_uses_native_lane(monkeypatch):
         },
     }]
     ctx = SimpleNamespace(
+        DRIVE_ROOT=tmp_path,
         load_state=lambda: {"owner_id": 1},
         save_state=lambda st: None,
         update_state=lambda mutator: (lambda st: (mutator(st), st)[1])({"owner_id": 1}),
         consciousness=SimpleNamespace(inject_observation=lambda *_: None, pause=lambda: None, resume=lambda: None),
-        get_chat_agent=lambda: SimpleNamespace(_busy=True),
         handle_chat_direct=lambda *args, **kwargs: calls["direct"].append((args, kwargs)),
     )
-
-    class ImmediateThread:
-        def __init__(self, target, args=(), kwargs=None, daemon=False):
-            self.target = target
-            self.args = args
-            self.kwargs = kwargs or {}
-
-        def start(self):
-            self.target(*self.args, **self.kwargs)
-
-    monkeypatch.setattr(server.threading, "Thread", ImmediateThread)
 
     server._process_bridge_updates(bridge, 0, ctx)
 

@@ -92,7 +92,7 @@ _META_FIELDS = ("chat_id", "ts", "type", "kind",  # ``kind``: the display stamp 
                 "read_spans",  # what that work was shown whole of its room: what its acts there count as read
                 "wake_summary_own")  # that its finishing attempt staged that sentence (``task_finalization``)
 # ``telegram_room_chat_id`` keeps the room the host decided for the bundled bridge's incoming Reply.
-_REPLY_FIELDS = ("address", "chat_id", "task_id", "role", "target_home", "unresolved", "telegram_room_chat_id", "work_task_id")
+_REPLY_FIELDS = ("address", "chat_id", "task_id", "role", "target_home", "room_verified", "unresolved", "telegram_room_chat_id", "work_task_id")
 # What a row's ``transport`` keeps: its scalars, which ``dialogue_provenance.place_row_facts`` spreads as the row's
 # place facts (``place_activity`` reads the event, place and conversation keys) and which name its provider, account,
 # conversation and thread (``dialogue_provenance``, ``RoomLabelResolver.label``), so a row that came over a transport
@@ -120,7 +120,7 @@ _TRANSPORT_NESTED = {
 # ``memory_tail`` refills it: ten minutes of first answers on a long-lived install, so a fact joins only if something must
 # know it before the row is read (author, room, lane, repeat, terminal). What a shown row alone says comes from the row itself.
 # A missing key reads as "no", never as "unknown": no reader takes another version's facts (#6340; the stored-facts golden).
-_META_VERSION = 17
+_META_VERSION = 18
 
 Entry = Tuple[Dict[str, Any], Dict[str, Any], int]
 

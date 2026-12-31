@@ -654,15 +654,16 @@ def pending_placement(drive_root: Any, task: dict, *, bindings_snapshot: dict | 
 
 def execution_placement(drive_root: Any, task: dict, *, binding: dict | None = None,
                         bindings_snapshot: dict | None = None) -> dict:
-    """The move this handoff can apply. Accepted cold custody keeps the exact parked execution's tuple and lane.
-    The binding still owns dialogue routing and remains unconsumed for a later readmission without the receipt.
+    """The move this handoff can apply. Accepted cold custody keeps the exact parked execution's tuple and lane; a
+    granted warm return keeps the folder and contract its runs were proved by (``sleep_custody.returns_warm``).
+    The binding still owns dialogue routing and remains unconsumed for a later readmission without either.
     This does not authorize a return: the chooser and put still require their own live continuation checks."""
     from ouroboros.project_admission import ProjectAdmissionError
-    from ouroboros.sleep_custody import carrier_keeps_custody, carrier_receipt
+    from ouroboros.sleep_custody import carrier_keeps_custody, carrier_receipt, returns_warm
 
     binding = pending_placement(drive_root, task, bindings_snapshot=bindings_snapshot) if binding is None else binding
     if binding:
-        if carrier_receipt(task).get("retains_project_lane"):
+        if carrier_receipt(task).get("retains_project_lane") or returns_warm(task):
             return {}
         if carrier_keeps_custody(task, project_lane=True):
             raise ProjectAdmissionError("project_routing_fence_lookup_failed", "The retained Project lane cannot be verified.")
@@ -753,10 +754,10 @@ def queued_lane_folders(drive_root: Any, task: dict, *, bindings_snapshot: dict 
     RUNNING row's lane is its recorded folder (``project_lease.lane_folder``)."""
     from ouroboros.project_lease import wait_folders
     from ouroboros.projects_registry import get_project
-    from ouroboros.sleep_custody import carrier_keeps_custody
+    from ouroboros.sleep_custody import carrier_keeps_custody, returns_warm
 
     task = {key: value for key, value in task.items() if key != "_placement_folder"}
-    if carrier_keeps_custody(task, project_lane=True):
+    if carrier_keeps_custody(task, project_lane=True) or returns_warm(task):
         return wait_folders(task)
     binding = pending_placement(drive_root, task, bindings_snapshot=bindings_snapshot)
     if not binding:
@@ -776,13 +777,22 @@ def refresh_pending_placement(drive_root: Any, task: dict, *, binding: dict | No
     Q (``pending_resource``): nothing is read for it under Q. The queue snapshot carries it to the publication's
     readers. Enqueue, restore, admission and readmission refresh identity only."""
     from ouroboros.project_admission import project_admission_basis, project_admission_guard
+    from ouroboros.sleep_custody import returns_warm
 
     try:
-        binding = execution_placement(drive_root, task, binding=binding)
+        move = pending_placement(drive_root, task) if binding is None else binding
+        binding = execution_placement(drive_root, task, binding=move)
         if not binding:
             task.pop("_placement_folder", None)
             task.pop(_OWN, None)
-            return True
+            if not (move and returns_warm(task)):
+                return True
+            # A granted warm return joins its room now and keeps its folder until it ends. Unbound work that recorded
+            # neither a folder nor an intent was in the body: name it, or the room's folder or a scratch replaces it.
+            binding, lane = move, False
+            metadata = task["metadata"] = task.get("metadata") or {}
+            if not (task.get("workspace_root") or (metadata.get("resource_intent") or {}).get("kind")):
+                metadata["resource_intent"] = {"kind": "system_repo"}
         with project_admission_guard(drive_root, {**binding["placement_admission"], "frozen": True}) as project:
             task["project_id"] = binding["project_id"]
             task["_project_admission"] = project_admission_basis(binding["project_id"], project, frozen=True)

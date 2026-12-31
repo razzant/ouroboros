@@ -6,11 +6,14 @@ exact run identities before the actor releases its process; its identity is
 provenance, not a lease or a Resume grant. Discovery uses current actor/queue
 carriers, never task history. Notifications are optional hints. A sleep binds
 its sleep identity and may wake; an authority park binds by its pause identity
-alone and never wakes by itself: only an explicit Resume returns its author.
+alone and returns once that authority reads again, or by an explicit Resume.
 A started review panel's run keeps its own controller and is not transferred.
+A warm sleep saved only as its worker stopped asked for no receipt: an explicit
+Resume proves the runs it returns to (``observe_warm_return``).
 """
 from __future__ import annotations
 
+import copy
 import logging
 import pathlib
 import time
@@ -193,7 +196,7 @@ def _runtime(root: Any):
 
 
 def accepted_owner_ids(q: Any = None, *, direct: Any = ()) -> set[str]:
-    """Passive orphan exclusion from exact current cold carriers, never grants.
+    """Passive orphan exclusion from exact current carriers, cold or already granted; it authorizes nothing.
 
     A persisted accepted locator remains a keeper when a canonical read or the
     current runtime is unavailable. Rebinding and granting have their own strict
@@ -310,11 +313,96 @@ def observe_return(root: Any, task_id: str, external: dict) -> dict:
     return {"binding": receipt["binding"], "active": True, "runs": receipt["runs"]}
 
 
+def _warm_binding(task_id: str, row: dict) -> dict:
+    """What a warm sleep saved only as its worker stopped can prove: that save names no tree and no Project."""
+    return {**_binding(task_id, {**row, "root_task_id": None, "project_id": None}), "warm": True}
+
+
+def recorded_authority(root: Any, task: dict, result: dict) -> tuple[dict, str]:
+    """The contract this attempt's worker bound its delegated starts by, and the digest each of those starts recorded.
+
+    Only the worker prepares a turn's files, its opening words and a predecessor's authority: these come from the
+    contract it saved at its start, when that record names this same attempt. Every permission, folder and limit stays
+    the queued row's own, so a change of one of them since is another authority.
+    """
+    from types import SimpleNamespace
+
+    from ouroboros.consciousness_authority import apply_consciousness_authority
+    from ouroboros.contracts.task_contract import attach_task_contract
+    from ouroboros.delegate_recovery import authority_fingerprint_from_context
+    from ouroboros.presence_message_facts import with_told_objective
+    from ouroboros.task_results import load_task_result
+
+    author, task_id = attach_task_contract(apply_consciousness_authority(copy.deepcopy(task))), str(task["id"])
+    drive = pathlib.Path(task.get("drive_root") or root)  # where its worker ran: the full record of its start is there
+    record = result if drive == pathlib.Path(root) else load_task_result(drive, task_id, strict=True) or {}
+    contract, prepared = author["task_contract"], record.get("task_contract")
+    if isinstance(prepared, dict) and int(record.get("task_attempt") or 1) == int(task.get("_attempt") or 1):
+        for key in ("objective", "attachment_manifest", "attachment_manifest_ref", "predecessor_authority"):
+            contract.pop(key, None)
+            if key in prepared:
+                contract[key] = copy.deepcopy(prepared[key])
+    with_told_objective(author)  # in place; an objective already told stays as it is
+    told = {**author["metadata"], **{key: value for key, value in author.items() if value not in (None, "")}}
+    return contract, authority_fingerprint_from_context(
+        SimpleNamespace(task_id=task_id, drive_root=str(drive), task_metadata=told))
+
+
+def observe_warm_return(root: Any, task: dict, external: dict, open_runs: Any) -> dict:
+    """The same, for one explicit Resume of a warm sleep saved only as its worker stopped.
+
+    No receipt names its runs, so each one this Resume found open (``open_runs``: the rows of that same read) must be
+    this attempt's own, started or adopted by it under the authority its worker recorded. An unknown start, a standing
+    fault such as a stop nobody confirmed, a panel's run or another authority returns none of them. A review that
+    cannot change the work is left to its controller. My human's Restart and a Panic end delegated runs: they give
+    none back live.
+    """
+    from ouroboros.budget_pause import saved_budget_pause
+    from ouroboros.delegate_recovery import _read
+    from ouroboros.external_runs import EXTERNAL_STOP_UNKNOWN
+    from ouroboros.task_results import load_task_result
+    from ouroboros.work_stop import current_stop, retained_warm_sleep
+
+    task_id, stop = str(task.get("id") or ""), current_stop(task)
+    held = [run for run in external["runs"] if run["independent_review"] is not True]
+    if not held or stop.get("cause") == "panic" or stop.get("door") == "owner_restart":
+        return {}
+    result = load_task_result(root, task_id, strict=True) or {}
+    row = saved_budget_pause(result)
+    if row.get("external_custody") or not retained_warm_sleep(row, result.get("owner_wait")):
+        return {}
+    attempt, handoff = int(row.get("task_attempt") or 1), _read(root, task_id)
+    adopted = {name for holder in handoff.get("holders") or [] if holder.get("status") == "adopted"
+               for name in (holder.get("run_id"), holder.get("pending_invocation_id"))
+               if name} if int(handoff.get("new_attempt") or 0) == attempt else set()
+    contract, authority = recorded_authority(root, task, result)
+    bound = {(run.run_id, run.invocation_id): run for run in open_runs}
+    for item in held:
+        run = bound.get((item["run_id"], item["invocation_id"]))
+        if (run is None or run.review_owned or run.standing_incident or item["state"] == EXTERNAL_STOP_UNKNOWN
+                or run.authority_fingerprint != authority
+                or not (run.selected_subagent_id and run.config_fingerprint and run.work_order_fingerprint)
+                or (int(run.request_event.get("task_attempt") or 1) != attempt
+                    and adopted.isdisjoint((run.run_id, run.invocation_id)))):
+            return {}
+    pairs = [[item["run_id"], item["invocation_id"]] for item in held]
+    runtime = _runtime(root)
+    if runtime is None or not runtime.ensure_runs(pairs, task_id=task_id):
+        return {}
+    external["author_contract"] = contract  # this Resume's own fact, for its dispatch (``supervisor.budget_resume``)
+    return {"binding": _warm_binding(task_id, row), "active": True, "runs": pairs}
+
+
 def return_allowed(task_id: str, row: dict, external: dict) -> bool:
+    from ouroboros.work_stop import saved_warm_sleep
+
     receipt, observed = accepted_receipt(task_id, row), external.get("body_custody") or {}
+    if not row.get("external_custody") and saved_warm_sleep(row):  # only this Resume's own observation answers
+        receipt = {"binding": _warm_binding(task_id, row), "runs": observed.get("runs") or []}
+    proved = {tuple(pair) for pair in receipt.get("runs") or []}
     return bool(receipt and observed.get("active") and observed.get("binding") == receipt["binding"]
                 and observed.get("runs") == receipt.get("runs") and external.get("custody_read") == "ok"
-                and all([str(run.get("run_id") or ""), str(run.get("invocation_id") or "")] in receipt["runs"]
+                and all((str(run.get("run_id") or ""), str(run.get("invocation_id") or "")) in proved
                         for run in external.get("runs") or []))
 
 
@@ -343,12 +431,21 @@ def carrier_keeps_custody(task: dict, *, project_lane: bool = False) -> bool:
     external = handoff.get("external_runs") or {}
     observed = external.get("body_custody") or {}
     tid = str(task.get("id") or "")
-    binding = _binding(tid, {**handoff, "reason": marker.get("reason"), "sleep": marker.get("sleep"),
-                            "root_task_id": str(task.get("root_task_id") or tid), "project_id": task.get("project_id") or ""})
+    row = {**handoff, "reason": marker.get("reason"), "sleep": marker.get("sleep"),
+           "root_task_id": str(task.get("root_task_id") or tid), "project_id": task.get("project_id") or ""}
+    binding, held = _binding(tid, row), observed.get("binding")
     return bool(tid and handoff.get("grant_id") and binding["pause_id"] and binding["source_ref"]
                 and binding["task_attempt"] == task.get("_attempt") and binding["task_attempt"]
                 and marker.get("reason") in RETAINED_REASONS and external.get("custody_read") == "ok"
-                and observed.get("active") is True and observed.get("binding") == binding and observed.get("runs"))
+                and observed.get("active") is True and observed.get("runs")
+                and (held == binding or not project_lane and held == _warm_binding(tid, row)))
+
+
+def returns_warm(task: dict) -> bool:
+    """A granted warm return: its runs were proved against the work as it stopped, so until this execution ends no move
+    replaces that work's folder or contract. It holds its lane as an ordinary sleeper does, without a receipt."""
+    observed = ((task.get("_budget_pause_resume") or {}).get("external_runs") or {}).get("body_custody") or {}
+    return (observed.get("binding") or {}).get("warm") is True and carrier_keeps_custody(task)
 
 
 def remember_execution_project(ctx: Any, task: dict) -> None:

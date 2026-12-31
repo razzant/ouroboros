@@ -451,11 +451,14 @@ def test_observation_fault_cannot_report_a_settled_run_as_live(tmp_path, monkeyp
             c.emit(root, c.SETTLED, bill)
         return publish(root, event, **kwargs)
 
+    if not settle_first:  # a passing sweep miss must not hide the observer's actual loss
+        assert c.record_containment_fault(tmp_path, entry, "reconcile_unreadable", yields=True)
     with monkeypatch.context() as concurrent:
         concurrent.setattr(current, "publish", race)
         observer._absorb_refusal(entry, None, error)
     if not settle_first:
-        assert c.open_containment_faults(tmp_path)
+        fault, = c.open_containment_faults(tmp_path)
+        assert fault["reason"] == ("peer_observation_lost" if peer else "run_absence_identity_unproven")
         assert c.emit(tmp_path, c.SETTLED, bill)
     assert current.held_runs(tmp_path)[entry.run_id].settled
     assert not c.open_containment_faults(tmp_path)

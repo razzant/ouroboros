@@ -477,7 +477,7 @@ def write_relay(root, task_id: str, *, relay_id: str, note: str, quotes: list, c
                 return entry, True
         except OSError:
             log.debug("Relay mailbox append failed for %s", task_id, exc_info=True)
-        if outcome.get("write_attempted") is False and not work_reply:
+        if outcome.get("write_attempted") is False:
             raise OSError("relay mailbox append did not begin")
         error = RelayWriteUnconfirmed("relay mailbox append outcome unknown")
         if quotes and not work_reply and host_carried is None:

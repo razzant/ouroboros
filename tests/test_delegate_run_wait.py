@@ -671,6 +671,68 @@ def test_a_hold_resumed_on_owner_words_after_its_park_sleeps_again_on_its_next_l
     assert _pending(ctx, "leaf") == ("", ""), "no wake was published on nothing"
 
 
+@pytest.mark.parametrize(("door", "asked"), [
+    ("resume", "nothing"), ("resume", "already_shown"), ("resume", "while_it_slept"), ("update", "while_it_slept")])
+def test_a_hold_returned_in_a_new_process_stays_quiet_until_a_question_it_has_not_shown(
+        tmp_path, monkeypatch, reads, door, asked):
+    """Its worker ended while the hold slept, and the process that returns it knows of no park. An explicit Resume with
+    no new question buys no round: the hold sleeps again. A question that came meanwhile is told by the return and
+    still ends the hold with the round that can answer it, once, whichever door brought the work back."""
+    from ouroboros import budget_pause, delegate_hold, delegate_supervision as ds, model_sleep, owner_wait
+    from ouroboros.artifacts import read_actor_source_bytes
+    from ouroboros.external_runs import observe_task_runs
+    from supervisor.restart_retention import retain_sleep_checkpoint
+
+    def process(park):
+        ctx, limit = _nanny(tmp_path)
+        ctx.exact_model_route, ctx.task_metadata["configured_subagent"] = True, {"config_fingerprint": "fp"}
+        ctx.owner_wait_callback, limit.drive_logs, limit.task_id = park, tmp_path, _NANNY
+        limit.messages = [{"role": "user", "content": "do it"}]  # a round top: every call has its result
+        return ctx, limit, lambda: delegate_hold.round_top(
+            SimpleNamespace(_ctx=ctx), limit, {}, lambda *_a: None, new_input=False)
+
+    def saved_with_its_worker(_ctx, checkpoint):
+        owner_wait.set_owner_wait(tmp_path, _NANNY, {**checkpoint, "state": "waiting"})
+        return "control:stopped"
+
+    _run(tmp_path, "leaf")
+    old, _limit, top = process(saved_with_its_worker)
+    if asked == "already_shown":
+        _asks(tmp_path, "leaf")
+        model_sleep.append_question_notice(old, "", [])
+    ds.write_unknown_hold(old, "leaf", {"run_ids": ["leaf"], "run_id": "leaf", "hold_cycles": 1})
+    assert top() == "park" and reads == []
+    if asked == "while_it_slept":
+        _asks(tmp_path, "leaf")
+
+    parks = []
+    ctx, limit, top = process(lambda _ctx, _checkpoint: parks.append(1) or "run:leaf")
+    if door == "resume":
+        row = retain_sleep_checkpoint(tmp_path, _NANNY, 1)
+        state = json.loads(read_actor_source_bytes(tmp_path, _NANNY, row["source_ref"]))
+        owner_wait.restore_continuation_state(SimpleNamespace(_ctx=ctx), state, limit.messages, {}, {}, set())
+        granted = {**observe_task_runs(tmp_path, _NANNY, request_stop=False), "body_custody": {"active": True}}
+        budget_pause._resume_disclosure(ctx, {**row, "external_runs": granted}, state, {"consumed_at": 100}, {},
+                                        limit.messages)
+    else:
+        from ouroboros.task_results import load_task_result
+
+        ctx.owner_wait_resume = load_task_result(tmp_path, _NANNY)["owner_wait"]
+        ctx.owner_wait_callback = lambda *_a: "run_question:leaf"
+        monkeypatch.setattr(owner_wait, "rebind_restored_route", lambda *_a: (None, "max"))
+        state = json.loads(read_actor_source_bytes(tmp_path, _NANNY, ctx.owner_wait_resume["source_ref"]))
+        owner_wait.resume_native_loop(SimpleNamespace(_ctx=ctx), state, limit.messages, {}, {}, set())
+        ctx.owner_wait_callback = lambda _ctx, _checkpoint: parks.append(1) or "run:leaf"
+    told = "\n".join(str(message["content"]) for message in limit.messages)
+    assert ("question observation" in told) is (asked == "while_it_slept")
+    if asked != "while_it_slept":
+        assert top() == "park" and parks == [1] and reads == [] and _pending(ctx, "leaf") == ("", "")
+        return
+    assert top() == "redrain" and not parks, "the question it told still ends the hold"
+    assert limit.messages[-1]["content"].startswith("[DELEGATED LEAF WAKE") and '"q1"' in limit.messages[-1]["content"]
+    assert top() == "" and model_sleep.wake_reason(ctx, {"any_mail": False}) == "", "one question buys one round"
+
+
 def test_the_frozen_delegate_wait_contract_says_its_result_is_owed_to_the_next_request(tmp_path):
     """Frozen ABI: the five delegate verbs, delegate_wait's arguments and its str publisher are unchanged; the meaning of
     its result changed and the description says so (a signature equality alone would not show that). What each mode
