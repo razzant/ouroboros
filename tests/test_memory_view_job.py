@@ -153,18 +153,24 @@ def test_a_view_does_not_depend_on_the_order_a_rows_rooms_come_in(tmp_path, monk
 
 
 def test_a_child_view_carries_its_parents_story_floor_through_the_job(tmp_path, monkeypatch):
-    env, _memory, _rooms = world(tmp_path)
+    env, _memory, rooms = world(tmp_path)
     root = env.drive_root
     from ouroboros.memory_floor import FORMS_VERSION
 
     task = {**_TASK, "id": "kid", "delegation_role": "subagent", "story_floor": {"forms": FORMS_VERSION, "sequence": 1}}
-    spec, here, there = dataclasses.replace(mv.ROLE_DEFAULTS["child"], room_id="1"), [], []
+    # The archived reply names kid's parent. Only the live task's own lineage can give it Alpha's words.
+    unbound = job.held_view(root, task, _spec(root, task))
+    assert unbound.spec.room_id == "1" and "alpha again" not in unbound.owner_words
+    task = {**task, "parent_task_id": "bound", "root_task_id": "bound"}
+    spec, here, there = _spec(root, task), [], []
+    assert spec.room_id == str(rooms["alpha"])
     local = job.held_view(root, task, spec, rendered=here)
     monkeypatch.setattr(job, "JOBS_SINCE", time.time())
     monkeypatch.setattr(job, "LAST_JOB", {})  # this test's own: a later test of this process reads none
     assert mv.snapshot_json(job.held_view(root, task, spec, rendered=there)) == mv.snapshot_json(local)
     assert local.story_floor == task["story_floor"]  # the level its parent carried rides the view
-    assert here and there == here  # the rows of my human's words its block printed, for the brief beside it
+    assert job.LAST_JOB and there == here
+    assert any(row["text"] == "alpha again" for row in here) and "alpha again" in local.owner_words
 
 
 def test_child_job_carries_a_mark_and_original_words_with_unpaired_bytes(tmp_path, monkeypatch):

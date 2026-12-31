@@ -168,6 +168,7 @@ def _mirror_assigned_running_status(task: Dict[str, Any], *, defer: bool = False
     try:
         from ouroboros.task_results import STATUS_RUNNING, write_task_result
         from ouroboros.task_status import execution_owner_record
+        from ouroboros.terminal_time import executor_fields
         from supervisor.conversation_lane import resumes_on_lane
 
         root = task.get("budget_drive_root") or _pool().DRIVE_ROOT
@@ -235,11 +236,11 @@ def _mirror_assigned_running_status(task: Dict[str, Any], *, defer: bool = False
         def before_dispatch(current, fields):
             attempt = int(current.get("task_attempt") or 0)
             owner = current.get("execution_owner")
-            same_start = (current.get("status") == STATUS_RUNNING
+            same_start = (attempt == _mirror["task_attempt"] and current.get("status") == STATUS_RUNNING
                           and (not owner or owner == _mirror["execution_owner"]))
             if attempt > _mirror["task_attempt"] or same_start or (defer and attempt == _mirror["task_attempt"]):
                 return None  # a worker/newer attempt already published; another owner is rebound
-            return fields
+            return executor_fields(current, fields)
 
         def publish() -> None:
             try:
@@ -451,7 +452,7 @@ def pending_return_source(task: dict) -> dict | None:
     possible = task.get("admitted_dispatch") == "possible" or task.get("_is_direct_chat") and "admitted_dispatch" not in task
     if not (carrier or saved_hold or SEED_RETURN in task or possible and paused):
         return None
-    keys = ("id", "_attempt", "_working_recovery", "_budget_pause_hold", "_budget_pause", SEED_RETURN,
+    keys = ("id", "_attempt", "_working_recovery", "_prior_terminal_unchecked", "_budget_pause_hold", "_budget_pause", SEED_RETURN,
             "original_task_id", "timeout_retry_from", "budget_drive_root", SELECTION_KEY, "budget_resumed_at",
             "_is_direct_chat", "_project_scope_none", "project_id", "_project_admission", "admitted_dispatch")
     saved = copy.deepcopy({key: task[key] for key in keys if key in task})
@@ -914,22 +915,27 @@ def _bind_running(queue, task, worker) -> None:
 def _foreign_roots_refused(candidate) -> bool:
     """A restored row whose stored roots name another install never launches here (an explicit move
     makes it ours); its own task row names the other install once, written on the admission lane."""
-    from ouroboros.install_identity import disclose_foreign_task, foreign_task_refusal
+    from ouroboros.install_identity import foreign_task_refusal
 
     refusal = foreign_task_refusal(candidate)
     if refusal is None:
         candidate.pop("_foreign_root_disclosed", None)
         return False
+    disclose_foreign_root(_pool().DRIVE_ROOT, candidate, refusal)
+    return True
+
+
+def disclose_foreign_root(root, candidate, refusal) -> None:
+    """Boot and assignment share the one off-Q disclosure for a refused row."""
     if candidate.get("_foreign_root_disclosed") != str(refusal):
         candidate["_foreign_root_disclosed"] = str(refusal)
+        from ouroboros.install_identity import disclose_foreign_task
         from supervisor import workspace_preparation
 
         generation = workspace_preparation.current_generation()
         if generation is not None and not generation.closed():
-            generation.submit(functools.partial(disclose_foreign_task, _pool().DRIVE_ROOT,
-                                                str(candidate.get("id") or ""), refusal),
+            generation.submit(functools.partial(disclose_foreign_task, root, str(candidate.get("id") or ""), refusal),
                               workspace_preparation.ADMISSION_LANE)
-    return True
 
 
 _PAID_AT_LIMIT: Dict[str, Optional[bool]] = {}  # this tick's off-Q answers by task id (``_price_queue_at_limit``)
@@ -955,7 +961,8 @@ def _asked(row: Dict[str, Any], remaining: float) -> bool:
         return False  # (a path only for the pool's root named in another spelling)
     from ouroboros.usage_admission import start_gate_owns
 
-    return not (isinstance(row.get("_budget_pause"), dict) or row.get("_owner_wait_resume") or start_gate_owns(row)
+    return not (row.get("_prior_terminal_unchecked") or isinstance(row.get("_budget_pause"), dict)
+                or row.get("_owner_wait_resume") or start_gate_owns(row)
                 or budget_hold_fact(row) is not None or continuation_refusal(row) or row.get(ADMISSION_RECEIPT_HOLD))
 
 
@@ -1019,7 +1026,7 @@ def _candidate_ineligible(queue, candidate, remaining, running, *, selected=(), 
     claim = candidate.get(_LAUNCH_CLAIM) or {}
     if (task_id in selected or task_id in _pool().STOP_OWED
             or placement_blocked(queue.DRIVE_ROOT, candidate)
-            or candidate.get("_owner_hold")
+            or candidate.get("_owner_hold") or candidate.get("_prior_terminal_unchecked")
             or candidate.get("_project_admission_restore_hold") or candidate.get(ADMISSION_RECEIPT_HOLD)
             or isinstance(expiry := candidate.get("_terminalization_retry"), dict) and expiry.get("unsubmitted_launch")
             or claim and claim.get("token") != own_claim

@@ -39,7 +39,9 @@ from ouroboros.task_results import (
     task_result_ended,
     write_task_result,
 )
-from ouroboros.terminal_time import source_task_attempt
+from ouroboros.terminal_time import (
+    UNREADABLE_ATTEMPT, ending_checkpoint, executor_held, named_attempt, refused_resume, same_drive,
+    source_task_attempt, superseded_attempt)
 from ouroboros.utils import append_jsonl, machine_json, utc_now_iso
 
 log = logging.getLogger(__name__)
@@ -90,30 +92,41 @@ def result_placement(env, task):
     from ouroboros.obligations import owe_project_letters
     from ouroboros.project_admission import host_unscoped
     from ouroboros.project_facts import sanitize_project_id
+    from ouroboros.task_carrier import execution_kind
 
     root = task.get("budget_drive_root") or layout_root(env.drive_root)
     split = pathlib.Path(root).resolve() != pathlib.Path(env.drive_root).resolve()
-    attempt = source_task_attempt(task)
-    admitted = sanitize_project_id(task.get("project_id"))
+    admitted, chat = sanitize_project_id(task.get("project_id")), task.get("chat_id")
+    direct_main = not split and type(chat) is int and chat == 1 and execution_kind(task) == "direct"
 
     def accept(txn, current, document):
-        if (task_result_ended(current) or (attempt is not None and _named_attempt(current) not in (None, attempt))
-                or task.get("started_at") and current.get("started_at") and task["started_at"] != current["started_at"]):
+        if task_result_ended(current):  # The executor already bound the attempt in this write's field projector.
             return None
         if document["status"] in ("completed", "failed") and is_root_post_task(document):
             document["project_id"] = admitted or current.get("project_id") or ""
             if host_unscoped(task):
                 document["_project_scope_none"] = True
-            if document.get("chat_id") is None and task.get("chat_id") is not None:
-                document["chat_id"] = task["chat_id"]
-            checkpoint = document.get("root_phase_checkpoint") or {}
-            document["root_phase_checkpoint"] = {"post_task_synthesis": "pending_once", **{  # no earlier version's word (#6997)
-                k: v for k, v in checkpoint.items() if (k, v) != ("post_task_synthesis", "refresh")}, "project_result": None}
+            omit_chat = direct_main and document.get("chat_id") is None and not document["project_id"]
+            if not omit_chat and document.get("chat_id") is None and chat is not None:
+                document["chat_id"] = chat
+            checkpoint = document.get("root_phase_checkpoint")
+            phase = dict(checkpoint) if isinstance(checkpoint, dict) else {}
+            if "post_task_synthesis" not in phase or phase["post_task_synthesis"] == "refresh":
+                phase["post_task_synthesis"] = "pending_once"
+            document["root_phase_checkpoint"] = {**phase, "project_result": None}
             if not split:
-                owe_project_letters(txn, current, document)
+                owe_project_letters(txn, current, {**document, "chat_id": chat} if omit_chat else document)
         return document
 
     return accept
+
+
+def split_result_authority(env, task):
+    """Only the issuing drive sees a later dispatch or hold, even after a helper saved its local start."""
+    root = task.get("budget_drive_root") or getattr(env, "budget_drive_root", None)
+    if (task.get("_phase_generation") or task.get("_budget_pause_resume")) and root and not same_drive(root, env.drive_root):
+        return load_task_result(root, task["id"], strict=True, body_only=True) or {}
+    return None
 
 
 def late_phase_state(drive_root: Any, task_id: str) -> str:
@@ -195,47 +208,33 @@ def post_task_checkpoint_witness(row: dict) -> dict:
 
 def post_task_attempt_matches(task: dict, current: dict) -> bool:
     """A delayed original callback cannot acquire the canonical successor's phase."""
-    def attempt(row):
-        meta = row.get("metadata") if isinstance(row.get("metadata"), dict) else {}
-        return int(row.get("task_attempt") or row.get("_attempt") or meta.get("task_attempt") or meta.get("attempt") or 1)
-    saved, incoming = attempt(current), attempt(task)
-    if current and saved != incoming:
+    saved, owned = named_attempt(current), task.get("_execution_owner") is not None
+    incoming = source_task_attempt(task) if owned else named_attempt(task)
+    # Only an unstamped first start can lack a number. A malformed owner is not such a start.
+    if current and (owned and incoming is None or UNREADABLE_ATTEMPT in (saved, incoming) or saved != incoming and not (
+            saved is None and incoming in (0, 1) or incoming is None and saved in (0, 1))):
         return False
-    # The actor persists its measured start; the admitted raw task need not carry
-    # that timestamp. Compare it only when both original carriers actually name it.
+    # The admitted task may lack the actor's start. Compare only when both carriers have it.
     return not (current.get("started_at") and task.get("started_at")) or current["started_at"] == task["started_at"]
-
-
-_UNREADABLE = object()  # a named attempt that is no exact non-negative int: it confirms nothing
-
-
-def _named_attempt(row: dict) -> Any:
-    """The attempt a row names: the first set slot of its typed witness (``terminal_time.task_attempt_witness``: the
-    slots and order ``post_task_attempt_matches`` reads) decides. An exact int >= 0 (0 is a real attempt, never 1);
-    None when no slot is set (a legacy row); ``_UNREADABLE`` when that slot is anything else (a bool, float or text)."""
-    from ouroboros.terminal_time import task_attempt_witness
-
-    witness = task_attempt_witness(row)
-    for key in ("task_attempt", "_attempt", "metadata_task_attempt", "metadata_attempt"):
-        if witness[key] is not None:
-            return witness[key] if type(witness[key]) is int and witness[key] >= 0 else _UNREADABLE
-    return None
 
 
 def replica_attempt_matches(canonical: dict, replica: dict) -> bool:
     """Whether REPLICA records CANONICAL's own attempt: the same named attempt, or two rows that name none (a legacy
     pair); starts compare when both rows name one (an assignment mirror names none). An empty CANONICAL takes its
-    first well-formed result; an unreadable attempt on either side confirms nothing. ``post_task_attempt_matches``
-    keeps the post-task phase."""
+    first well-formed result. A later dispatch bars a lagging start even when both rows still name it."""
     if not isinstance(canonical, dict) or not isinstance(replica, dict):
         return False
-    seen = _named_attempt(replica)
-    if seen is _UNREADABLE:
+    seen = named_attempt(replica)
+    if (seen is UNREADABLE_ATTEMPT
+            or refused_resume(replica) and replica["resource_limit"] != canonical.get("resource_limit")):
         return False
     if not canonical:
         return True
-    held = _named_attempt(canonical)
-    if held is _UNREADABLE or held != seen:
+    held = named_attempt(canonical)
+    if held is UNREADABLE_ATTEMPT or held != seen:
+        return False
+    if not task_result_ended(canonical) and (superseded_attempt(canonical, seen)
+            or executor_held(canonical, legacy_end=seen is None and task_result_ended(replica))):
         return False
     return not (canonical.get("started_at") and replica.get("started_at")) or canonical["started_at"] == replica["started_at"]
 
@@ -245,10 +244,15 @@ def begin_root_post_task(env, task, *, expected_record=None,
     """Acquire the phase's existing physical owner and confirm its running record before paid work."""
     root, task_id = root_checkpoint_roots(env, task)[0], str(task.get("id") or task.get("task_id") or "")
     current = load_task_result(root, task_id, strict=True) or {}
-    status = (current.get("root_phase_checkpoint") or {}).get("post_task_synthesis")
-    if post_task_synthesis_is_terminal(status) or post_task_synthesis_is_paused(status):
+    status = (ending_checkpoint(current) or {}).get("post_task_synthesis")
+    if status not in (None, "pending_once"):
         return None, None
     if not post_task_attempt_matches(task, current):
+        child = task.get("child_drive_root") or task.get("drive_root")
+        if child and pathlib.Path(child).resolve() != root:
+            # The worker's end still owes copy-back. Its pending_once will be
+            # recoverable there, without billing against an older parent start.
+            return None, None
         raise PostTaskCheckpointChanged(f"post-task callback belongs to another attempt: {task_id}")
     expected = post_task_checkpoint_witness(expected_record if expected_record is not None else current)
     key = reserve_post_task_synthesis(root, task_id, owner_liveness=owner_liveness,
@@ -333,7 +337,7 @@ def _delegated_receipt_counts(value: Any) -> tuple[int, int] | None:
 # A replica carries results, not canonical drive placement, copy-back provenance or local custody
 # (including root-relative ``owner_mailbox`` terminal captures; ``unread_mailbox`` stays a union below).
 CANONICAL_CUSTODY_FIELDS = ("launch_handoffs", "retired_tool_invocations", "retired_model_consumers",
-                            "native_capture_pending", "received_file_outputs", "owner_mailbox", *TASK_ROOT_FIELDS)
+                            "native_capture_pending", "received_file_outputs", "owner_mailbox", "resume_notice", *TASK_ROOT_FIELDS)
 # A rejected ending lends none of its answer, execution or delivery fields, even where canonical has no value.
 # The ending facts a card reads beside the words (``project_completion_facts``) belong to that ending too:
 # whether an answer exists (``_result_text_present``), the stop it names (``cancel_origin``), the schedule it
@@ -343,7 +347,7 @@ CANONICAL_CUSTODY_FIELDS = ("launch_handoffs", "retired_tool_invocations", "reti
 _ENDING_FIELDS = (
     "status", "result", "error", "ts", "reason_code", "outcome_axes", "loop_outcome", "review_status",
     "final_answer", "terminal_origin", "terminal_host_notice", "terminal_provider_notice", "terminal_provider_cause",
-    "terminal_salvage_path", UNREGISTERED_FINAL_DELIVERY,
+    "terminal_salvage_path", "resume_notice", UNREGISTERED_FINAL_DELIVERY,
     "trace_summary", "trace_refs", "model_execution", "completion_observations", "tool_calls", "resource_limit",
     "child_status", "wake_summary", "wake_summary_own", "suggested_name", "model_coined_name", "own_time_title", "wake_silent", "fold_read", "read_spans",
     "owner_message_sent", "main_message_sent", "main_message_sent_latest", "spoke_elsewhere",
@@ -576,13 +580,10 @@ def project_replica_task_result_fields(
             overlay["root_phase_checkpoint"] = {k: v for k, v in checkpoint.items() if k != "project_result"}
             if fixed:
                 overlay["root_phase_checkpoint"]["project_result"] = canonical_checkpoint["project_result"]
-    canonical_post_task = (
-        str(canonical_checkpoint.get("post_task_synthesis") or "")
-        if isinstance(canonical_checkpoint, dict)
-        else ""
-    )
+    canonical_checkpoint = canonical_checkpoint if isinstance(canonical_checkpoint, dict) else {}
+    canonical_post_task = canonical_checkpoint.get("post_task_synthesis")
+    replica_checkpoint = overlay.get("root_phase_checkpoint")
     if post_task_synthesis_is_terminal(canonical_post_task):
-        replica_checkpoint = overlay.get("root_phase_checkpoint")
         merged_checkpoint = dict(canonical_checkpoint)
         if isinstance(replica_checkpoint, dict):
             merged_checkpoint.update(replica_checkpoint)
@@ -593,18 +594,17 @@ def project_replica_task_result_fields(
         if "accounting" in canonical_checkpoint:
             merged_checkpoint["accounting"] = canonical_checkpoint["accounting"]
         if "post_task_stop_reason" in canonical_checkpoint:
-            merged_checkpoint["post_task_stop_reason"] = canonical_checkpoint[
-                "post_task_stop_reason"
-            ]
+            merged_checkpoint["post_task_stop_reason"] = canonical_checkpoint["post_task_stop_reason"]
         overlay["root_phase_checkpoint"] = merged_checkpoint
         for field in _TERMINAL_ACCOUNTING_SCRUB_FIELDS:
             overlay.pop(field, None)
-    elif canonical_post_task in {"running", "paused"} and isinstance(
-            overlay.get("root_phase_checkpoint"), dict):
-        # The canonical phase has already started: a worker's stale pending_once
-        # cannot make its paid work replayable, nor revive an earlier version's
-        # saved Pause before the maintenance pass ends it.
-        overlay["root_phase_checkpoint"] = {**overlay["root_phase_checkpoint"], **{
+    elif isinstance(replica_checkpoint, dict) and (canonical_post_task in ("running", "paused")
+            or canonical_post_task and replica_checkpoint.get("post_task_synthesis") == "refresh"
+            or canonical_post_task == "refresh" and canonical_checkpoint.get("project_result", False) is None
+            and replica_checkpoint.get("post_task_synthesis") == "pending_once"):
+        # A stale pending_once must not replay paid or indeterminate work.
+        # A replica's old cost command cannot replace a real canonical phase.
+        overlay["root_phase_checkpoint"] = {**replica_checkpoint, **{
             key: canonical_checkpoint[key] for key in ("post_task_synthesis", "post_task_pause")
             if key in canonical_checkpoint}}
 
@@ -716,30 +716,20 @@ def project_root_post_task_checkpoint_fields(
     canonical_checkpoint = canonical_fields.get("root_phase_checkpoint")
     patch_checkpoint = overlay.get("root_phase_checkpoint")
     current = dict(canonical_checkpoint) if isinstance(canonical_checkpoint, dict) else {}
-    patch = dict(patch_checkpoint) if isinstance(patch_checkpoint, dict) else {}
-    canonical_post_task = str(current.get("post_task_synthesis") or "")
-    patch_post_task = str(patch.get("post_task_synthesis") or "")
-
-    if post_task_synthesis_is_terminal(canonical_post_task):
-        current["post_task_synthesis"] = canonical_post_task
-        if isinstance(canonical_checkpoint, dict) and "post_task_stop_reason" in canonical_checkpoint:
-            current["post_task_stop_reason"] = canonical_checkpoint[
-                "post_task_stop_reason"
-            ]
-        if patch_post_task != canonical_post_task:
-            for field in _TERMINAL_ACCOUNTING_SCRUB_FIELDS:
-                overlay.pop(field, None)
-    else:
-        if "post_task_stop_reason" in patch:
+    patch = patch_checkpoint if isinstance(patch_checkpoint, dict) else {}
+    saved, incoming = current.get("post_task_synthesis"), patch.get("post_task_synthesis")
+    if incoming == "refresh":
+        return {}  # A command carries no phase or lifecycle authority.
+    terminal = post_task_synthesis_is_terminal(saved)
+    if terminal and incoming != saved:
+        for field in _TERMINAL_ACCOUNTING_SCRUB_FIELDS:
+            overlay.pop(field, None)
+    elif incoming:
+        if not terminal and "post_task_stop_reason" in patch:
             current["post_task_stop_reason"] = patch["post_task_stop_reason"]
-        if patch_post_task:
-            current["post_task_synthesis"] = patch_post_task
-    if patch_post_task and (
-        not post_task_synthesis_is_terminal(canonical_post_task)
-        or patch_post_task == canonical_post_task
-    ):
+        current["post_task_synthesis"] = incoming
         current.pop("accounting", None)
-        if post_task_synthesis_is_terminal(patch_post_task) and "accounting" in patch:
+        if post_task_synthesis_is_terminal(incoming) and "accounting" in patch:
             current["accounting"] = patch["accounting"]
     overlay["root_phase_checkpoint"] = current
     return overlay
@@ -810,6 +800,7 @@ def set_root_post_task_checkpoint(
     event_queue: Any = None,
     expected: Dict[str, Any] | None = None,
     strict: bool = False,
+    _last_word=None,
 ) -> Dict[str, Any] | None:
     """Merge the phase marker and return the record actually stored, if any."""
     if not is_root_post_task(task):
@@ -817,6 +808,7 @@ def set_root_post_task_checkpoint(
     task_id = str(task.get("id") or task.get("task_id") or "")
     if not task_id:
         return
+    refresh = status == "refresh"
     roots = root_checkpoint_roots(env, task)
     if not roots:
         return
@@ -826,17 +818,24 @@ def set_root_post_task_checkpoint(
     # shared critical section makes that refresh and the final snapshot linear.
     with _CHECKPOINT_WRITE_LOCK:
         existing = load_task_result(authority_root, task_id, strict=strict) or {}
-        checkpoint = existing.get("root_phase_checkpoint")
-        saved = str(checkpoint.get("post_task_synthesis") or "") if isinstance(checkpoint, dict) else ""
-        if status == "refresh" and not post_task_synthesis_is_terminal(saved):
-            return None  # nothing final to refresh yet; the word saved as a phase hid the ending's debt (#6997)
-        effective_status = saved if status == "refresh" else str(status)
+        if refresh:
+            # Naming can finish before the answer. Only a settled phase owns a snapshot to refresh.
+            checkpoint = existing.get("root_phase_checkpoint")
+            status = checkpoint.get("post_task_synthesis") if isinstance(checkpoint, dict) else None
+            if (not post_task_synthesis_is_terminal(status) or not is_root_post_task(existing)
+                    or existing.get("task_id") != task_id or task.get("task_id", task_id) != task_id
+                    or not post_task_attempt_matches(task, existing)):
+                return None
+            observed = post_task_checkpoint_witness(existing)
+            if expected is not None and expected != observed:
+                return None
+            expected = observed
+            task = existing
         cost_fields: Dict[str, Any] = {"cost_final": False, "cost_with_children_partial": True}
         accounting = None
-        if post_task_synthesis_is_terminal(effective_status):
+        if post_task_synthesis_is_terminal(status):
             metadata = task.get("metadata") if isinstance(task.get("metadata"), dict) else {}
             logical_root_id = str(task.get("root_task_id") or metadata.get("root_task_id") or task_id)
-            accounting = _root_accounting_snapshot(logical_root_id, None)
             try:
                 from ouroboros.usage_accounting import usage_breakdown
                 from supervisor.state import reconstruct_task_cost
@@ -876,7 +875,7 @@ def set_root_post_task_checkpoint(
                 })
         # Normalize aliases last so no later producer can persist divergent totals.
         cost_fields = with_cost_aliases(cost_fields)
-        checkpoint_patch = {"post_task_synthesis": effective_status}
+        checkpoint_patch = {"post_task_synthesis": status}
         if accounting is not None:
             checkpoint_patch["accounting"] = accounting
         if stop_reason:
@@ -888,15 +887,19 @@ def set_root_post_task_checkpoint(
         attempt = source_task_attempt(task) if split else None
 
         def project(current, patch):
-            if expected is not None and post_task_checkpoint_witness(current) != expected:
+            if expected is not None and machine_json(post_task_checkpoint_witness(current)) != machine_json(expected):
                 raise PostTaskCheckpointChanged(f"post-task checkpoint changed for {task_id}")
+            if refresh and (not is_root_post_task(current) or current.get("root_task_id") != existing.get("root_task_id")):
+                raise PostTaskCheckpointChanged(f"cost owner changed for {task_id}")
+            if refresh or _last_word is not None:
+                patch = {**cost_fields, "root_phase_checkpoint": checkpoint_patch}
             return project_root_post_task_checkpoint_fields(current, patch)
         try:
             stored = write_task_result(
                 authority_root,
                 task_id,
                 str(existing.get("status") or ("running" if split else task.get("status") or STATUS_COMPLETED)),
-                _field_projector=project,
+                _field_projector=project, _last_word=_last_word,
                 root_task_id=str(task.get("root_task_id") or task_id),
                 parent_task_id=task.get("parent_task_id"),
                 budget_drive_root=str(authority_root),
@@ -910,14 +913,8 @@ def set_root_post_task_checkpoint(
             if strict:
                 raise
             log.debug("Failed to update root post-task checkpoint", exc_info=True)
-        stored_checkpoint = (
-            stored.get("root_phase_checkpoint") if isinstance(stored, dict) else None
-        )
-        stored_post_task = (
-            str(stored_checkpoint.get("post_task_synthesis") or "")
-            if isinstance(stored_checkpoint, dict)
-            else ""
-        )
+        stored_checkpoint = (stored or {}).get("root_phase_checkpoint")
+        stored_post_task = stored_checkpoint.get("post_task_synthesis") if isinstance(stored_checkpoint, dict) else None
         if post_task_synthesis_is_terminal(stored_post_task):
             finalized_event = {
                 "type": "task_cost_finalized",
@@ -961,6 +958,8 @@ def set_root_post_task_checkpoint(
                     bridge.push_log(address_handler_push(authority_root, dict(finalized_event)))
             except Exception:
                 log.debug("Live push of finalized task cost skipped for %s", task_id, exc_info=True)
+    if refresh:
+        return stored  # Publication belongs to the end, even if the cost write lost its race.
     settle_terminal_projection(authority_root, task_id, task=task, event_queue=event_queue)
     if stored is None:
         # The write failed: nothing was stored, and the contract is "the record

@@ -390,17 +390,20 @@ def _kill_and_confirm_worker_dead(proc: Any, worker_id: int, task_id: str) -> bo
         return False
 
 
-def _adopt_held_answer(q: Any, task: Dict[str, Any], task_id: str, attempt: int, cause: str) -> Dict[str, Any]:
-    """The stored terminal row of an attempt finalized from its registered answer, else {}."""
-    try:
-        from ouroboros.working_checkpoint import adopt_registered_answer
+def _adopt_held_answer(job: dict, task: dict, attempt: int, cause: str, *, registry=None) -> Optional[dict]:
+    """Both reapers own a confirmed slot. A conversation handoff stamped its packet and RUNNING meta,
+    while the queue's task may still carry an earlier handoff or none at all."""
+    from ouroboros.working_checkpoint import adopt_registered_answer
 
-        adopted = adopt_registered_answer(q.DRIVE_ROOT, task, task_id, attempt=attempt, cause=cause,
-                                          registry_root=pathlib.Path(task.get("budget_drive_root") or q.DRIVE_ROOT))
-    except Exception:
-        log.error("Reaper: registered-answer finalization failed for %s", task_id, exc_info=True)
-        return {}
-    return dict(adopted) if adopted else {}
+    root, task_id, meta = pathlib.Path(job["drive_root"]), job["task_id"], job.get("meta") or {}
+    if (meta.get("phase_generation") and meta.get("worker_id") is not None
+            and meta["worker_id"] == job.get("worker_id")):
+        task = {**task, "_phase_generation": meta["phase_generation"]}
+    try:
+        return adopt_registered_answer(root, task, task_id, attempt=attempt, cause=cause, registry=registry,
+                                       registry_root=pathlib.Path(task.get("budget_drive_root") or root))
+    except Exception as exc:
+        raise TerminalFileRecoveryPending(f"Registered answer of {task_id} could not be settled") from exc
 
 
 def _incident_chat_id(task: Any, owner_chat_id: int, ctx: Any = None) -> Optional[int]:
@@ -815,8 +818,7 @@ def reap_timed_out_task(job: Dict[str, Any]) -> None:
         physical_attempt = captured_task_attempt(task, job.get("attempt"))
         # The outbox owns a held answer. Reuse it before considering any intermediate response.
         adopted_answer = _adopt_held_answer(
-            _q, task, task_id, attempt if physical_attempt is None else physical_attempt, terminal_reason,
-        )
+            job, task, attempt if physical_attempt is None else physical_attempt, terminal_reason)
         # 3. Reconstruct real cost/rounds from the usage ledger (the killed worker never
         #    finalized; the event would otherwise carry zeros and understate metrics).
         #    A failure here cannot abort teardown before the slot is respawned.

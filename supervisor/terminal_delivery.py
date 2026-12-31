@@ -269,6 +269,7 @@ def register_pending_delivery(drive_root: Any, event: Dict[str, Any], *, publica
     ``observed`` reports the locked result or terminal disposition to the volatile handoff; False leaves cancellation open.
     ``standing`` owes the id once (a work Reply's one answer): one the registry holds stays as registered, nothing
     merges in; one it forgot is owed anew only if ``standing["recorded"]`` (history) is False. ``state`` says which.
+    For a recovered helper notice, ``unless_answered`` checks the task's other terminal sends in this same write.
     ``existing_only`` transfers metadata to matching pending debt without minting or reopening a delivery."""
     from ouroboros.delegate_resume import AnswerHeld
     from supervisor.terminal_supersession import disclose, supersede_recovered_notice
@@ -313,6 +314,13 @@ def register_pending_delivery(drive_root: Any, event: Dict[str, Any], *, publica
             return _registry_document(current, rows, pending, exhausted=exhausted, superseded=superseded)
         if did in pending and not isinstance(pending[did], dict):
             raise ValueError(f"terminal-delivery registry pending row for {did} is malformed")
+        if standing and (tid := standing.get("unless_answered")):
+            # Inspect keys in place. A previous dispatch, even an unconfirmed one, owns its own disposition.
+            if any((match := TERMINAL_MESSAGE_ID.fullmatch(key)) and match["task"] == tid
+                   for group in (rows, pending, exhausted, superseded, current.get("receipts") or {},
+                                 current.get("answer_bindings") or {}) for key in group):
+                standing["state"] = "recorded"
+                return None
         if (observed is not None or existing_only) and did in pending and pending[did].get("terminal_projection_token") != token:
             return None  # a late handoff never rewrites another publication
         if did in pending and pending[did].get("terminal_projection_token") == token:

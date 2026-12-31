@@ -1869,11 +1869,9 @@ def test_a_main_turn_whose_first_row_is_its_hurry_card_keeps_its_opening_ref_thr
 
 
 def test_a_main_turn_ended_over_its_origin_stub_then_moved_is_named_once_as_project_work(qenv):  # noqa: F811
-    """My human's Main turn ended by a real early writer over its origin stub (no running row: no direct-turn flag,
-    only the stub's admitting ref says whose turn it was), then my human's move took it into a project before the next
-    wake. Its one cause, judged on the observed turn, names it once as interrupted project work and Main does not;
-    the record alone (``_ended_root`` over the raw row) would name nothing. Continue reads the row alike with and
-    without the ref; nothing is sent, retried or started."""
+    """The exception records its executor even before the running row. Older rows identify the turn only
+    by the opening ref. After a move the wake names the interrupted work once, in its Project. Continue
+    reads the row alike with and without the ref. The wake sends, retries and starts nothing."""
     import queue
     import time
 
@@ -1899,7 +1897,10 @@ def test_a_main_turn_ended_over_its_origin_stub_then_moved_is_named_once_as_proj
                          initiated_by="owner", basis=placement_basis(root, tid, project["id"]), running={}, pending=[])
     row = read_result(root, tid)
     assert row.get(ADMITTED_OPENING_REF) == task["origin_message_ref"] and "_is_direct_chat" not in row
-    assert _ended_root(row, tid) == "" and _ended_root(_observed_turn(row), tid) == "task_exception"
+    assert row["execution_owner"] == task["_execution_owner"]
+    assert _ended_root(row, tid) == _ended_root(_observed_turn(row), tid) == "task_exception"
+    legacy = {key: value for key, value in row.items() if key != "execution_owner"}
+    assert _ended_root(legacy, tid) == "" and _ended_root(_observed_turn(legacy), tid) == "task_exception"
     without = {key: value for key, value in row.items() if key != ADMITTED_OPENING_REF}
     assert offer_view(row, tid) == offer_view(without, tid)
     assert owner_sources(root, row, tid) == owner_sources(root, without, tid)

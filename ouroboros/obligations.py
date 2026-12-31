@@ -342,7 +342,7 @@ def _same_split_ending(txn: store.Txn, current: dict, replica: dict) -> bool:
     """Match the marked worker ending that copy-back accepted over an older orphan repair."""
     from ouroboros.post_task_checkpoint import is_root_post_task
     from ouroboros.task_custody import copied_child_drive
-    from ouroboros.terminal_time import execution_owner_attempt, same_attempt_witness, terminal_time_fact
+    from ouroboros.terminal_time import execution_owner_attempt, same_attempt_witness, same_drive, terminal_time_fact
 
     accepted, seen = terminal_time_fact(current), terminal_time_fact(replica)
     if seen["source"] != "executor_terminal":
@@ -370,7 +370,9 @@ def _same_split_ending(txn: store.Txn, current: dict, replica: dict) -> bool:
         return False
     handoff = txn.get_row("pending_drives", tid) or {}
     if (not handoff.get("handoff") or handoff.get("task_id") != tid
-            or not replica.get("drive_root") or handoff.get("execution_drive_root") != replica["drive_root"]):
+            or not same_drive(handoff.get("execution_drive_root"), replica.get("drive_root"))
+            or "execution_owner" in handoff and not same_attempt_witness(owner, handoff["execution_owner"])
+            or replica.get("execution_handoff", handoff["handoff"]) != handoff["handoff"]):
         return False
     # The old projection kept these facts. Reviews and file preparation can still change other axes.
     held, supplied = current.get("outcome_axes"), replica.get("outcome_axes")
@@ -399,6 +401,52 @@ def owe_project_letters(txn: store.Txn, current: dict, document: dict, *, replic
     return document
 
 
+def _same_project_ending(row, letters):
+    from ouroboros.terminal_time import same_attempt_witness, task_attempt_witness
+
+    return (isinstance(letters, dict) and same_attempt_witness(task_attempt_witness(row), letters.get("attempt"))
+            and row["status"] == letters.get("status") and row["ts"] == letters.get("ts"))
+
+
+def legacy_refresh_guard(rest, row):
+    """Only synthesis recovery may close the old naming command on an owed, adopted ending."""
+    from ouroboros.headless import terminal_task_files_ready
+    from ouroboros.post_task_checkpoint import PostTaskCheckpointChanged, is_root_post_task
+    from ouroboros.task_results import is_reconciled_presence_placeholder
+    from ouroboros.terminal_time import UNREADABLE_ATTEMPT, execution_owner_attempt, named_attempt, same_drive
+
+    if rest is None:  # The execution drive cannot authorize the installation's repair.
+        return None
+    tid = row["task_id"]
+    if tid not in rest.letters:
+        rest.wait(tid, "nothing_owed")
+        return None
+    owner, attempt = row.get("execution_owner"), named_attempt(row)
+    if (not _project_letters(row) or not is_root_post_task(row) or is_reconciled_presence_placeholder(row)
+            or attempt is UNREADABLE_ATTEMPT or owner is not None and (
+                attempt is None or execution_owner_attempt(tid, owner) != attempt
+                or owner.get("data_root") and not same_drive(owner["data_root"], rest.root))):
+        rest.wait(tid, "project_ending")
+        return None
+    if not terminal_task_files_ready(rest.root, {**row, "id": tid}, row):
+        rest.wait(tid, "child_files")
+        return None
+    with store.open_store(rest.root, write=False) as txn:
+        held = txn.get_row(PROJECT_LETTERS, tid)
+    if not _same_project_ending(row, held) or "placement" in held:
+        rest.wait(tid, "project_ending")
+        return None
+
+    def confirm(txn, _current, document):
+        # The selection's signature binds the files, placement marker and owner even across a late copy.
+        if (txn.row(tid, "write_seq", "updated_at") != tuple(rest.signatures.get(tid) or ())
+                or store.machine_json(txn.get_row(PROJECT_LETTERS, tid)) != store.machine_json(held)):
+            raise PostTaskCheckpointChanged(f"Project ending changed for {tid}")
+        return document
+
+    return confirm
+
+
 def settle_project_letters(root, stored):
     """Establish the canonical address before publication. Journal contention leaves only the letters owed."""
     from ouroboros.post_task_checkpoint import is_root_post_task, post_task_synthesis_is_terminal
@@ -424,6 +472,8 @@ def settle_project_letters(root, stored):
         return stored
     if letters is None:
         placed = phase.get("project_result", {})
+        if placed is None and not post_task_synthesis_is_terminal(phase.get("post_task_synthesis")):
+            return None
         if placed is None:
             raise StoreError("No canonical Project result for this ending")
         # The journal can be paid before the card. An older placement may still
@@ -434,7 +484,7 @@ def settle_project_letters(root, stored):
         if placed["project_id"] != stored.get("project_id"):
             raise StoreError("Project placement does not match this result")
     if not (is_root_post_task(stored) and post_task_synthesis_is_terminal(phase.get("post_task_synthesis"))):
-        raise StoreError("Project result still awaiting its root ending")
+        return None  # Wait for the phase owner's write, including recovery of a legacy refresh.
     with store.acquisition_budget(0):
         row, letters = _place_project_result(root, stored, letters, held)
     if letters is not None and row.get("project_id"):
@@ -473,8 +523,7 @@ def _place_project_result(root, stored, letters, held):
 
     tid = stored["task_id"]
     attempt = task_attempt_witness(stored)
-    if letters is not None and (not same_attempt_witness(attempt, letters["attempt"])
-            or stored["status"] != letters["status"] or stored["ts"] != letters["ts"]):
+    if letters is not None and not _same_project_ending(stored, letters):
         raise StoreError("Project letters belong to another ending")
     previous = (stored.get("root_phase_checkpoint") or {}).get("project_result")
     placed = previous if letters is None else letters.get("placement")
@@ -630,6 +679,7 @@ def pending_drive_rule(txn: store.Txn, current: dict, updated: dict) -> bool:
 def drive_started(root: Any, task: dict) -> None:
     """Pool handoff: publish before the child can write anything or die."""
     from ouroboros.post_task_checkpoint import is_root_post_task
+    from ouroboros.terminal_time import same_drive
 
     tid = str(task.get("id") or task.get("task_id") or "")
     if tid:
@@ -637,10 +687,18 @@ def drive_started(root: Any, task: dict) -> None:
         handoff = task.get("_phase_generation")
         drive = str(task.get("drive_root") or root)
         placement = {"execution_drive_root": drive, "handoff": handoff} if handoff else {}
+        local = same_drive(drive, root)
+        # The assignment mirror comes next. _execution_owner here can still name the previous worker.
+        if handoff and local is False and type(task.get("_attempt")) is int and task["_attempt"] > 0:
+            from ouroboros.task_status import execution_owner_record
+            from supervisor.conversation_lane import resumes_on_lane
+
+            if not resumes_on_lane(task):
+                placement["execution_owner"] = execution_owner_record(task.get("budget_drive_root") or root, task, "pooled")
         with store.open_store(root, write=True) as txn:
             txn.put_row("pending_drives", tid, {**result_facts(task), "task_id": tid, **placement})
             # Keep the address even if an older file owner retires pending_drives first.
-            if handoff and drive != str(root) and is_root_post_task(task) and txn.get_row(PROJECT_LETTERS, tid) is None:
+            if handoff and local is not True and is_root_post_task(task) and txn.get_row(PROJECT_LETTERS, tid) is None:
                 txn.put_row(PROJECT_LETTERS, tid, _SPLIT_ROOT)
 
 
@@ -695,7 +753,7 @@ def drive_finished(root: Any, task: dict, row: dict | None = None, *, recheck: b
         row = row if row is not None else load_task_result(root, tid, strict=True)
     except (OSError, ValueError, StoreError):
         return False  # an unreadable result keeps the drive pending: recovery decides later
-    if row and row.get("status") in SETTLED_STATUSES and terminal_task_files_ready(Path(root), task, row):
+    if row and not row.get("resume_notice") and row.get("status") in SETTLED_STATUSES and terminal_task_files_ready(Path(root), task, row):
         with store.open_store(root, write=True) as txn:
             debt = txn.get_row("pending_drives", tid)
             if capture_gap_owes_debt(row, debt):

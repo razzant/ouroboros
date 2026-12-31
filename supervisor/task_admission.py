@@ -79,6 +79,8 @@ def restore_terminalization_retry(
     """Restore a shutdown-custody row before ordinary admission gates."""
     if not isinstance(task.get("_terminalization_retry"), dict):
         return None
+    from supervisor.queue_snapshot import _guard_split_return
+
     restored = dict(task)
     task_id = str(restored.get("id") or "").strip()
     if task_id and (
@@ -87,17 +89,12 @@ def restore_terminalization_retry(
     ):
         restored["_admission_blocked"] = "duplicate_task_id"
         return restored
-    try:
-        queue_seq_counter_ref["value"] = int(queue_seq_counter_ref.get("value", 0) or 0) + 1
-    except (TypeError, ValueError, OverflowError):
-        queue_seq_counter_ref["value"] = 1
+    queue_seq_counter_ref["value"] = coerce_queue_order(queue_seq_counter_ref.get("value")) + 1
     restored["priority"] = coerce_queue_order(restored.get("priority"))
-    try:
-        restored["_attempt"] = max(1, int(restored.get("_attempt") or 1))
-    except (TypeError, ValueError, OverflowError):
-        restored["_attempt"] = 1
+    restored["_attempt"] = max(1, coerce_queue_order(restored.get("_attempt"), 1))
     restored["_queue_seq"] = queue_seq_counter_ref["value"]
     restored.setdefault("queued_at", None)  # the saved queue time, or unknown: never this restore (#1805)
+    _guard_split_return(restored)  # both a new refusal and a saved retry reach Stop as soon as they enter PENDING
     pending.append(restored)
     sort_pending()
     return restored
@@ -655,7 +652,8 @@ def _working_source(task: dict, drive_root: Any) -> dict:
     from ouroboros.working_checkpoint import recovery_source_for_task
 
     try:
-        return recovery_source_for_task(pathlib.Path(task.get("budget_drive_root") or drive_root), task)
+        return {} if task.get("_prior_terminal_unchecked") else recovery_source_for_task(
+            pathlib.Path(task.get("budget_drive_root") or drive_root), task)
     except (OSError, ValueError, TypeError, KeyError):
         log.warning("Saved work source could not authorize dispatch for %s", task.get("id"), exc_info=True)
         return {}
@@ -664,9 +662,8 @@ def _working_source(task: dict, drive_root: Any) -> dict:
 def _working_attempt_refusal(task: dict, stored: dict, source: dict) -> str:
     """An exact source permits its next attempt only before that attempt's handoff.
 
-    New launchers stamp the attempt BEFORE put, including when the RUNNING
-    mirror later fails. An old source with no addressed mark proves no such
-    protocol; retain it rather than guess. Earlier attempt marks never reset.
+    Launchers stamp before put even if the RUNNING mirror fails. Keep an unmarked
+    legacy source held when its protocol is unknown. Earlier attempt marks never reset.
     A direct or carried Presence first launch stores 0 (agent), while its checkpoint
     names 1 (owner_wait). Only that unmarked, owner-bound launch uses the source's 1.
     """

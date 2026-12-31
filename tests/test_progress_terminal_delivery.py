@@ -17,9 +17,11 @@ from supervisor.worker_chat_lane import conversation_exception_terminal
 from tests._chat_delivery import host as _host
 from tests._dialogue import chat_rows, progress_rows
 from tests.test_progress_delivery import _answer, _step, _sweep
+from tests.test_retry_ending import _lose_running, _retry, root as _retry_root
 from tests.test_telegram_notifications import _load as telegram_notifier
 
 host = _host  # register the shared real-bus fixture without shadowing an import
+retry_root = _retry_root
 
 
 @pytest.fixture
@@ -109,6 +111,155 @@ def test_a_quiet_conversation_failure_has_no_owed_reply(host):
                                     host.wire, host.root, quiet=True)
     assert load_task_result(host.root, tid)["status"] == "failed"
     assert terminal_delivery.pending_deliveries(host.root) == [] and host.wire.empty()
+
+
+@pytest.mark.parametrize("executor,origin,still_busy", [
+    ("worker", "model_final", False), ("inline_degraded", "host_notice", False),
+    ("inline_degraded", "model_final", True),
+])
+def test_direct_retry_keeps_its_one_answer_when_the_synthesis_claim_is_busy(
+        host, retry_root, monkeypatch, executor, origin, still_busy):
+    from ouroboros import agent, post_task_checkpoint as phase
+    from supervisor import events
+    from tests._task_done_host import task_done_host
+
+    env, task, _, _ = _retry(retry_root, direct_start=0)
+    tid = task["id"]
+    task["_execution_owner"]["executor"] = executor
+    monkeypatch.setattr(agent_task_pipeline, "in_worker_process", lambda: executor == "worker")
+    _lose_running(env, task, monkeypatch)
+    writer, at_claim = phase.write_task_result, []
+
+    def unavailable(*args, **kwargs):
+        raise store.StoreBusy("result write", reason="contention")
+
+    def busy(*args, **kwargs):
+        if kwargs.get("root_phase_checkpoint", {}).get("post_task_synthesis") == "running":
+            at_claim.append(load_task_result(host.root, tid, strict=True))
+            if still_busy:
+                fault.setattr("ouroboros.task_results.write_task_result", unavailable)
+            raise store.StoreBusy("synthesis claim", reason="contention")
+        return writer(*args, **kwargs)
+
+    def finish(_runner, turn, _drive, endpoint, *_):
+        answer = ("Harvested.", {"rounds": 1, "terminal_origin": origin}, {"tool_calls": []})
+        if origin == "host_notice":
+            answer = agent._task_exception_terminal(env, turn, RuntimeError("earlier failure"), env.drive_path("logs"))
+        agent_task_pipeline.emit_task_results(env, None, None, [], turn, *answer, 0.0, env.drive_path("logs"),
+                                              event_queue=endpoint)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(phase, "write_task_result", busy)
+        fault.setattr(worker_process, "_run_task_body", finish)
+        worker_process.run_worker_task(SimpleNamespace(env=env), task, wid=1, out_q=host.wire,
+                                       repo_dir=str(host.root), drive_root=str(host.root))
+    row = load_task_result(host.root, tid, strict=True)
+    assert at_claim == [row] and row["root_phase_checkpoint"]["post_task_synthesis"] == "pending_once"
+    status = "completed" if origin == "model_final" else "failed"
+    assert (row["status"], row["task_attempt"], row["terminal_origin"]) == (status, 2, origin)
+    assert ("Harvested." if origin == "model_final" else "earlier failure") in row["result"]
+    frames = [host.wire.get_nowait() for _ in range(host.wire.qsize())]
+    final, = [e for e in frames if e["type"] == "send_message"]
+    done, = [e for e in frames if e["type"] == "task_done"]
+    assert (done["status"], done["worker_id"], done["execution_owner"]) == (status, 1, row["execution_owner"])
+    assert final.get("terminal_record", final["text"]) == row["result"] and final["task_attempt"] == 2
+    assert terminal_delivery.terminal_answer_receipts(host.root, tid)["owed_delivery_ids"] == [final["delivery_id"]]
+    assert events_chat_delivery._handle_send_message(final, host.ctx)
+    host.wire.release_delivery(final["delivery_id"])
+    # The inline thread has already removed its slot. Only this event can retire RUNNING.
+    sent, pushed = [], []
+    ctx = task_done_host(host.root, sent, pushed)
+    ctx.RUNNING[tid] = {"task": task, "worker_id": 1, "attempt": 2, "lane": "conversation"}
+    if executor == "worker":
+        ctx.WORKERS[1] = SimpleNamespace(busy_task_id=tid)
+    monkeypatch.setattr(events, "_checkpoint_coop_roots_on_root_done", lambda *_: None)
+    monkeypatch.setattr("supervisor.update_merge.abort_orphaned_assisted_tx", lambda *_: None)
+    monkeypatch.setattr("supervisor.update_merge.release_assisted_writer_gate_after_task", lambda *_: None)
+    events._handle_task_done(done, ctx)
+    assert tid not in ctx.RUNNING and not sent
+    assert not ctx.WORKERS or ctx.WORKERS[1].busy_task_id is None
+    assert [e["status"] for e in pushed if e["type"] == "task_done"] == [status]
+    assert load_task_result(host.root, tid, strict=True)["terminal_time"] == row["terminal_time"]
+    assert [f["content"] for f in host.frames if f["type"] == "chat"] == [final["text"]]
+    assert _sweep(host) == []
+
+
+@pytest.mark.parametrize("held,case", [
+    (False, "current"), (False, "inline"), (False, "superseded"), (False, "stop"), (False, "foreign_end"),
+    (True, "current"), (True, "quiet"), (True, "inline"), (True, "superseded"),
+    (True, "missing_handoff"), (True, "pause"), (True, "earlier_end"),
+])
+def test_direct_retry_before_running_only_the_winning_failure_can_reply(host, retry_root, monkeypatch, held, case):
+    from ouroboros import deployment_extensions as deployment
+    from ouroboros.llm_attempt import PhysicalDispatchInterrupted
+    from ouroboros.terminal_time import task_attempt_witness
+    from supervisor import worker_chat_lane
+
+    env, task, _, prior = _retry(retry_root, direct_start=0)
+    tid = task["id"]
+    task["_conversation_prepare"]["quiet"] = case == "quiet"
+    if case == "superseded":
+        from supervisor.task_admission import record_project_dispatch_possible
+
+        assert record_project_dispatch_possible({**task, "_attempt": 3})
+    elif case == "missing_handoff":
+        task.pop("_phase_generation")
+    elif case == "inline":
+        task["_execution_owner"]["executor"] = "inline_degraded"
+    elif case == "foreign_end":
+        write_task_result(host.root, tid, "completed", task_attempt=2, _terminal_observed=True,
+                          execution_owner={**task["_execution_owner"], "executor": "inline_degraded"})
+    elif case == "earlier_end":
+        write_task_result(host.root, tid, "completed", _terminal_observed=True, result="First answer")
+    elif case == "stop":
+        write_task_result(host.root, tid, "cancelled", task_attempt=2, _cancel_observed=True,
+                          execution_owner=task["_execution_owner"])
+    elif case == "pause":
+        write_task_result(host.root, tid, "interrupted", budget_pause={
+            "state": "paused", "task_attempt": 2, "pause_id": "park", "source_ref": {"path": "pause"}})
+    before = load_task_result(host.root, tid, strict=True)
+
+    # The carrier's first check passed. The second, inside handle_task, refuses before the running write.
+    monkeypatch.setattr(worker_chat_lane, "prepare_conversation_task", lambda _, t, *a, **kw: t.pop("_conversation_prepare"))
+    monkeypatch.setattr(deployment, "hold_reason", lambda: "")
+    monkeypatch.setattr(deployment, "hold_text", lambda: "Required extension unavailable.")
+    error = PhysicalDispatchInterrupted(deployment.HOLD_REASON) if held else RuntimeError("early failure")
+    error.before_task_start = True
+
+    def refuse(_task):
+        raise error
+
+    runner = SimpleNamespace(env=env, handle_task=refuse)
+    with (nullcontext() if case == "inline" else pytest.raises(type(error))) as caught:
+        worker_process.run_worker_task(runner, task, wid=1, out_q=host.wire,
+                                       repo_dir=str(host.root), drive_root=str(host.root))
+    assert caught is None or caught.value is error
+    row = load_task_result(host.root, tid, strict=True)
+    if case not in ("current", "quiet", "inline"):
+        assert row == before and host.wire.empty() and not terminal_delivery.pending_deliveries(host.root, strict=True)
+        return
+    assert (row["status"], row["reason_code"]) == ("failed", deployment.HOLD_REASON if held else "task_exception")
+    assert row["terminal_origin"] == "host_notice"
+    assert row["task_attempt"] == 2 and row["execution_owner"] == task["_execution_owner"]
+    assert prior["started_at"] and row.get("started_at") is None
+    assert row["terminal_time"]["attempt"] == task_attempt_witness(row)
+    if case == "quiet":
+        assert UNREGISTERED_FINAL_DELIVERY not in row
+        assert host.wire.empty() and not terminal_delivery.pending_deliveries(host.root, strict=True)
+        return
+    final = host.wire.get_nowait()
+    assert (final["system_type"], final["task_attempt"]) == ("task_not_started" if held else "task_error", 2)
+    if case == "inline":
+        done = host.wire.get_nowait()
+        assert (done["type"], done["status"], done["execution_owner"]) == ("task_done", "failed", row["execution_owner"])
+    assert row[UNREGISTERED_FINAL_DELIVERY] == {"task_attempt": 2, "delivery_id": final["delivery_id"]}
+    assert terminal_delivery.terminal_answer_receipts(host.root, tid)["owed_delivery_ids"] == [final["delivery_id"]]
+    assert events_chat_delivery._handle_send_message(final, host.ctx)
+    host.wire.release_delivery(final["delivery_id"])
+    assert [f["content"] for f in host.frames if f["type"] == "chat"] == [final["text"]]
+    # Even an identical existing failure belongs to the first writer.
+    conversation_exception_terminal(runner, task, error, host.wire, host.root)
+    assert host.wire.empty() and not terminal_delivery.pending_deliveries(host.root, strict=True)
 
 
 @pytest.mark.parametrize("ending", ["registered", "uninsured", "store-refused", "no-local-answer", "restart"])
@@ -421,3 +572,225 @@ def test_quiet_root_settles_while_another_answer_is_held(host):
     assert terminal_projection.settle_terminal_projection(host.root, quiet, event_queue=host.wire) == "settled"
     summary, = [row for row in chat_rows(host.root) if row.get("task_id") == quiet]
     assert summary["type"] == "task_summary" and summary["quiet_effective"] is True
+
+
+@pytest.mark.parametrize("fault_mode", [
+    "before_register", "before_register_outbox_locked", "after_register_marker_uncleared",
+    "after_unregistered_put", "after_unregistered_put_raised",
+])
+def test_early_loop_exception_recovers_one_error_only_when_neither_registered_nor_sent(
+        host, ownership, retry_root, monkeypatch, fault_mode):
+    from ouroboros import agent as agent_module, deployment_extensions as deployment
+    from supervisor import worker_chat_lane
+
+    env, task, _, _ = _retry(retry_root, direct_start=0)
+    tid = task["id"]
+    task["_skip_post_task_synthesis"] = True
+    _lose_running(env, task, monkeypatch)
+    monkeypatch.setattr(worker_chat_lane, "prepare_conversation_task", lambda _, t, *a, **kw: t.pop("_conversation_prepare"))
+    monkeypatch.setattr(deployment, "hold_reason", lambda: "")
+    monkeypatch.setattr(agent_module.OuroborosAgent, "_log_worker_boot_once", lambda *_: None)
+    runner = agent_module.OuroborosAgent(env, event_queue=host.wire)
+    monkeypatch.setattr(agent_module, "validate_task_authority_sources", lambda *_: None)
+    monkeypatch.setattr(runner, "_emit_live_log", lambda *_, **__: None)
+    monkeypatch.setattr(runner, "_start_task_heartbeat_loop", lambda *_: None)
+    monkeypatch.setattr(runner, "_prepare_task_context", lambda *_: (runner.tools._ctx, [], {}))
+    monkeypatch.setattr(runner, "handle_task", runner._handle_task_scoped)
+    die = lambda msg: lambda *_, **__: (_ for _ in ()).throw(RuntimeError(msg))
+    monkeypatch.setattr(agent_module, "run_llm_loop", die("loop failed before final selection"))
+    if fault_mode == "after_register_marker_uncleared":
+        monkeypatch.setattr(agent_task_pipeline, "_deliver_answer_first", die("died after outbox registration"))
+    elif fault_mode.startswith("before_register"):
+        monkeypatch.setattr(agent_task_pipeline, "prepare_terminal_send_event", die("died before outbox registration"))
+    else:
+        monkeypatch.setattr(agent_task_pipeline, "_task_cost_fields", die("died after live put"))
+        if fault_mode == "after_unregistered_put_raised":
+            real_put = host.wire.put
+            offered = []
+
+            def uncertain(item, *args, **kwargs):
+                if isinstance(item, dict) and item.get("type") == "send_message":
+                    offered.append(item["delivery_id"])
+                    raise OSError("transport uncertain mid-put")
+                return real_put(item, *args, **kwargs)
+
+            monkeypatch.setattr(host.wire, "put", uncertain)
+
+    locked = fault_mode not in {"before_register", "after_register_marker_uncleared"}
+    with (store.name_lock(host.root, "terminal_deliveries.json.lock", timeout_sec=0)
+          if locked else nullcontext()), store.acquisition_budget(0):
+        worker_process.run_worker_task(runner, task, wid=1, out_q=host.wire,
+                                       repo_dir=str(host.root), drive_root=str(host.root))
+
+    frames = [host.wire.get_nowait() for _ in range(host.wire.qsize())]
+    sends = [e for e in frames if e["type"] == "send_message"]
+    done, = [e for e in frames if e["type"] == "task_done"]
+    assert done["status"] == "failed"
+    stored = load_task_result(host.root, tid, strict=True)
+    if fault_mode == "after_register_marker_uncleared":
+        assert sends == [] and stored.get(UNREGISTERED_FINAL_DELIVERY) is None
+        owed, = terminal_delivery.pending_deliveries(host.root, strict=True)
+        assert events_chat_delivery._handle_send_message({"type": "send_message", **owed}, host.ctx)
+        assert terminal_projection.settle_terminal_projection(host.root, tid) == "settled"
+        err_row, summary = [r for r in chat_rows(host.root) if r.get("task_id") == tid]
+        assert (err_row["delivery_id"], summary["type"]) == (owed["delivery_id"], "task_summary")
+        assert summary.get("terminal_delivery", {}).get("state") != "unknown"
+        return
+    if fault_mode == "after_unregistered_put_raised":
+        assert len(offered) == 1
+        assert sends == [] and terminal_delivery.pending_deliveries(host.root, strict=True) == []
+        assert stored[UNREGISTERED_FINAL_DELIVERY] == {"task_attempt": 2, "delivery_id": None}
+        return
+    final, = sends
+    assert frames.index(final) < frames.index(done) and final["task_attempt"] == 2
+    expected_did = None if fault_mode == "after_unregistered_put" else final["delivery_id"]
+    assert stored[UNREGISTERED_FINAL_DELIVERY] == {"task_attempt": 2, "delivery_id": expected_did}
+    assert [r["delivery_id"] for r in terminal_delivery.pending_deliveries(host.root, strict=True)] == (
+        [final["delivery_id"]] if fault_mode == "before_register" else [])
+    assert events_chat_delivery._handle_send_message(final, host.ctx)
+    host.wire.release_delivery(final["delivery_id"])
+    if fault_mode == "after_unregistered_put":
+        assert [r["delivery_id"] for r in chat_rows(host.root) if r.get("task_id") == tid] == [final["delivery_id"]]
+        return
+    assert (final["system_type"], final["role"], final["terminal_origin"]) == ("task_error", "system", "host_notice")
+    assert terminal_projection.settle_terminal_projection(host.root, tid) == "settled"
+    err_row, summary = [r for r in chat_rows(host.root) if r.get("task_id") == tid]
+    assert (err_row["type"], err_row["delivery_id"], summary["type"]) == ("task_error", final["delivery_id"], "task_summary")
+    assert summary.get("terminal_delivery", {}).get("state") != "unknown"
+
+
+@pytest.mark.parametrize("case", [
+    "earlier_attempt", "foreign_owner", "superseded", "stop", "unreadable_outbox", "cas_failed", "unkeyed",
+])
+def test_early_exception_marker_keeps_foreign_attempt_outbox_and_cas_guards(host, retry_root, monkeypatch, case):
+    from supervisor.log_addressing import task_event_queue
+    from supervisor.task_admission import record_project_dispatch_possible
+
+    env, task, _, _ = _retry(retry_root, direct_start=0)
+    tid = task["id"]
+    undecided = {"task_attempt": 0 if case == "earlier_attempt" else 2, "delivery_id": None}
+    owner = ({**task["_execution_owner"], "executor": "inline_degraded"}
+             if case == "foreign_owner" else task["_execution_owner"])
+    if case == "superseded":
+        assert record_project_dispatch_possible({**task, "_attempt": 3})
+    if case == "stop":
+        write_task_result(host.root, tid, "cancelled", task_attempt=2, _cancel_observed=True,
+                          execution_owner=owner, **{UNREGISTERED_FINAL_DELIVERY: undecided})
+    else:
+        extra = {} if case == "earlier_attempt" else {"task_attempt": 2, "execution_owner": owner}
+        write_task_result(host.root, tid, "failed", reason_code="task_exception", terminal_origin="host_notice",
+                          _terminal_observed=True, **extra, **{UNREGISTERED_FINAL_DELIVERY: undecided})
+    if case == "unreadable_outbox":
+        (host.root / "state").mkdir(parents=True, exist_ok=True)
+        (host.root / "state" / "terminal_deliveries.json").write_text("{corrupt", encoding="utf-8")
+    elif case == "cas_failed":
+        monkeypatch.setattr("ouroboros.task_store.patch_document",
+                            lambda *_, **__: (_ for _ in ()).throw(store.StoreBusy("cas busy", reason="contention")))
+    before = load_task_result(host.root, tid, strict=True)
+    endpoint = task_event_queue(host.wire, task)
+    if case == "unkeyed":
+        key = {UNREGISTERED_FINAL_DELIVERY: {"task_attempt": 2, "delivery_id": f"final:{tid}:0123456789abcdef"}}
+        assert not progress_delivery.claim_early_exception_delivery(host.root, host.root, task, before, endpoint, {})
+        assert not progress_delivery.claim_early_exception_delivery(
+            host.root, host.root, task, {**before, "terminal_time": {**before["terminal_time"], "v": True}}, endpoint, key)
+        assert load_task_result(host.root, tid, strict=True) == before and host.wire.empty()
+        hidden = {**task, "chat_id": 0}
+        ended = conversation_exception_terminal(SimpleNamespace(env=env), hidden, RuntimeError("late failure"),
+                                                task_event_queue(host.wire, hidden), host.root)
+        assert ended and ended[0]["type"] == "task_done" and host.wire.empty()
+        assert UNREGISTERED_FINAL_DELIVERY not in load_task_result(host.root, tid, strict=True)
+        return
+    ended = conversation_exception_terminal(SimpleNamespace(env=env), task, RuntimeError("late failure"),
+                                            endpoint, host.root)
+    assert host.wire.empty() and load_task_result(host.root, tid, strict=True) == before
+    if case in {"unreadable_outbox", "cas_failed"}:
+        assert ended and ended[0]["type"] == "task_done"
+        if case == "cas_failed":
+            assert terminal_delivery.pending_deliveries(host.root, strict=True) == []
+    else:
+        assert ended is None and terminal_delivery.pending_deliveries(host.root, strict=True) == []
+
+
+@pytest.mark.parametrize("case", [
+    "current", "typed_deadline", "teardown", "inline", "quiet",
+    "superseded", "stop", "cancel_requested", "owner_hold", "pause", "missing_handoff", "foreign_end", "earlier_end",
+])
+def test_direct_retry_prestart_finalize_projects_attempt_and_respects_controls(host, retry_root, monkeypatch, case):
+    from ouroboros import deployment_extensions as deployment
+    from ouroboros.llm_attempt import PhysicalDispatchInterrupted
+    from ouroboros.outcomes import REASON_OWNER_REQUESTED_FINALIZATION
+    from ouroboros.task_carrier import ADMITTED_OPENING_REF
+    from ouroboros.task_finalization import ended_by, owner_ended
+    from ouroboros.terminal_time import task_attempt_witness, terminal_time_fact
+    from supervisor import worker_chat_lane
+    from supervisor.owner_stop import REASON_OWNER_STOPPED_DIRECT_TURN as STOPPED, host_stop_origin
+    from supervisor.task_admission import record_project_dispatch_possible
+
+    env, task, _, prior = _retry(retry_root, direct_start=0)
+    tid = task["id"]
+    task["metadata"] = {**(task.get("metadata") or {}), "work_kind": "owner"}
+    task["_conversation_prepare"]["quiet"] = case == "quiet"
+    prior_writes = {
+        "foreign_end": ("completed", dict(task_attempt=2, _terminal_observed=True,
+                                          execution_owner={**task["_execution_owner"], "executor": "inline_degraded"})),
+        "earlier_end": ("completed", dict(_terminal_observed=True, result="First answer")),
+        "stop": ("cancelled", dict(task_attempt=2, _cancel_observed=True, execution_owner=task["_execution_owner"])),
+        "cancel_requested": ("cancel_requested", {}),
+        "owner_hold": ("interrupted", dict(_owner_hold={"reason": "held"})),
+        "pause": ("interrupted", dict(budget_pause={"state": "paused", "task_attempt": 2,
+                                                    "pause_id": "park", "source_ref": {"path": "pause"}})),
+    }
+    if case == "superseded":
+        assert record_project_dispatch_possible({**task, "_attempt": 3})
+    elif case == "missing_handoff":
+        task.pop("_phase_generation")
+    elif case == "inline":
+        task["_execution_owner"]["executor"] = "inline_degraded"
+    elif case in prior_writes:
+        status, fields = prior_writes[case]
+        write_task_result(host.root, tid, status, **fields)
+    before = load_task_result(host.root, tid, strict=True)
+
+    monkeypatch.setattr(worker_chat_lane, "prepare_conversation_task", lambda _, t, *a, **kw: t.pop("_conversation_prepare"))
+    monkeypatch.setattr(deployment, "hold_reason", lambda: "")
+    error = PhysicalDispatchInterrupted("finalize_requested")
+    error.before_task_start = True
+    error.control_cause = ("deadline" if case == "typed_deadline" else STOPPED if case == "teardown"
+                           else REASON_OWNER_REQUESTED_FINALIZATION)
+    if case == "teardown":
+        error.control_origin = host_stop_origin("server_shutdown")
+
+    runner = SimpleNamespace(env=env, handle_task=lambda _task: (_ for _ in ()).throw(error))
+    with (nullcontext() if case == "inline" else pytest.raises(PhysicalDispatchInterrupted)) as caught:
+        worker_process.run_worker_task(runner, task, wid=1, out_q=host.wire,
+                                       repo_dir=str(host.root), drive_root=str(host.root))
+    assert caught is None or caught.value is error
+    row = load_task_result(host.root, tid, strict=True)
+    if case not in ("current", "typed_deadline", "teardown", "inline", "quiet"):
+        assert row == before and host.wire.empty() and not terminal_delivery.pending_deliveries(host.root, strict=True)
+        return
+    assert (row["status"], row["reason_code"]) == ("cancelled", "finalize_requested")
+    assert row["task_attempt"] == 2 and row["execution_owner"] == task["_execution_owner"]
+    assert prior["started_at"] and row.get("started_at") is None
+    assert row["terminal_time"]["attempt"] == task_attempt_witness(row)
+    assert terminal_time_fact(row)["source"] == "executor_terminal"
+    assert row["origin_message_ref"] == task["origin_message_ref"] and ADMITTED_OPENING_REF not in row
+    technical_or_typed = case in ("typed_deadline", "teardown")
+    assert (ended_by(row), owner_ended(row)) == (("", False) if technical_or_typed else ("finalize_requested", True))
+    if case == "typed_deadline":
+        assert row["outcome_axes"]["execution"]["reason_code"] == "deadline"
+    if case == "quiet":
+        assert UNREGISTERED_FINAL_DELIVERY not in row
+        assert host.wire.empty() and not terminal_delivery.pending_deliveries(host.root, strict=True)
+        return
+    frames = [host.wire.get_nowait() for _ in range(host.wire.qsize())]
+    final, = [e for e in frames if e["type"] == "send_message"]
+    assert (final["system_type"], final["task_attempt"]) == ("task_not_started", 2)
+    assert [e["status"] for e in frames if e["type"] == "task_done"] == (["cancelled"] if case == "inline" else [])
+    assert row[UNREGISTERED_FINAL_DELIVERY] == {"task_attempt": 2, "delivery_id": final["delivery_id"]}
+    assert terminal_delivery.terminal_answer_receipts(host.root, tid)["owed_delivery_ids"] == [final["delivery_id"]]
+    assert events_chat_delivery._handle_send_message(final, host.ctx)
+    host.wire.release_delivery(final["delivery_id"])
+    assert [f["content"] for f in host.frames if f["type"] == "chat"] == [final["text"]]
+    conversation_exception_terminal(runner, task, error, host.wire, host.root)
+    assert host.wire.empty() and not terminal_delivery.pending_deliveries(host.root, strict=True)

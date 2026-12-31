@@ -65,7 +65,7 @@ from ouroboros.utils import append_jsonl, in_worker_process, truncate_review_art
 from ouroboros.post_task_checkpoint import (
     POST_TASK_SYNTHESIS_INFLIGHT as _POST_TASK_SYNTHESIS_INFLIGHT,
     POST_TASK_SYNTHESIS_LOCK as _POST_TASK_SYNTHESIS_LOCK,
-    post_task_checkpoint_witness, begin_root_post_task, PostTaskCheckpointChanged, result_placement, _named_attempt,
+    post_task_checkpoint_witness, begin_root_post_task, PostTaskCheckpointChanged, result_placement, split_result_authority,
     reserve_post_task_synthesis, release_post_task_synthesis, post_task_dispatch_evidence,
     is_root_post_task as _is_root_post_task,
     post_task_synthesis_is_open as _post_task_synthesis_is_open,
@@ -78,7 +78,7 @@ from ouroboros.post_task_checkpoint import (
 )
 from ouroboros.skill_publish_result import apply_skill_publish_receipt_veto
 from ouroboros.task_finalization import (
-    OWED_REGISTERED, TERMINAL_ORIGIN_HOST_NOTICE,
+    OWED_REGISTERED, TERMINAL_ORIGIN_HOST_NOTICE, PROJECT_ROOM_ADDRESS, presence_root_project_room,
     build_sealed_final_package,
     set_terminal_host_notice,
     model_execution_projection,
@@ -89,8 +89,11 @@ from ouroboros.task_finalization import (
 )
 from ouroboros.dialogue_provenance import is_presence_task, presence_provenance_fields  # noqa: F401 -- the pipeline module keeps its historical import surface for the synthesis leaf
 from ouroboros.presence_runner import PRESENCE_DELIVERY_KEYS, build_presence_result_event
-from ouroboros.task_finalization import PROJECT_ROOM_ADDRESS, presence_root_project_room
-from ouroboros.terminal_time import source_task_attempt
+from ouroboros.history_retention import prepare_resume_drive
+from ouroboros.terminal_time import (
+    dispatched_attempt, displaced_handoff, ending_attempt, ending_checkpoint, executor_held, held_result, named_attempt,
+    resume_notice_fields, same_drive, source_task_attempt, superseded_attempt,
+)
 
 LOCAL_FINAL_ADDRESS = "local"
 
@@ -240,7 +243,11 @@ def _run_post_task_processing_async(
                 try:
                     from ouroboros.post_task_evolution import maybe_promote
 
-                    maybe_promote(env, task_snapshot, sealed_snapshot, llm_client)
+                    # After copy-back the worker's Project lane would run on the installation itself.
+                    # Only its sanitized callback may reach the chooser there.
+                    if not (trace_snapshot.get("recovered_post_task_synthesis")
+                            and (task_snapshot.get("loop_outcome") or {}).get("split_project")):
+                        maybe_promote(env, task_snapshot, sealed_snapshot, llm_client)
                 except Exception as error:
                     propagate_paid_interruption(error)
                     # An ordinary chooser failure is this stage's own typed failure
@@ -387,20 +394,16 @@ def recover_pending_root_post_task_synthesis(
     *, exclude_task_ids: frozenset[str] = frozenset(),
     startup: bool = True, owner_liveness=None, claim_guard=None, stop_requested=None, event_queue=None,
 ) -> int:
-    """Service existing synthesis debt; only proven absent/unsent work may dispatch.
+    """Only proven unrun work may dispatch, after startup's prior-worker check or the queue interlock.
 
-    Startup retains its prior-worker proof. A steady-state caller supplies the
-    queue's tri-state physical liveness and settlement interlock. A Pause an
-    earlier version saved never runs: the steady-state pass ends it once
-    (``end_saved_late_phase_pause``), startup leaves it for that pass, and a rest an
-    earlier version left on its Resume is examined anyway. Paid or unknown legacy
-    pending_once is indeterminate, just like a lost running phase. A member that
-    waits on a recorded projection cause rests (``obligations.DutyRest``).
+    The steady pass alone ends old Pauses, even those resting on Resume. Paid or uncertain
+    pending_once, lost running and a stranded cost command close without repeating any stage.
+    A recorded projection wait rests until its inputs change.
     """
     from types import SimpleNamespace
-    from ouroboros.post_task_synthesis import end_saved_late_phase_pause
+    from ouroboros.post_task_synthesis import end_saved_late_phase_pause, recovered_project_promotion
     from ouroboros.post_task_checkpoint import post_task_synthesis_in_flight
-    from ouroboros.obligations import DutyRest, result_rows
+    from ouroboros.obligations import DutyRest, legacy_refresh_guard, result_rows
     from ouroboros.install_identity import StoreForeign, require_task_roots, rest_foreign_member
     from ouroboros.terminal_projection import delivery_registry_stamp, rest_deferral, terminal_projection_owed
 
@@ -422,14 +425,15 @@ def recover_pending_root_post_task_synthesis(
             env = SimpleNamespace(repo_dir=pathlib.Path(repo_dir or task.get("repo_dir") or root.parent),
                                   drive_root=root, drive_path=lambda rel, _root=root: _root / rel)
             governing_root = _root_checkpoint_roots(env, task)[0]
-            authority = (load_task_result(governing_root, task_id, strict=True) or {}) if governing_root != root else stored
+            authority = (load_task_result(governing_root, task_id, strict=True) or {}
+                         if governing_root != root else stored)
             here = rest if governing_root == root else None  # a rest keys on this root's row
             if post_task_synthesis_in_flight(governing_root, task_id):
                 continue
             checkpoint = (authority or stored).get("root_phase_checkpoint") or {}
             phase = str(checkpoint.get("post_task_synthesis") or "")
-            missed = phase == "refresh" and checkpoint.get("project_result", False) is None  # an ending marked by #6997's version
-            if not missed and not _post_task_synthesis_is_open(phase):
+            legacy = phase == "refresh" and checkpoint.get("project_result", False) is None
+            if not legacy and not _post_task_synthesis_is_open(phase):
                 waits = {} if task_id in rest.letters or terminal_projection_owed(task_id, authority) else {"on": "nothing_owed"}
                 if not waits:
                     _settle_terminal_projection(governing_root, task_id, task=task, event_queue=event_queue, waits=waits)
@@ -446,30 +450,34 @@ def recover_pending_root_post_task_synthesis(
             if not _is_root_post_task(task):
                 rest_deferral(here, task_id, {"on": "not_root_post_task"})
                 continue
-            dispatched = phase == "running" or post_task_dispatch_evidence(governing_root, task_id, authority)
-            if dispatched:
+            # A ledger without calls says nothing about free facts or an evolution counter increment.
+            guard = legacy_refresh_guard(here, authority) if legacy else None
+            if legacy and guard is None:
+                continue
+            if legacy or phase == "running" or post_task_dispatch_evidence(governing_root, task_id, authority):
                 key = reserve_post_task_synthesis(governing_root, task_id, owner_liveness=owner_liveness,
                     claim_guard=claim_guard, stop_requested=stop_requested)
                 if key is None:
                     continue
                 try:
-                    updated = _publish_root_post_task_checkpoint(env, task, "degraded",
+                    reason = ("legacy_refresh_indeterminate" if legacy else "restart_indeterminate_running" if startup
+                              else "owner_ended_indeterminate_post_task")
+                    updated = _publish_root_post_task_checkpoint(env, task, "degraded", _last_word=guard,
                         expected=post_task_checkpoint_witness(authority), event_queue=event_queue,
-                        stop_requested=stop_requested, stop_reason=("restart_indeterminate_running" if startup
-                            else "owner_ended_indeterminate_post_task"))
-                    if updated and _post_task_synthesis_is_terminal(
-                            (updated.get("root_phase_checkpoint") or {}).get("post_task_synthesis")):
-                        recovered += 1
+                        stop_requested=stop_requested, stop_reason=reason)
+                    saved = (updated or {}).get("root_phase_checkpoint") or {}
+                    recovered += int(_post_task_synthesis_is_terminal(saved.get("post_task_synthesis")))
                 finally:
                     release_post_task_synthesis(key)
                 continue
             usage = {"cost": cost_projection(task)["accounted_upper_bound_usd"],
                      "rounds": ((task.get("loop_outcome") or {}).get("usage") or {}).get("total_rounds"),
                      "reason_code": str(task.get("reason_code") or ""), "outcome_axes": task.get("outcome_axes") or {}}
-            trace = {"tool_calls": [], "reasoning_notes": [str(task.get("trace_summary") or "")],
+            trace = {"loop_evidence_unavailable": True, "reasoning_notes": [str(task.get("trace_summary") or "")],
                      "recovered_post_task_synthesis": True}
             _run_post_task_processing_async(
                 env, task, usage, trace, root / "logs", blocking=False,
+                on_reflection=recovered_project_promotion(env, task) if governing_root == root else None,
                 sealed_final=build_sealed_final_package(task, str(task.get("result") or "")),
                 expected_record=authority, owner_liveness=owner_liveness, claim_guard=claim_guard,
                 stop_requested=stop_requested, event_queue=event_queue)
@@ -499,7 +507,7 @@ def _run_global_backlog_promotion_only(
     eligibility and authored backlog decide as for any root. Its cadence counter,
     observed call and any promotion request remain recorded. A failure
     raises to that stage's coordinator."""
-    from ouroboros.consciousness_authority import consciousness_origin_metadata
+    from ouroboros.consciousness_authority import consciousness_origin_metadata, task_disabled_tools
     from ouroboros.post_task_evolution import maybe_promote
 
     global_task = {
@@ -509,10 +517,13 @@ def _run_global_backlog_promotion_only(
         # The origin survives the sanitized view: a campaign a consciousness tree
         # promotes stays inside the consciousness limits.
         "metadata": {"globalized_from_project_task": True, **consciousness_origin_metadata(task.get("metadata"))},
-        # The eligibility probe reads the contract (disabled_tools), so the
-        # globalized view keeps it: a level that may not evolve stays that way.
-        **({"task_contract": dict(task["task_contract"])} if isinstance(task.get("task_contract"), dict) else {}),
     }
+    # Only the withheld tools cross this boundary. A stored contract also contains the Project's request.
+    contract = task.get("task_contract")
+    if isinstance(contract, dict):
+        global_task["task_contract"] = {"disabled_tools": contract.get("disabled_tools", [])}
+    if disabled := task_disabled_tools(task):
+        global_task["disabled_tools"] = sorted(disabled)
     maybe_promote(env, global_task, sealed_final if isinstance(sealed_final, dict) else None, llm)
 
 
@@ -709,18 +720,14 @@ def _root_post_task_lanes(env: Any, task: Dict[str, Any]) -> tuple:
     legitimately empty); a split child's post-task runs against that parent root.
     """
     budget_drive_root = str(task.get("budget_drive_root") or "").strip()
-    split_drive = bool(
-        budget_drive_root
-        and str(pathlib.Path(budget_drive_root).resolve(strict=False)) != str(pathlib.Path(env.drive_root).resolve(strict=False))
-    )
-    parent_env = None
-    parent_task = None
-    if split_drive:
-        from types import SimpleNamespace
+    if same_drive(budget_drive_root, env.drive_root) is not False:
+        return budget_drive_root, False, None, None
+    from types import SimpleNamespace
 
-        parent_env = SimpleNamespace(repo_dir=env.repo_dir, drive_root=pathlib.Path(budget_drive_root), drive_path=lambda rel: pathlib.Path(budget_drive_root) / rel)
-        parent_task = {**task, "drive_root": budget_drive_root, "child_drive_root": str(env.drive_root)}
-    return budget_drive_root, split_drive, parent_env, parent_task
+    root = pathlib.Path(budget_drive_root)
+    parent_env = SimpleNamespace(repo_dir=env.repo_dir, drive_root=root, drive_path=root.joinpath)
+    parent_task = {**task, "drive_root": budget_drive_root, "child_drive_root": str(env.drive_root)}
+    return budget_drive_root, True, parent_env, parent_task
 
 
 def _root_post_task_blocking(
@@ -798,9 +805,7 @@ def _build_task_done_event(
         "type": "task_done", "task_id": task.get("id"), "task_type": task.get("type"),
         **{key: task.get(key) or stored_result[key] for key in ("root_task_id", "parent_task_id")
            if task.get(key) or stored_result.get(key)},  # #1578: producer-known lineage only
-        # GR2-3c: the DURABLE status rides the event for honesty — the
-        # supervisor validates every task_done against the durable row;
-        # a stamped status makes the event self-describing.
+        # The supervisor checks settled claims against storage and accepts interrupted as a transient.
         "status": str(stored_result.get("status") or ""),
         "_is_direct_chat": bool(task.get("_is_direct_chat")),
         "execution_owner": stored_result.get("execution_owner") or task.get("_execution_owner") or {},
@@ -847,18 +852,26 @@ def emit_task_results(
     start_time: float, drive_logs: pathlib.Path,
     ctx: Any = None, event_queue: Any = None,
 ) -> None:
-    """Emit all end-of-task events to supervisor and run post-task processing.
-
-    A root answer takes its ordinary live path before cost and result storage, even if the outbox refused.
-    A selected answer without outbox registration still commits through the result's publication gate.
-    The buffered task_done reports the stored status.
-    """
+    """A root answer precedes cost and result storage, even if the outbox refused.
+    A selected answer without registration commits through the result's publication gate.
+    The buffered task_done reports the stored status."""
     apply_post_task_skip(task, ctx)
     _root_outbox = _is_result_root(task)
     existing = load_task_result(env.drive_root, str(task.get("id") or "")) or {}
-    if _root_outbox and not _may_publish_result(task, existing, text, usage, delivery=True):
-        pending_events.extend(retained_end_events(task, existing))
+    parent = split_result_authority(env, task)
+    claim = _result_claim(env, task, parent, text, usage, initial=True) if parent is not None else {}
+    if claim is None:
+        pending_events.extend(retained_end_events(env, task, parent))
         return
+    if "resource_limit" in claim:  # carry only the grant identity to the separate store
+        existing = prepare_resume_drive(env, task, existing)  # this refusal may precede the running write
+        usage = {**usage, "_refused_resume": claim["resource_limit"]}
+    guarded = _root_outbox or task.get("_phase_generation") or task.get("_budget_pause_resume")
+    if guarded and _result_claim(env, task, existing, text, usage, delivery=True) is None:
+        pending_events.extend(retained_end_events(env, task, existing))
+        return
+    phase = (parent if parent is not None else existing).get("root_phase_checkpoint")
+    del parent, claim
     from ouroboros.subagent_bootstrap import actor_first_terminal_projection
     actor_fact, usage, llm_trace = actor_first_terminal_projection(ctx, task, usage, llm_trace, task.get("budget_drive_root") or getattr(env, "drive_root", None))
     from ouroboros.delegate_terminal import terminal_custody_disclosure, record_terminal_reconciliation
@@ -970,11 +983,9 @@ def emit_task_results(
                                            if key in task["metadata"]}
     if _ordinary and not quiet:
         pending_events.append(send_event)
-    # Every addressed root attempts to register its full answer in the durable outbox BEFORE
-    # the live send and the result write, including the nonblocking post-task
-    # lane. After a crash, boot replays the owed row without scanning
-    # task_results; reversing these writes could strand a terminal result with
-    # no delivery. Registration and deduplication share ouroboros/task_finalization.py.
+    # Addressed roots try to register before live send and storage, even on the nonblocking lane.
+    # Boot replays only owed rows, so a result stored first could strand its answer (task_finalization.py).
+    registered = False
     if _root_outbox and (_ordinary or _room_owed) and not quiet:
         # The answer-time debt rides beside the cause it never replaces (#1583); replay
         # overlays the row's current list (gateway.history terminal truth).
@@ -986,13 +997,15 @@ def emit_task_results(
         send_event.update(ended_by_event(send_event, reason_code, usage, loop_outcome.get("trace_refs")))  # adoption's
         stamp_root_final_phase(  # shares the pre-store observation, not a later racing write
             send_event, task, terminal_status=terminal_status,
-            post_task_open=not task.get("_skip_post_task_synthesis") and not _root_post_task_already_completed(env, task),
+            post_task_open=not task.get("_skip_post_task_synthesis") and not (
+                isinstance(phase, dict) and _post_task_synthesis_is_terminal(phase.get("post_task_synthesis"))),
         )
-        if register_final_answer_owed(task, send_event, env_drive_root=env.drive_root, publication=publication,
-                                      result_usage=usage if event_queue is not None else None) == OWED_REGISTERED:
-            if publication:  # an already owed or delivered answer needs no new rename
-                ctx._selected_answer_context = None
-                publication = None
+        registered = register_final_answer_owed(
+            task, send_event, env_drive_root=env.drive_root, publication=publication,
+            result_usage=usage if event_queue is not None else None) == OWED_REGISTERED
+        if registered and publication:  # an already owed or delivered answer needs no new rename
+            ctx._selected_answer_context = None
+            publication = None
     metrics = {"task_id": task.get("id"), "task_type": task.get("type"), **attempt_field,
                "outcome_axes": outcome_axes, "reason_code": reason_code,
                "duration_sec": round(time.time() - start_time, 3), **tool_metrics}
@@ -1038,11 +1051,11 @@ def emit_task_results(
         committed = _store_task_result(
             env, task, text, usage, llm_trace, review_evidence=review_evidence,
             loop_outcome=loop_outcome, cost_fields=task_cost_fields, tool_metrics=tool_metrics,
-            **({"publication": publication} if publication else {}))
+            publication=publication, registered=registered, ordinary_event=send_event if _ordinary and not quiet else None)
     deferred = usage.pop("_defer_post_task", False)
     if deferred == "refused":
         # A lost claim cannot report a newer RUNNING row as done (the supervisor would fail it).
-        buffered.extend(retained_end_events(task, committed, evaluated=None if publication else outcome_axes))
+        buffered.extend(retained_end_events(env, task, committed, evaluated=None if publication else outcome_axes))
         return
     if publication:
         complete_publication()
@@ -1088,14 +1101,9 @@ def emit_task_results(
 
     if _is_root_post_task(task) and not deferred:
         # The worker's scope selects its late lane only. Only the installation can publish the result.
-        _project_scoped = bool((committed or {}).get("project_id") or task.get("project_id"))
+        _project_scoped = bool((committed or {}).get("project_id") or task.get("project_id")
+                               or (stored_result.get("loop_outcome") or {}).get("split_project"))
         budget_drive_root, split_drive, parent_env, parent_task = _root_post_task_lanes(env, task)
-        if split_drive and not _project_scoped:
-            from ouroboros.store_bindings import observe_result_project
-
-            bound, error = observe_result_project(budget_drive_root, str(task["id"]))
-            _project_scoped = bool(bound or (task.get("workspace_root") and not error and not task.get("_project_scope_none")))
-
         if not _root_post_task_already_completed(env, task):
             _dispatch_root_post_task(
                 env, task, "" if quiet else str(send_event.get("text") or ""), event_queue, pending_events,
@@ -1115,15 +1123,9 @@ def _dispatch_root_post_task(
     parent_env: Any, parent_task: Dict[str, Any] | None,
     live_delivered: bool = False, wake_silent: bool = False,
 ) -> None:
-    """Live final-answer delivery (unless already done) + sealed ground truth + post-task dispatch.
-
-    The owner's answer normally went out on the live bus before the result store
-    (``_deliver_answer_first``, same lane selection as the ``blocking`` below,
-    ``live_delivered=True``); otherwise — a direct caller, or an early put the
-    transport refused — it goes out here, BEFORE blocking post-task cognition.
-    task_done stays LAST via the buffered return (early task_done would release
-    the queue slot / start child-drive cleanup mid-post-task). Rationale and the
-    never-lost/never-doubled delivery contract: ouroboros/task_finalization.py.
+    """If the early put was skipped or refused, deliver before blocking synthesis.
+    Keep task_done buffered until this returns so the slot and child drive stay
+    owned throughout. See ``_deliver_answer_first`` and task_finalization.py.
     """
     split = split_drive and parent_env is not None and parent_task is not None
     global_reflection_callback = None
@@ -1137,10 +1139,6 @@ def _dispatch_root_post_task(
     )
     # A silent run owes no final; the fallback scan would ship a deferred mid-turn send instead.
     if blocking and event_queue is not None and not live_delivered and not wake_silent:
-        # The CANONICAL data root — what the supervisor's boot/tick outbox
-        # replay reads (§8-A2): the parent/budget root for split children, the
-        # task's own drive for an ordinary root (whose ``budget_drive_root``
-        # field is legitimately empty).
         deliver_final_message_live(
             event_queue, pending_events, str(task.get("id") or ""),
             drive_root=budget_drive_root or env.drive_root,
@@ -1151,19 +1149,11 @@ def _dispatch_root_post_task(
         load_task_result(env.drive_root, str(task.get("id") or "")), text,
     )
     if split_non_project:
-        _run_post_task_processing_async(
-            parent_env, parent_task, post_usage, llm_trace,
-            pathlib.Path(budget_drive_root) / "logs",
-            blocking=True, sealed_final=sealed_final, event_queue=event_queue,
-        )
-    else:
-        _run_post_task_processing_async(
-            env, task, post_usage, llm_trace, drive_logs,
-            blocking=blocking,
-            on_reflection=global_reflection_callback,
-            sealed_final=sealed_final,
-            event_queue=event_queue,
-        )
+        env, task, drive_logs = parent_env, parent_task, pathlib.Path(budget_drive_root) / "logs"
+    _run_post_task_processing_async(
+        env, task, post_usage, llm_trace, drive_logs, blocking=blocking,
+        on_reflection=global_reflection_callback, sealed_final=sealed_final, event_queue=event_queue,
+    )
 
 
 def _durable_terminal_status(
@@ -1186,63 +1176,58 @@ def _is_result_root(task):
     return _is_root_post_task({**task, "_skip_post_task_synthesis": False} if task.get("_skip_post_task_synthesis") else task)
 
 
-def _attempt_matches(task, current, *, legacy_finish=False):
-    """Check the physical owner and the stored attempt, including a legacy metadata-only row."""
-    attempt = source_task_attempt(task)
-    if task.get("started_at") and current.get("started_at") and task["started_at"] != current["started_at"]:
-        return False
-    if attempt is None:
-        if task.get("_execution_owner") is not None:
-            return legacy_finish and not current  # No competing row. Leave the evaluation unnumbered.
-        attempt = _named_attempt(task)
-        if attempt is not None and (not legacy_finish or type(attempt) is not int):
-            return False
-        # An ordinary unnumbered finish may close an open start. Metadata alone cannot lend it an attempt.
-        if legacy_finish and attempt is None and not task_result_ended(current):
-            return _named_attempt(current) in (None, source_task_attempt(current, recovered=True))
-    return _named_attempt(current) in (None, attempt) and source_task_attempt(current, recovered=True) in (None, attempt)
-
-
-def retained_end_events(task, row, *, evaluated=None):
+def retained_end_events(env, task, row, *, evaluated=None):
     """Release this attempt's slot on the stored end or park. Never send another answer."""
     from ouroboros.budget_pause import STATE_PAUSED, STATE_PAUSING, death_returns_to_pause, pause_event
 
-    if not _attempt_matches(task, row):
-        return []  # the newer attempt owns its slot
-    if task_result_ended(row):
-        axes = (lifecycle_named(evaluated, STATUS_CANCELLED) if evaluated and row["status"] == STATUS_CANCELLED
-                else row.get("outcome_axes"))
-        return [_build_task_done_event({**task, **row}, row, {}, axes or {},
-                                       row.get("reason_code") or "", {}, {}, "")]
-    pause = row.get("budget_pause") or {}
-    if (pause.get("state") in (STATE_PAUSING, STATE_PAUSED) and pause.get("source_ref")
-            and pause.get("pause_id") and death_returns_to_pause(pause, task.get("_attempt") or 1)):
-        return [pause_event(task, pause)]
-    raise RuntimeError("Worker recovery must reconcile the unfinished pause or unconsumed grant")
+    attempt = source_task_attempt(task)
+    root = task.get("budget_drive_root") or getattr(env, "budget_drive_root", None) or env.drive_root
+    if superseded_attempt(row, attempt) or displaced_handoff(task, row, root):
+        return []  # only the successor can release its slot
+    held = executor_held(row)
+    if dispatched_attempt(task, root) is None and (held or ending_attempt(task, row, root) is None):
+        return []  # no dispatched worker to release, or a foreign legacy callback
+    if not task_result_ended(row):
+        if held and row.get("status") != "interrupted":
+            return []  # Stop has custody, or a queued hold owns no slot
+        pause = row.get("budget_pause") or {}
+        if (pause.get("state") in (STATE_PAUSING, STATE_PAUSED) and pause.get("source_ref")
+                and pause.get("pause_id") and death_returns_to_pause(pause, task.get("_attempt") or 1)):
+            return [pause_event(task, pause)]
+        if not held:
+            raise RuntimeError("Worker recovery must reconcile the unfinished task or unconsumed grant")
+    if attempt != source_task_attempt(row, recovered=True):
+        task, evaluated = {**task, "_execution_owner": None}, None  # the retained ending speaks only for itself
+    axes = (lifecycle_named(evaluated, STATUS_CANCELLED) if evaluated and row["status"] == STATUS_CANCELLED
+            else row.get("outcome_axes"))
+    return [_build_task_done_event({**task, **row}, row, {}, axes or {}, row.get("reason_code") or "", {}, {}, "")]
 
 
-def _may_publish_result(task, current, text, usage, *, delivery=False):
-    """A legacy cancellation can allow an evaluation frame but never a result write."""
-    return (delivery or current.get("status") != STATUS_CANCELLED) and _owns_ending(
-        task, usage.get("_exception_end"), current, text, usage, legacy_finish="_exception_end" not in usage)
+def _result_claim(env, task, current, text, usage, *, delivery=False, initial=False, fields=None):
+    """The same eligibility and attempt projection before effects and inside the result write."""
+    first, legacy = (None, False) if initial else (usage.get("_exception_end"), "_exception_end" not in usage)
+    root = task.get("budget_drive_root") or getattr(env, "budget_drive_root", None) or env.drive_root
+    claim = ending_attempt(task, current, root, legacy_finish=legacy)
+    if (first is False or claim is None or held_result(current, task=task, root=root, usage=usage, fields=claim)
+            or task.get("_skip_post_task_synthesis") and ending_checkpoint(current)):
+        return None
+    if task_result_ended(current) or first is not None:
+        if (not delivery and current.get("status") == STATUS_CANCELLED
+                or not _owns_ending(task, first, current, text, fields or usage, legacy_finish=legacy)):
+            return None
+    # The field projector cannot open another store. The issuing transaction checks its own handoff below.
+    return None if claim and fields is None and displaced_handoff(task, current, root) else claim
 
 
 def _owns_ending(task, first, current, text, fields, *, legacy_finish=False):
-    """Claim an open attempt or enrich this catch's exact ending once, including a turn without synthesis."""
-    from ouroboros.budget_pause import LIVE_PAUSE_STATES
+    """Only the catch that wrote an ending can complete its failure report."""
     from ouroboros.terminal_time import terminal_time_fact
 
-    phase = {k: v for k, v in (current.get("root_phase_checkpoint") or {}).items() if v != "refresh"}  # no phase (#6997)
-    if (first is False or not _attempt_matches(task, current, legacy_finish=legacy_finish)
-            or (task.get("_skip_post_task_synthesis") and phase)
-            or (current.get("budget_pause") or {}).get("state") in LIVE_PAUSE_STATES):
-        return False
+    phase = current.get("root_phase_checkpoint") or {}
     if first is None:
-        if not task_result_ended(current):
-            return True
         # Legacy direct turns finish a bare failure or report their execution beside a cancellation.
         return (legacy_finish and task.get("_is_direct_chat") and task.get("_skip_post_task_synthesis")
-                and _named_attempt(task) is None and _named_attempt(current) is None
+                and named_attempt(task) is None and named_attempt(current) is None
                 and task.get("_execution_owner") is None and current.get("execution_owner") is None
                 and (current["status"] == STATUS_FAILED and not current.get("reason_code")
                      or current["status"] == STATUS_CANCELLED and not current.get("result"))
@@ -1254,33 +1239,32 @@ def _owns_ending(task, first, current, text, fields, *, legacy_finish=False):
             and current.get("status") == STATUS_FAILED
             and current.get("reason_code") == fields.get("reason_code") == "task_exception"
             and current.get("result") == text and current.get("terminal_origin") == fields.get("terminal_origin")
-            and (pending or task.get("_skip_post_task_synthesis"))
+            and (pending or task.get("_skip_post_task_synthesis") or not _is_result_root(task))
             and "completion_observations" not in current)
 
 
-def exception_result(task, first, current, document):
-    if (document["task_id"] != task.get("id") or document["status"] != STATUS_FAILED
-            or not _owns_ending(task, first, current, document.get("result"), document)):
+def project_executor_result(env, task, usage, current, fields, *, initial=False):
+    """The executor chooses its owner and start before terminal_time and the Project duty are stamped."""
+    claim = _result_claim(env, task, current, fields.get("result"), usage, initial=initial, fields=fields)
+    if claim is None or (initial or "_exception_end" in usage) and fields["status"] != STATUS_FAILED:
         return None
-    if first is None:
-        return document
-    # The first write owns the occurrence, its Project duty and the checkpoint. A
-    # different ts here would strand that duty even though the attempt matches.
-    document.update({k: current[k] for k in ("ts", "project_id", "_is_direct_chat", "root_phase_checkpoint") if k in current})
-    return document
+    return admitted_opening(task, current, {**fields, **claim})
 
 
 def _store_task_result(env: Any, task: Dict[str, Any], text: str,
                        usage: Dict[str, Any], llm_trace: Dict[str, Any],
                        review_evidence: Dict[str, Any] | None = None,
                        loop_outcome: Dict[str, Any] | None = None,
-                       cost_fields: Dict[str, Any] | None = None, publication=None, *, tool_metrics: dict | None = None) -> dict | None:
+                       cost_fields: Dict[str, Any] | None = None, publication=None, *,
+                       tool_metrics: dict | None = None, registered: bool = False, ordinary_event=None) -> dict | None:
     """Store the same receipt-flagged outcome as task_eval and task_metrics. Derive it only for standalone writes."""
     try:
-        caught, first = "_exception_end" in usage, usage.get("_exception_end")
+        first = usage.get("_exception_end")
         existing = load_task_result(env.drive_root, str(task.get("id") or "")) or {}
         root = _is_result_root(task)
-        if root and not _may_publish_result(task, existing, text, usage):
+        guarded = root or task.get("_phase_generation") or task.get("_budget_pause_resume")
+        claim = _result_claim(env, task, existing, text, usage) if guarded else {}
+        if claim is None:
             usage["_defer_post_task"] = "refused"
             return existing
         from ouroboros.cost_projection import with_cost_aliases
@@ -1302,9 +1286,14 @@ def _store_task_result(env: Any, task: Dict[str, Any], text: str,
         status = _durable_terminal_status(env, task, execution_status, existing=existing,
                                           usage=usage, reason_code=reason_code)
         from ouroboros.task_finalization import build_completion_observations
+        from ouroboros.post_task_synthesis import split_project_lane
 
+        split = _is_root_post_task(task) and same_drive(task.get("budget_drive_root"), env.drive_root) is False
+        if split and (lane := split_project_lane(task, existing)):
+            loop_outcome = {**loop_outcome, "split_project": lane}
         observations = build_completion_observations(
-            env.drive_root, {**task, "started_at": existing.get("started_at")}, llm_trace, final_text=text, tool_metrics=tool_metrics,
+            env.drive_root, {**task, "started_at": claim.get("started_at", existing.get("started_at"))},
+            llm_trace, final_text=text, tool_metrics=tool_metrics, split_root=split,
         )
         task_contract = build_task_contract(task)
         task = {**task, "task_contract": task_contract}
@@ -1324,15 +1313,9 @@ def _store_task_result(env: Any, task: Dict[str, Any], text: str,
             returned_files(task.get("budget_drive_root") or env.drive_root, str(task.get("id") or ""), env.drive_root),
             collect_task_artifact_records(env.drive_root, str(task.get("id") or "")))
         artifact_bundle = artifact_bundle_from_result({**existing, "artifacts": artifacts})
-        outcome_axes = dict(outcome_axes)
-        existing_artifact_axis = (
-            (existing.get("outcome_axes") or {}).get("artifacts")
-            if isinstance(existing.get("outcome_axes"), dict)
-            else {}
-        )
-        artifact_axis = dict(existing_artifact_axis) if isinstance(existing_artifact_axis, dict) else {}
-        if isinstance(outcome_axes.get("artifacts"), dict):
-            artifact_axis.update(outcome_axes.get("artifacts") or {})
+        prior = existing.get("outcome_axes")
+        prior = prior.get("artifacts") if isinstance(prior, dict) else None
+        artifact_axis = {**(prior if isinstance(prior, dict) else {}), **outcome_axes["artifacts"]}
         artifact_axis["status"] = str(artifact_bundle.get("status") or artifact_axis.get("status") or "not_applicable")
         outcome_axes["artifacts"] = artifact_axis
         # B1: swarm-efficiency rollup — observed fan-out, or the zero-fanout
@@ -1359,35 +1342,37 @@ def _store_task_result(env: Any, task: Dict[str, Any], text: str,
         attempt = source_task_attempt(task)
         model_execution = model_execution_projection(usage, reason_code=reason_code, trace=llm_trace, attempt=task.get("_attempt", 0),
                                                      plan_record_at=(task.get("budget_drive_root") or env.drive_root, task.get("id")), standard_attempt=attempt)
-        place = result_placement(env, task) if root and not task.get("_skip_post_task_synthesis") else None
+        checkpoint = llm_trace.get("root_phase_checkpoint")
+        refused = (usage.get("_start_refused") is True and isinstance(checkpoint, dict)
+                   and _post_task_synthesis_is_terminal(checkpoint.get("post_task_synthesis")))
+        place = result_placement(env, task) if root and (refused or not task.get("_skip_post_task_synthesis")) else None
         accepted = False
 
         def decide(txn, current, document):
             nonlocal accepted
-            if caught:
-                document = exception_result(task, first, current, document)
-                if document is None:
-                    return None
-            elif not _may_publish_result(task, current, text, usage):
+            if displaced_handoff(task, current, txn.root, txn=txn):
                 return None
-            if place and first is None:
+            if first is not None:
+                # The first exception write owns the clock and Project duty. A new ts would strand it.
+                document.update({k: current[k] for k in ("ts", "project_id", "_is_direct_chat", "root_phase_checkpoint") if k in current})
+            elif place:
                 # Check the phase under the write lock. A trace cannot restart a running or paused phase.
-                checkpoint = llm_trace.get("root_phase_checkpoint")
                 saved = current.get("root_phase_checkpoint")
                 held = saved.get("post_task_synthesis") if isinstance(saved, dict) else None
-                if isinstance(checkpoint, dict) and held not in {"running", "paused"} and not _post_task_synthesis_is_terminal(held):
+                if isinstance(checkpoint, dict) and held in (None, "pending_once", "refresh"):
                     document["root_phase_checkpoint"] = dict(checkpoint)
                 document = place(txn, current, document)
             accepted = document is not None
             return document
 
-        stored = write_task_result(
-            env.drive_root,
-            str(task.get("id") or ""),
-            status,
-            _last_word=decide if root else None,
-            **({"task_attempt": attempt} if attempt is not None and root and (caught or not existing) else {}),
-            _terminal_observed=True, _field_projector=functools.partial(admitted_opening, task),
+        from ouroboros.store import StoreBusy
+
+        fields = dict(
+            _last_word=decide if guarded else None,
+            **resume_notice_fields(task, ordinary_event, env.drive_root),
+            **({"resource_limit": usage["_refused_resume"]} if "_refused_resume" in usage else {}),
+            _terminal_observed=True, _field_projector=(functools.partial(project_executor_result, env, task, usage)
+                                                       if guarded else functools.partial(admitted_opening, task)),
             **({"_publication": publication} if publication else {}),
             reason_code=reason_code,
             outcome_axes=outcome_axes,
@@ -1432,7 +1417,17 @@ def _store_task_result(env: Any, task: Dict[str, Any], text: str,
             **({"swarm_efficiency": swarm_efficiency} if swarm_efficiency else {}),
             ts=utc_now_iso(),
         )
-        if (root and not accepted
+        # Only the prepared write may repeat. Even a rolled-back COMMIT can have run decide().
+        for retry in (False, True):
+            try:
+                stored = write_task_result(env.drive_root, str(task.get("id") or ""), status, **fields)
+                break
+            except StoreBusy as exc:
+                if (retry or not registered or exc.reason != "contention"
+                        or getattr(exc, "rollback_confirmed", None) is not True):
+                    raise
+                accepted = False
+        if (guarded and not accepted
                 or place and (stored.get("root_phase_checkpoint") or {}).get("post_task_synthesis") != "pending_once"):
             # The store also returns the current row on refusal. It gives this caller no dispatch right.
             usage["_defer_post_task"] = True if accepted else "refused"
@@ -1440,8 +1435,13 @@ def _store_task_result(env: Any, task: Dict[str, Any], text: str,
     except Exception as e:
         if publication:
             raise  # a buffered result alone cannot commit a selected answer past the tree fence
-        usage["_defer_post_task"] = True
         log.warning("Failed to store task result: %s", e)
+        if registered:
+            from ouroboros.working_checkpoint import registered_result_after_error
+
+            usage["_defer_post_task"] = "refused"
+            return registered_result_after_error(env.drive_root, task)
+        usage["_defer_post_task"] = True
         return
     try:
         from ouroboros.subagent_history import record_task_execution

@@ -1,8 +1,7 @@
-"""Separates what of a helper's work is taken over at once from the history that follows later.
-
-Separate result adoption from bulk retention using the existing custody ledger.
+"""Keep a helper's results and sources when adopting or reusing its execution drive.
 
 The answer, output files, raw QA and verification receipts are completion work.
+Copy-back and Resume retain displaced endings before the drive can be reused.
 Historical call/source closure belongs to the off-loop child-ref retry owner. Its
 pending row holds the execution drive across restart; readers can still resolve exact
 sources there until canonical copies have been verified.
@@ -249,11 +248,12 @@ def prepare_result_retention(parent: Path, child: Path, task_id: str,
 
 
 def retain_late_result(parent: Path, task_id: str, result: dict[str, Any]) -> dict[str, Any]:
-    """Keep a settled result only its child drive holds — another attempt's, or the same attempt's rejected
-different ending — as exact bytes in the canonical store
-    (``artifacts.store_actor_source_bytes``: write-once by digest, flushed) and return the record the row keeps
-    (``late_attempt_results``). The copy is read back and verified before the record exists, so nothing certifies a
-    missing copy; a failure raises and the drive stays unadopted. Its files and calls keep their own owners."""
+    """Keep another attempt's result or a rejected ending of the same attempt.
+
+    The canonical store flushes the exact bytes once per digest. Read them back
+    and verify them before returning the record for ``late_attempt_results``.
+    Failure raises and the drive stays unadopted. Files and calls keep their own owners.
+    """
     from ouroboros.artifacts import read_actor_source_bytes, store_actor_source_bytes
 
     attempt = result.get("task_attempt")
@@ -264,6 +264,136 @@ different ending — as exact bytes in the canonical store
         fsync=True)
     read_actor_source_bytes(parent, task_id, ref, retained=False)  # size and digest verified; raises if the copy is absent
     return {**({"task_attempt": attempt} if named else {}), "status": str(result.get("status") or ""), "source_ref": ref}
+
+
+def _with_late(held: Any, entry: dict[str, Any]) -> list[dict[str, Any]]:
+    """The row's kept late results with ENTRY: one per retained digest, so a repeated copy-back adds nothing."""
+    rows = [row for row in held if isinstance(row, dict)] if isinstance(held, list) else []
+    digest = entry["source_ref"].get("sha256")
+    return rows if any(isinstance(row.get("source_ref"), dict) and row["source_ref"].get("sha256") == digest
+                       for row in rows) else [*rows, entry]
+
+
+def prepare_resume_drive(env, task, existing=None) -> dict | None:
+    """A new grant can displace an unaccepted refusal on the execution drive.
+
+    Serialize with copy-back. Keep the rejected report whole on the issuing drive
+    before clearing its ending fields. A crash between writes only repeats the
+    same retention. Never reopen the issuing row or a model's own answer.
+    """
+    from ouroboros.terminal_time import pool_handoff, refused_resume, resume_drive_owner, same_drive
+
+    point = task.get("_budget_pause_resume")
+    if (not isinstance(point, dict) or task.get("delegation_role") != "subagent"
+            or (existing is not None and not refused_resume(existing))):
+        return existing
+    root = task.get("budget_drive_root") or getattr(env, "budget_drive_root", None)
+    if same_drive(root, env.drive_root) is not False:
+        return existing
+    from ouroboros.task_results import load_task_result
+
+    tid, drive = task["id"], env.drive_root
+    if existing is None and not refused_resume(load_task_result(drive, tid, strict=True, body_only=True)):
+        return None
+    from ouroboros.task_custody import CustodyBusy, task_custody_lock
+    from ouroboros.task_store import read_document
+
+    with task_custody_lock(root, tid) as locked:
+        if not locked:
+            raise CustodyBusy(f"Resume could not retain the earlier refusal of {tid}")
+        prior = read_document(drive, tid) or {}
+        owns = resume_drive_owner(task, tid, point, prior, root, drive)
+        if owns is None or not owns(load_task_result(root, tid, strict=True, body_only=True) or {}):
+            return prior
+
+        def proof(txn, row):
+            return owns(row) and pool_handoff(task, root, txn=txn)
+
+        return retain_and_reopen(root, drive, tid, prior, proof)
+
+
+def retire_displaced_split_ending(root, child, task, current, source, debt):
+    """Archive an older pool result only when this drive has passed to the returning attempt."""
+    from ouroboros.task_custody import CustodyBusy, task_custody_lock
+    from ouroboros.task_results import _normalize_swarm_efficiency
+    from ouroboros.task_store import read_document
+    from ouroboros.terminal_time import execution_owner_attempt, same_drive, superseded_attempt, terminal_time_fact
+
+    tid, seen, stamp = task["id"], source.get("task_attempt"), source.get("execution_handoff")
+    owner, handoff = (debt or {}).get("execution_owner"), (debt or {}).get("handoff")
+    legacy = stamp is None and debt is not None and "execution_owner" not in debt
+    if legacy:
+        # Before launches recorded the owner here, only a strictly later assignment
+        # on the installation proves displacement. A possible dispatch cannot.
+        owner = current.get("execution_owner")
+        issued = current.get("task_attempt")
+        if (type(issued) is not int or issued != execution_owner_attempt(tid, owner)
+                or type(seen) is not int or seen >= issued
+                or not same_drive(current.get("child_drive_root") or current.get("drive_root"), child)):
+            return False
+    attempt, producer = execution_owner_attempt(tid, owner), source.get("execution_owner")
+    saved = task.get("_working_recovery") or {}
+    previous = saved.get("continued_from_attempt", saved.get("from_attempt"))
+    if not (attempt and type(seen) is int and 0 < seen <= attempt and owner.get("kind") == "pooled"
+            and source.get("task_id") == current.get("task_id") == tid and type(task.get("_attempt")) is int
+            and isinstance(handoff, str) and handoff and (legacy or isinstance(stamp, str) and stamp and stamp != handoff)
+            and debt.get("task_id") == tid and same_drive(debt.get("execution_drive_root"), child)
+            and same_drive(owner.get("data_root"), root) and same_drive(child, root) is False
+            and execution_owner_attempt(tid, producer) == seen and producer.get("kind") == "pooled"
+            and same_drive(producer.get("data_root"), root)
+            and (not source.get("drive_root") or same_drive(source["drive_root"], child))
+            and terminal_time_fact(source)["source"] == "executor_terminal"
+            and (task["_attempt"] == attempt + 1 and type(previous) is int and previous == attempt
+                 or task["_attempt"] == attempt and task.get("_phase_generation") == handoff)
+            and current.get("status") in {"scheduled", "running", "interrupted", "requested"}
+            and not superseded_attempt(current, attempt)):
+        return False
+
+    def proof(txn, row):
+        return _normalize_swarm_efficiency(row) == current and txn.get_row("pending_drives", tid) == debt
+
+    with task_custody_lock(root, tid) as held:
+        # Compare with the same reader view, but retain and CAS the original document.
+        if not held or not (prior := read_document(child, tid)) or _normalize_swarm_efficiency(prior) != source:
+            raise CustodyBusy(f"Cannot confirm displaced result of {tid}")
+        retain_and_reopen(root, child, tid, prior, proof)
+    return True
+
+
+def retain_and_reopen(root, drive, tid, prior, proof):
+    """Retain the rejected ending on the parent before reopening the execution row.
+
+    The caller holds task_custody_lock(root, tid) from reading prior through
+    both writes. Inside the parent transaction proof(txn, row) must return True
+    for this separate drive. A retry after the first write keeps one copy.
+    """
+    from ouroboros.post_task_checkpoint import _ENDING_FIELDS
+    from ouroboros.task_results import require_writable_task_result_schema
+    from ouroboros.task_store import patch_document
+
+    require_writable_task_result_schema(prior)
+    late = retain_late_result(root, tid, prior)
+
+    def remember(txn, row, document):
+        require_writable_task_result_schema(row)
+        if proof(txn, row) is not True:
+            raise RuntimeError("The returning task no longer owns this drive")
+        document["late_attempt_results"] = _with_late(row.get("late_attempt_results"), late)
+        return document
+
+    patch_document(root, tid, lambda row: row, last_word=remember)
+
+    def reopen(row):
+        if row != prior:
+            raise RuntimeError("Displaced ending changed during retention")
+        now = utc_now_iso()
+        retired = (*_ENDING_FIELDS, "root_phase_checkpoint", "started_at", "terminal_time",
+                   "execution_handoff", "canonical_terminal_projection",
+                   "canonical_terminal_projection_ready", "canonical_terminal_projection_origin")
+        return {**{k: v for k, v in row.items() if k not in retired},
+                "status": "running", "ts": now, "updated_at": now}
+
+    return patch_document(drive, tid, reopen)
 
 
 def carry_raw_evidence(parent: Path, child: Path, task_id: str, state: dict[str, Any]) -> int:

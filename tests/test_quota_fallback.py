@@ -689,7 +689,8 @@ def check_promoted_project_quota_continue(tmp_path, monkeypatch, case, *, video_
     if case == "unknown-route":
         RoundQuotaAttempt(usage, 2, round_idx).refused(TimeoutError(), None)
     record_quota_refusal((), refusal)
-    quota = RoundQuotaAttempt(usage, "2" if case == "string-attempt" else 2, round_idx)
+    proof_attempt = {"string-attempt": "2", "old-attempt": 1}.get(case, 2)
+    quota = RoundQuotaAttempt(usage, proof_attempt, round_idx)
     quota.refused(refusal, None)
     if compose_terminal:
         usage["execution_id"] = "e"
@@ -803,15 +804,39 @@ def check_promoted_project_quota_continue(tmp_path, monkeypatch, case, *, video_
     else:
         usage["resource_refusal"]["round"] = (round_idx - 1 if case == "old-round" else
                                              str(round_idx) if case == "string-round" else round_idx)
-    if case == "old-attempt":
-        task["_attempt"] = 1
     if case == "other-request":
         usage["resource_refusal"]["physical_attempt_id"] = "other-request-same-model"
     if case == "unknown":
         usage["_pending_transport_outcome"] = {"outcome": "unknown"}
     env = SimpleNamespace(drive_root=tmp_path, repo_dir=tmp_path)
+    if case == "old-attempt":
+        from ouroboros import obligations
+        from ouroboros.task_finalization import model_execution_projection
+        from supervisor.terminal_delivery import pending_deliveries
+
+        # The refusal proves non-dispatch for attempt 1. Its author can no longer end this work.
+        proof = model_execution_projection(usage, reason_code=usage["reason_code"], trace=trace, attempt=1)
+        assert proof["resource_refusal"]["unstarted_request"] == {"attempt": 1, "round": round_idx}
+        before, stamp = load_task_result(tmp_path, tid, signed=True)
+        assert before["status"] == "running" and before["task_attempt"] == 2 and before["execution_owner"] == owner
+        late, late_usage = {**task, "_attempt": 1}, usage.copy()
+        late["_execution_owner"] = execution_owner_record(tmp_path, late, "pooled")
+        # A ledger too large to inline would leave an artifact even if the final transaction refused it.
+        late_trace = {**trace, "verification_events": [{"detail": "x" * 16_000}]}
+        assert _store_task_result(env, late, diagnostic, late_usage, late_trace) == before
+        assert late_usage["_defer_post_task"] == "refused"
+        assert load_task_result(tmp_path, tid, signed=True) == (before, stamp)
+        assert not (tmp_path / "task_results" / "artifacts" / tid / "verification_ledger.json").exists()
+        assert tid not in obligations.members(tmp_path, obligations.PROJECT_LETTERS)
+        assert not pending_deliveries(tmp_path, strict=True) and not workers.PENDING
+
+        # The current author can store that diagnosis, but cannot borrow attempt 1's proof for Continue.
+        task["_execution_owner"] = owner
     _store_task_result(env, task, diagnostic, usage, trace)
     row = load_task_result(tmp_path, tid)
+    if case == "old-attempt":
+        assert row["status"] == "failed" and row["task_attempt"] == 2 and row["execution_owner"] == owner
+        assert row["result"] == diagnostic and row["terminal_origin"] == "host_notice"
     if case in {"live-delegate", "recovered-final"}:
         row.update({"delegated_runs_unreconciled": ["trail-writer"]} if case == "live-delegate" else
                    {"finalization_recovery": {"answer": "delivered", "delivery_bound": True, "attempt": 2}})

@@ -1,14 +1,8 @@
 """What a stop may retain: the ONE predicate every shutdown consumer shares.
 
-Manual Restart, Panic, graceful shutdown and the fault exit (``bus_lost``,
-``loop_failed``) all end this server generation's processes. None of them may
-turn a SAVED pause into a terminal. An acknowledged Restart returns eligible saved work and its previously
-runnable queue; existing pauses and holds remain (owner S1, 2026-10-08).
-The Restart's cancel census, ``kill_workers``'s running
-and pending handling, the snapshot restore and the unused-grant revocation all
-read the facts below, so no consumer can disagree about which task is a saved
-pause — the census that skipped a paused id and the kill that then terminalized
-it was exactly the failure this module exists to prevent.
+Manual Restart, Panic, graceful shutdown and fault exits end the generation's
+processes. The cancel census, ``kill_workers``, restore and grant revocation
+must agree which pauses survive or a kill could end a task the census spared.
 
 The durable pause row on the task result stays the authority (``budget_pause``
 row, whatever its ``reason``). A hash-validated warm ``owner_wait`` sleep can
@@ -27,7 +21,7 @@ adds no store or scheduler; quiz/review waits never transfer by analogy.
 - ``""``: anything else, including a consumed grant (running work) and an
   unreadable row (no pause is invented from an unknown).
 
-The acknowledged restart transaction selects eligible work and runnable queue
+The acknowledged restart transaction (owner S1, 2026-10-08) selects eligible work and runnable queue
 rows for return. Other accepted rows are retained under ``owner_restart_hold``
 on the existing non-dispatch carrier (``events_budget.BUDGET_HOLD_KEY``).
 Quit and application crashes retain work for explicit Resume. Prior holds stay
@@ -993,6 +987,15 @@ def capture_update_returns(drive_root: Any, running: Dict[str, Any], workers: Di
     return _update_returns
 
 
+def captured_worker_ended(meta, captured):
+    """One exit proof for both the stopped worker's files and its return after an abort."""
+    try:
+        return (meta is captured["meta"] and int(meta.get("attempt") or (meta.get("task") or {}).get("_attempt") or 1)
+                == captured["attempt"] and captured["proc"] is not None and captured["proc"].is_alive() is False)
+    except Exception:
+        return False
+
+
 def recover_aborted_update(drive_root: Any, running: Dict[str, Any], pending: List[Dict[str, Any]]) -> bool:
     """Transfer only this process's quiesced update cohort to normal queue custody.
 
@@ -1028,12 +1031,7 @@ def recover_aborted_update(drive_root: Any, running: Dict[str, Any], pending: Li
         meta = running.get(task_id)
         if meta is not captured["meta"] or not meta.get(RETAINED_FOR_BOOT):
             continue
-        if int(meta.get("attempt") or (meta.get("task") or {}).get("_attempt") or 1) != captured["attempt"]:
-            return False
-        try:
-            if captured["proc"] is None or captured["proc"].is_alive():
-                return False
-        except Exception:
+        if not captured_worker_ended(meta, captured):
             return False
         if any(task.get("id") == task_id for task in pending):
             return False  # ambiguous custody must not replace either row
@@ -1069,6 +1067,8 @@ def recover_aborted_update(drive_root: Any, running: Dict[str, Any], pending: Li
         task.setdefault("_project_admission_restore_hold", {
             "reason": "project_routing_fence_lookup_failed",
             "detail": "Saved work from the aborted update awaits original admission verification."})
+        if prior := batch["rows"][task_id].get("_prior_terminal_unchecked"):
+            task["_prior_terminal_unchecked"] = prior
         pending.append(task)
         running.pop(task_id, None)
         # #1183: this captured process is proven dead; its own active fence must not

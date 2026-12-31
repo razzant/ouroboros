@@ -68,13 +68,19 @@ def _agent(root, monkeypatch):
 @pytest.mark.parametrize("owner, direct, pauses", [(CARRIED, True, False), (POOLED, False, True)])
 def test_the_agents_budget_branch_answers_a_carried_owner_turn_in_chat(tmp_path, monkeypatch, owner, direct, pauses):
     """Base answered a direct turn that met an exhausted budget with its chat reply; a carried owner turn is the
-    same turn. A pooled task with no physical call becomes the queued-task budget pause."""
+    same turn. A pooled task with no physical call becomes the queued-task budget pause. The owner is bound as at
+    admission or assignment: it names this work and its attempt, else the ending cannot claim the admitted row."""
+    from ouroboros.task_status import execution_owner_record
+
     task = {"id": "turn-b", "type": "task", "chat_id": 1, "text": "hello", "_is_direct_chat": direct,
-            "_execution_owner": dict(owner), "metadata": {}}
+            "_execution_owner": dict(owner), "metadata": {}, **({} if direct else {"_attempt": 1})}
+    task["_execution_owner"] = execution_owner_record(tmp_path, task, owner["kind"])
+    assert owner.items() <= task["_execution_owner"].items()  # the carrier facts travel with the bound record
     events = _agent(tmp_path, monkeypatch).handle_task(task)
     kinds = [event.get("type") for event in events]
     assert ("budget_pause" in kinds) is pauses
     assert ("task_done" in kinds) is not pauses
+    assert ("send_message" in kinds) is not pauses
 
 
 def test_a_carried_turns_completion_settles_without_the_terminal_file_detour(tmp_path, monkeypatch):
