@@ -5,8 +5,14 @@ from ouroboros import delegate_restart_records as records
 
 
 def native_wait_source(look: records.RestartLook, wait: dict, task_id: str, *, naming=False, reselect=False) -> dict:
-    """Current restart choice, or evidence copied into a held native wait before the receipt retires."""
-    from ouroboros.delegate_recovery import _receiver, received_restart_door, restart_handoff_source
+    """Current restart choice, or evidence copied into a held native wait before the receipt retires.
+
+    A wait an update stopped is also this very process's while it still serves and no exit answered the receipt: the
+    update was given up, or its merge is being resolved. An owner Restart outranks that, and a later boot gains nothing
+    by it."""
+    from ouroboros.delegate_recovery import (
+        _owner_restriction, _preparing_here, _receiver, received_restart_door, restart_handoff_source,
+    )
 
     if not (naming or look.boot or records.receiver_revoked()):
         basis = ((wait.get("refusal") or {}).get("restart_choice") if reselect else
@@ -20,6 +26,9 @@ def native_wait_source(look: records.RestartLook, wait: dict, task_id: str, *, n
     origin = look.read(origin_id) if origin_id else {}
     if not origin_id or origin.get("transaction_id") != origin_id:
         return {}
+    if (not (naming or records.receiver_revoked()) and records.UPDATE_CONFIRMED in origin and _preparing_here(origin)
+            and look.decision().get("door") != "owner_restart" and not _owner_restriction(look)):
+        return {**origin, "task_ids": [task_id]}
     return restart_handoff_source(look.root, origin, look=look, naming=naming, task_id=task_id)
 
 

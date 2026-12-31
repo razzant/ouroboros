@@ -497,7 +497,7 @@ def restore_owner_wait_allowed(root: Any, task: dict, *, strict: bool = False, e
 
     if (not isinstance(handoff := task.get("_owner_wait_resume"), dict)
             or (protect_delegates and handoff.get("without_delegates"))
-            or (not naming and boot_look is None and owner_restart_in_progress(root))
+            or (not naming and not getattr(boot_look, "boot", False) and owner_restart_in_progress(root))
             or (boot_look is not None and receiver_revoked())):
         return False
     root = pathlib.Path(root)
@@ -517,8 +517,8 @@ def restore_owner_wait_allowed(root: Any, task: dict, *, strict: bool = False, e
     started = float(handoff.get("started_at") or wait.get("started_at") or 0)
     ceiling = resolve_task_execution_timeout_sec(task)  # None = no execution bound to have outlived
     # ONE shared clock (``model_wait.execution_elapsed_seconds``): wall time minus
-    # the quota union minus the budget-paused carrier. A task that was paused and
-    # then parked in an owner wait must not have that paused time charged to its
+    # the quota union, the budget-paused carrier and the sleep still open. A task that
+    # was paused and then parked in an owner wait must not have that time charged to its
     # finite lifetime by this reader alone (#1196, F5).
     paused = wait.get("budget_paused_sec")  # a durable zero wins over the legacy handoff clock
     executed = execution_elapsed_seconds(
@@ -1542,7 +1542,8 @@ def resume_native_loop(tools: Any, state: dict, messages: list, trace: dict,
     if (cold_checkpoint or {}).get("reason") == "sleep":
         messages.append(model_sleep.wake_notice(cold_checkpoint.get("sleep") or {}, str(outcome or ""),
                                                 max(0.0, time.time() - started) if started is not None else None, ctx=ctx))
-        model_sleep.append_question_notice(ctx, str(outcome or ""), messages, sleep=cold_checkpoint.get("sleep"))
+        model_sleep.append_question_notice(ctx, str(outcome or ""), messages, sleep=cold_checkpoint.get("sleep"),
+                                           granted=cold_checkpoint.get("observed_runs"))
     else:
         append_wake_notice(ctx, cold_checkpoint or {}, outcome, messages)
     return (ctx.active_model, ctx.active_effort, ctx.active_use_local,
@@ -1567,25 +1568,25 @@ def prepare_owner_wait_handoffs(root: Any, running: dict, transaction_id: str, *
             direct = direct_chat_turns()
         except Exception:
             direct = ()
-    candidates = [
-        *((str(task_id or ""), (meta or {}).get("task") or {}) for task_id, meta in (running or {}).items()),
-        *((str((task or {}).get("id") or ""), task if isinstance(task, dict) else {}) for task in (direct or ())),
-    ]
-    for task_id, task in candidates:
+    candidates = [(str(task_id or ""), (meta or {}).get("task") or {}, (meta or {}).get("attempt"))
+                  for task_id, meta in (running or {}).items()]
+    candidates += [(str(task.get("id") or ""), task, task.get("_attempt"))
+                   for task in direct or () if isinstance(task, dict)]
+    for task_id, task, attempt in candidates:
         if not task_id or task_id in selected:
             continue
         try:
             wait = (load_task_result(root, task_id, strict=True) or {}).get("owner_wait")
             if (not isinstance(wait, dict) or wait.get("state") != "waiting"
-                    or wait.get("reason") not in reasons or not wait.get("source_ref")):
+                    or wait.get("reason") not in reasons or not wait.get("source_ref")
+                    or attempt and (wait.get("task_attempt") or 1) != attempt):  # an ended attempt's wait
                 continue
             read_actor_source_bytes(root, task_id, wait["source_ref"])
         except (OSError, ValueError, TypeError, RuntimeError, KeyError):
             log.warning("Restart handoff of %s could not verify its wait source", task_id, exc_info=True)
             continue
         prior = task.get("_owner_wait_resume") or {}
-        task["_owner_wait_resume"] = {**wait, "restart_transaction_id": transaction_id}
-        if prior.get("without_delegates") and same_native_wait(prior, wait):
-            task["_owner_wait_resume"]["without_delegates"] = True
+        kept = {"without_delegates": True} if prior.get("without_delegates") and same_native_wait(prior, wait) else {}
+        task["_owner_wait_resume"] = {**wait, "restart_transaction_id": transaction_id, **kept}
         selected.add(task_id)
     return selected

@@ -96,8 +96,8 @@ def retained_attempt(replace_scene, update_lanes, monkeypatch):
         )
         results = []
 
-        def finalize(*, supervisor_ready):
-            result = real_finalize(supervisor_ready=supervisor_ready)
+        def finalize(**start):
+            result = real_finalize(**start)
             results.append(result)
             return result
 

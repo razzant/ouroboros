@@ -19,9 +19,9 @@ commit and that publication restores from the store (kill-after-each-step:
 ``tests/test_queue_publication_revision.py``).
 
 ``grant_warm_returns`` persists on the admission lane under its claim, rolling
-back if the stack changed before put. Contention retries the same row under
-Stop/deadline/ceiling; pre-ACK sleep and the native-restart interval fold once.
-Resume keeps the attempt and never replays it.
+back if the stack changed before put; a busy store leaves that to the tick's retry.
+Contention retries the same row under Stop/deadline/ceiling; pre-ACK sleep and the
+native-restart interval fold once. Resume keeps the attempt and never replays it.
 """
 
 from __future__ import annotations
@@ -29,12 +29,13 @@ from __future__ import annotations
 import functools
 import logging
 import math
+import time
 import uuid
-from typing import Any
+from typing import Any, Callable, Iterable
 
 from ouroboros.owner_wait_store import (
     OwnerWaitSuperseded, after_grant, announce_wait_ended, correct_wake_reason, current_wait,
-    defer_wait_write, retry_wait_writes, set_owner_wait,
+    defer_wait_write, retry_wait_writes, rollback_owed, set_owner_wait,
 )
 from ouroboros.store import acquisition_budget, StoreBusy
 from supervisor.queue import _queue_lock
@@ -290,6 +291,119 @@ def handle_owner_wait(event: dict, ctx: Any) -> None:
         _command(worker, task_id, written, "parked")
 
 
+def park_owed() -> bool:
+    """Whether the store has yet to hold a helper's last word on its wait. Its park is being written, or a busy store
+    sent it back to the tick's retry; or a Resume wrote its grant and has neither handed it over nor taken it back.
+    Memory only. A park that was refused, or has no clock to be saved by, keeps no update waiting, nor does a Resume
+    queued on the paused lane, for the first time or again: it will write nothing.
+
+    An update ends no worker before this answers False. A writer of a wait that outlives its claim or its RUNNING
+    row has to be counted here as well. A Resume's try is in ``_RESUMES_BEGUN`` until it is over; by then the rollback
+    it could not write is kept in the store's own memory (``rollback_owed``), so no moment lies between the two."""
+    pool = _pool()
+    with _queue_lock:
+        return bool(_RESUMES_BEGUN) or rollback_owed() or any(
+            pending and not (pending.get("refused") or pending.get("clock_error"))
+            and (worker := pool.WORKERS.get(meta.get("worker_id"))) is not None
+            and _park_request_held(pool, task_id, meta, worker, meta.get("attempt"), pending)
+            for task_id, meta in pool.RUNNING.items() for pending in (meta.get(_PENDING_PARK),))
+
+
+def after_park_writes(stop: Callable[[], list[str] | None]) -> list[str]:
+    """Ask an update's stop again once no park is owed: until then it answers None and has touched nothing.
+
+    The wait holds no lock, so the write, the tick's retry after a busy store, the acknowledgement and a Resume that
+    began go on beside it. It ends with the writer drain's bound or an accepted Panic, and the update is refused while
+    every helper is still at work: ended now, one would go on from an older step and do again what it did before its
+    wait.
+    """
+    from ouroboros.config import REPO_WRITER_DRAIN_SEC
+    from ouroboros.server_control import panic_termination_requested
+
+    until = time.monotonic() + REPO_WRITER_DRAIN_SEC
+
+    def over() -> bool:
+        return panic_termination_requested() or time.monotonic() >= until
+
+    while (left := stop()) is None:
+        while park_owed() and not over():
+            time.sleep(0.02)
+        if over():
+            return ["owner_wait_handoff: a helper's wait was still being saved"]
+    return left
+
+
+def hand_off_late_waits(root: Any, preserved: Iterable[str] | None, return_id: str) -> set[str]:
+    """The ids an update's stop preserves, once the waits saved behind its early selection of returns are settled.
+
+    Every worker has ended and no row is settled yet, so the store holds each helper's last word, acknowledged or
+    not. That wait takes the place of an older one or a working step this door named, and the attempt stays. It is
+    handed off once the receipt holds its name (``waits_of_door`` adds those bound to a quiz). A busy store, an
+    unverified name, an owner Pause or Panic leaves a sleep or Pause parked for Resume. A question or review stays
+    in the store, where a return from an earlier working step cannot silently end it. Nothing here
+    may fail the settlement that follows, or keep the pool's lock for a busy store or beside a Panic.
+    Each wait goes to the queue marked: if this process lives on, no boot looks at it (``settle_update_waits``).
+    """
+    kept = set(preserved or ())
+    if not return_id:
+        return kept
+    from ouroboros.owner_wait import prepare_owner_wait_handoffs
+    from ouroboros.server_control import panic_termination_requested
+    from supervisor.restart_returns import await_updates, record_named_returns
+    from supervisor.update_quiz_turn import requires_quiz_reader
+
+    waits, named = set(), set()
+    with _queue_lock:
+        late = {task_id: meta for task_id, meta in _pool().RUNNING.items()
+                if waiting_on_owner(meta, meta.get("attempt", 1)) and not _handed_off(meta, return_id)}
+    try:
+        if late and not panic_termination_requested():
+            with acquisition_budget(0):
+                waits = prepare_owner_wait_handoffs(root, late, return_id, direct=())
+                quiz_ids = {task_id for task_id in waits if requires_quiz_reader(late[task_id]["task"])}
+                if waits and record_named_returns(
+                        root, return_id, extension_only=True, quiz_ids=quiz_ids, task_ids=waits):
+                    named = waits
+    except Exception:
+        log.warning("Waits saved while an update stopped work were not named for its return", exc_info=True)
+    if waits and not named and not panic_termination_requested():
+        # A failed extension may have had nothing to add. Only a freshly verified question or review can
+        # use its existing name here. A sleep still needs the explicit handoff beside its live sessions.
+        try:
+            from ouroboros import delegate_restart_records as records
+            from ouroboros.delegate_recovery import _preparing_here
+
+            look = records.RestartLook(root)
+            door = look.decision()
+            if (door.get("transaction_id") == return_id and records.UPDATE_CONFIRMED in door
+                    and _preparing_here(door) and not records.receiver_revoked()):
+                existing = waits & look.names(door, "task_ids") & look.names(door, "return_ids")
+                named = {tid for tid in existing if _handed_off(late[tid], return_id)
+                         and not requires_quiz_reader(late[tid]["task"])
+                         and late[tid]["task"]["_owner_wait_resume"]["reason"] in {"owner", "review"}}
+        except Exception:
+            log.warning("The update's earlier selection could not be verified", exc_info=True)
+    kept = kept - late.keys() | named
+    with _queue_lock:
+        for task_id in late.keys() - named:
+            late[task_id]["task"].pop("_owner_wait_resume", None)
+        for task_id in kept:
+            task = (_pool().RUNNING.get(task_id) or {}).get("task")
+            wait = task.get("_owner_wait_resume") if isinstance(task, dict) else None
+            if isinstance(wait, dict) and wait.get("restart_transaction_id") == return_id:
+                task["_owner_wait_resume"] = {**wait, "awaits_update": return_id}
+                await_updates([task])
+    return kept
+
+
+def _handed_off(meta: dict, return_id: str) -> bool:
+    """This door already carries the row's current wait, so an ordinary stop reads nothing twice."""
+    pending = meta.get(_PENDING_PARK)
+    current = pending["event"]["checkpoint"] if pending else meta["owner_wait"]
+    carried = meta["task"].get("_owner_wait_resume") or {}
+    return (carried.get("wait_id"), carried.get("restart_transaction_id")) == (current.get("wait_id"), return_id)
+
+
 def _returns_closed() -> bool:
     """Only readiness exhaustion spares conversation slots. A named restart or Panic owns both lanes."""
     from ouroboros.server_control import panic_termination_requested
@@ -344,6 +458,7 @@ def _owner_pause_wake_still_authorized(task_id: str, meta: dict) -> bool:
 
 # Memory only, on the RUNNING meta: a warm Resume whose durable grant runs on the admission lane.
 _RESUME_CLAIM = "_resume_claim"
+_RESUMES_BEGUN: set[str] = set()  # the claims whose try is under way: its grant may be in the store (``park_owed``)
 
 
 def _grant_resume(task_id: str, meta: dict, worker: Any) -> bool:
@@ -390,6 +505,8 @@ def _resume_job(task_id: str, meta: dict, worker: Any, token: str, generation: A
         if not workspace_preparation.store_contention(exc):
             raise
         if not generation.launches_closed():
+            with _queue_lock:
+                _RESUMES_BEGUN.discard(token)  # this try is over; the claim waits in the lane for the next
             queued = generation.submit(functools.partial(_resume_job, task_id, meta, worker, token, generation),
                                        workspace_preparation.ADMISSION_LANE)
     except Exception:
@@ -401,6 +518,7 @@ def _resume_job(task_id: str, meta: dict, worker: Any, token: str, generation: A
 
 def _release_resume(task_id: str, meta: dict, token: str) -> None:
     with _queue_lock:
+        _RESUMES_BEGUN.discard(token)
         if meta.get(_RESUME_CLAIM) == token:
             meta.pop(_RESUME_CLAIM, None)
 
@@ -414,9 +532,11 @@ def _resume_attempt(task_id: str, meta: dict, worker: Any, token: str, generatio
     """One grant attempt: authorities and the durable ``resumed`` wait outside Q, then the put under Q.
 
     On the lane a closed generation refuses before the durable write; a grant written while it was
-    open finishes its put on the same worker, whatever the pool holds (the one return rule). The
-    second hold is memory only: the queue is marked (the store's ``resumed`` row is the grant's
-    restore authority), never published here.
+    open finishes its put on the same worker, whatever the pool holds (the one return rule). Where the
+    put is refused, ``waiting`` goes back in one try, and a busy store leaves it to the tick's retry
+    (``after_grant``). An update waits for it (``park_owed``): a stack still parked under a wait the
+    store calls ``resumed`` would lose it to an older step. The second hold is memory only: the queue
+    is marked (the store's ``resumed`` row is the grant's restore authority), never published here.
     """
     from supervisor import queue
     from supervisor.events_worker_reports import note_progress
@@ -424,6 +544,7 @@ def _resume_attempt(task_id: str, meta: dict, worker: Any, token: str, generatio
     with _queue_lock:
         if not _resume_claim_held(task_id, meta, worker, token):
             return False
+        _RESUMES_BEGUN.add(token)  # under the hold an update's stop asks in: it sees this one, or this one refuses
         wait = meta["owner_wait"]
         if wait.get("state") != "waiting" or wait.get("task_attempt") != meta.get("attempt"):
             return False

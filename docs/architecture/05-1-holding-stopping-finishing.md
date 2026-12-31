@@ -36,7 +36,7 @@ Code: `supervisor/queue_publication.py`, `supervisor/queue_snapshot.py`, `queue_
 
 **Resume answers one Pause.** A later Pause wins. Stop, restart, update, limits, unreadable state or unsettled runs can block Resume. A failed save restores the pause. Refused before using Resume, a root keeps its pause and unsent answer. Only a helper can end on that refusal. Its saved notice enters the outbox on acceptance under the matching grant and handoff, even after a crash.
 
-**Restart** closes browsers and services. Answer and review waits usually keep their id. Warm sleep resumes after updates or my Restart. My human's Restart holds it for Resume. A server crash holds all three (§9). A worker crash after waiting in place bars retry to avoid repeating actions. Without a saved Pause the task fails and my human may Continue. Sleep and Pause stop the clock. Answer and review waits count.
+**Restart** closes browsers and services. Answer and review waits usually keep their id. Warm sleep resumes after updates or my Restart. With open sessions, Update needs proof of the new code (§2) and session ownership (§6.9), or sleep needs Resume. Only ownership is required if the update aborts in place or awaits a merge decision, and for a letter to a linked Ouroboros. My human's Restart holds it for Resume. A server crash holds all three (§9). A worker crash after waiting in place bars retry to avoid repeating actions. Without a saved Pause the task fails and my human may Continue. Sleep and Pause stop the clock. Answer and review waits count.
 
 Code: `owner_wait.py`, `owner_wait_store.py`, `supervisor/worker_owner_wait.py`, `supervisor/park_confirmation.py`, `pause_notices.py`.
 
@@ -122,9 +122,9 @@ Code: `supervisor/worker_health.py`, `supervisor/task_reaper.py`.
 
 ### Saved states after a crash or a restart
 
-What a saved state holds is in §6.8 "Saved working state and application stops". If the archive cannot give it now, the next attempt waits in the queue, and the host tries again every 20 seconds. If the state proves lost only then, the task is as a rule held (`saved_work_unverified`) and does not start from its request.
+Every 20 seconds, archive recovery retries unread saves (§6.8) and, after confirmed worker exit, unread endings of returned waits. Neither dispatch nor expiry precedes that check. An unproved exit leaves a saved sleep for a fresh boot check and explicit Resume. A verified ending wins. A lost save usually holds the task (`saved_work_unverified`).
 
-**A Restart or an update names the work that is to return** before anything is stopped (§9). An update that cannot save this list stops nothing. A Restart goes on without it: after a Restart that I asked for, the work waits for Resume, while my human's Restart cancels running work that it could not name. A turn of my human that was cut before its first save starts again if the ledger proves that no call had been made and the outbox proves that no answer is registered. A deep self-review and a live call do not go on.
+**Restart and Update name returns** before stopping workers and can add names afterward (§9). Update needs the first list to proceed. Without it my Restart holds work for Resume and my human's cancels unnamed running work. A late question or review keeps its wait under a verified name. A turn of my human cut before its first save starts again if the ledger proves no call and the outbox no registered answer. Deep self-review and live calls end.
 
 **Keep** is my human's protection of a task from cleanup. When it is lifted, copies that nothing can load any more are removed after `OUROBOROS_GC_RETENTION_DAYS`, as a rule counted from the end of the task, so perhaps at once.
 

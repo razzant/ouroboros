@@ -773,24 +773,31 @@ def refresh_pending_placement(drive_root: Any, task: dict, *, binding: dict | No
     will work in. Memory decides it (``known_resource``) or it is none until the chooser read the copy records off
     Q (``pending_resource``): nothing is read for it under Q. The queue snapshot carries it to the publication's
     readers. Enqueue, restore, admission and readmission refresh identity only."""
+    from ouroboros.dialogue_provenance import is_presence_task
     from ouroboros.project_admission import project_admission_basis, project_admission_guard
     from ouroboros.sleep_custody import returns_warm
 
     try:
         move = pending_placement(drive_root, task) if binding is None else binding
         binding = execution_placement(drive_root, task, binding=move)
+        move_chat = False
         if not binding:
             task.pop("_placement_folder", None)
             task.pop(_OWN, None)
             if not (move and returns_warm(task)):
                 return True
-            # A granted warm return joins its room now and keeps its folder until it ends. Unbound work that recorded
-            # neither a folder nor an intent was in the body: name it, or the room's folder or a scratch replaces it.
             binding, lane = move, False
+            # No execution move follows this return. The conversation joins its bound room now, keeping the
+            # original opening and saved answer interval. Presence still speaks in its source chat.
             metadata = task["metadata"] = task.get("metadata") or {}
+            move_chat = task.get("_is_direct_chat") and not (
+                is_presence_task(task) or metadata.get("presence_event_identity"))
+            # Unbound work without a folder or intent was in the body, not the room's folder or scratch.
             if not (task.get("workspace_root") or (metadata.get("resource_intent") or {}).get("kind")):
                 metadata["resource_intent"] = {"kind": "system_repo"}
         with project_admission_guard(drive_root, {**binding["placement_admission"], "frozen": True}) as project:
+            if move_chat:
+                task["chat_id"] = binding["project_chat_id"]
             task["project_id"] = binding["project_id"]
             task["_project_admission"] = project_admission_basis(binding["project_id"], project, frozen=True)
             task.pop("_project_scope_none", None)

@@ -545,7 +545,7 @@ def delegate_wait_custody(drive_root: Any) -> Tuple[set, set]:
     """Protection and exclusions for the current sweep's already-read custody rows."""
     from itertools import chain
 
-    from ouroboros.delegate_recovery import continuation_handles, owner_restart_in_progress, recoverable_handles
+    from ouroboros.delegate_recovery import continuation_handles, recoverable_handles
     from ouroboros.delegate_restart_records import RestartLook
     from ouroboros.owner_wait import restore_owner_wait_allowed
     from supervisor.queue import PENDING, RUNNING, _queue_lock
@@ -559,11 +559,9 @@ def delegate_wait_custody(drive_root: Any) -> Tuple[set, set]:
                     if task.get("id") and isinstance(wait := task.get("_owner_wait_resume"), dict)
                     and wait.get("without_delegates") is True and wait.get("state") == "waiting"
                     and wait.get("wait_id") and wait.get("source_ref") and wait.get("task_attempt") == task.get("_attempt", 1)}
-    # Share only the receipt look, not the boot's bypass of the live owner-Restart latch.
-    look = RestartLook(drive_root)
+    look = RestartLook(drive_root)  # one receipt look for every wait of the sweep
     continued = {str(task["id"]) for task in pending_waits
-                 if not owner_restart_in_progress(drive_root) and restore_owner_wait_allowed(
-                     drive_root, task, protect_delegates=True, boot_look=look)}
+                 if restore_owner_wait_allowed(drive_root, task, protect_delegates=True, boot_look=look)}
     return recoverable_handles(drive_root, look=look) | continuation_handles(drive_root, continued), detached
 
 

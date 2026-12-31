@@ -60,7 +60,8 @@ def _mixed_population(drive):
 
 @pytest.mark.parametrize("consumer", [
     "terminal_audit", "execution_evidence", "unknown_hold",
-    "orphan_sweep", "pending_invocation", "owner_cancellation", "continue_writer_check", "warm_return", "folder_lane",
+    "orphan_sweep", "pending_invocation", "owner_cancellation", "continue_writer_check", "warm_return", "update_return",
+    "folder_lane",
 ])
 def test_only_the_tasks_own_delegation_is_its_delegation(
     tmp_path, monkeypatch, consumer,
@@ -151,6 +152,22 @@ def test_only_the_tasks_own_delegation_is_its_delegation(
         assert {run["run_id"] or run["invocation_id"] for run in observed["runs"]} == {
             "run-leaf", "run-review", "inv-review"}
         assert observed["body_custody"]["runs"] == asked == [["run-leaf", "inv-leaf"]]
+        dc._CUSTODY.clear()
+        return
+
+    if consumer == "update_return":
+        # A sleep an update stopped returns by itself over the leaf alone; the panel keeps its run and its start.
+        from types import SimpleNamespace
+
+        from ouroboros import sleep_custody
+        from ouroboros.task_results import write_task_result
+
+        write_task_result(tmp_path, TASK, "running", root_task_id=TASK, chat_id=0)
+        row, asked = {**WORK, "_attempt": 1}, []
+        monkeypatch.setattr(sleep_custody, "_runtime", lambda _root: SimpleNamespace(
+            ensure_runs=lambda pairs, *, task_id="": asked.extend(pairs) or True))
+        observed = sleep_custody.observe_update_return(tmp_path, row)
+        assert observed["sessions"] == ["inv-leaf"] and asked == [["run-leaf", "inv-leaf"]]
         dc._CUSTODY.clear()
         return
 

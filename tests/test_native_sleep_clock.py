@@ -170,6 +170,12 @@ def test_planned_native_sleep_return_then_next_real_park(tmp_path, monkeypatch, 
     assert acknowledged == ["parked"]
 
 
+def test_a_sleep_longer_than_the_whole_budget_still_returns(tmp_path, monkeypatch, clock):  # noqa: F811
+    """The checks of a restore and of a start leave the open sleep out of the time spent, as its worker does."""
+    env = _return_native(tmp_path, monkeypatch, clock, bounded=True, before_boot=600)
+    assert execution_elapsed_seconds(env.meta, clock[0]) == env.waiter.executed_seconds() == 100
+
+
 def test_native_quiz_keeps_explicit_queue_carry_in_both_clock_owners(tmp_path, monkeypatch, clock):  # noqa: F811
     env = _return_native(tmp_path, monkeypatch, clock, bounded=True, reason="owner")
     assert env.launched["_owner_wait_resume"]["budget_paused_sec"] == 30

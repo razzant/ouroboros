@@ -1139,15 +1139,15 @@ def observe_held_budget_selection(q: Any, task_id: str, picked: Optional[tuple] 
         if native_continuation_repair(candidate):
             from ouroboros.owner_wait import restore_owner_wait_allowed
 
+            safe, error, basis = False, "dispatch_outcome_unknown", "saved_work_unverified"
             if candidate.get("_owner_hold"):
-                safe, error, basis = False, "owner_held", ""
-            else:
+                error, basis = "owner_held", ""
+            elif not candidate.get("_prior_terminal_unchecked"):  # else a start would replace what its last worker ended with
                 root = pathlib.Path(candidate.get("budget_drive_root") or q.DRIVE_ROOT)
                 safe = restore_owner_wait_allowed(root, candidate, strict=True)
                 if not safe and (basis := continuation_refusal(candidate).get("restart_choice")):
                     safe = restore_owner_wait_allowed(root, candidate, strict=True, reselect=True)
-                    if safe:
-                        native_choice = basis
+                    native_choice = basis if safe else None
                 error, basis = ("", "") if safe else ("dispatch_outcome_unknown", "saved_wait_unverified")
         else:
             safe, error, basis = pending_member_replay_safe(q, candidate)
