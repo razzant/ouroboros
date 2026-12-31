@@ -27,10 +27,11 @@ from ouroboros.review_ledger import load_record
 from ouroboros.task_store import read_document
 from tests._review_session_route_shared import FakeGateway, _owned_gateway_uses_each_test_transport  # noqa: F401
 from tests._review_session_route_shared import _terminal_detail, fake_route as _fake_route
+from tests._review_session_route_shared import engine as engine, sealed as sealed
 # Import before fake_route can replace the gateway class captured by ClaimEngine's transport.
 from tests._claim_engine_shared import ClaimEngine
-from tests.test_plan_task_tool import CLEAN, _call, _write
-from tests.test_plan_task_tool import harness as _harness
+from tests._plan_harness import CLEAN, harness as _harness
+from tests._plan_tool_calls import _call, _write
 from tests._owner_keep_answer import outside_store
 from tests.test_review_thread_retention import KEEP, Engine, _keep, _publish_queue, _route_keep, _row, _tool_keep
 
@@ -1101,6 +1102,94 @@ def test_plan_continuation_negotiates_the_same_choice_again_on_its_own_turn(plan
         assert invocation["work_order_source_request"]["first_send_bytes"] == len(_post_body(body))
     _call(ctx, continue_seats=selection)
     assert len(h.engine.turns) == 2
+
+
+@pytest.mark.usefixtures("sealed")
+def test_continue_retries_the_recorded_plan_choice_after_a_catalog_failure(plan_session, engine, monkeypatch):
+    from ouroboros import delegate_custody as custody, reviewer_slot_config as pool
+    from ouroboros.gateways.claudexor import ClaudexorUnavailable
+
+    h, ctx = plan_session, plan_session.make_ctx()
+    monkeypatch.setattr(pool, "_last_execution_path", lambda: h.drive / "last.json")
+    original = replace(h.state["slots"][0], row_processing={"processing_preference": "standard"})
+    h.state["slots"] = [original]
+    _write(ctx, ask=["s2"])
+    stopped, _ = _offered(h, ctx)
+    ask, _ = _participant(h)
+    engine.catalog_reads.clear()  # Count only the continuation, independent of the first ask's preflight.
+    selection = [{"seat_id": "s2", "operation_id": stopped["operation_id"]}]
+    h.state["slots"] = [replace(original, row_processing={"processing_preference": "economy"})]
+    failures = [ClaudexorUnavailable("daemon_unreachable", "catalog timed out"), {}, {"harnesses": []}]
+    reads = []
+
+    def unread():
+        error = failures[len(reads)]
+        reads.append(error)
+        if isinstance(error, Exception):
+            raise error
+        return error
+
+    keys = set()
+    with monkeypatch.context() as bad:
+        bad.setattr(engine, "agent_capabilities", unread)
+        for index, failure in enumerate(failures):
+            text, result = _call(ctx, continue_seats=selection)
+            assert result.code == "TOOL_ERROR" and "PLAN_CONTINUATION_UNSENT" in text, text
+            assert getattr(failure, "code", "review_capability_unread") in text
+            [seat] = load_record(h.drive, ask["record_id"])["rows"]
+            [decision] = seat["continuations"]
+            keys.add(decision["invocation_id"])
+            assert custody.invocation_record(h.drive, decision["invocation_id"]) is None
+            assert len(reads) == index + 1 and len(h.engine.turns) == 1
+
+    _call(ctx, continue_seats=selection)
+    answered = _settled(h, "answered")
+    assert answered["operation_id"] == decision["operation_id"]
+    (_, _, first), (thread, turn, key) = h.engine.turns
+    assert keys == {key} and first != key and thread == "thread-1"
+    assert turn["processingPreference"] == custody.invocation_record(h.drive, key)["row_processing"] == "standard"
+    _call(ctx, continue_seats=selection)
+    assert len(h.engine.turns) == 2 and engine.catalog_reads == [True]
+
+
+@pytest.mark.usefixtures("sealed")
+def test_plan_successor_checks_the_new_ask_budget_before_start(plan_session, engine, monkeypatch):
+    from ouroboros import delegate_custody as custody, reviewer_slot_config as pool
+
+    h, ctx = plan_session, plan_session.make_ctx()
+    monkeypatch.setattr(pool, "_last_execution_path", lambda: h.drive / "last.json")
+    h.state["slots"] = [replace(h.state["slots"][0], session_access="readonly",
+                                row_processing={"processing_preference": "standard"})]
+    _write(ctx, ask=["s2"])
+    stopped, _ = _offered(h, ctx)
+    ask, _ = _participant(h)
+    selection = [{"seat_id": "s2", "operation_id": stopped["operation_id"]}]
+    [(thread, first, key)] = h.engine.turns
+    before = custody.invocation_record(h.drive, key)["work_order_source_request"]
+    prompt = "Continue 📌"
+    monkeypatch.setattr("ouroboros.review_continuation.continuation_prompt", lambda *_: prompt)
+    chars = len(prompt) + len(first["instructions"])
+    [rule] = engine.catalog_entry["inputLimits"]
+    engine.catalog_reads.clear()
+    monkeypatch.setitem(rule, "limit", chars + rule["askPromptBudget"]["engineOverheadMax"] - 1)
+    text, result = _call(ctx, continue_seats=selection)
+    assert result.code == "TOOL_ERROR" and "PLAN_CONTINUATION_UNSENT" in text and "input_too_large" in text, text
+    [decision] = load_record(h.drive, ask["record_id"])["rows"][0]["continuations"]
+    token = decision["invocation_id"]
+    assert custody.invocation_record(h.drive, token) is None
+    assert len(h.engine.turns) == 1 and engine.catalog_reads == [True]
+
+    rule["limit"] += 1  # The same decision now fits exactly, including instructions.
+    _call(ctx, continue_seats=selection)
+    _settled(h, "answered")
+    _, (continued, turn, sent) = h.engine.turns
+    assert (continued, sent, turn["prompt"], turn["instructions"]) == (thread, token, prompt, first["instructions"])
+    limit = custody.invocation_record(h.drive, token)["work_order_source_request"]["input_limit"]
+    assert limit["prompt_budget"] == limit["prompt_chars"] == chars and limit["fits"]
+    assert custody.invocation_record(h.drive, key)["work_order_source_request"] == before
+    rule["limit"] = 1
+    _call(ctx, continue_seats=selection)
+    assert len(h.engine.turns) == 2 and engine.catalog_reads == [True, True]
 
 
 def test_a_first_interrupted_ask_continues_as_a_new_turn_of_its_own_thread_in_the_same_ask(plan_session):

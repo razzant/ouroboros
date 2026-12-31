@@ -9,7 +9,6 @@ import pytest
 from ouroboros import delegate_custody as custody
 from ouroboros import remote_placement
 from ouroboros import reviewer_slot_config as pool
-from ouroboros.gateways.claudexor import ClaudexorGateway
 from ouroboros.review_execution import (
     AgentSessionReviewExecutor,
     ReviewAssignment,
@@ -27,17 +26,10 @@ from ouroboros.review_session_usage import recorded_source_delivery
 from ouroboros.subagents import DelegationRoute, delegated_run_shape
 from ouroboros.supervisor_route import processing_source
 from tests._review_session_route_shared import FakeGateway, _agent_request
-from tests._review_session_route_shared import fake_route as fake_route
-from tests._socket_seal import block_network_except_socketpair
+from tests._review_session_route_shared import engine as engine, fake_route as fake_route, sealed as sealed
 from tests.review_pool_rosters import pool_roster, pool_seat
-from tests.test_plan_explicit_continuation import harness as _harness, plan_session as _plan_session
 
-harness, plan_session = _harness, _plan_session
-
-
-@pytest.fixture(autouse=True)
-def sealed(monkeypatch):
-    block_network_except_socketpair(monkeypatch, lambda *_a, **_kw: pytest.fail("unexpected network access"))
+pytestmark = pytest.mark.usefixtures("sealed")
 
 
 def _settings(tier, target="fake-review=small"):
@@ -57,32 +49,6 @@ def _choose_fast(settings, *, remote=False):
         settings["OUROBOROS_ENGINE_TRUST"] = {"server": {"store": ref["store"], "principal": ref["principal"]}}
     remote_placement.bind_agent_fast(settings, "reader", {})
     return ref
-
-
-@pytest.fixture
-def engine(monkeypatch, fake_route):
-    """Count reads across headroom, the real input-limit projection and request preparation."""
-    gateway = FakeGateway()
-    gateway.engine_build_sha = "a" * 40
-    gateway.ask_input_limits = ClaudexorGateway.ask_input_limits.__get__(gateway)
-    gateway.catalog_reads = []
-    gateway.tiers = ["standard", "economy", "fast"]
-    gateway.catalog_entry.update(promptCacheTtls=["1h"], inputLimits=[{
-        "scope": "turn_text", "unit": "unicode_scalars", "limit": 91_000, "source": "fixture",
-        "verified_against": "engine v1", "askPromptBudget": {"shape": "ordinary_initial_attempt",
-                                                           "engineOverheadMax": 1000}}])
-
-    def capabilities():
-        gateway.catalog_reads.append(True)
-        return {"runControlKeys": ["strictModel", "promptCacheTtl"], "harnesses": [
-            {"id": "other", "processingPreferences": ["standard", "economy", "fast"]},
-            {**gateway.catalog_entry, "processingPreferences": gateway.tiers}]}
-
-    gateway.agent_capabilities = capabilities
-    monkeypatch.setenv("OUROBOROS_PROMPT_CACHE_TTL", "1h")
-    monkeypatch.setattr("ouroboros.execution_domain.native_gateway", lambda **_kw: gateway)
-    monkeypatch.setattr("ouroboros.claudexor_daemon.ensure_owned_gateway", lambda: gateway)
-    return gateway
 
 
 @pytest.mark.parametrize(("tier", "offered", "target", "sent"), [
@@ -471,94 +437,6 @@ def test_new_run_uses_the_frozen_choice_but_never_infers_it_from_a_predecessor_b
             assert start["processing"]["reason"] == "processing_not_submitted"
         assert _start_requested(tmp_path, "task", "reader", choice, {}, None) is False
     assert engine.catalog_reads == [True, True]
-
-
-def test_continue_retries_the_recorded_plan_choice_after_a_catalog_failure(plan_session, engine, monkeypatch):
-    from ouroboros.gateways.claudexor import ClaudexorUnavailable
-    from ouroboros.review_ledger import load_record
-    from tests.test_plan_explicit_continuation import _call, _offered, _participant, _settled, _write
-
-    h, ctx = plan_session, plan_session.make_ctx()
-    monkeypatch.setattr(pool, "_last_execution_path", lambda: h.drive / "last.json")
-    original = replace(h.state["slots"][0], row_processing={"processing_preference": "standard"})
-    h.state["slots"] = [original]
-    _write(ctx, ask=["s2"])
-    stopped, _ = _offered(h, ctx)
-    ask, _ = _participant(h)
-    engine.catalog_reads.clear()  # Count only the continuation, independent of the first ask's preflight.
-    selection = [{"seat_id": "s2", "operation_id": stopped["operation_id"]}]
-    h.state["slots"] = [replace(original, row_processing={"processing_preference": "economy"})]
-    failures = [ClaudexorUnavailable("daemon_unreachable", "catalog timed out"), {}, {"harnesses": []}]
-    reads = []
-
-    def unread():
-        error = failures[len(reads)]
-        reads.append(error)
-        if isinstance(error, Exception):
-            raise error
-        return error
-
-    keys = set()
-    with monkeypatch.context() as bad:
-        bad.setattr(engine, "agent_capabilities", unread)
-        for index, failure in enumerate(failures):
-            text, result = _call(ctx, continue_seats=selection)
-            assert result.code == "TOOL_ERROR" and "PLAN_CONTINUATION_UNSENT" in text, text
-            assert getattr(failure, "code", "review_capability_unread") in text
-            [seat] = load_record(h.drive, ask["record_id"])["rows"]
-            [decision] = seat["continuations"]
-            keys.add(decision["invocation_id"])
-            assert custody.invocation_record(h.drive, decision["invocation_id"]) is None
-            assert len(reads) == index + 1 and len(h.engine.turns) == 1
-
-    _call(ctx, continue_seats=selection)
-    answered = _settled(h, "answered")
-    assert answered["operation_id"] == decision["operation_id"]
-    (_, _, first), (thread, turn, key) = h.engine.turns
-    assert keys == {key} and first != key and thread == "thread-1"
-    assert turn["processingPreference"] == custody.invocation_record(h.drive, key)["row_processing"] == "standard"
-    _call(ctx, continue_seats=selection)
-    assert len(h.engine.turns) == 2 and engine.catalog_reads == [True]
-
-
-def test_plan_successor_checks_the_new_ask_budget_before_start(plan_session, engine, monkeypatch):
-    from ouroboros.review_ledger import load_record
-    from tests.test_plan_explicit_continuation import _call, _offered, _participant, _settled, _write
-
-    h, ctx = plan_session, plan_session.make_ctx()
-    monkeypatch.setattr(pool, "_last_execution_path", lambda: h.drive / "last.json")
-    h.state["slots"] = [replace(h.state["slots"][0], session_access="readonly",
-                                row_processing={"processing_preference": "standard"})]
-    _write(ctx, ask=["s2"])
-    stopped, _ = _offered(h, ctx)
-    ask, _ = _participant(h)
-    selection = [{"seat_id": "s2", "operation_id": stopped["operation_id"]}]
-    [(thread, first, key)] = h.engine.turns
-    before = custody.invocation_record(h.drive, key)["work_order_source_request"]
-    prompt = "Continue 📌"
-    monkeypatch.setattr("ouroboros.review_continuation.continuation_prompt", lambda *_: prompt)
-    chars = len(prompt) + len(first["instructions"])
-    [rule] = engine.catalog_entry["inputLimits"]
-    engine.catalog_reads.clear()
-    monkeypatch.setitem(rule, "limit", chars + rule["askPromptBudget"]["engineOverheadMax"] - 1)
-    text, result = _call(ctx, continue_seats=selection)
-    assert result.code == "TOOL_ERROR" and "PLAN_CONTINUATION_UNSENT" in text and "input_too_large" in text, text
-    [decision] = load_record(h.drive, ask["record_id"])["rows"][0]["continuations"]
-    token = decision["invocation_id"]
-    assert custody.invocation_record(h.drive, token) is None
-    assert len(h.engine.turns) == 1 and engine.catalog_reads == [True]
-
-    rule["limit"] += 1  # The same decision now fits exactly, including instructions.
-    _call(ctx, continue_seats=selection)
-    _settled(h, "answered")
-    _, (continued, turn, sent) = h.engine.turns
-    assert (continued, sent, turn["prompt"], turn["instructions"]) == (thread, token, prompt, first["instructions"])
-    limit = custody.invocation_record(h.drive, token)["work_order_source_request"]["input_limit"]
-    assert limit["prompt_budget"] == limit["prompt_chars"] == chars and limit["fits"]
-    assert custody.invocation_record(h.drive, key)["work_order_source_request"] == before
-    rule["limit"] = 1
-    _call(ctx, continue_seats=selection)
-    assert len(h.engine.turns) == 2 and engine.catalog_reads == [True, True]
 
 
 def test_ask_turn_uses_the_saved_budget_until_a_new_catalog_withdraws_it(engine, monkeypatch):

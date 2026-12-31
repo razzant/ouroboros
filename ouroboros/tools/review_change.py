@@ -1075,6 +1075,13 @@ def run_system_review(ctx: ToolContext, *, reviewer: str = "", effort: str = "",
         degraded.append("system_tree_comparison_unavailable: Git did not name the files' state both before and after the review")
     if any(was and now and was != now for was, now in zip((tree, head), after)):
         degraded.append(f"system_tree_moved_during_review: tree {tree[:12]}->{after[0][:12]} head {head[:12]}->{after[1][:12]}")
+    report_fields = {"status": "not_dispatched"} if refused else {
+        **status, "raw_text": "" if failed else report, "model_id": str(usage.get("resolved_model") or ""),
+        "capability_delta": list(usage.get("capability_delta") or []),
+        "usage": {"review_source_delivery": _start_gap(usage)[0], **status.get("failure_details", {})},
+        # A failed /review keeps its reason on the row, before the report text can be pruned.
+        **(review_failure_facts({**status, "error": report}) if failed else {}),
+    }
     record = build_wave_record({
         "task_id": task_id, "root_task_id": str(getattr(ctx, "root_task_id", "") or task_id),
         "review_wave_id": wave,
@@ -1085,14 +1092,7 @@ def run_system_review(ctx: ToolContext, *, reviewer: str = "", effort: str = "",
         "enforcement": RECORDED_REVIEW_AUTHORITY,
         "structured": {"started_ts": started, "rows": [system_seat_plan(row)]},
         "slot_executions": dict(getattr(ctx, "_last_review_slot_executions", {}) or {}),  # the model the review ran on
-        "triad_raw": [{"slot_id": row.slot_id, "status": "not_dispatched",
-                       "cost_usd": reported_review_cost(usage)}] if refused else [{
-            "slot_id": row.slot_id, **status, "raw_text": "" if failed else report,
-            "model_id": str(usage.get("resolved_model") or ""), "cost_usd": reported_review_cost(usage),
-            "capability_delta": list(usage.get("capability_delta") or []),
-            "usage": {"review_source_delivery": _start_gap(usage)[0], **status.get("failure_details", {})},
-            # A failed /review keeps its reason on the row, before the report text can be pruned.
-            **(review_failure_facts({**status, "error": report}) if failed else {})}],
+        "triad_raw": [{"slot_id": row.slot_id, **report_fields, "cost_usd": reported_review_cost(usage)}],
         "dispatch_refusal": {"kind": "reviewer_unavailable", "message": report} if refused else None,
         "degraded_reasons": degraded,
         "composition": "composed", "composition_reason": ask.reason, "chosen_by": "ouroboros" if reviewer else "owner",
