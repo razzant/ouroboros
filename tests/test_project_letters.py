@@ -368,6 +368,40 @@ def test_only_a_binding_needs_a_room_read_and_the_origin_can_change_during_it(ro
     assert not _rows() and projects.get_project(root, "garden")["last_task_result_id"] == tid
 
 
+def test_a_name_given_during_the_turn_leaves_its_ending_owed(room, monkeypatch):
+    """#6997: the namer's cost refresh found no phase to keep and was saved as one, so the ending's after-work, its
+    card and its Project letter were never paid. It writes nothing now, and a row an earlier version left is paid."""
+    from ouroboros.project_naming import _refresh_root_cost_after_naming
+
+    root, ran = room.root, []
+
+    def after_work(env, task, *_args, **_kwargs):
+        ran.append(task["id"])
+        _close(root, task["id"])
+
+    monkeypatch.setattr(pipeline, "_run_post_task_processing_async", after_work)
+
+    def recover():
+        return pipeline.recover_pending_root_post_task_synthesis(root, root, startup=False, owner_liveness=lambda _tid: False)
+
+    write_task_result(root, "named", "running", chat_id=1)
+    _refresh_root_cost_after_naming(root, "named")
+    assert "root_phase_checkpoint" not in load_task_result(root, "named", strict=True)
+    for tid in ("named", "running-over-an-update"):
+        if tid != "named":
+            write_task_result(root, tid, "running", chat_id=1, root_phase_checkpoint={"post_task_synthesis": "refresh"})
+        assert _end(root, tid)["root_phase_checkpoint"]["post_task_synthesis"] == "pending_once"
+        recover()
+    _end(root, "left-behind")
+    row = load_task_result(root, "left-behind", strict=True)
+    write_task_result(root, "left-behind", "completed", root_phase_checkpoint={
+        **row["root_phase_checkpoint"], "post_task_synthesis": "refresh"})
+    recover()
+    assert ran == ["named", "running-over-an-update", "left-behind"]
+    recover()
+    assert len(ran) == 3 and not obligations.members(root, "project_letters")
+
+
 @pytest.mark.parametrize("direct,from_main", [(False, False), (True, True), (True, False)])
 def test_split_running_copy_does_not_stand_for_a_finish(room, monkeypatch, direct, from_main):
     root, tid = room.root, "plant"
