@@ -19,9 +19,9 @@ OPENING = 160  # characters of a message's first words, as every opening of a ro
 
 
 def owner_pointer(word: Mapping[str, Any]) -> str:
-    """What leads the first words of my human's message in another room: its time, id and size. The room's line above says
-    where, ``row_reader`` once for the block how it reads."""
-    return f"[{word['mark']}] ({sized(word)})" if "mark" in word else f"{word['head']} ({sized(word)})"  # in a view saved before
+    """What leads the first words of my human's message in another room: its own head, which names them, and its size. The
+    room's line above says where, ``row_reader`` once for the block how it reads."""
+    return f"{word['head']} ({sized(word)})"
 
 
 def owner_opening(word: Mapping[str, Any]) -> str:

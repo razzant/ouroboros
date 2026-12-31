@@ -125,9 +125,14 @@ def untold_listing(groups):
     from ouroboros.memory_view_rows import printed
     from ouroboros.memory_view_work import stored_row_extents
 
-    held = sorted(((words, room) for group in groups for room in group["rooms"]
-                   if (words := [*{word["id"]: word for word in room["words"] if _kind(word) == "owner"}.values()])),
-                  key=lambda pair: pair[0][0]["pos"])
+    held = []
+    for room in (room for group in groups for room in group["rooms"]):
+        words = {}
+        for word in room["words"]:
+            if _kind(word) == "owner":
+                words.setdefault(word["id"], word)  # a row stored twice is one message, read where it stands first
+        held += [([*words.values()], room)] if words else []
+    held.sort(key=lambda pair: pair[0][0]["pos"])
     lines = ["{}; {} messages, {} → {}; memory_read(room_id='{}', rows=true, untold=true, from='{}', to='{}')".format(
         room["label"], len(words), mv._minute(words[0]["ts"]), mv._minute(words[-1]["ts"]), room["room_id"],
         *printed(words, *(address for _ts, address in stored_row_extents(words)))) for words, room in held]

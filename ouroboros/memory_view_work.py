@@ -325,9 +325,10 @@ def bind(room, groups, summaries, proofs=None):
             if sample := event.get(key):
                 sample["author"], sample["opening"] = display_text(sample["author"]), display_text(sample["opening"])
         words = item.get("lane1", item.get("words", ()))
-        here = {word["address"] for word in words if word.get("owner_side") and word.get("address")}
+        here = {word.get("address") for word in words  # their rows that stand here in words: no pointer to another room, no lost row
+                if word.get("owner_side") and not word.get("again") and word.get("text_sha256", "saved before") != ""}
         for word in words:
-            for key in ("text", "author", "program_words", "mark"):
+            for key in ("text", "author", "program_words"):
                 if word.get(key) and has_surrogate(word[key]):
                     word[key] = display_text(word[key])
             if word.get("kind") != "ouroboros":

@@ -855,7 +855,8 @@ def floor_forms(snapshot: mv.MemoryViewSnapshot, level: mv.FloorLevel) -> Tuple[
     held, parent = {(step, ident) for step, ids in level.addressed for ident in ids}, inherited_pairs(snapshot)
     if not held & parent:
         return level, form_counts(snapshot, level)
-    own, sent = _elements(snapshot).level(held - parent), form_counts(snapshot, _elements(snapshot).level(held & parent))
+    own, sent = _elements(snapshot).level(held - parent), form_counts(snapshot, _elements(snapshot).level(
+        {pair for pair in held if pair in parent or pair[0] == BESIDE}))  # what stands whole beside the talk is no cut of theirs
     return own, {"sent": {label: fact for kind in ("retold", "host", "emergency") for label, fact in sent[kind].items()},
                  **form_counts(snapshot, own)}
 
