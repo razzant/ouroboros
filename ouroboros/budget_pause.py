@@ -1349,14 +1349,16 @@ def _resume_disclosure(ctx: Any, row: Dict[str, Any], state: Dict[str, Any], gra
         slept = max(0.0, float(ready.get("observed_at") or start) - float(row.get("paused_at") or ready.get("observed_at") or start))
         messages.append(model_sleep.wake_notice({**(row.get("sleep") or {}), "mode": "cold"}, str(ready.get("reason") or ""), slept,
                         ctx=ctx, by=grant.get("by"), ready_at=ready.get("observed_at"), granted_at=grant.get("granted_at_ts"), started_at=start))
-        if returned := returned_runs_notice(external_observation, receipt=row.get("external_custody")):
+        receipt = row.get("external_custody")  # the body's census, printed whole, already shows every question it saw
+        if returned := returned_runs_notice(external_observation, receipt=receipt):
             messages.append({"role": "user", "content": returned})
-        model_sleep.append_question_notice(ctx, str(ready.get("reason") or ""), messages,
-                                           shown=external if row.get("external_custody") else ())
+        model_sleep.append_question_notice(
+            ctx, str(ready.get("reason") or ""), messages, shown=external if receipt else (),
+            granted=external_observation if returned and not receipt else None)
         if owner_runs:  # the owner's Pause stopped or observed these runs while it slept
             messages.append({"role": "user", "content": "[SYSTEM NOTICE]\nWhile you slept the Pause stopped or observed "
                              "these delegated runs (current custody; engine facts are evidence, never a grant):\n" + owner_runs})
-        elif not row.get("external_custody") and (passed := passed_reviews_notice(external_observation)):
+        elif not receipt and (passed := passed_reviews_notice(external_observation)):
             messages.append({"role": "user", "content": passed})
         return
     kind = {REASON_OWNER: "Pause", REASON_SLEEP: "sleep"}.get(row.get("reason"), "budget pause")

@@ -129,13 +129,14 @@ def _save_warm_sleep(root, task_id, *, attempt=1):
 def _own_start(root, task):
     """The binding ``delegate_start`` records of a task's own run: leaf, order and the task as its worker's context
     states it, never as its queue row does."""
+    from ouroboros.consciousness_authority import apply_consciousness_authority
     from ouroboros.contracts.task_constraint import normalize_task_constraint
     from ouroboros.contracts.task_contract import attach_task_contract
     from ouroboros.presence_message_facts import with_told_objective
     from ouroboros.subagent_work_order import start_binding_fingerprints
 
-    held = with_told_objective(attach_task_contract(copy.deepcopy(
-        {**task, "drive_root": task.get("drive_root") or str(root)})))
+    held = with_told_objective(attach_task_contract(apply_consciousness_authority(copy.deepcopy(
+        {**task, "drive_root": task.get("drive_root") or str(root)}))))
     ctx = SimpleNamespace(task_id=held["id"], task_metadata=held["metadata"], task_contract=held["task_contract"],
                           task_constraint=normalize_task_constraint(held.get("task_constraint")), **{
                               name: held.get(name) for name in ("drive_root", "workspace_root", "workspace_mode",

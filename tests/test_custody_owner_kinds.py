@@ -25,17 +25,20 @@ from tests._delegated_transport_shared import (  # noqa: F401  (autouse fixture 
 )
 
 TASK = "t-mixed"
+WORK = {"id": TASK, "root_task_id": TASK, "type": "task"}
 
 
 def _mixed_population(drive):
     """One task owning: its own leaf, a live reviewer, a settled reviewer, and a
     review invocation that never bound a run. Reviewer rows carry the read-only
     Ask shape their producer (``review_execution``) records."""
+    from tests._budget_pause_exact_helpers import _own_start
+
     seat = {"access": "readonly", "mode": "ask"}
     dc._CUSTODY.clear()
     dc.record_started(drive, dc.RunCustody(
         run_id="run-leaf", task_id=TASK, route_id="codex", model="leaf-model",
-        ledger_root=str(drive)))
+        ledger_root=str(drive), invocation_id="inv-leaf", **_own_start(drive, WORK)))
     dc.record_started(drive, dc.RunCustody(
         run_id="run-review", task_id=TASK, route_id="codex", model="review-model",
         source="review_substrate", category="task_acceptance_review",
@@ -57,7 +60,7 @@ def _mixed_population(drive):
 
 @pytest.mark.parametrize("consumer", [
     "terminal_audit", "execution_evidence", "unknown_hold",
-    "orphan_sweep", "pending_invocation", "owner_cancellation", "continue_writer_check",
+    "orphan_sweep", "pending_invocation", "owner_cancellation", "continue_writer_check", "warm_return",
 ])
 def test_only_the_tasks_own_delegation_is_its_delegation(
     tmp_path, monkeypatch, consumer,
@@ -126,6 +129,28 @@ def test_only_the_tasks_own_delegation_is_its_delegation(
                                         for row in rows if row["kind"] == "delegated_run")
         assert delegated(conflicting_writers(queue, TASK)) == ["inv-review", "run-leaf", "run-review"]
         assert delegated(conflicting_writers(queue, TASK, purpose=CONTINUE_PURPOSE)) == ["run-leaf"]
+        dc._CUSTODY.clear()
+        return
+
+    if consumer == "warm_return":
+        # An explicit Resume of a saved warm sleep gives its author the leaf; the panel keeps its run and its start.
+        from types import SimpleNamespace
+
+        from ouroboros import sleep_custody
+        from ouroboros.external_runs import observe_task_runs
+        from ouroboros.task_results import write_task_result
+        from supervisor.restart_retention import park_saved_pause
+        from tests._budget_pause_exact_helpers import _save_warm_sleep
+
+        write_task_result(tmp_path, TASK, "running", root_task_id=TASK, chat_id=0)
+        _save_warm_sleep(tmp_path, TASK)
+        row, asked = park_saved_pause({**WORK, "_attempt": 1}, 1, tmp_path, pause_source="test_kept_sleep"), []
+        monkeypatch.setattr(sleep_custody, "_runtime", lambda _root: SimpleNamespace(
+            ensure_runs=lambda pairs, *, task_id="": asked.extend(pairs) or True))
+        observed = observe_task_runs(tmp_path, TASK, request_stop=False, returning=row)
+        assert {run["run_id"] or run["invocation_id"] for run in observed["runs"]} == {
+            "run-leaf", "run-review", "inv-review"}
+        assert observed["body_custody"]["runs"] == asked == [["run-leaf", "inv-leaf"]]
         dc._CUSTODY.clear()
         return
 

@@ -187,11 +187,50 @@ def test_retained_warm_pause_resumes_without_replaying_effects(tmp_path, monkeyp
         budget_pause.load_budget_pause(ctx, task["_budget_pause_resume"])
 
 
-@pytest.mark.parametrize("opening", ["typed", "forwarded"])
+WORDS = "Compare the two trail maps"
+FORWARD = f"[Forwarded; its text is the next line]\n{WORDS}"
+
+
+def _opened_row(root, opening):
+    """The queue's row of a root opened so, as its admission leaves it: what only its worker prepares is absent."""
+    from ouroboros.consciousness_authority import apply_consciousness_authority
+    from ouroboros.contracts.task_contract import attach_task_contract
+    from supervisor.continuation_admission import _successor_drive_fields
+    from supervisor.worker_chat_lane import _seed_task
+
+    row = {"id": "saved-warm", "type": "task", "chat_id": 0, "root_task_id": "saved-warm", "text": WORDS}
+    opened = {"origin_message_ref": {"chat_id": 0, "client_message_id": "original"}, "origin_message_text": WORDS}
+    if opening == "answer_with_a_file":  # a chat turn: its worker stages the file and writes the answered card's frame
+        (root / "map.txt").write_text("north trail", encoding="utf-8")
+        return {**_seed_task(0, WORDS, None, None, {
+            "late_answer": {"task_id": "asker", "quiz_id": "trail"},
+            "chat_attachment_uploads": [{"path": str(root / "map.txt"), "label": "map.txt", "mime": "text/plain"}]}),
+            "id": "saved-warm", "root_task_id": "saved-warm", "_conversation_prepare": {"quiet": False}}
+    if opening == "forwarded":
+        opened["origin_message_snapshot"] = {"input": {"source": "owner_forward", "content": FORWARD}}
+    elif opening == "continued_on_its_own_drive":
+        write_task_result(root, "earlier-work", "completed", chat_id=0, result="the north trail is shorter")
+        row.update(_successor_drive_fields(SimpleNamespace(DRIVE_ROOT=root), {
+            "memory_mode": "empty", "successor_task_id": "saved-warm"}), predecessor_authority_source={
+            "kind": "task_result", "task_id": "earlier-work", "tool": "get_task_result",
+            "arguments": {"task_id": "earlier-work", "include_authority": True}})
+        type(root)(row["drive_root"]).mkdir(parents=True)
+    elif opening == "own_initiative":
+        opened = {"initiator": "consciousness", "consciousness_autonomy": "act"}
+    elif opening == "folder_in_metadata":
+        (root / "folder").mkdir()
+        opened.update(workspace_root=str(root / "folder"), workspace_mode="external",
+                      task_constraint={"mode": "local_readonly_subagent"})
+    return attach_task_contract(apply_consciousness_authority({**row, "_attempt": 1, "metadata": opened}))
+
+
+@pytest.mark.parametrize("opening", ["typed", "forwarded", "answer_with_a_file", "continued_on_its_own_drive",
+                                     "own_initiative", "folder_in_metadata"])
 def test_explicit_resume_returns_a_saved_sleep_to_its_own_sessions_question_once(tmp_path, monkeypatch, opening):
     """A session asked its author while a stop ended the author's worker. The binding taken from that worker's real
-    context proves the session, so one Resume lets the author read the question it has not seen. A reviewer's question
-    beside it stays with its controller, and the engine is asked nothing."""
+    context proves the session against the queue's own row, so one Resume lets the author read the question it has not
+    seen, and its next sessions keep that authority. A reviewer's question beside it stays with its controller, and
+    the engine is asked nothing."""
     from ouroboros import sleep_custody
     from ouroboros.agent import Env, OuroborosAgent
     from ouroboros.contracts.task_contract import attach_task_contract
@@ -200,25 +239,34 @@ def test_explicit_resume_returns_a_saved_sleep_to_its_own_sessions_question_once
     from ouroboros.gateways import claudexor
     from ouroboros.subagent_work_order import start_binding_fingerprints
     from supervisor.sleep_wake import wake_ready_sleepers
+    from supervisor.worker_chat_lane import prepare_conversation_task
     from tests._run_wait_shared import held_run
 
     queue, state, workers = _install_queue(tmp_path, monkeypatch)
     _pool_events(workers, monkeypatch)
     monkeypatch.setattr(state, "budget_remaining", lambda *_a, **_k: 5.0)
-    words, forward = "Compare the two trail maps", "[Forwarded; its text is the next line]\nCompare the two trail maps"
-    opened = {"origin_message_ref": {"chat_id": 0, "client_message_id": "original"}, "origin_message_text": words}
-    if opening == "forwarded":
-        opened["origin_message_snapshot"] = {"input": {"source": "owner_forward", "content": forward}}
-    admitted = attach_task_contract({"id": "saved-warm", "type": "task", "chat_id": 0, "root_task_id": "saved-warm",
-                                     "_attempt": 1, "text": words, "metadata": opened})
     monkeypatch.setattr(OuroborosAgent, "_log_worker_boot_once", lambda self: None)
     monkeypatch.setattr("ouroboros.agent.build_llm_messages", lambda **_kw: ([], {}))
-    worker = OuroborosAgent(Env(repo_dir=tmp_path, drive_root=tmp_path))
-    author = worker._prepare_task_context(copy.deepcopy(admitted))[0]
-    assert author.task_contract["objective"] == (forward if opening == "forwarded" else words)
+    admitted, direct = _opened_row(tmp_path, opening), opening == "answer_with_a_file"
+
+    def started(row):
+        """The context a worker builds from its own copy of the queue's ``row``."""
+        row = copy.deepcopy(row)
+        if row.get("_conversation_prepare"):
+            prepare_conversation_task(SimpleNamespace(), row, tmp_path)
+        drive = row.get("drive_root") or tmp_path
+        worker = OuroborosAgent(Env(repo_dir=tmp_path, drive_root=type(tmp_path)(drive), budget_drive_root=tmp_path))
+        return worker._prepare_task_context(row)[0]
+
+    author = started(admitted)
+    alone = attach_task_contract(copy.deepcopy(admitted))["task_contract"]
+    assert (alone == author.task_contract) is (opening in {"typed", "own_initiative", "folder_in_metadata"})
     order, authority = start_binding_fingerprints(author, "the order")
-    ctx, limit, _wait, task = _park(tmp_path, workers, "sleep", answered=True)
+    ctx, limit, _wait, task = _park(tmp_path, workers, "sleep", answered=True, direct=direct)
     task.update(admitted)
+    if direct:  # a chat turn's row names no attempt, and its worker records its first one as 0
+        assert "_attempt" not in admitted
+        write_task_result(tmp_path, "saved-warm", STATUS_RUNNING, task_attempt=0)
     held_run(tmp_path, "own-session", "saved-warm", asks="own-question", access="workspace_write",
              selected_subagent_id="writer", config_fingerprint="c" * 64, work_order_fingerprint=order,
              authority_fingerprint=authority)
@@ -236,6 +284,9 @@ def test_explicit_resume_returns_a_saved_sleep_to_its_own_sessions_question_once
     assert not any(woken["ok"] for woken in wake_ready_sleepers(queue)) and not body.requested
     returned = queue.resume_budget_paused_task("saved-warm")
     assert returned["ok"] and body.requested == {"own-session"}, returned
+    if opening == "continued_on_its_own_drive":  # what its first start read there is not read anew
+        write_task_result(tmp_path, "earlier-work", "completed", result="corrected later: the south trail is shorter")
+    assert start_binding_fingerprints(started(saved), "the order") == (order, authority)
     ctx.budget_pause_resume = saved["_budget_pause_resume"]
     monkeypatch.setattr(owner_wait, "rebind_restored_route", lambda *_a, **_k: (None, "max"))
     messages = []
@@ -244,7 +295,7 @@ def test_explicit_resume_returns_a_saved_sleep_to_its_own_sessions_question_once
     assert messages[:len(limit.messages)] == limit.messages
     told = [str(message["content"]) for message in messages[len(limit.messages):]]
     assert sum("own-question" in text for text in told) == 1 and "panel-question" not in "".join(told), told
-    assert any("returned you to your own delegated runs" in text and "run own-session" in text for text in told), told
+    assert any("own-session" in text and "own-question" not in text for text in told), "the session it got back"
     assert ctx._sleep_interaction_seen == {"own-session": ["own-question"]}
     assert not run(tmp_path, "own-session").settled
     with pytest.raises(ValueError):

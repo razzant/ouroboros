@@ -1,8 +1,9 @@
 """Current stops and cause-free Q9 selections: pure record construction, plus the one
 reading of a queue row's current control that the census and the mind's task readers share.
 
-The queue owns publication; exact grants keep their single-use CAS. Only an unhanded app-stop choice
-can keep a rollback record, never carried to the worker. A surviving selection classifies no old stop.
+The queue owns publication; exact grants keep their single-use CAS. Only an unhanded app-stop choice or a saved
+warm sleep's unused grant can keep a rollback record, never carried to the worker. A surviving selection classifies
+no old stop.
 Technical refusals and writer waits are separate from decisions.
 The Resume door's latest answer is kept on the task's own record, bound to the control it
 answered about (``resume_asked``): dated history, never a stop, a refusal point or a door.

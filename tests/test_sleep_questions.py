@@ -6,6 +6,7 @@ continuation consumers. A question's existence alone never grants execution.
 from __future__ import annotations
 
 import json
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -442,6 +443,41 @@ def test_cold_notice_marks_all_sources_it_actually_shows(tmp_path, monkeypatch, 
                                            **({"run-late": ["q1"]} if shown_late else {})}
     lost = late and not shown_late
     assert model_sleep.wake_reason(ctx, {"any_mail": False}) == ("run_question:run-late" if lost else "")
+
+
+@pytest.mark.parametrize("return_read", ["control_took_the_turn", "store_busy", "answered_since"])
+def test_a_question_the_resume_itself_read_is_told_once_as_of_that_read(tmp_path, monkeypatch, return_read):
+    """An explicit Resume proved these runs open and returned them without a receipt. A control that takes the returned
+    turn and a store that cannot answer lose none of the questions it read; a store that can answer alone says what is
+    asked now."""
+    from ouroboros import budget_pause, model_sleep
+    from ouroboros.delegate_collection import observe_run
+    from ouroboros.external_runs import observe_task_runs
+
+    ctx, run = _ctx(tmp_path), _question(tmp_path, _run(tmp_path))
+    _question(tmp_path, _run(tmp_path, "run-seen"))
+    ctx._sleep_interaction_seen = {"run-seen": ["q1"]}
+    _question(tmp_path, _run(tmp_path, "run-panel", source="review_substrate"))
+    granted = {**observe_task_runs(tmp_path, "sleeper", request_stop=False), "body_custody": {"active": True}}
+    row = {"reason": "sleep", "sleep": {"mode": "warm"}, "external_runs": granted, "sleep_ready": {
+        "reason": "control:hurry" if return_read == "control_took_the_turn" else ""}}
+    if return_read == "answered_since":
+        assert observe_run(tmp_path, run, {"summary": {"runId": "run-one", "state": "running"}, "lastSeq": 3,
+                                           "pendingInteractions": []})
+    elif return_read == "store_busy":
+        monkeypatch.setattr(model_sleep, "_owned_runs", lambda *_a, **_k: (_ for _ in ()).throw(OSError("busy")))
+    else:
+        monkeypatch.setattr(model_sleep, "_question_runs", lambda *_a: pytest.fail("control must not read questions"))
+    messages = []
+    for _ in range(2):
+        budget_pause._resume_disclosure(ctx, row, {}, {"consumed_at": 100}, {}, messages)
+    told = "\n".join(message["content"] for message in messages if "question observation" in message["content"])
+    if return_read == "answered_since":
+        assert not told and ctx._sleep_interaction_seen == {"run-seen": ["q1"]}
+        return
+    assert told.count('"run-one"') == 1 and "run-seen" not in told and "run-panel" not in told, told
+    assert time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(granted["observed_at"])) in told, "never as a current read"
+    assert ctx._sleep_interaction_seen == {"run-one": ["q1"], "run-seen": ["q1"]}
 
 
 @pytest.mark.parametrize("view", ["complete_refusal", "spilled_refusal", "partial"])

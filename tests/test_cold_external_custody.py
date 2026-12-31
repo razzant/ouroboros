@@ -24,29 +24,30 @@ class Runtime:
         return {"runtime_id": self.name, "active": self.active}
 
 
-def _setup(tmp_path, monkeypatch, *, direct=False, access="workspace_write", own=False):
+def _setup(tmp_path, monkeypatch, *, direct=False, access="workspace_write", own=False, attempt=1):
     from ouroboros import budget_pause as bp, delegate_custody as custody, sleep_custody as sc
     from ouroboros.task_results import write_task_result
 
     q, state, workers = _install_queue(tmp_path, monkeypatch)
     monkeypatch.setattr(state, "budget_remaining", lambda *_a, **_k: 5.0)
     monkeypatch.setattr(q, "persist_queue_snapshot", lambda **_k: True)
-    ctx, limit = _loop_ctx(tmp_path, "sleeper", direct=direct)
+    ctx, limit = _loop_ctx(tmp_path, "sleeper", direct=direct, attempt=attempt)
     ctx.project_id = "project"
     ctx.task_metadata = {"root_task_id": "sleeper", "project_id": "project"}
     limit.messages = [{"role": "user", "content": "original intent"}]
     folder = tmp_path / "project-folder"  # the folder its runs write in: the lane its custody keeps
     folder.mkdir(parents=True, exist_ok=True)  # callers may pass a store folder not made yet
     ctx.workspace_root, ctx.workspace_mode = str(folder), "external"  # as its row records it (#4538: the lane)
-    task = {"id": "sleeper", "type": "task", "chat_id": 0, "root_task_id": "sleeper", "_attempt": 1,
+    task = {"id": "sleeper", "type": "task", "chat_id": 0, "root_task_id": "sleeper", "_attempt": attempt,
             "project_id": "project", "workspace_root": str(folder), "workspace_mode": "external",
             "budget_drive_root": str(tmp_path), "_is_direct_chat": direct}
-    write_task_result(tmp_path, "sleeper", "running", chat_id=0, project_id="project", root_task_id="sleeper")
+    write_task_result(tmp_path, "sleeper", "running", chat_id=0, project_id="project", root_task_id="sleeper",
+                      task_attempt=attempt)
     assert custody.emit(tmp_path, custody.STARTED, {"run_id": "run-one", "invocation_id": "invoke-one",
         "task_id": "sleeper", "root_task_id": "sleeper", "route": "route", "source": "delegate_start",
         "access": access, **(_own_start(tmp_path, task) if own else {})})
     if not direct:
-        workers.RUNNING["sleeper"] = {"task": task, "worker_id": 0, "attempt": 1}
+        workers.RUNNING["sleeper"] = {"task": task, "worker_id": 0, "attempt": attempt}
         workers.WORKERS[0] = SimpleNamespace(busy_task_id="sleeper")
     runtime = Runtime()
     monkeypatch.setattr(sc, "_runtime", lambda _root: runtime)
@@ -105,12 +106,34 @@ def _park_warm(env, tmp_path, **hold):
     model_sleep.begin(env.ctx)
     saved = owner_wait.checkpoint_owner_wait(env.ctx, env.limit.messages, {}, {}, 1, [], set())
     owner_wait.set_owner_wait(tmp_path, "sleeper", {**saved, "state": "waiting"})
-    task = park_saved_pause(env.task, 1, tmp_path, pause_source="test_kept_sleep", **hold)
+    task = park_saved_pause(env.task, env.task["_attempt"], tmp_path, pause_source="test_kept_sleep", **hold)
     assert task["_budget_pause"]["reason"] == "sleep" and task["_budget_pause_hold"]
     assert not bp.budget_pause_row(tmp_path, "sleeper").get("external_custody"), "warm sleep did not transfer"
     env.workers.RUNNING.pop("sleeper")
     env.workers.PENDING.append(task)
     return task
+
+
+def _own_session(env, root, run_id, **facts):
+    """A session this attempt starts beside ``run-one``: the real claim names the attempt on its start row."""
+    from ouroboros.delegate_start_claims import claimed_start_request
+
+    binding = _own_start(root, env.task)
+    assert claimed_start_request(root, actor_ctx=env.ctx, first_start=True, task_id="sleeper", root_task_id="sleeper",
+                                 invocation_id=f"invoke-{run_id}", route="route", request={"prompt": "the order"},
+                                 **binding) == (True, {})
+    held_run(root, run_id, "sleeper", access="workspace_write", **binding, **facts)
+    env.runtime.holds.append([run_id, f"invoke-{run_id}"])
+
+
+def _adopted_first_session(root, *, by):
+    """``run-one``, started by the work's first attempt, as attempt ``by`` recorded its adoption."""
+    from ouroboros import delegate_recovery
+
+    delegate_recovery._write(root, {
+        "schema": 2, "task_id": "sleeper", "status": "adopted", "cause": delegate_recovery.CAUSE_WORKER_CRASH,
+        "old_attempt": by - 1, "new_attempt": by,
+        "holders": [{"run_id": "run-one", "pending_invocation_id": "", "status": "adopted"}]})
 
 
 def _resume_transport(monkeypatch):
@@ -511,19 +534,25 @@ def test_explicit_resume_of_saved_sleep_observes_while_money_still_requests_stop
     assert run(tmp_path, "panel-run").review_owned and not run(tmp_path, "panel-run").settled
 
 
-@pytest.mark.parametrize("beside", ["nothing", "second_own_run", "independent_review"])
+@pytest.mark.parametrize("beside", ["nothing", "second_own_run", "ended_uncollected_run", "engine_unread_once",
+                                    "adopted_by_this_retry", "independent_review"])
 def test_explicit_resume_returns_a_saved_warm_sleep_to_every_own_open_run(tmp_path, monkeypatch, beside):
     """Its worker's stop saved this sleep, so no receipt names its runs: the binding each start recorded proves them,
-    for this one Resume. The runs go on untouched; a review that cannot change the work stays with its controller."""
-    from ouroboros import budget_pause as bp
+    for this one Resume. The runs go on untouched and stay this work's own until it runs again; a review that cannot
+    change the work stays with its controller."""
+    from ouroboros import budget_pause as bp, delegate_custody as custody, sleep_custody as sc
     from ouroboros.delegate_custody_current import run
     from supervisor.sleep_wake import wake_ready_sleepers
 
-    env = _setup(tmp_path, monkeypatch, own=True)
+    retry = beside == "adopted_by_this_retry"
+    env = _setup(tmp_path, monkeypatch, own=True, attempt=2 if retry else 1)
     own = env.runtime.holds
-    if beside == "second_own_run":
-        held_run(tmp_path, "run-two", "sleeper", access="workspace_write", **_own_start(tmp_path, env.task))
-        own.append(["run-two", "invoke-run-two"])
+    if beside in {"second_own_run", "ended_uncollected_run"} or retry:
+        _own_session(env, tmp_path, "run-two", ended="succeeded" if beside == "ended_uncollected_run" else "")
+    if retry:
+        _adopted_first_session(tmp_path, by=2)
+    elif beside == "engine_unread_once":  # a passing sweep's note: no later read of the run clears it
+        assert custody.record_containment_fault(tmp_path, run(tmp_path, "run-one"), "reconcile_unreadable")
     elif beside == "independent_review":
         held_run(tmp_path, "panel-run", "sleeper", source="review_substrate", authority_source="readonly")
     task, transport = _park_warm(env, tmp_path), _resume_transport(monkeypatch)
@@ -532,7 +561,11 @@ def test_explicit_resume_returns_a_saved_warm_sleep_to_every_own_open_run(tmp_pa
     env.runtime.active = False  # the body cannot answer for them yet
     refused = env.q.resume_budget_paused_task("sleeper")
     assert refused["error"] == "external_runs_unsettled" and "_budget_pause_resume" not in task, refused
-    env.runtime.active = True
+    env.runtime.active, waiting = True, copy.deepcopy(task)
+    with monkeypatch.context() as unwritten:  # a grant the saved queue does not hold is taken back whole
+        unwritten.setattr(env.q, "persist_queue_snapshot", lambda **_k: False)
+        assert env.q.resume_budget_paused_task("sleeper")["error"] == "snapshot_not_persisted"
+    assert {key: value for key, value in task.items() if value is not None} == waiting
     returned = env.q.resume_budget_paused_task("sleeper")
     assert returned["ok"], returned
     handoff = task["_budget_pause_resume"]
@@ -540,38 +573,145 @@ def test_explicit_resume_returns_a_saved_warm_sleep_to_every_own_open_run(tmp_pa
     assert sorted(handoff["external_runs"]["body_custody"]["runs"]) == own
     assert transport == [] and not any(run(tmp_path, run_id).settled for run_id, _invocation in own)
     assert not bp.budget_pause_row(tmp_path, "sleeper").get("external_custody"), "one Resume's proof is no receipt"
+    assert sc.accepted_owner_ids(env.q) == {"sleeper"}, "no orphan sweep collects them before its worker starts"
 
 
-@pytest.mark.parametrize("case", ["other_authority", "no_binding", "unknown_start", "writing_panel", "another_wait",
-                                  "owner_restart", "panic", "owner_pause"])
+@pytest.mark.parametrize("case", ["other_authority", "part_of_a_binding", "unknown_start", "accepted_unknown_start",
+                                  "writing_panel", "earlier_attempt", "unconfirmed_stop", "stop_owed_by_panic",
+                                  "another_wait", "owner_restart", "panic", "panic_not_received", "owner_pause"])
 def test_a_saved_warm_sleep_gets_no_live_run_without_proof_or_over_a_stop(tmp_path, monkeypatch, case):
-    """One open run without the proof returns none, the task's own included. My human's Restart and a Panic end
-    delegated runs, and a closed Pause waits for those it stopped."""
-    from ouroboros import owner_pause, owner_wait
+    """One open run without the proof returns none, the task's own included: an earlier attempt's, or one whose stop
+    nobody confirmed, too. My human's Restart and a Panic end delegated runs, and a closed Pause waits for those it
+    stopped."""
+    from ouroboros import delegate_custody as custody, owner_pause, owner_wait
     from ouroboros.control_actor import owner_door
+    from ouroboros.delegate_custody_current import run
+    from ouroboros.installation_stop import write_panic_input
+    from ouroboros.remote_stops import PANIC_STOP_UNCONFIRMED
     from supervisor.events_budget import HOLD_OWNER_RESTART, HOLD_PANIC, budget_hold_fact
     from tests._owner_pause_ended_helpers import _pending
 
-    env = _setup(tmp_path, monkeypatch, own=True)
+    env = _setup(tmp_path, monkeypatch, own=True, attempt=3 if case == "earlier_attempt" else 1)
     proof = _own_start(tmp_path, env.task)
-    second = {"other_authority": {**proof, "authority_fingerprint": "f" * 64}, "no_binding": {},
+    second = {"other_authority": {**proof, "authority_fingerprint": "f" * 64},
+              "part_of_a_binding": {"authority_fingerprint": proof["authority_fingerprint"]},
+              "accepted_unknown_start": {**proof, "resume_start_state": "unknown"},
               "writing_panel": {**proof, "source": "review_substrate"}}
     if case in second:
         held_run(tmp_path, "run-two", "sleeper", access="workspace_write", **second[case])
     elif case == "unknown_start":
         _pending(tmp_path, "sleeper", "invoke-lost", tree="sleeper")
+    elif case == "earlier_attempt":
+        _adopted_first_session(tmp_path, by=2)  # the retry before this one had it
+    elif case == "unconfirmed_stop":
+        assert custody.record_containment_fault(tmp_path, run(tmp_path, "run-one"), "cancel_unreachable")
+    elif case == "stop_owed_by_panic":  # a later unread engine does not discharge it
+        for reason in (PANIC_STOP_UNCONFIRMED, "reconcile_unreadable"):
+            assert custody.record_containment_fault(tmp_path, run(tmp_path, "run-one"), reason)
     door = {"owner_restart": HOLD_OWNER_RESTART, "panic": HOLD_PANIC}.get(case)
     task = _park_warm(env, tmp_path, **({"sleep_hold_reason": door} if door else {}))
     if case == "another_wait":
         owner_wait.set_owner_wait(tmp_path, "sleeper", lambda wait: {**wait, "wait_id": "another-wait"})
     elif case == "owner_pause":
         owner_pause.install_fence(tmp_path, "sleeper", request_id="owner-pause")
+    elif case == "panic_not_received":  # pressed after this work was saved, and still on
+        write_panic_input(tmp_path)
     transport = _resume_transport(monkeypatch)
     with owner_door("api_task_resume"):
         refused = env.q.resume_budget_paused_task("sleeper")
     assert not refused["ok"] and "_budget_pause_resume" not in task and budget_hold_fact(task), refused
-    assert case == "owner_pause" or refused["error"] == "external_runs_unsettled", refused
-    assert env.runtime.calls == [] and not [call for call in transport if call[0] == "cancel"]
+    if case == "panic_not_received":
+        assert refused["error"] == "installation_panic_pending", refused
+    else:
+        assert case == "owner_pause" or refused["error"] == "external_runs_unsettled", refused
+        assert env.runtime.calls == []
+    assert not [call for call in transport if call[0] == "cancel"]
+
+
+def test_a_move_beside_a_granted_warm_return_leaves_its_folder_until_this_execution_ends(tmp_path, monkeypatch):
+    """Its runs were proved against the folder and contract the work stopped with, so a move made before its worker
+    starts gives it its room now and its folder only after this execution. Without that grant it takes both."""
+    from ouroboros import sleep_custody as sc
+    from ouroboros.project_lease import wait_folders
+    from ouroboros.project_placement import (
+        execution_placement, move_task_to_project, placement_basis, queued_lane_folders, refresh_pending_placement)
+    from ouroboros.projects_registry import create_project, project_binding_for_task
+    from ouroboros.task_results import load_task_result
+    from tests._budget_pause_exact_helpers import _idle_worker
+
+    env = _setup(tmp_path, monkeypatch, own=True)
+    monkeypatch.setattr("supervisor.message_bus.get_bridge", lambda: SimpleNamespace(broadcast=lambda _event: None))
+    proof, task = _own_start(tmp_path, env.task), _park_warm(env, tmp_path)
+    old, new = task["workspace_root"], tmp_path / "new-folder"
+    new.mkdir()
+    create_project(tmp_path, "project", working_dir=old)
+    create_project(tmp_path, "new-room", working_dir=str(new))
+    assert env.q.resume_budget_paused_task("sleeper")["ok"]
+    proved = {key: copy.deepcopy(task[key]) for key in ("workspace_root", "workspace_mode", "task_contract")}
+    move_task_to_project(tmp_path, "sleeper", "new-room", origin={"absent": "mid_task_no_origin"},
+                         basis=placement_basis(tmp_path, "sleeper", "new-room"),
+                         running=env.workers.RUNNING, pending=env.workers.PENDING)
+    assert project_binding_for_task(tmp_path, "sleeper")["project_id"] == "new-room"
+    ungranted = {key: value for key, value in task.items() if key != "_budget_pause_resume"}
+    assert execution_placement(tmp_path, ungranted) and queued_lane_folders(tmp_path, ungranted) != wait_folders(task)
+
+    assert refresh_pending_placement(tmp_path, task) and task["project_id"] == "new-room"
+    assert queued_lane_folders(tmp_path, task) == wait_folders(task) and sc.accepted_owner_ids(env.q) == {"sleeper"}
+    inbox = []
+    _idle_worker(env.workers, inbox)
+    env.workers.assign_tasks()
+    [packet] = inbox
+    assert {key: packet[key] for key in proved} == proved and packet["project_id"] == "new-room"
+    record = load_task_result(tmp_path, "sleeper")
+    assert sc.recorded_authority(tmp_path, packet, record)[1] == proof["authority_fingerprint"], "its next Resume too"
+
+
+@pytest.mark.parametrize(("door", "lost"), [
+    ("saved_sleep_recovery", "before_dispatch"), ("owner_restart_hold", "before_dispatch"),
+    ("panic_hold", "before_dispatch"), ("owner_restart_hold", "with_its_worker"),
+    ("saved_sleep_recovery", "granted_by_an_older_build")])
+def test_an_unused_resume_of_a_saved_warm_sleep_returns_to_the_stop_it_lifted(tmp_path, monkeypatch, door, lost):
+    """The Resume was taken back before the work ran, so a message that would wake a free sleeper must not wake this
+    one, and my human's Restart or a Panic stays what stopped it. No worker is sent the queue's own rollback."""
+    from ouroboros import delegate_custody as custody
+    from ouroboros.control_actor import owner_door
+    from ouroboros.owner_mailbox import write_owner_message
+    from ouroboros.task_results import load_task_result
+    from supervisor import worker_health
+    from supervisor.budget_resume import revoke_exact_budget_resume
+    from supervisor.events_budget import budget_hold_fact
+    from supervisor.sleep_wake import wake_ready_sleepers
+    from tests._budget_pause_exact_helpers import _idle_worker
+
+    env = _setup(tmp_path, monkeypatch, own=True)
+    task = _park_warm(env, tmp_path, sleep_hold_reason=door)
+    assert custody.emit(tmp_path, custody.SETTLED, {"run_id": "run-one", "task_id": "sleeper", "state": "succeeded"})
+    stop, card = copy.deepcopy(budget_hold_fact(task)), load_task_result(tmp_path, "sleeper")["resource_limit"]
+    with owner_door("api_task_resume"):
+        resumed = env.q.resume_budget_paused_task("sleeper")
+    assert stop["reason"] == door and resumed["ok"] and budget_hold_fact(task) is None, resumed
+    if lost != "with_its_worker":
+        if lost == "granted_by_an_older_build":  # its grant names no stop
+            del task["_budget_pause_resume"]["released_hold"]
+        assert revoke_exact_budget_resume(task, "budget_exhausted_before_dispatch")
+    else:
+        inbox = []
+        _idle_worker(env.workers, inbox)
+        env.workers.assign_tasks()
+        assert "released_hold" not in inbox[0]["_budget_pause_resume"]
+        monkeypatch.setattr(worker_health, "_dead_job_is_current", lambda _job: True)
+        meta = env.workers.RUNNING["sleeper"]
+        job = {"worker": env.workers.WORKERS[0], "worker_id": 0, "task_id": "sleeper", "meta": meta, "exitcode": 1,
+               "task": copy.deepcopy(meta["task"]), "drive_root": str(tmp_path)}  # the reaper works on its own copy
+        assert worker_health._complete_exact_budget_pause_after_death(
+            job, tmp_path, job["task"], "sleeper", meta["attempt"]) == (True, True)
+    [parked] = env.workers.PENDING
+    if lost == "granted_by_an_older_build":
+        assert budget_hold_fact(parked)["reason"] == door
+    else:
+        assert budget_hold_fact(parked) == stop and load_task_result(tmp_path, "sleeper")["resource_limit"] == card
+    assert write_owner_message(tmp_path, "come back", "sleeper", msg_id="owner-wake")
+    assert not any(woken["ok"] for woken in wake_ready_sleepers(env.q)) and "_budget_pause_resume" not in parked
 
 
 def _terminal(run):

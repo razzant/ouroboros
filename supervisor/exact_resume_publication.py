@@ -7,13 +7,16 @@ import logging
 
 from ouroboros.budget_pause import STATE_RESUME_GRANTED
 from ouroboros.owner_pause import recovered_start_over_latch
-from ouroboros.work_stop import SELECTION_KEY
+from ouroboros.work_stop import SELECTION_KEY, declare_stop, saved_warm_sleep
 
 log = logging.getLogger(__name__)
 
 
-def apply_handoff(q, task, handoff, grant, prior_pause, lift, *, actor, observed_fence, park_rows=()):
+def apply_handoff(q, task, handoff, grant, prior_pause, lift, *, actor, observed_fence, park_rows=(), contract=None):
     """Under Q: install selection, lift its latch, and keep the synchronous publication undo.
+
+    ``contract`` is the one its saved attempt's starts were bound by (``sleep_custody.recorded_authority``): the
+    returned worker's next starts, and a later Resume, keep the same authority.
 
     The projection ticket leaves with its pause; undo restores both. Any outstanding Activity receipt belongs to
     the queue publication, independently of this task and its grant, and therefore rides the synchronous snapshot;
@@ -32,7 +35,12 @@ def apply_handoff(q, task, handoff, grant, prior_pause, lift, *, actor, observed
     task["_budget_pause_resume"] = handoff
     task["budget_resumed_at"] = grant["granted_at"]
     lifted_from = lift_allowance(task, lift)
+    authored = {"task_contract": task.get("task_contract")} if contract else {}
+    if contract:
+        task["task_contract"] = contract
     released_hold = task.pop(BUDGET_HOLD_KEY, None)
+    if released_hold is not None and saved_warm_sleep(prior_pause):
+        handoff["released_hold"] = released_hold  # the queue's own rollback, never sent to a worker
     prior_selection = task.pop(SELECTION_KEY, None)
     owner_fence_id = grant.get("owner_pause_fence_id")
     fence = q.BUDGET_ROOT_FENCES.get(root_id)
@@ -52,7 +60,7 @@ def apply_handoff(q, task, handoff, grant, prior_pause, lift, *, actor, observed
             task["_budget_pause_resume"] = old_handoff
         else:
             task.pop("_budget_pause_resume", None)
-        task.update(lifted_from, **ticket, _budget_pause=prior_pause)
+        task.update(lifted_from, **authored, **ticket, _budget_pause=prior_pause)
         if ticket.withdraw is not None:
             ticket.withdraw()  # the restored park is the writer's again: no supersession was published
         if old_clock is None:
@@ -76,6 +84,20 @@ def apply_handoff(q, task, handoff, grant, prior_pause, lift, *, actor, observed
                 member[BUDGET_HOLD_KEY] = rebound[member_id]
 
     return held, rebound, released_hold, undo
+
+
+def restore_released_hold(task, handoff, result_root):
+    """A revoked, unused Resume of a saved warm sleep returns to the exact stop it lifted: nothing may wake it alone."""
+    from supervisor.events_budget import project_hold_result
+    from supervisor.restart_retention import HOLD_SAVED_SLEEP_RECOVERY, hold_after_stop
+
+    if handoff.get("authority") != "explicit_resume" or not saved_warm_sleep(handoff.get("pause") or {}):
+        return
+    stop = handoff.get("released_hold")
+    if not isinstance(stop, dict):  # a grant of an older build names none
+        hold_after_stop(task, result_root, HOLD_SAVED_SLEEP_RECOVERY, existing_result_only=True)
+    elif declare_stop(task, stop) is stop:
+        project_hold_result(result_root, str(task["id"]), stop, existing_result_only=True)
 
 
 def report_resume(q, root, task, prior_owner, handoff, grant, automatic, after, event):

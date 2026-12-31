@@ -27,7 +27,7 @@ from ouroboros.utils import utc_now_iso
 log = logging.getLogger(__name__)
 # Facts of one ``observe_exact_resume`` read: the grant decides on them and records none of them.
 _OBSERVATION_ONLY = ("resume_fence_id", "local_resume_blockers", "start_money_refusal", "wake_allowance",
-                     "verified_source_ref", "app_stop_basis", "app_stop_refusal")
+                     "verified_source_ref", "app_stop_basis", "app_stop_refusal", "author_contract")
 
 
 def _source_readable(result_root: pathlib.Path, task_id: str, ref: Any) -> Optional[bool]:
@@ -240,6 +240,7 @@ def _sleep_policy_allows(task, row, result_root):
 def _resume_custody_refusal(result_root, task_id, row, external, owner_paused=False):
     """Exact source and off-lock custody observation must both authorize Resume."""
     from ouroboros.budget_pause import EXTERNAL_STOP_CONFIRMED, set_budget_pause
+    from ouroboros.consciousness_controls import panic_blocks_wake
     from ouroboros.sleep_custody import RETAINED_REASONS, return_allowed
 
     vsrc = external.pop("verified_source_ref", None) if isinstance(external, dict) else None
@@ -270,12 +271,15 @@ def _resume_custody_refusal(result_root, task_id, row, external, owner_paused=Fa
                  if isinstance(run, dict) and str(run.get("state") or "") != EXTERNAL_STOP_CONFIRMED
                  and not (panel_owned and run.get("review_owned")) and run.get("independent_review") is not True]
     if unsettled and reason in RETAINED_REASONS:
+        if panic_blocks_wake(result_root):  # it ends every delegated run: none is given back live
+            return {"ok": False, "error": "installation_panic_pending"}
         cold_sleep = reason == "sleep" and row.get("external_custody")  # its receipt answers for every open run
         if return_allowed(task_id, row, external if cold_sleep else {**external, "runs": unsettled}):
             unsettled = []  # same author's retained dependency, not a stop receipt
     if unsettled:
         try:
-            set_budget_pause(result_root, task_id, {**row, "external_runs": external},
+            seen = {key: value for key, value in external.items() if key not in _OBSERVATION_ONLY}
+            set_budget_pause(result_root, task_id, {**row, "external_runs": seen},
                              expected_pause_id=str(row.get("pause_id") or ""), expected_state=str(row.get("state") or ""))
         except Exception:
             log.debug("Fresh custody observation could not be recorded on %s", task_id, exc_info=True)
@@ -1067,6 +1071,8 @@ def _grant_exact_resume(task: Dict[str, Any], pause: Dict[str, Any], *, selected
         if refusal := _app_stop_exact_refusal(q, task, row, checkpoint, selected_by, root_state,
                                               result_row.get("owner_wait"), external):
             return refusal
+    elif (external or {}).get("app_stop_basis", root_state["basis"]) != root_state["basis"]:
+        return {"ok": False, "error": "selection_authority_changed"}  # this choice was observed under another basis
     elif money := (_panic_money_refusal(panic_money, check_tree=check_tree) if panic_only else
                    _global_money_refusal(q, budget_remaining, [task], result_root, read="warm")):
         return money
@@ -1092,6 +1098,7 @@ def _grant_exact_resume(task: Dict[str, Any], pause: Dict[str, Any], *, selected
         if refusal:
             return refusal
     risks = decisions_in_use(task_id)
+    contract = external.get("author_contract")
     external = {k: v for k, v in external.items() if k not in _OBSERVATION_ONLY}
     prior_record = row
     from supervisor.park_confirmation import settle_rolled_back_notice, unconfirmed_park_grants
@@ -1213,7 +1220,8 @@ def _grant_exact_resume(task: Dict[str, Any], pause: Dict[str, Any], *, selected
     except Exception as exc:
         return {"ok": False, "error": "grant_not_recorded", "detail": str(exc)[:200]}
     held_siblings, rebound_holds, released_hold, undo = apply_handoff(  # a confirmed park's receipt rides the grant
-        q, task, handoff, grant, pause, lift, actor=actor, observed_fence=observed_fence, park_rows=(prior_record, row))
+        q, task, handoff, grant, pause, lift, actor=actor, observed_fence=observed_fence, park_rows=(prior_record, row),
+        contract=contract)
     if not q.publish_queue_snapshot(reason="budget_exact_resume_granted"):  # durable before the grant stands
         undo()
         return _rollback_exact_resume_record(task, result_root, task_id, root_task_id, row, grant, lift)
@@ -1476,11 +1484,9 @@ def revoke_exact_budget_resume(task: Dict[str, Any], reason: str) -> bool:
         return False
     task["_budget_pause"] = prior_pause
     task.pop("_budget_pause_resume", None)
-    from supervisor.events_budget import app_stop_sleep_selector
-    from supervisor.restart_retention import HOLD_SAVED_SLEEP_RECOVERY, hold_after_stop
+    from supervisor.exact_resume_publication import restore_released_hold
 
-    if app_stop_sleep_selector(task, handoff):  # Revocation is not permission for readiness to wake the child.
-        hold_after_stop(task, result_root, HOLD_SAVED_SLEEP_RECOVERY, existing_result_only=True)
+    restore_released_hold(task, handoff, result_root)
     q.append_jsonl(q.DRIVE_ROOT / "logs" / "events.jsonl",
                    {"ts": utc_now_iso(), "type": "budget_resume_grant_revoked", "task_id": task_id,
                     "reason": str(reason or ""), "grant_id": grant.get("grant_id"),

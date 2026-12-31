@@ -48,7 +48,8 @@ STOP_POLICIES = frozenset({STOP_POLICY_OBSERVE, STOP_POLICY_TASK_OWNED, STOP_POL
 def observe_task_runs(root: Any, task_id: str, *, reason: str = "budget_resume_uncovered_cost",
                       read_error: str = "", request_stop: bool = True,
                       pause_tree: str = "", stop_policy: Optional[str] = None,
-                      prior: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+                      prior: Optional[Dict[str, Any]] = None,
+                      returning: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """The ONE observer body behind the loop-side pause and the supervisor-side grant.
 
     A FRESH custody read for ``task_id`` on ``root`` (never a pause row's saved
@@ -70,6 +71,8 @@ def observe_task_runs(root: Any, task_id: str, *, reason: str = "budget_resume_u
     ``prior`` is this same pause's earlier observation: a run whose stop it
     already issued is only re-READ (terminal or absent confirms it), never
     cancelled again — a repeated control is neither proof nor progress.
+    ``returning`` is the queued row an explicit Resume would give its own open runs back to: they are proved from the
+    very rows this read found (``sleep_custody.observe_warm_return``), never from a second one.
     """
     if stop_policy is None:
         stop_policy = STOP_POLICY_ALL if request_stop else STOP_POLICY_OBSERVE
@@ -165,12 +168,14 @@ def observe_task_runs(root: Any, task_id: str, *, reason: str = "budget_resume_u
         observed = {"runs": [_row(run) for run in runs] + pending_rows, "observed_at": time.time(),
                     "custody_read": "ok", "coverage_basis": "observed_without_stop_request"}
         try:
-            from ouroboros.sleep_custody import observe_return
+            from ouroboros.sleep_custody import observe_return, observe_warm_return
             body = observe_return(root, str(task_id), observed)
+            if not body and returning is not None:
+                body = observe_warm_return(root, returning, observed, runs)
             if body:
                 observed["body_custody"] = body
         except Exception:
-            log.debug("Cold-return body observation unavailable", exc_info=True)
+            log.debug("Return body observation unavailable for %s", task_id, exc_info=True)
         return observed
     stopping = [run for run in runs if accepted_activity(run) not in TERMINAL_STATES
                 and (stop_policy == STOP_POLICY_ALL or not review_owned_source(getattr(run, "source", "")))]
