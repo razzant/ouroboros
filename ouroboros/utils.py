@@ -1159,7 +1159,7 @@ def _hold_path_tokens(text: str) -> Tuple[str, List[str]]:
 def _restore_held_tokens(text: str, held: List[str]) -> str:
     if not held:
         return text
-    return _HELD_TOKEN_RE.sub(lambda m: held[int(m.group(1))], text)
+    return _HELD_TOKEN_RE.sub(lambda m: held[int(m.group(1))] if int(m.group(1)) < len(held) else m.group(0), text)
 
 
 def strip_markdown(text: str) -> str:

@@ -314,6 +314,17 @@ def test_strip_markdown_still_strips_the_emphasis_outside_paths():
     assert strip_markdown("the my_project_name file") == "the my_project_name file"
 
 
+def test_strip_markdown_leaves_a_literal_placeholder_sequence_verbatim():
+    """Review advisory on #7051: the held-token placeholder is a private-use
+    character sequence. An input that already carries one of those sequences
+    next to a path token must not crash the restore with an unbounded index —
+    the literal stays verbatim and the path stays whole."""
+    from ouroboros.utils import strip_markdown
+
+    text = "a\ue0007\ue001y src/__init__.py"
+    assert strip_markdown(text) == text
+
+
 def test_cancel_receipt_rides_verbatim_live_durable_and_on_replay(
     monkeypatch, tmp_path,
 ):
